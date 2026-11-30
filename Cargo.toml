@@ -1,0 +1,14 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/kamelio-cbor",
+    "crates/kamelio-crypto",
+    "crates/kamelio-core",
+    "crates/kamelio-session",
+]
+
+[workspace.package]
+edition = "2021"
+
+[profile.dev]
+opt-level = 1

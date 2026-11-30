@@ -1,0 +1,5 @@
+[package]
+name = "kamelio-cbor"
+version = "0.1.0"
+edition.workspace = true
+description = "Deterministic CBOR codec with strict decoder for kamelio signed objects"

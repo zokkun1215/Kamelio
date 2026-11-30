@@ -1,0 +1,385 @@
+//! プレキー管理(概要書 §13.5 / §16)。
+//!
+//! 端末ごとに以下を管理する。
+//! - SPK: 署名付きプレキー(X25519)
+//! - PQSPK: 署名付き耐量子プレキー(ML-KEM)
+//! - OPK: ワンタイムプレキー(X25519)
+//! - PQOPK: ワンタイム耐量子プレキー(ML-KEM)
+//!
+//! 各プレキーは端末鍵で署名され(§16.1)、署名のないプレキー束は受け付けない
+//! (§16.2)。使用済み OPK の秘密鍵は認証付き復号の成功後に削除する(§16.3)。
+
+use crate::error::{CoreError, CoreResult};
+use crate::hybrid::{HybridSignature, HybridSigningKey, HybridVerifyingKey};
+use crate::keys::DeviceId;
+use crate::labels;
+use kamelio_crypto::mlkem::MlKemDecapsulationKey;
+use kamelio_crypto::x25519::{X25519PublicKey, X25519StaticSecret};
+
+/// プレキー識別子。端末・エポック内で一意(§13.5)。
+pub type PrekeyId = u32;
+
+/// SPK / OPK 用の署名入力を構成する。
+/// id を含めて署名し、同一公開鍵の別 id での流用を防ぐ。
+fn spk_signing_body(id: PrekeyId, epoch: u64, public: &[u8; 32]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(4 + 8 + 32);
+    v.extend_from_slice(&id.to_be_bytes());
+    v.extend_from_slice(&epoch.to_be_bytes());
+    v.extend_from_slice(public);
+    v
+}
+
+fn pqspk_signing_body(id: PrekeyId, epoch: u64, ek_bytes: &[u8]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(4 + 8 + ek_bytes.len());
+    v.extend_from_slice(&id.to_be_bytes());
+    v.extend_from_slice(&epoch.to_be_bytes());
+    v.extend_from_slice(ek_bytes);
+    v
+}
+
+/// プレキー秘密鍵セット(端末内で保管)。
+pub struct PrekeySecrets {
+    pub spk: X25519StaticSecret,
+    pub pqspk: MlKemDecapsulationKey,
+    /// ワンタイムプレキー。id と秘密鍵のペア。
+    pub opks: Vec<(PrekeyId, X25519StaticSecret)>,
+    pub pqopks: Vec<(PrekeyId, MlKemDecapsulationKey)>,
+}
+
+impl PrekeySecrets {
+    /// 新規生成する。OPK は `opk_count` 個、PQOPK は `pqopk_count` 個。
+    pub fn generate(opk_count: usize, pqopk_count: usize, first_id: PrekeyId) -> Self {
+        let opks = (0..opk_count as u32)
+            .map(|i| (first_id + i, X25519StaticSecret::generate()))
+            .collect();
+        let pqopks = (0..pqopk_count as u32)
+            .map(|i| {
+                (
+                    first_id.wrapping_add(opk_count as u32) + i,
+                    MlKemDecapsulationKey::generate(),
+                )
+            })
+            .collect();
+        PrekeySecrets {
+            spk: X25519StaticSecret::generate(),
+            pqspk: MlKemDecapsulationKey::generate(),
+            opks,
+            pqopks,
+        }
+    }
+
+    /// 使用済み OPK を取り出して削除する(§16.3)。
+    /// 返した秘密鍵はもうこのセットには残らない。
+    pub fn take_opk(&mut self, id: PrekeyId) -> Option<X25519StaticSecret> {
+        let pos = self.opks.iter().position(|(i, _)| *i == id)?;
+        Some(self.opks.remove(pos).1)
+    }
+
+    /// 使用済み PQOPK を取り出して削除する(§16.3)。
+    pub fn take_pqopk(&mut self, id: PrekeyId) -> Option<MlKemDecapsulationKey> {
+        let pos = self.pqopks.iter().position(|(i, _)| *i == id)?;
+        Some(self.pqopks.remove(pos).1)
+    }
+
+    /// 残りのワンタイムプレキー数。(opk, pqopk)
+    pub fn remaining(&self) -> (usize, usize) {
+        (self.opks.len(), self.pqopks.len())
+    }
+}
+
+/// 公開プレキー束(§16.1)。配布・検証されるのはこちら。
+///
+/// バンドルには発行エポック・有効期限・一意な識別子を付ける(§13.5)。
+#[derive(Clone)]
+pub struct PrekeyBundle {
+    pub device_id: DeviceId,
+    pub epoch: u64,
+    pub created_at: u64,
+    pub expires_at: u64,
+    pub spk_id: PrekeyId,
+    pub spk_public: [u8; 32],
+    pub spk_signature: HybridSignature,
+    pub pqspk_id: PrekeyId,
+    pub pqspk_encapsulation: Vec<u8>,
+    pub pqspk_signature: HybridSignature,
+    /// (id, 公開鍵)。ワンタイムプレキーは個別署名せず、バンドル署名で覆う。
+    pub opks: Vec<(PrekeyId, [u8; 32])>,
+    /// (id, カプセル化鍵)。
+    pub pqopks: Vec<(PrekeyId, Vec<u8>)>,
+    /// バンドル全体に対する端末署名。
+    pub bundle_signature: HybridSignature,
+}
+
+/// 署名用のバンドル本体(署名自体を除く)を CBOR で構成する。
+fn bundle_body_cbor(b: &BundleUnsigned<'_>) -> kamelio_cbor::Value {
+    use kamelio_cbor::Value;
+    Value::map(vec![
+        ("device_id", Value::bytes(b.device_id.to_vec())),
+        ("epoch", Value::Uint(b.epoch)),
+        ("created_at", Value::Uint(b.created_at)),
+        ("expires_at", Value::Uint(b.expires_at)),
+        ("spk_id", Value::Uint(b.spk_id as u64)),
+        ("spk", Value::bytes(b.spk_public.to_vec())),
+        ("pqspk_id", Value::Uint(b.pqspk_id as u64)),
+        ("pqspk", Value::bytes(b.pqspk_encapsulation.to_vec())),
+        (
+            "opks",
+            Value::Array(
+                b.opks
+                    .iter()
+                    .map(|(id, pk)| {
+                        Value::map(vec![
+                            ("id", Value::Uint(*id as u64)),
+                            ("pk", Value::bytes(pk.to_vec())),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+        (
+            "pqopks",
+            Value::Array(
+                b.pqopks
+                    .iter()
+                    .map(|(id, ek)| {
+                        Value::map(vec![
+                            ("id", Value::Uint(*id as u64)),
+                            ("ek", Value::bytes(ek.clone())),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+    ])
+}
+
+struct BundleUnsigned<'a> {
+    device_id: &'a DeviceId,
+    epoch: u64,
+    created_at: u64,
+    expires_at: u64,
+    spk_id: PrekeyId,
+    spk_public: &'a [u8; 32],
+    pqspk_id: PrekeyId,
+    pqspk_encapsulation: &'a [u8],
+    opks: &'a [(PrekeyId, [u8; 32])],
+    pqopks: &'a [(PrekeyId, Vec<u8>)],
+}
+
+impl PrekeyBundle {
+    /// 秘密鍵セットから公開バンドルを構築し、端末鍵で署名する。
+    pub fn issue(
+        secrets: &PrekeySecrets,
+        spk_id: PrekeyId,
+        pqspk_id: PrekeyId,
+        device_signing: &HybridSigningKey,
+        device_id: DeviceId,
+        epoch: u64,
+        created_at: u64,
+        expires_at: u64,
+    ) -> CoreResult<Self> {
+        let spk_public = secrets.spk.public_key().to_bytes();
+        let pqspk_ek = secrets.pqspk.encapsulation_key().to_bytes();
+
+        // 個別署名(§16.1: 各プレキーは端末鍵により署名する)。
+        let spk_sig = device_signing.sign(
+            labels::LABEL_SPK,
+            &spk_signing_body(spk_id, epoch, &spk_public),
+        )?;
+        let pqspk_sig = device_signing.sign(
+            labels::LABEL_PQSPK,
+            &pqspk_signing_body(pqspk_id, epoch, &pqspk_ek),
+        )?;
+
+        let opks: Vec<(PrekeyId, [u8; 32])> = secrets
+            .opks
+            .iter()
+            .map(|(id, sk)| (*id, sk.public_key().to_bytes()))
+            .collect();
+        let pqopks: Vec<(PrekeyId, Vec<u8>)> = secrets
+            .pqopks
+            .iter()
+            .map(|(id, dk)| (*id, dk.encapsulation_key().to_bytes()))
+            .collect();
+
+        let unsigned = BundleUnsigned {
+            device_id: &device_id,
+            epoch,
+            created_at,
+            expires_at,
+            spk_id,
+            spk_public: &spk_public,
+            pqspk_id,
+            pqspk_encapsulation: &pqspk_ek,
+            opks: &opks,
+            pqopks: &pqopks,
+        };
+        let body = kamelio_cbor::encode(&bundle_body_cbor(&unsigned))?;
+        let bundle_sig = device_signing.sign(labels::LABEL_PREKEY_BUNDLE, &body)?;
+
+        Ok(PrekeyBundle {
+            device_id,
+            epoch,
+            created_at,
+            expires_at,
+            spk_id,
+            spk_public,
+            spk_signature: spk_sig,
+            pqspk_id,
+            pqspk_encapsulation: pqspk_ek,
+            pqspk_signature: pqspk_sig,
+            opks,
+            pqopks,
+            bundle_signature: bundle_sig,
+        })
+    }
+
+    /// バンドル全体を検証する(§16.2)。
+    ///
+    /// - バンドル署名
+    /// - SPK / PQSPK の個別署名
+    /// - 有効期限(now との比較)
+    ///
+    /// エポックの新しさや端末リストとの整合は呼び出し側で確認する。
+    pub fn verify(&self, device_vk: &HybridVerifyingKey, now: u64) -> CoreResult<()> {
+        if now >= self.expires_at {
+            return Err(CoreError::Expired);
+        }
+        let unsigned = BundleUnsigned {
+            device_id: &self.device_id,
+            epoch: self.epoch,
+            created_at: self.created_at,
+            expires_at: self.expires_at,
+            spk_id: self.spk_id,
+            spk_public: &self.spk_public,
+            pqspk_id: self.pqspk_id,
+            pqspk_encapsulation: &self.pqspk_encapsulation,
+            opks: &self.opks,
+            pqopks: &self.pqopks,
+        };
+        let body = kamelio_cbor::encode(&bundle_body_cbor(&unsigned))?;
+        device_vk.verify(labels::LABEL_PREKEY_BUNDLE, &body, &self.bundle_signature)?;
+
+        device_vk.verify(
+            labels::LABEL_SPK,
+            &spk_signing_body(self.spk_id, self.epoch, &self.spk_public),
+            &self.spk_signature,
+        )?;
+        device_vk.verify(
+            labels::LABEL_PQSPK,
+            &pqspk_signing_body(self.pqspk_id, self.epoch, &self.pqspk_encapsulation),
+            &self.pqspk_signature,
+        )?;
+        Ok(())
+    }
+
+    /// id で OPK 公開鍵を引く。
+    pub fn opk_public(&self, id: PrekeyId) -> Option<X25519PublicKey> {
+        self.opks
+            .iter()
+            .find(|(i, _)| *i == id)
+            .map(|(_, pk)| X25519PublicKey::from_bytes(*pk))
+    }
+
+    /// id で PQOPK カプセル化鍵を引く。
+    pub fn pqopk_encapsulation(&self, id: PrekeyId) -> Option<&[u8]> {
+        self.pqopks
+            .iter()
+            .find(|(i, _)| *i == id)
+            .map(|(_, ek)| ek.as_slice())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::keys::DeviceKeys;
+
+    fn setup() -> (DeviceKeys, PrekeySecrets) {
+        (DeviceKeys::generate(1000), PrekeySecrets::generate(3, 2, 1))
+    }
+
+    #[test]
+    fn issue_and_verify() {
+        let (dk, secrets) = setup();
+        let bundle = PrekeyBundle::issue(
+            &secrets,
+            1,
+            2,
+            dk.signing_key(),
+            dk.device_id(),
+            1,
+            1000,
+            2000,
+        )
+        .unwrap();
+        bundle.verify(&dk.verifying_key(), 1500).unwrap();
+    }
+
+    #[test]
+    fn expired_bundle_rejected() {
+        let (dk, secrets) = setup();
+        let bundle = PrekeyBundle::issue(
+            &secrets,
+            1,
+            2,
+            dk.signing_key(),
+            dk.device_id(),
+            1,
+            1000,
+            2000,
+        )
+        .unwrap();
+        assert!(matches!(
+            bundle.verify(&dk.verifying_key(), 2000),
+            Err(CoreError::Expired)
+        ));
+    }
+
+    #[test]
+    fn wrong_device_key_rejected() {
+        let (dk, secrets) = setup();
+        let other = DeviceKeys::generate(1000);
+        let bundle = PrekeyBundle::issue(
+            &secrets,
+            1,
+            2,
+            dk.signing_key(),
+            dk.device_id(),
+            1,
+            1000,
+            2000,
+        )
+        .unwrap();
+        // 別端末の検証鍵では受理されない(署名のない束の差し替え検出、§16.3)。
+        assert!(bundle.verify(&other.verifying_key(), 1500).is_err());
+    }
+
+    #[test]
+    fn tampered_spk_rejected() {
+        let (dk, secrets) = setup();
+        let mut bundle = PrekeyBundle::issue(
+            &secrets,
+            1,
+            2,
+            dk.signing_key(),
+            dk.device_id(),
+            1,
+            1000,
+            2000,
+        )
+        .unwrap();
+        bundle.spk_public[0] ^= 1;
+        assert!(bundle.verify(&dk.verifying_key(), 1500).is_err());
+    }
+
+    #[test]
+    fn opk_consumed_once() {
+        let mut secrets = PrekeySecrets::generate(2, 1, 10);
+        assert_eq!(secrets.remaining(), (2, 1));
+        assert!(secrets.take_opk(10).is_some());
+        // 同じ id は二度取り出せない(再使用防止、§16.2/§16.3)。
+        assert!(secrets.take_opk(10).is_none());
+        assert_eq!(secrets.remaining(), (1, 1));
+    }
+}
