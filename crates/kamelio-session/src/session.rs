@@ -126,6 +126,19 @@ impl Session {
         Ok((session, pt))
     }
 
+    /// セッション状態をエクスポートする(§15.7)。
+    /// 秘密鍵素材を含むので Vault などの暗号化ストレージに保管すること。
+    pub fn export(&self) -> SessionResult<Vec<u8>> {
+        self.ratchet.export()
+    }
+
+    /// エクスポートからセッションを復元する。
+    pub fn import(bytes: &[u8]) -> SessionResult<Session> {
+        Ok(Session {
+            ratchet: crate::ratchet::Ratchet::import(bytes)?,
+        })
+    }
+
     /// メッセージを暗号化する。
     pub fn encrypt(&mut self, plaintext: &[u8]) -> SessionResult<Vec<u8>> {
         self.ratchet.encrypt(plaintext)

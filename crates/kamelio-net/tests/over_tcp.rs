@@ -1,0 +1,91 @@
+//! 実際の TCP 接続を通したノードとの通信テスト。
+
+use kamelio_core::mailbox::{self, MailboxOp};
+use kamelio_delivery::MailboxNode;
+use kamelio_net::protocol::mailbox_id_for;
+use kamelio_net::{NodeClient, NodeServer};
+
+fn start_server() -> String {
+    // ポート 0 で OS に空きポートを選ばせるため、一度バインドしてアドレスを得る。
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    drop(listener);
+
+    let server = NodeServer::new(MailboxNode::new());
+    let server_addr = addr.clone();
+    std::thread::spawn(move || {
+        let _ = server.serve(&server_addr);
+    });
+    // サーバー起動を待つ。
+    for _ in 0..50 {
+        if std::net::TcpStream::connect(&addr).is_ok() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    addr
+}
+
+#[test]
+fn full_tcp_roundtrip() {
+    let addr = start_server();
+    let master = [42u8; 32];
+    let node_id = addr.as_bytes();
+    let mbox = mailbox_id_for(&master, node_id).to_vec();
+
+    let mut client = NodeClient::connect(&addr).unwrap();
+
+    // 登録(§18.4 のケイパビリティ共有)。
+    let read = *mailbox::derive_capability(&master, node_id, &mbox, MailboxOp::Read).unwrap();
+    let ack = *mailbox::derive_capability(&master, node_id, &mbox, MailboxOp::Ack).unwrap();
+    let delete = *mailbox::derive_capability(&master, node_id, &mbox, MailboxOp::Delete).unwrap();
+    client.register(&mbox, &read, &ack, &delete).unwrap();
+
+    // 誰でも(送信側)預けられる。
+    let expiry = 4_000_000_000u64;
+    let id = client.deposit(&mbox, b"encrypted payload", expiry).unwrap();
+
+    // 取得: チャレンジ→証明→fetch。
+    let (ch, exp) = client.challenge().unwrap();
+    let proof = mailbox::prove(&read, &mbox, MailboxOp::Read, &ch, exp);
+    let envs = client.fetch(&mbox, &proof, &ch, exp).unwrap();
+    assert_eq!(envs.len(), 1);
+    assert_eq!(envs[0].1, b"encrypted payload");
+
+    // Ack で削除。
+    let (ch2, exp2) = client.challenge().unwrap();
+    let proof2 = mailbox::prove(&ack, &mbox, MailboxOp::Ack, &ch2, exp2);
+    assert_eq!(client.ack(&mbox, &[id], &proof2, &ch2, exp2).unwrap(), 1);
+
+    // もう空。
+    let (ch3, exp3) = client.challenge().unwrap();
+    let proof3 = mailbox::prove(&read, &mbox, MailboxOp::Read, &ch3, exp3);
+    assert!(client.fetch(&mbox, &proof3, &ch3, exp3).unwrap().is_empty());
+}
+
+#[test]
+fn wrong_proof_rejected_over_tcp() {
+    let addr = start_server();
+    let master = [42u8; 32];
+    let node_id = addr.as_bytes();
+    let mbox = mailbox_id_for(&master, node_id).to_vec();
+
+    let mut client = NodeClient::connect(&addr).unwrap();
+    let read = *mailbox::derive_capability(&master, node_id, &mbox, MailboxOp::Read).unwrap();
+    let ack = *mailbox::derive_capability(&master, node_id, &mbox, MailboxOp::Ack).unwrap();
+    let delete = *mailbox::derive_capability(&master, node_id, &mbox, MailboxOp::Delete).unwrap();
+    client.register(&mbox, &read, &ack, &delete).unwrap();
+    client.deposit(&mbox, b"x", 4_000_000_000).unwrap();
+
+    // 悪意あるクライアント: read ではなく delete 操作として計算した証明や、
+    // 別マスターの鍵では読めない。
+    let (ch, exp) = client.challenge().unwrap();
+    let evil_master = [0u8; 32];
+    let evil_cap = mailbox::derive_capability(&evil_master, node_id, &mbox, MailboxOp::Read).unwrap();
+    let bad_proof = mailbox::prove(&evil_cap, &mbox, MailboxOp::Read, &ch, exp);
+    assert!(client.fetch(&mbox, &bad_proof, &ch, exp).is_err());
+
+    // チャレンジは消費されたので正しい証明でも同じチャレンジでは失敗する。
+    let good = mailbox::prove(&read, &mbox, MailboxOp::Read, &ch, exp);
+    assert!(client.fetch(&mbox, &good, &ch, exp).is_err());
+}

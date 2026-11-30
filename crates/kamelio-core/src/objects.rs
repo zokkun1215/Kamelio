@@ -474,6 +474,245 @@ impl SignedPayload for KeyRotation {
     }
 }
 
+
+// ---------------------------------------------------------------------------
+// プロフィール(§19.1 / §7.2: 預け先情報を含む)
+// ---------------------------------------------------------------------------
+
+/// 配送先(預け先)。預け先ごとに配送用識別子を分離する(§7.2)。
+#[derive(Clone, PartialEq, Debug)]
+pub struct Destination {
+    /// 預け先ノードの識別子。
+    pub node_id: Vec<u8>,
+    /// この預け先でのメールボックス識別子(端末・預け先ごとに分離)。
+    pub mailbox_id: Vec<u8>,
+    /// 対象端末(配送用識別子の分離のため端末ごとに異なる)。
+    pub device_id: crate::keys::DeviceId,
+}
+
+/// 署名済みプロフィール。ルート鍵で署名する(§13.2)。
+#[derive(Clone)]
+pub struct Profile {
+    pub account: crate::keys::AccountId,
+    pub version: u64,
+    pub created_at: u64,
+    pub display_name: String,
+    pub bio: String,
+    /// アバター画像の参照(暗号化添付)。§21。
+    pub avatar_ref: Option<String>,
+    /// 配送先一覧(2〜3 か所を推奨、§7.1)。
+    pub destinations: Vec<Destination>,
+}
+
+impl SignedPayload for Profile {
+    const LABEL: &'static str = labels::LABEL_PROFILE;
+
+    fn encode_body(&self) -> CoreResult<Value> {
+        Ok(Value::map(vec![
+            ("account", Value::bytes(self.account.to_vec())),
+            ("version", Value::Uint(self.version)),
+            ("created_at", Value::Uint(self.created_at)),
+            ("display_name", Value::text(self.display_name.clone())),
+            ("bio", Value::text(self.bio.clone())),
+            (
+                "avatar_ref",
+                match &self.avatar_ref {
+                    Some(r) => Value::text(r.clone()),
+                    None => Value::text(String::new()),
+                },
+            ),
+            (
+                "destinations",
+                Value::Array(
+                    self.destinations
+                        .iter()
+                        .map(|d| {
+                            Value::map(vec![
+                                ("node", Value::bytes(d.node_id.clone())),
+                                ("mbox", Value::bytes(d.mailbox_id.clone())),
+                                ("device", Value::bytes(d.device_id.to_vec())),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+        ]))
+    }
+
+    fn decode_body(v: &Value) -> CoreResult<Self> {
+        let err = || CoreError::MalformedObject("profile field");
+        let acc = v.get_bytes("account").ok_or_else(err)?;
+        if acc.len() != 32 {
+            return Err(err());
+        }
+        let mut account = [0u8; 32];
+        account.copy_from_slice(acc);
+        let destinations = v
+            .get("destinations")
+            .and_then(|d| d.as_array())
+            .ok_or_else(err)?
+            .iter()
+            .map(|d| {
+                let dev = d.get_bytes("device").ok_or_else(err)?;
+                if dev.len() != 16 {
+                    return Err(err());
+                }
+                let mut device_id = [0u8; 16];
+                device_id.copy_from_slice(dev);
+                Ok(Destination {
+                    node_id: d.get_bytes("node").ok_or_else(err)?.to_vec(),
+                    mailbox_id: d.get_bytes("mbox").ok_or_else(err)?.to_vec(),
+                    device_id,
+                })
+            })
+            .collect::<CoreResult<Vec<_>>>()?;
+        Ok(Profile {
+            account,
+            version: v.get_uint("version").ok_or_else(err)?,
+            created_at: v.get_uint("created_at").ok_or_else(err)?,
+            display_name: v.get_text("display_name").ok_or_else(err)?.to_string(),
+            bio: v.get_text("bio").ok_or_else(err)?.to_string(),
+            avatar_ref: match v.get_text("avatar_ref").ok_or_else(err)? {
+                "" => None,
+                r => Some(r.to_string()),
+            },
+            destinations,
+        })
+    }
+
+    fn version(&self) -> u64 {
+        self.version
+    }
+}
+
+// ---------------------------------------------------------------------------
+// メッセージ撤回(§22.1)
+// ---------------------------------------------------------------------------
+
+/// 署名付き撤回要求。送信側の端末鍵で署名する。
+///
+/// 改造クライアントや外部保存済みデータについては削除を保証しない(§22.1)。
+#[derive(Clone)]
+pub struct MessageRevoke {
+    /// 撤回対象のメッセージ識別子。
+    pub target_msg_id: [u8; 32],
+    /// 撤回を発行した送信者のアカウント。
+    pub sender: crate::keys::AccountId,
+    /// 発行端末。
+    pub device_id: crate::keys::DeviceId,
+    pub issued_at: u64,
+}
+
+impl SignedPayload for MessageRevoke {
+    const LABEL: &'static str = labels::LABEL_MESSAGE_REVOKE;
+
+    fn encode_body(&self) -> CoreResult<Value> {
+        Ok(Value::map(vec![
+            ("target", Value::bytes(self.target_msg_id.to_vec())),
+            ("sender", Value::bytes(self.sender.to_vec())),
+            ("device", Value::bytes(self.device_id.to_vec())),
+            ("issued_at", Value::Uint(self.issued_at)),
+        ]))
+    }
+
+    fn decode_body(v: &Value) -> CoreResult<Self> {
+        let err = || CoreError::MalformedObject("revoke field");
+        let b32 = |k: &str| -> CoreResult<[u8; 32]> {
+            let x = v.get_bytes(k).ok_or_else(err)?;
+            if x.len() != 32 {
+                return Err(err());
+            }
+            let mut out = [0u8; 32];
+            out.copy_from_slice(x);
+            Ok(out)
+        };
+        let dev = v.get_bytes("device").ok_or_else(err)?;
+        if dev.len() != 16 {
+            return Err(err());
+        }
+        let mut device_id = [0u8; 16];
+        device_id.copy_from_slice(dev);
+        Ok(MessageRevoke {
+            target_msg_id: b32("target")?,
+            sender: b32("sender")?,
+            device_id,
+            issued_at: v.get_uint("issued_at").ok_or_else(err)?,
+        })
+    }
+
+    fn version(&self) -> u64 {
+        // 撤回要求は version 管理対象ではない(単発イベント)。
+        0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 端末リンク(§18.2)
+// ---------------------------------------------------------------------------
+
+/// 端末リンク。既存端末またはルート鍵が新端末を承認する。
+#[derive(Clone)]
+pub struct DeviceLink {
+    pub account: crate::keys::AccountId,
+    /// リンクする新端末の ID。
+    pub new_device_id: crate::keys::DeviceId,
+    /// 新端末の公開鍵セット。
+    pub new_device_verify_key: Vec<u8>,
+    pub new_device_ikx: [u8; 32],
+    pub new_device_pq: Vec<u8>,
+    pub created_at: u64,
+}
+
+impl SignedPayload for DeviceLink {
+    const LABEL: &'static str = labels::LABEL_DEVICE_LINK;
+
+    fn encode_body(&self) -> CoreResult<Value> {
+        Ok(Value::map(vec![
+            ("account", Value::bytes(self.account.to_vec())),
+            ("device", Value::bytes(self.new_device_id.to_vec())),
+            ("verify_key", Value::bytes(self.new_device_verify_key.clone())),
+            ("ikx", Value::bytes(self.new_device_ikx.to_vec())),
+            ("pq", Value::bytes(self.new_device_pq.clone())),
+            ("created_at", Value::Uint(self.created_at)),
+        ]))
+    }
+
+    fn decode_body(v: &Value) -> CoreResult<Self> {
+        let err = || CoreError::MalformedObject("device link field");
+        let acc = v.get_bytes("account").ok_or_else(err)?;
+        if acc.len() != 32 {
+            return Err(err());
+        }
+        let mut account = [0u8; 32];
+        account.copy_from_slice(acc);
+        let dev = v.get_bytes("device").ok_or_else(err)?;
+        if dev.len() != 16 {
+            return Err(err());
+        }
+        let mut device_id = [0u8; 16];
+        device_id.copy_from_slice(dev);
+        let ikx = v.get_bytes("ikx").ok_or_else(err)?;
+        if ikx.len() != 32 {
+            return Err(err());
+        }
+        let mut ikx_arr = [0u8; 32];
+        ikx_arr.copy_from_slice(ikx);
+        Ok(DeviceLink {
+            account,
+            new_device_id: device_id,
+            new_device_verify_key: v.get_bytes("verify_key").ok_or_else(err)?.to_vec(),
+            new_device_ikx: ikx_arr,
+            new_device_pq: v.get_bytes("pq").ok_or_else(err)?.to_vec(),
+            created_at: v.get_uint("created_at").ok_or_else(err)?,
+        })
+    }
+
+    fn version(&self) -> u64 {
+        0
+    }
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -592,5 +831,101 @@ mod tests {
         let decoded: SignedObject<KeyRotation> = SignedObject::decode_envelope(&bytes).unwrap();
         decoded.verify(&root.verifying_key()).unwrap();
         assert_eq!(decoded.payload.new_next_commitment, [7u8; 32]);
+    }
+
+    #[test]
+    fn profile_roundtrip() {
+        let root = HybridSigningKey::generate();
+        let dev = [5u8; 16];
+        let profile = Profile {
+            account: [1u8; 32],
+            version: 3,
+            created_at: 1000,
+            display_name: "テストユーザー".into(),
+            bio: "分散SNSへようこそ".into(),
+            avatar_ref: Some("att:abcd".into()),
+            destinations: vec![
+                Destination {
+                    node_id: b"node-a".to_vec(),
+                    mailbox_id: b"mbox-1".to_vec(),
+                    device_id: dev,
+                },
+                Destination {
+                    node_id: b"node-b".to_vec(),
+                    mailbox_id: b"mbox-2".to_vec(),
+                    device_id: dev,
+                },
+            ],
+        };
+        let obj = SignedObject::sign(profile, &root).unwrap();
+        let bytes = obj.encode_envelope().unwrap();
+        let decoded: SignedObject<Profile> = SignedObject::decode_envelope(&bytes).unwrap();
+        decoded.verify(&root.verifying_key()).unwrap();
+        assert_eq!(decoded.payload.destinations.len(), 2);
+        assert_eq!(decoded.payload.display_name, "テストユーザー");
+        assert_eq!(decoded.payload.version(), 3);
+    }
+
+    #[test]
+    fn profile_tampered_destination_rejected() {
+        let root = HybridSigningKey::generate();
+        let mut profile = Profile {
+            account: [1u8; 32],
+            version: 1,
+            created_at: 1000,
+            display_name: "a".into(),
+            bio: String::new(),
+            avatar_ref: None,
+            destinations: vec![Destination {
+                node_id: b"node-a".to_vec(),
+                mailbox_id: b"mbox-1".to_vec(),
+                device_id: [5u8; 16],
+            }],
+        };
+        let obj = SignedObject::sign(profile.clone(), &root).unwrap();
+        // 攻撃者が預け先を自分のノードに差し替える(§7.2 の脅威)。
+        profile.destinations[0].node_id = b"evil-node".to_vec();
+        let forged = SignedObject {
+            payload: profile,
+            signer: obj.signer,
+            signature: obj.signature.clone(),
+        };
+        assert!(forged.verify(&root.verifying_key()).is_err());
+    }
+
+    #[test]
+    fn message_revoke_roundtrip() {
+        let dk = DeviceKeys::generate(1000);
+        let revoke = MessageRevoke {
+            target_msg_id: [9u8; 32],
+            sender: [1u8; 32],
+            device_id: dk.device_id(),
+            issued_at: 1500,
+        };
+        let obj = SignedObject::sign(revoke, dk.signing_key()).unwrap();
+        let bytes = obj.encode_envelope().unwrap();
+        let decoded: SignedObject<MessageRevoke> = SignedObject::decode_envelope(&bytes).unwrap();
+        decoded.verify(&dk.verifying_key()).unwrap();
+        assert_eq!(decoded.payload.target_msg_id, [9u8; 32]);
+    }
+
+    #[test]
+    fn device_link_roundtrip() {
+        let root = HybridSigningKey::generate();
+        let new_device = DeviceKeys::generate(1000);
+        let pk = new_device.public_keys();
+        let link = DeviceLink {
+            account: [1u8; 32],
+            new_device_id: pk.device_id(),
+            new_device_verify_key: pk.verify.to_bytes(),
+            new_device_ikx: pk.ikx.to_bytes(),
+            new_device_pq: pk.pq_encapsulation.clone(),
+            created_at: 1000,
+        };
+        let obj = SignedObject::sign(link, &root).unwrap();
+        let bytes = obj.encode_envelope().unwrap();
+        let decoded: SignedObject<DeviceLink> = SignedObject::decode_envelope(&bytes).unwrap();
+        decoded.verify(&root.verifying_key()).unwrap();
+        assert_eq!(decoded.payload.new_device_id, pk.device_id());
     }
 }

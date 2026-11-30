@@ -211,14 +211,43 @@ impl Ratchet {
     }
 
     /// メッセージを復号する。順序外配送に対応する。
+    ///
+    /// 状態遷移は投機的に行い、AEAD 認証に成功した場合だけ確定する。
+    /// 偽造メッセージでラチェット状態を進めさせるセッション脱同期攻撃を防ぐ。
     pub fn decrypt(&mut self, bytes: &[u8]) -> SessionResult<Zeroizing<Vec<u8>>> {
+        let mut work = self.clone_state();
+        let pt = work.decrypt_inner(bytes)?;
+        *self = work;
+        Ok(pt)
+    }
+
+    /// 状態の複製を作る。秘密鍵素材はバイト経由で再構成する。
+    fn clone_state(&self) -> Ratchet {
+        Ratchet {
+            rk: Zeroizing::new(*self.rk),
+            dhs: X25519ReusableSecret::from_bytes(*self.dhs.to_bytes()),
+            dhr: self.dhr,
+            cks: self.cks.as_ref().map(|c| Zeroizing::new(**c)),
+            ckr: self.ckr.as_ref().map(|c| Zeroizing::new(**c)),
+            ns: self.ns,
+            nr: self.nr,
+            pn: self.pn,
+            skipped: self.skipped.clone(),
+            context: self.context.clone(),
+        }
+    }
+
+    fn decrypt_inner(&mut self, bytes: &[u8]) -> SessionResult<Zeroizing<Vec<u8>>> {
         let (header_bytes, ct) = decode_message(bytes)?;
         let header = RatchetHeader::decode(&header_bytes)?;
 
         // 1. スキップ済み鍵での復号を試みる(順序外・遅延メッセージ)。
+        //    成功した場合のみ鍵を消費する。
         let key_id = (header.dh, header.n);
-        if let Some(mk) = self.skipped.remove(&key_id) {
-            return decrypt_with_mk(&mk, &header_bytes, &ct);
+        if let Some(mk) = self.skipped.get(&key_id) {
+            let pt = decrypt_with_mk(mk, &header_bytes, &ct)?;
+            self.skipped.remove(&key_id);
+            return Ok(pt);
         }
 
         // 2. 新しいラチェット公開鍵なら DH ラチェットを進める。
@@ -238,19 +267,10 @@ impl Ratchet {
             .ok_or(SessionError::InvalidState("no receiving chain"))?;
         let (next_ckr, mk_input) = ratchet_chain_step(ckr, &self.context)?;
         let mk = expand_message_key_input(&mk_input)?;
-        let pt = decrypt_with_mk(&mk, &header_bytes, &ct);
-        match pt {
-            Ok(pt) => {
-                self.ckr = Some(next_ckr);
-                self.nr += 1;
-                Ok(pt)
-            }
-            Err(e) => {
-                // 復号失敗時はチェーンを進めない(状態の一貫性を保つ)。
-                // ただしスキップ保存した鍵は消費しない。
-                Err(e)
-            }
-        }
+        let pt = decrypt_with_mk(&mk, &header_bytes, &ct)?;
+        self.ckr = Some(next_ckr);
+        self.nr += 1;
+        Ok(pt)
     }
 
     /// DH ラチェットを 1 ステップ進める。
@@ -323,6 +343,121 @@ fn decrypt_with_mk(
     let pt = aead::decrypt(&key, &nonce, header_bytes, ct)
         .map_err(|_| SessionError::DecryptFailed)?;
     Ok(Zeroizing::new(pt))
+}
+
+// ---------------------------------------------------------------------------
+// 永続化(§15.7): セッション状態のエクスポート/インポート
+// ---------------------------------------------------------------------------
+
+impl Ratchet {
+    /// 状態を CBOR にエクスポートする。秘密鍵素材を含むので、
+    /// 必ず Vault などの暗号化ストレージに保管すること。
+    pub fn export(&self) -> SessionResult<Vec<u8>> {
+        let skipped_arr: Vec<Value> = self
+            .skipped
+            .iter()
+            .map(|((dh, n), mk)| {
+                Value::map(vec![
+                    ("dh", Value::bytes(dh.to_vec())),
+                    ("n", Value::Uint(*n as u64)),
+                    ("mk", Value::bytes(mk.to_vec())),
+                ])
+            })
+            .collect();
+        let opt_bytes = |v: &Option<Zeroizing<[u8; 32]>>| match v {
+            Some(x) => Value::bytes(x.to_vec()),
+            None => Value::Array(vec![]),
+        };
+        let opt_dhr = match &self.dhr {
+            Some(x) => Value::bytes(x.to_vec()),
+            None => Value::Array(vec![]),
+        };
+        let v = Value::map(vec![
+            ("v", Value::Uint(1)),
+            ("rk", Value::bytes(self.rk.to_vec())),
+            ("dhs", Value::bytes(self.dhs.to_bytes().to_vec())),
+            ("dhr", opt_dhr),
+            ("cks", opt_bytes(&self.cks)),
+            ("ckr", opt_bytes(&self.ckr)),
+            ("ns", Value::Uint(self.ns as u64)),
+            ("nr", Value::Uint(self.nr as u64)),
+            ("pn", Value::Uint(self.pn as u64)),
+            ("context", Value::bytes(self.context.clone())),
+            ("skipped", Value::Array(skipped_arr)),
+        ]);
+        Ok(kamelio_cbor::encode(&v)?)
+    }
+
+    /// エクスポートされた状態から復元する。
+    pub fn import(bytes: &[u8]) -> SessionResult<Ratchet> {
+        let err = || SessionError::MalformedMessage("ratchet state");
+        let v = kamelio_cbor::decode(bytes)?;
+        if v.get_uint("v") != Some(1) {
+            return Err(err());
+        }
+        let b32 = |key: &str| -> SessionResult<[u8; 32]> {
+            let x = v.get_bytes(key).ok_or_else(err)?;
+            if x.len() != 32 {
+                return Err(err());
+            }
+            let mut out = [0u8; 32];
+            out.copy_from_slice(x);
+            Ok(out)
+        };
+        let opt32 = |key: &str| -> SessionResult<Option<Zeroizing<[u8; 32]>>> {
+            match v.get(key) {
+                Some(Value::Bytes(b)) => {
+                    if b.len() != 32 {
+                        return Err(err());
+                    }
+                    let mut out = Zeroizing::new([0u8; 32]);
+                    out.copy_from_slice(b);
+                    Ok(Some(out))
+                }
+                Some(Value::Array(a)) if a.is_empty() => Ok(None),
+                _ => Err(err()),
+            }
+        };
+        let dhr = match v.get("dhr") {
+            Some(Value::Bytes(b)) => {
+                if b.len() != 32 {
+                    return Err(err());
+                }
+                let mut out = [0u8; 32];
+                out.copy_from_slice(b);
+                Some(out)
+            }
+            Some(Value::Array(a)) if a.is_empty() => None,
+            _ => return Err(err()),
+        };
+        let skipped_v = v.get("skipped").and_then(|x| x.as_array()).ok_or_else(err)?;
+        let mut skipped = HashMap::new();
+        for item in skipped_v {
+            let dh = item.get_bytes("dh").ok_or_else(err)?;
+            let mk = item.get_bytes("mk").ok_or_else(err)?;
+            let n = item.get_uint("n").ok_or_else(err)? as u32;
+            if dh.len() != 32 || mk.len() != 32 {
+                return Err(err());
+            }
+            let mut dh_arr = [0u8; 32];
+            dh_arr.copy_from_slice(dh);
+            let mut mk_arr = Zeroizing::new([0u8; 32]);
+            mk_arr.copy_from_slice(mk);
+            skipped.insert((dh_arr, n), mk_arr);
+        }
+        Ok(Ratchet {
+            rk: Zeroizing::new(b32("rk")?),
+            dhs: X25519ReusableSecret::from_bytes(b32("dhs")?),
+            dhr,
+            cks: opt32("cks")?,
+            ckr: opt32("ckr")?,
+            ns: v.get_uint("ns").ok_or_else(err)? as u32,
+            nr: v.get_uint("nr").ok_or_else(err)? as u32,
+            pn: v.get_uint("pn").ok_or_else(err)? as u32,
+            skipped,
+            context: v.get_bytes("context").ok_or_else(err)?.to_vec(),
+        })
+    }
 }
 
 #[cfg(test)]
@@ -450,5 +585,56 @@ mod tests {
             bob.decrypt(&forged),
             Err(SessionError::ChainTooFarAhead)
         ));
+    }
+
+    #[test]
+    fn export_import_continues_session() {
+        // §15.7: エクスポート→復元しても会話を継続できる。
+        let (mut alice, mut bob) = setup();
+        let m1 = alice.encrypt(b"before export").unwrap();
+        assert_eq!(&bob.decrypt(&m1).unwrap()[..], b"before export");
+
+        // bob をエクスポート→復元。
+        let exported = bob.export().unwrap();
+        let mut bob2 = Ratchet::import(&exported).unwrap();
+
+        // 双方向の継続。
+        let m2 = alice.encrypt(b"after restore").unwrap();
+        assert_eq!(&bob2.decrypt(&m2).unwrap()[..], b"after restore");
+        let m3 = bob2.encrypt(b"reply").unwrap();
+        assert_eq!(&alice.decrypt(&m3).unwrap()[..], b"reply");
+    }
+
+    #[test]
+    fn export_preserves_skipped_keys() {
+        let (mut alice, mut bob) = setup();
+        let m1 = alice.encrypt(b"one").unwrap();
+        let m2 = alice.encrypt(b"two").unwrap();
+        // m2 だけ先に処理して m1 をスキップ状態にする。
+        bob.decrypt(&m2).unwrap();
+        let exported = bob.export().unwrap();
+        let mut bob2 = Ratchet::import(&exported).unwrap();
+        // スキップ済み鍵が復元されていれば m1 を復号できる。
+        assert_eq!(&bob2.decrypt(&m1).unwrap()[..], b"one");
+    }
+
+    #[test]
+    fn forged_message_does_not_desync() {
+        // セッション脱同期攻撃: 偽造メッセージで状態が進まないことを確認。
+        let (mut alice, mut bob) = setup();
+        let m1 = alice.encrypt(b"legit").unwrap();
+        bob.decrypt(&m1).unwrap();
+
+        // 攻撃者が新しい dh 公開鍵をでっち上げた偽造メッセージ。
+        let evil_key = X25519ReusableSecret::generate().public_key().to_bytes();
+        let forged_header = RatchetHeader { dh: evil_key, pn: 0, n: 0 };
+        let forged = encode_message(&forged_header.encode().unwrap(), b"garbage").unwrap();
+        assert!(bob.decrypt(&forged).is_err());
+
+        // 状態は無傷: 本来の通信が続けられる。
+        let m2 = alice.encrypt(b"still works").unwrap();
+        assert_eq!(&bob.decrypt(&m2).unwrap()[..], b"still works");
+        let m3 = bob.encrypt(b"reply works").unwrap();
+        assert_eq!(&alice.decrypt(&m3).unwrap()[..], b"reply works");
     }
 }

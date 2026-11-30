@@ -301,6 +301,18 @@ name = "kamelio-cbor"
 version = "0.1.0"
 
 [[package]]
+name = "kamelio-client"
+version = "0.1.0"
+dependencies = [
+ "kamelio-cbor",
+ "kamelio-core",
+ "kamelio-crypto",
+ "kamelio-delivery",
+ "kamelio-session",
+ "zeroize",
+]
+
+[[package]]
 name = "kamelio-core"
 version = "0.1.0"
 dependencies = [
@@ -328,6 +340,34 @@ dependencies = [
  "subtle",
  "x25519-dalek",
  "zeroize",
+]
+
+[[package]]
+name = "kamelio-delivery"
+version = "0.1.0"
+dependencies = [
+ "kamelio-cbor",
+ "kamelio-core",
+ "kamelio-crypto",
+]
+
+[[package]]
+name = "kamelio-net"
+version = "0.1.0"
+dependencies = [
+ "kamelio-cbor",
+ "kamelio-client",
+ "kamelio-core",
+ "kamelio-crypto",
+ "kamelio-delivery",
+]
+
+[[package]]
+name = "kamelio-node"
+version = "0.1.0"
+dependencies = [
+ "kamelio-delivery",
+ "kamelio-net",
 ]
 
 [[package]]

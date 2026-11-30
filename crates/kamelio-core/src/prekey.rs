@@ -85,6 +85,98 @@ impl PrekeySecrets {
     pub fn remaining(&self) -> (usize, usize) {
         (self.opks.len(), self.pqopks.len())
     }
+
+    /// Vault 保存用にシリアライズする(§15.7)。
+    pub fn to_secret_cbor(&self) -> CoreResult<kamelio_cbor::Value> {
+        use kamelio_cbor::Value;
+        let pqspk_seed = self
+            .pqspk
+            .to_seed_bytes()
+            .map_err(crate::error::CoreError::Crypto)?;
+        let opk_arr: Vec<Value> = self
+            .opks
+            .iter()
+            .map(|(id, k)| {
+                Value::map(vec![
+                    ("id", Value::Uint(*id as u64)),
+                    ("sk", Value::bytes(k.to_bytes().to_vec())),
+                ])
+            })
+            .collect();
+        let mut pqopk_arr = Vec::new();
+        for (id, k) in &self.pqopks {
+            let seed = k
+                .to_seed_bytes()
+                .map_err(crate::error::CoreError::Crypto)?;
+            pqopk_arr.push(Value::map(vec![
+                ("id", Value::Uint(*id as u64)),
+                ("seed", Value::bytes(seed.to_vec())),
+            ]));
+        }
+        Ok(Value::map(vec![
+            ("spk", Value::bytes(self.spk.to_bytes().to_vec())),
+            ("pqspk_seed", Value::bytes(pqspk_seed.to_vec())),
+            ("opks", Value::Array(opk_arr)),
+            ("pqopks", Value::Array(pqopk_arr)),
+        ]))
+    }
+
+    /// シリアライズから復元する。
+    pub fn from_secret_cbor(v: &kamelio_cbor::Value) -> CoreResult<Self> {
+        let err = || CoreError::MalformedObject("prekey secrets");
+        let b32 = |key: &str| -> CoreResult<[u8; 32]> {
+            let x = v.get_bytes(key).ok_or_else(err)?;
+            if x.len() != 32 {
+                return Err(err());
+            }
+            let mut out = [0u8; 32];
+            out.copy_from_slice(x);
+            Ok(out)
+        };
+        let pqspk_seed_bytes = v.get_bytes("pqspk_seed").ok_or_else(err)?;
+        if pqspk_seed_bytes.len() != kamelio_crypto::mlkem::DK_SEED_LEN {
+            return Err(err());
+        }
+        let mut pqspk_seed = [0u8; kamelio_crypto::mlkem::DK_SEED_LEN];
+        pqspk_seed.copy_from_slice(pqspk_seed_bytes);
+        let opks = v
+            .get("opks")
+            .and_then(|x| x.as_array())
+            .ok_or_else(err)?
+            .iter()
+            .map(|item| {
+                let sk = item.get_bytes("sk").ok_or_else(err)?;
+                if sk.len() != 32 {
+                    return Err(err());
+                }
+                let mut b = [0u8; 32];
+                b.copy_from_slice(sk);
+                Ok((
+                    item.get_uint("id").ok_or_else(err)? as u32,
+                    X25519StaticSecret::from_bytes(b),
+                ))
+            })
+            .collect::<CoreResult<Vec<_>>>()?;
+        let mut pqopks = Vec::new();
+        for item in v.get("pqopks").and_then(|x| x.as_array()).ok_or_else(err)? {
+            let seed = item.get_bytes("seed").ok_or_else(err)?;
+            if seed.len() != kamelio_crypto::mlkem::DK_SEED_LEN {
+                return Err(err());
+            }
+            let mut b = [0u8; kamelio_crypto::mlkem::DK_SEED_LEN];
+            b.copy_from_slice(seed);
+            pqopks.push((
+                item.get_uint("id").ok_or_else(err)? as u32,
+                MlKemDecapsulationKey::from_seed_bytes(&b),
+            ));
+        }
+        Ok(PrekeySecrets {
+            spk: X25519StaticSecret::from_bytes(b32("spk")?),
+            pqspk: MlKemDecapsulationKey::from_seed_bytes(&pqspk_seed),
+            opks,
+            pqopks,
+        })
+    }
 }
 
 /// 公開プレキー束(§16.1)。配布・検証されるのはこちら。

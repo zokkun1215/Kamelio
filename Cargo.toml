@@ -5,6 +5,10 @@ members = [
     "crates/kamelio-crypto",
     "crates/kamelio-core",
     "crates/kamelio-session",
+    "crates/kamelio-delivery",
+    "crates/kamelio-client",
+    "crates/kamelio-net",
+    "crates/kamelio-node",
 ]
 
 [workspace.package]

@@ -1,0 +1,10 @@
+[package]
+name = "kamelio-delivery"
+version = "0.1.0"
+edition.workspace = true
+description = "kamelio delivery: mailbox envelopes and mailbox node logic"
+
+[dependencies]
+kamelio-cbor = { path = "../kamelio-cbor" }
+kamelio-crypto = { path = "../kamelio-crypto" }
+kamelio-core = { path = "../kamelio-core" }

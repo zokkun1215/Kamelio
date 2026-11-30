@@ -11,6 +11,7 @@
 //! - §24.4 相当の暗号化 Vault ファイル形式
 
 pub mod account;
+pub mod attachment;
 pub mod derive;
 pub mod error;
 pub mod hybrid;

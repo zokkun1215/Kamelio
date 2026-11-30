@@ -1,0 +1,15 @@
+[package]
+name = "kamelio-client"
+version = "0.1.0"
+edition.workspace = true
+description = "kamelio client state machine: accounts, conversations, send/receive pipelines"
+
+[dependencies]
+kamelio-cbor = { path = "../kamelio-cbor" }
+kamelio-crypto = { path = "../kamelio-crypto" }
+kamelio-core = { path = "../kamelio-core" }
+kamelio-session = { path = "../kamelio-session" }
+zeroize = "1.9.2"
+
+[dev-dependencies]
+kamelio-delivery = { path = "../kamelio-delivery" }

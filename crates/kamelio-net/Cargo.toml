@@ -1,0 +1,14 @@
+[package]
+name = "kamelio-net"
+version = "0.1.0"
+edition.workspace = true
+description = "kamelio network transport: wire protocol and TCP transport for mailbox nodes"
+
+[dependencies]
+kamelio-cbor = { path = "../kamelio-cbor" }
+kamelio-crypto = { path = "../kamelio-crypto" }
+kamelio-core = { path = "../kamelio-core" }
+kamelio-delivery = { path = "../kamelio-delivery" }
+
+[dev-dependencies]
+kamelio-client = { path = "../kamelio-client" }

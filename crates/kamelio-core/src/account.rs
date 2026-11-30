@@ -54,6 +54,25 @@ impl Account {
         })
     }
 
+    /// 既存の鍵素材から再構築する(Vault からの復元用)。
+    pub fn from_parts(
+        seeds: &crate::recovery::RecoverySeeds,
+        device: DeviceKeys,
+        created_at: u64,
+    ) -> CoreResult<(Account, HybridSigningKey)> {
+        let rk = HybridSigningKey::from_seeds(&seeds.rk_ed, &seeds.rk_pq);
+        let rk_next = HybridSigningKey::from_seeds(&seeds.rk_next_ed, &seeds.rk_next_pq);
+        let root = RootKeys::new(rk, &rk_next.verifying_key());
+        Ok((
+            Account {
+                root,
+                device,
+                created_at,
+            },
+            rk_next,
+        ))
+    }
+
     fn finish_create(
         seeds: &crate::recovery::RecoverySeeds,
         now: u64,
