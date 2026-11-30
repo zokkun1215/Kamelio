@@ -6,7 +6,7 @@
 kamelio は、特定の企業や運営者に依存せず、利用者どうしが直接つながる分散型 P2P SNS です。
 投稿・タイムライン・フォロー・返信・DM・グループチャットなど、一般的な SNS と同じ操作感を提供しながら、通信内容・アカウントの管理権・個人データを利用者自身が管理することを目指します。
 
-> **注意**: 仕様は [docs/overview.md](docs/overview.md)（概要書 v2.0）を正本とします。実装済み: 暗号プリミティブ層、Deterministic CBOR、鍵階層・リカバリーフレーズ・Vault、署名オブジェクト(端末リスト/プロフィール/公開投稿/撤回/端末リンク/ローテーション)、KIKA v1 初回鍵合意(送信者認証つき)と Double Ratchet セッション、添付ファイル暗号化、メールボックスノードの保管・認証、TCP トランスポート、クライアント状態機械、公開フィード検証、検証コード(§14)、デモ CLI(175 テストすべてパス)。未実装: Tor/arti 統合(§10)、グループセッション(MLS)、UI。実運用には使用できません。
+> **注意**: 仕様は [docs/overview.md](docs/overview.md)（概要書 v2.0）を正本とします。実装済み: 暗号プリミティブ層、Deterministic CBOR、鍵階層・リカバリーフレーズ・Vault、署名オブジェクト(端末リスト/プロフィール/公開投稿/撤回/端末リンク/ローテーション)、KIKA v1 初回鍵合意(送信者認証つき)と Double Ratchet セッション、添付ファイル暗号化、メールボックスノードの保管・認証、TCP トランスポート、クライアント状態機械、公開フィード検証、検証コード(§14)、デモ CLI(175 テストすべてパス)。内蔵 Tor(arti)による通信モード(§5)と回路分離(§10)も実装済み。未実装: グループセッション(MLS)、UI。実運用には使用できません。
 
 ## リポジトリ構成
 
@@ -22,6 +22,7 @@ crates/
   kamelio-net       TCP トランスポートとワイヤプロトコル v1
   kamelio-node      デプロイ可能なメールボックスノードサーバー（バイナリ）
   kamelio-cli       デモ CLI（アカウント作成〜E2EE 送受信の実証）
+  kamelio-tor       Tor トランスポート（通信モード・ポリシー・内蔵 Arti 統合）
 ```
 
 ## デモ（実際に動かす）
@@ -66,6 +67,7 @@ cargo test --workspace
 - [docs/spec/key-hierarchy.md](docs/spec/key-hierarchy.md) — 鍵階層・リカバリー・プレキー
 - [docs/spec/session.md](docs/spec/session.md) — KIKA v1 + Double Ratchet
 - [docs/spec/mailbox.md](docs/spec/mailbox.md) — 端末別メールボックス認証
+- [docs/spec/tor-transport.md](docs/spec/tor-transport.md) — Tor トランスポート・通信モード(§5/§6/§10)
 - [docs/adr/](docs/adr/) — 設計決定記録
 
 ## ライセンス

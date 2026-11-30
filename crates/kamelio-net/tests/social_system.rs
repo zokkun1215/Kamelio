@@ -1,0 +1,239 @@
+//! SNS システムテスト: ノード経由での公開オブジェクト配布(§7.2/§19.1)。
+//!
+//! 従来はコンタクトカード(手渡し)でしかバンドルを入手できなかったが、
+//! このテストではノード公開バンドルだけで初回コンタクトを完結させる:
+//!
+//! 1. Alice がプロフィールとバンドルをノードに公開
+//! 2. Bob がノードから取得・検証し、KIKA セッションを開始
+//! 3. Alice が公開投稿をノードに配布
+//! 4. Bob が列挙・取得し、FeedVerifier で連鎖検証
+
+use kamelio_client::feed::{FeedVerifier, PostVerdict};
+use kamelio_client::social::{self, kinds};
+use kamelio_client::{Client, PeerDevice};
+use kamelio_core::account::Account;
+use kamelio_core::mailbox::{self, MailboxOp};
+use kamelio_core::objects::SignedObject;
+use kamelio_delivery::MailboxNode;
+use kamelio_net::protocol::mailbox_id_for;
+use kamelio_net::{NodeClient, NodeServer};
+
+fn start_server() -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    drop(listener);
+    let server = NodeServer::new(MailboxNode::new());
+    let server_addr = addr.clone();
+    std::thread::spawn(move || {
+        let _ = server.serve(&server_addr);
+    });
+    for _ in 0..50 {
+        if std::net::TcpStream::connect(&addr).is_ok() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    addr
+}
+
+fn setup_mailbox(client: &Client, addr: &str) -> Vec<u8> {
+    let master = client.account().device().mailbox_master();
+    let node_id = addr.as_bytes();
+    let mbox = mailbox_id_for(master, node_id).to_vec();
+    let mut conn = NodeClient::connect(addr).unwrap();
+    let read = *mailbox::derive_capability(master, node_id, &mbox, MailboxOp::Read).unwrap();
+    let ack = *mailbox::derive_capability(master, node_id, &mbox, MailboxOp::Ack).unwrap();
+    let delete = *mailbox::derive_capability(master, node_id, &mbox, MailboxOp::Delete).unwrap();
+    conn.register(&mbox, &read, &ack, &delete).unwrap();
+    mbox
+}
+
+fn fetch_and_ack(client: &Client, addr: &str, mbox: &[u8]) -> Vec<Vec<u8>> {
+    let master = client.account().device().mailbox_master();
+    let node_id = addr.as_bytes();
+    let mut conn = NodeClient::connect(addr).unwrap();
+    let read_cap = mailbox::derive_capability(master, node_id, mbox, MailboxOp::Read).unwrap();
+    let ack_cap = mailbox::derive_capability(master, node_id, mbox, MailboxOp::Ack).unwrap();
+    let (ch, exp) = conn.challenge().unwrap();
+    let proof = mailbox::prove(&read_cap, mbox, MailboxOp::Read, &ch, exp);
+    let envs = conn.fetch(mbox, &proof, &ch, exp).unwrap();
+    if !envs.is_empty() {
+        let ids: Vec<[u8; 32]> = envs
+            .iter()
+            .map(|(id, _)| {
+                let mut out = [0u8; 32];
+                out.copy_from_slice(id);
+                out
+            })
+            .collect();
+        let (ch2, exp2) = conn.challenge().unwrap();
+        let proof2 = mailbox::prove(&ack_cap, mbox, MailboxOp::Ack, &ch2, exp2);
+        conn.ack(mbox, &ids, &proof2, &ch2, exp2).unwrap();
+    }
+    envs.into_iter().map(|(_, blob)| blob).collect()
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+#[test]
+fn sns_distribution_over_tcp() {
+    let addr = start_server();
+    let now = now_secs();
+
+    let alice_account = Account::create(now).unwrap();
+    let bob_account = Account::create(now).unwrap();
+    let mut alice = Client::new(alice_account.account, 10, 10);
+    let mut bob = Client::new(bob_account.account, 10, 10);
+
+    // --- 1. Alice がプロフィールとバンドルを公開 ---
+    {
+        let mut conn = NodeClient::connect(&addr).unwrap();
+        alice
+            .publish_profile(&mut conn, "Alice", "P2P からこんにちは", 1, now, now + 86400)
+            .unwrap();
+        alice
+            .publish_bundle(&mut conn, 1, now, now + 86400)
+            .unwrap();
+    }
+
+    // --- 2. Bob がノードからプロフィールとバンドルを取得・検証 ---
+    let alice_aid = alice.account().account_id();
+    let alice_dev = alice.account().device().device_id();
+    let (bundle, display_name) = {
+        let mut conn = NodeClient::connect(&addr).unwrap();
+        let prof = Client::fetch_profile(
+            &mut conn,
+            &alice_aid,
+            &alice.account().root().verifying_key(),
+        )
+        .unwrap()
+        .expect("profile published");
+        assert_eq!(prof.0, 1);
+        let b = Client::fetch_bundle(
+            &mut conn,
+            &alice_aid,
+            &alice_dev,
+            &alice.account().device().verifying_key(),
+            now,
+        )
+        .unwrap()
+        .expect("bundle published");
+        (b, prof.1)
+    };
+    assert_eq!(display_name, "Alice");
+
+    // コンタクトカードなしで初回コンタクト:取得バンドルで KIKA を開始。
+    let alice_peer = PeerDevice {
+        account: alice_aid,
+        device_id: alice_dev,
+        ikx_public: alice.account().device().ikx_secret().public_key(),
+        bundle,
+    };
+    let alice_mbox = setup_mailbox(&alice, &addr);
+    let blob = bob
+        .send_text(&alice_peer, "ノード公開バンドルからの初メッセージ", now + 5)
+        .unwrap();
+    {
+        let mut conn = NodeClient::connect(&addr).unwrap();
+        conn.deposit(&alice_mbox, &blob, now + 86400).unwrap();
+    }
+    let inbox = fetch_and_ack(&alice, &addr, &alice_mbox);
+    assert_eq!(inbox.len(), 1);
+    let events = alice.receive(&inbox[0], now + 10).unwrap();
+    assert_eq!(
+        events[0].message.content.body,
+        "ノード公開バンドルからの初メッセージ"
+    );
+
+    // --- 3. Alice が公開投稿をノードに配布 ---
+    let post_bytes = alice.publish_post("最初の公開投稿", "public", now + 20).unwrap();
+    {
+        let mut conn = NodeClient::connect(&addr).unwrap();
+        Client::distribute_post(
+            &mut conn,
+            &alice_aid,
+            &alice_dev,
+            1,
+            &post_bytes,
+            now + 86400,
+        )
+        .unwrap();
+    }
+
+    // --- 4. Bob が列挙・取得し FeedVerifier で検証 ---
+    let fetched = {
+        let mut conn = NodeClient::connect(&addr).unwrap();
+        Client::fetch_post_objects(&mut conn, &alice_aid).unwrap()
+    };
+    assert_eq!(fetched.len(), 1);
+    let (key, _ver, obj_bytes) = &fetched[0];
+    // キーは account ‖ device ‖ seq の構造。
+    assert_eq!(key, &social::post_key(&alice_aid, &alice_dev, 1));
+    let obj: SignedObject<kamelio_core::objects::PublicPost> =
+        SignedObject::decode_envelope(obj_bytes).unwrap();
+
+    let mut verifier = FeedVerifier::new();
+    verifier.update_device_list(alice.account().initial_device_list(now, 14 * 24 * 3600));
+    let verdict = verifier.verify(
+        &obj,
+        &alice.account().device().verifying_key(),
+        now + 30,
+    );
+    assert!(
+        matches!(verdict, PostVerdict::Valid),
+        "post should verify: {verdict:?}"
+    );
+    assert_eq!(obj.payload.content, "最初の公開投稿");
+
+    // --- 5. 巻き戻し防止:同じ版のプロフィール再公開はノードに拒否される ---
+    {
+        let mut conn = NodeClient::connect(&addr).unwrap();
+        let result = alice.publish_profile(&mut conn, "Alice2", "書き換え", 1, now, now + 86400);
+        assert!(result.is_err(), "same-version replacement must be rejected");
+        // 版を上げれば受理される。
+        alice
+            .publish_profile(&mut conn, "Alice2", "更新プロフィール", 2, now, now + 86400)
+            .unwrap();
+        let prof = Client::fetch_profile(
+            &mut conn,
+            &alice_aid,
+            &alice.account().root().verifying_key(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(prof.0, 2);
+        assert_eq!(prof.1, "Alice2");
+    }
+
+    // --- 6. なりすまし防止:Bob の鍵で署名した Alice 名義プロフィールは検証失敗 ---
+    {
+        let mut conn = NodeClient::connect(&addr).unwrap();
+        // Bob の鍵で偽プロフィールを直接 put(攻撃者の真似)。
+        use kamelio_core::objects::Profile;
+        let fake = Profile {
+            account: alice_aid,
+            version: 99,
+            created_at: now,
+            display_name: "偽Alice".into(),
+            bio: String::new(),
+            avatar_ref: None,
+            destinations: Vec::new(),
+        };
+        let signed = SignedObject::sign(fake, bob.account().root().signing_key()).unwrap();
+        let bytes = signed.encode_envelope().unwrap();
+        conn.put_object(kinds::PROFILE, &alice_aid, 99, &bytes, now + 86400)
+            .unwrap();
+        // 取得側は Alice のルート鍵で検証するので失敗する。
+        let result = Client::fetch_profile(
+            &mut conn,
+            &alice_aid,
+            &alice.account().root().verifying_key(),
+        );
+        assert!(result.is_err(), "forged profile must fail verification");
+    }
+}

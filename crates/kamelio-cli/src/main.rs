@@ -33,6 +33,13 @@ fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
+fn unhex(s: &str) -> Vec<u8> {
+    (0..s.len())
+        .step_by(2)
+        .filter_map(|i| u8::from_str_radix(s.get(i..i + 2).unwrap_or(""), 16).ok())
+        .collect()
+}
+
 fn die(msg: &str) -> ! {
     eprintln!("error: {msg}");
     std::process::exit(1)
@@ -122,6 +129,10 @@ fn main() {
         eprintln!("  register <vault> <pass> <node-addr>     register mailbox");
         eprintln!("  send <vault> <pass> <card-file> <text>  encrypt + deposit");
         eprintln!("  fetch <vault> <pass> <node-addr>        fetch + decrypt");
+        eprintln!("  profile <vault> <pass> <node> <name> <bio>   publish signed profile");
+        eprintln!("  read-profile <node> <account-hex> <rootvk-hex>   fetch + verify profile");
+        eprintln!("  post <vault> <pass> <node> <text>       publish public post");
+        eprintln!("  read-posts <node> <account-hex> <devvk-hex>    fetch + verify posts");
         std::process::exit(2);
     }
     match args[1].as_str() {
@@ -139,7 +150,10 @@ fn main() {
         }
         "id" => {
             let (client, _) = load_client(&args[2], &args[3]);
-            println!("{}", hex(&client.account().account_id()));
+            println!("account:  {}", hex(&client.account().account_id()));
+            println!("root-vk:  {}", hex(&client.account().root().verifying_key().to_bytes()));
+            println!("device:   {}", hex(&client.account().device().device_id()));
+            println!("dev-vk:   {}", hex(&client.account().device().verifying_key().to_bytes()));
         }
         "card" => {
             let (path, pass, addr, out) = (&args[2], &args[3], &args[4], &args[5]);
@@ -242,6 +256,73 @@ fn main() {
             }
             save_client(path, pass, &client, &entropy);
             println!("{count} message(s)");
+        }
+        "profile" => {
+            let (path, pass, addr, name, bio) = (&args[2], &args[3], &args[4], &args[5], &args[6]);
+            let (client, entropy) = load_client(path, pass);
+            let mut conn = connect_node(addr);
+            let aid = client.account().account_id();
+            // 現在の版を取得して +1(§17 の単調増加)。無ければ 1。
+            let cur = Client::fetch_profile(&mut conn, &aid, &client.account().root().verifying_key())
+                .ok().flatten();
+            let version = cur.map(|(v, _, _)| v + 1).unwrap_or(1);
+            client
+                .publish_profile(&mut conn, name, bio, version, now(), now() + 30 * 86400)
+                .unwrap_or_else(|e| die(&format!("profile publish failed: {e:?}")));
+            save_client(path, pass, &client, &entropy);
+            println!("profile published: name={name} version={version}");
+        }
+        "read-profile" => {
+            let (addr, acct_hex, vk_hex) = (&args[2], &args[3], &args[4]);
+            let mut conn = connect_node(addr);
+            let account: [u8; 32] = unhex(acct_hex).try_into().unwrap_or_else(|_| die("bad account hex"));
+            let vk_bytes = unhex(vk_hex);
+            let vk = HybridVerifyingKey::from_bytes(&vk_bytes).unwrap_or_else(|_| die("bad vk"));
+            match Client::fetch_profile(&mut conn, &account, &vk) {
+                Ok(Some((version, name, bio))) => {
+                    println!("verified profile v{version}: {name} — {bio}");
+                }
+                Ok(None) => println!("(no profile published)"),
+                Err(e) => die(&format!("verification failed: {e:?}")),
+            }
+        }
+        "post" => {
+            let (path, pass, addr, text) = (&args[2], &args[3], &args[4], &args[5]);
+            let (mut client, entropy) = load_client(path, pass);
+            let mut conn = connect_node(addr);
+            let aid = client.account().account_id();
+            let dev = client.account().device().device_id();
+            // 連番はフィード状態の export から。
+            let (seq, _) = client.feed_sequence();
+            let bytes = client.publish_post(text, "public", now()).unwrap();
+            Client::distribute_post(&mut conn, &aid, &dev, seq, &bytes, now() + 30 * 86400)
+                .unwrap_or_else(|e| die(&format!("post distribute failed: {e:?}")));
+            save_client(path, pass, &client, &entropy);
+            println!("post published (seq {seq}) and distributed to node");
+        }
+        "read-posts" => {
+            let (addr, acct_hex, vk_hex) = (&args[2], &args[3], &args[4]);
+            let mut conn = connect_node(addr);
+            let account: [u8; 32] = unhex(acct_hex).try_into().unwrap_or_else(|_| die("bad account hex"));
+            let vk_bytes = unhex(vk_hex);
+            let vk = HybridVerifyingKey::from_bytes(&vk_bytes).unwrap_or_else(|_| die("bad vk"));
+            let posts = Client::fetch_post_objects(&mut conn, &account)
+                .unwrap_or_else(|e| die(&format!("fetch failed: {e:?}")));
+            let mut verified = 0;
+            for (_, _, bytes) in &posts {
+                let obj: kamelio_core::objects::SignedObject<kamelio_core::objects::PublicPost> =
+                    match kamelio_core::objects::SignedObject::decode_envelope(bytes) {
+                        Ok(o) => o,
+                        Err(_) => continue,
+                    };
+                if obj.verify(&vk).is_ok() {
+                    println!("[seq {}] {}", obj.payload.device_sequence, obj.payload.content);
+                    verified += 1;
+                } else {
+                    eprintln!("(signature invalid — skipped)");
+                }
+            }
+            println!("{verified} verified post(s)");
         }
         other => die(&format!("unknown command: {other}")),
     }

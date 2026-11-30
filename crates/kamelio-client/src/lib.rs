@@ -13,6 +13,7 @@ pub mod client;
 pub mod message;
 pub mod feed;
 pub mod snapshot;
+pub mod social;
 
 pub use client::{Client, ClientError, ClientResult, PeerDevice};
 pub use message::{conversation_id, ConversationId, MessageContent, ReceivedMessage};

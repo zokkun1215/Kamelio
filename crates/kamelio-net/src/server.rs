@@ -118,6 +118,26 @@ impl NodeServer {
                     Err(e) => Response::Error(format!("{e:?}")),
                 }
             }
+            Request::PutObject {
+                kind,
+                key,
+                version,
+                object,
+                expires_at,
+            } => match node
+                .objects
+                .put(*kind, key, *version, object.clone(), *expires_at, t)
+            {
+                Ok(()) => Response::Ok,
+                Err(e) => Response::Error(format!("{e:?}")),
+            },
+            Request::GetObject { kind, key } => match node.objects.get(*kind, key, t) {
+                Some((version, object)) => Response::Object { version, object },
+                None => Response::NotFound,
+            },
+            Request::ListObjects { kind, prefix } => Response::Keys {
+                keys: node.objects.list(*kind, prefix, t),
+            },
         }
     }
 }

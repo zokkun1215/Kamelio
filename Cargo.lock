@@ -2081,6 +2081,7 @@ dependencies = [
  "kamelio-core",
  "kamelio-crypto",
  "kamelio-delivery",
+ "kamelio-net",
  "kamelio-session",
  "zeroize",
 ]

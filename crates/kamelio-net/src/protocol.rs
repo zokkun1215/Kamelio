@@ -12,6 +12,41 @@ use kamelio_crypto::mac::HMAC_LEN;
 /// フレームの最大サイズ(2 MiB)。エンベロープ上限 + オーバーヘッド。
 pub const MAX_FRAME_LEN: u32 = 2 * 1024 * 1024;
 
+/// オブジェクトストアの種別(§7.2/§19.1 の配布基盤)。
+///
+/// 公開オブジェクトは署名済みで自己検証可能なため、ノードは内容を
+/// 信用しない。ノード側は版の単調増加だけを強制し、巻き戻しによる
+/// 差し替えを配布層でも防ぐ。
+pub mod objkind {
+    /// プロフィール(§7.2)。key = account_id(32B)。
+    pub const PROFILE: u64 = 1;
+    /// 端末リスト(§17)。key = account_id(32B)。
+    pub const DEVICE_LIST: u64 = 2;
+    /// プレキーバンドル(§16)。key = account_id(32B) || device_id(16B)。
+    pub const BUNDLE: u64 = 3;
+    /// 公開投稿(§19)。key = author_id(32B) || device_id(16B) || seq(8B BE)。
+    /// 連番はビッグエンディアン固定幅なので、プレフィックス列挙で
+    /// 著者・端末ごとに連番順に並ぶ。
+    pub const POST: u64 = 4;
+}
+
+/// 投稿オブジェクトのキーを組み立てる。
+pub fn post_key(author: &[u8; 32], device: &[u8; 16], seq: u64) -> Vec<u8> {
+    let mut k = Vec::with_capacity(56);
+    k.extend_from_slice(author);
+    k.extend_from_slice(device);
+    k.extend_from_slice(&seq.to_be_bytes());
+    k
+}
+
+/// バンドルオブジェクトのキーを組み立てる。
+pub fn bundle_key(account: &[u8; 32], device: &[u8; 16]) -> Vec<u8> {
+    let mut k = Vec::with_capacity(48);
+    k.extend_from_slice(account);
+    k.extend_from_slice(device);
+    k
+}
+
 /// メールボックス識別子を導出する。
 ///
 /// マスター秘密からの一方向導出なので、id からマスターは逆算できず、
@@ -58,6 +93,24 @@ pub enum Request {
         expiry: u64,
         proof: [u8; HMAC_LEN],
     },
+    /// 公開オブジェクトの保管(§7.2/§19.1)。
+    ///
+    /// 認証はしない — オブジェクトは署名済みで自己検証可能であり、
+    /// ノードは版の単調増加のみを強制する。スパム対策はサイズ上限と
+    /// 期限で行う(レート制限は運用レイヤ)。
+    PutObject {
+        kind: u64,
+        key: Vec<u8>,
+        version: u64,
+        object: Vec<u8>,
+        expires_at: u64,
+    },
+    /// 公開オブジェクトの取得。
+    GetObject { kind: u64, key: Vec<u8> },
+    /// キーのプレフィックス列挙(投稿タイムラインの収集用)。
+    ///
+    /// 公開投稿は公開情報なので列挙に認証は要らない。
+    ListObjects { kind: u64, prefix: Vec<u8> },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -83,6 +136,15 @@ pub enum Response {
     Removed {
         count: u64,
     },
+    /// オブジェクト取得成功。
+    Object {
+        version: u64,
+        object: Vec<u8>,
+    },
+    /// オブジェクトが存在しない。
+    NotFound,
+    /// 列挙結果。(key, version) のペア。キーは昇順。
+    Keys { keys: Vec<(Vec<u8>, u64)> },
     Error(String),
 }
 
@@ -162,6 +224,30 @@ impl Request {
                 ("expiry", Value::Uint(*expiry)),
                 ("proof", Value::bytes(proof.to_vec())),
             ]),
+            Request::PutObject {
+                kind,
+                key,
+                version,
+                object,
+                expires_at,
+            } => Value::map(vec![
+                ("op", Value::text("put_object")),
+                ("kind", Value::Uint(*kind)),
+                ("key", Value::bytes(key.clone())),
+                ("version", Value::Uint(*version)),
+                ("object", Value::bytes(object.clone())),
+                ("expires", Value::Uint(*expires_at)),
+            ]),
+            Request::GetObject { kind, key } => Value::map(vec![
+                ("op", Value::text("get_object")),
+                ("kind", Value::Uint(*kind)),
+                ("key", Value::bytes(key.clone())),
+            ]),
+            Request::ListObjects { kind, prefix } => Value::map(vec![
+                ("op", Value::text("list_objects")),
+                ("kind", Value::Uint(*kind)),
+                ("prefix", Value::bytes(prefix.clone())),
+            ]),
         };
         Ok(kamelio_cbor::encode(&v)?)
     }
@@ -214,6 +300,21 @@ impl Request {
                     proof: b32(&v, "proof")?,
                 })
             }
+            "put_object" => Ok(Request::PutObject {
+                kind: v.get_uint("kind").ok_or_else(err)?,
+                key: v.get_bytes("key").ok_or_else(err)?.to_vec(),
+                version: v.get_uint("version").ok_or_else(err)?,
+                object: v.get_bytes("object").ok_or_else(err)?.to_vec(),
+                expires_at: v.get_uint("expires").ok_or_else(err)?,
+            }),
+            "get_object" => Ok(Request::GetObject {
+                kind: v.get_uint("kind").ok_or_else(err)?,
+                key: v.get_bytes("key").ok_or_else(err)?.to_vec(),
+            }),
+            "list_objects" => Ok(Request::ListObjects {
+                kind: v.get_uint("kind").ok_or_else(err)?,
+                prefix: v.get_bytes("prefix").ok_or_else(err)?.to_vec(),
+            }),
             _ => Err(err()),
         }
     }
@@ -251,6 +352,31 @@ impl Response {
             Response::Removed { count } => Value::map(vec![
                 ("ok", Value::Uint(1)),
                 ("removed", Value::Uint(*count)),
+            ]),
+            Response::Object { version, object } => Value::map(vec![
+                ("ok", Value::Uint(1)),
+                ("oversion", Value::Uint(*version)),
+                ("object", Value::bytes(object.clone())),
+            ]),
+            Response::NotFound => Value::map(vec![
+                ("ok", Value::Uint(1)),
+                ("notfound", Value::Uint(1)),
+            ]),
+            Response::Keys { keys } => Value::map(vec![
+                ("ok", Value::Uint(1)),
+                (
+                    "keys",
+                    Value::Array(
+                        keys.iter()
+                            .map(|(k, ver)| {
+                                Value::map(vec![
+                                    ("key", Value::bytes(k.clone())),
+                                    ("ver", Value::Uint(*ver)),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                ),
             ]),
             Response::Error(e) => Value::map(vec![
                 ("ok", Value::Uint(0)),
@@ -297,6 +423,25 @@ impl Response {
         if let Some(count) = v.get_uint("removed") {
             return Ok(Response::Removed { count });
         }
+        if v.get_uint("notfound") == Some(1) {
+            return Ok(Response::NotFound);
+        }
+        if let Some(object) = v.get_bytes("object") {
+            return Ok(Response::Object {
+                version: v.get_uint("oversion").ok_or_else(err)?,
+                object: object.to_vec(),
+            });
+        }
+        if let Some(keys) = v.get("keys").and_then(|x| x.as_array()) {
+            let mut out = Vec::new();
+            for item in keys {
+                out.push((
+                    item.get_bytes("key").ok_or_else(err)?.to_vec(),
+                    item.get_uint("ver").ok_or_else(err)?,
+                ));
+            }
+            return Ok(Response::Keys { keys: out });
+        }
         Ok(Response::Ok)
     }
 }
@@ -339,6 +484,21 @@ mod tests {
                 expiry: 100,
                 proof: [5; 32],
             },
+            Request::PutObject {
+                kind: objkind::PROFILE,
+                key: b"account".to_vec(),
+                version: 3,
+                object: b"signed-object".to_vec(),
+                expires_at: 1000,
+            },
+            Request::GetObject {
+                kind: objkind::PROFILE,
+                key: b"account".to_vec(),
+            },
+            Request::ListObjects {
+                kind: objkind::POST,
+                prefix: b"author".to_vec(),
+            },
         ];
         for r in reqs {
             let decoded = Request::decode(&r.encode().unwrap()).unwrap();
@@ -358,6 +518,17 @@ mod tests {
     }
 
     #[test]
+    fn post_key_ordering() {
+        // 固定幅 BE 連番なので、キーのバイト順 = 連番順(§19 の列挙設計)。
+        let a = post_key(&[1; 32], &[2; 16], 1);
+        let b = post_key(&[1; 32], &[2; 16], 2);
+        let c = post_key(&[1; 32], &[2; 16], 256);
+        assert!(a < b && b < c);
+        assert_eq!(a.len(), 56);
+        assert_eq!(bundle_key(&[1; 32], &[2; 16]).len(), 48);
+    }
+
+    #[test]
     fn response_roundtrip() {
         let resps = vec![
             Response::Challenge { challenge: [1; 32], expiry: 42 },
@@ -365,6 +536,9 @@ mod tests {
             Response::Deposited { id: [2; 32] },
             Response::Envelopes { envs: vec![(vec![1], vec![2])] },
             Response::Removed { count: 3 },
+            Response::Object { version: 2, object: b"obj".to_vec() },
+            Response::NotFound,
+            Response::Keys { keys: vec![(b"k1".to_vec(), 1), (b"k2".to_vec(), 5)] },
             Response::Error("proof-invalid".into()),
         ];
         for r in resps {

@@ -202,4 +202,51 @@ impl<S: Read + Write> NodeClient<S> {
             _ => Err(NetError::BadResponse),
         }
     }
+
+    /// 公開オブジェクトを保管する(§7.2/§19.1)。
+    ///
+    /// オブジェクトは署名済みで自己検証可能。ノードは版の単調増加を
+    /// 強制するので、version は前回より大きい値にする。
+    pub fn put_object(
+        &mut self,
+        kind: u64,
+        key: &[u8],
+        version: u64,
+        object: &[u8],
+        expires_at: u64,
+    ) -> NetResult<()> {
+        match self.roundtrip(&crate::protocol::Request::PutObject {
+            kind,
+            key: key.to_vec(),
+            version,
+            object: object.to_vec(),
+            expires_at,
+        })? {
+            Response::Ok => Ok(()),
+            _ => Err(NetError::BadResponse),
+        }
+    }
+
+    /// 公開オブジェクトを取得する。無ければ None。
+    pub fn get_object(&mut self, kind: u64, key: &[u8]) -> NetResult<Option<(u64, Vec<u8>)>> {
+        match self.roundtrip(&crate::protocol::Request::GetObject {
+            kind,
+            key: key.to_vec(),
+        })? {
+            Response::Object { version, object } => Ok(Some((version, object))),
+            Response::NotFound => Ok(None),
+            _ => Err(NetError::BadResponse),
+        }
+    }
+
+    /// キーをプレフィックスで列挙する(タイムライン収集用)。
+    pub fn list_objects(&mut self, kind: u64, prefix: &[u8]) -> NetResult<Vec<(Vec<u8>, u64)>> {
+        match self.roundtrip(&crate::protocol::Request::ListObjects {
+            kind,
+            prefix: prefix.to_vec(),
+        })? {
+            Response::Keys { keys } => Ok(keys),
+            _ => Err(NetError::BadResponse),
+        }
+    }
 }

@@ -12,5 +12,7 @@
 //!   このクレートはあくまで保管層であり、E2EE 受領確認はセッション層の責務
 
 pub mod node;
+pub mod objects;
 
 pub use node::{Caps, DeliveryError, DeliveryResult, Envelope, MailboxNode};
+pub use objects::ObjectStore;

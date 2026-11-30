@@ -22,6 +22,10 @@ pub enum ClientError {
     InvalidPeerBundle,
     /// セッション相手と会話 ID が一致しない(なりすましの可能性)。
     ConversationMismatch,
+    /// ノードとの通信に失敗した。
+    Network,
+    /// 公開オブジェクトの検証に失敗した(なりすまし・改ざん)。
+    Verification,
 }
 
 impl std::fmt::Display for ClientError {
@@ -316,6 +320,11 @@ impl Client {
         let envelope = signed.encode_envelope()?;
         self.feed.commit(&envelope);
         Ok(envelope)
+    }
+
+    /// フィード連鎖の現在の連番と最新ハッシュ(CLI 用)。
+    pub fn feed_sequence(&self) -> (u64, [u8; 32]) {
+        self.feed.export()
     }
 
     /// フィード連鎖状態の参照(永続化用)。

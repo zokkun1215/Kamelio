@@ -30,6 +30,8 @@ pub enum DeliveryError {
     CapacityExceeded,
     /// 対象エンベロープが存在しない。
     UnknownEnvelope,
+    /// オブジェクトの版が巻き戻っている(配布層の巻き戻し防止)。
+    VersionRollback,
 }
 
 impl std::fmt::Display for DeliveryError {
@@ -81,6 +83,8 @@ pub struct MailboxNode {
     mailboxes: HashMap<Vec<u8>, Mailbox>,
     /// 発行済みチャレンジ。消費時に削除する(使い捨て)。
     challenges: HashMap<[u8; 32], u64>,
+    /// 公開オブジェクトストア(§7.2/§19.1)。
+    pub objects: crate::objects::ObjectStore,
 }
 
 impl Default for MailboxNode {
@@ -94,6 +98,7 @@ impl MailboxNode {
         MailboxNode {
             mailboxes: HashMap::new(),
             challenges: HashMap::new(),
+            objects: crate::objects::ObjectStore::new(),
         }
     }
 
