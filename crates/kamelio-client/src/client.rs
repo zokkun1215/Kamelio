@@ -1,5 +1,6 @@
 //! クライアント状態機械本体。
 
+use crate::feed::FeedPublisher;
 use crate::message::{conversation_id, ConversationId, ConversationReceiver, MessageContent, ReceivedMessage};
 use kamelio_core::account::Account;
 use kamelio_core::keys::{AccountId, DeviceId};
@@ -83,12 +84,16 @@ pub struct Client {
     /// 初期メッセージより先に後続メッセージが届いた場合に保持し、
     /// セッション確立後に再試行する(§7.3 の順序変更への対応)。
     pending: Vec<Vec<u8>>,
+    /// 自分の公開投稿チェーン(§19.2)。端末ごとのストリーム。
+    feed: FeedPublisher,
 }
 
 impl Client {
     /// アカウントから構築する。プレキーは指定個数だけ生成する。
     pub fn new(account: Account, opk_count: usize, pqopk_count: usize) -> Self {
+        let device_id = account.device().device_id();
         Client {
+            feed: FeedPublisher::new(device_id),
             account,
             prekeys: PrekeySecrets::generate(opk_count, pqopk_count, 10),
             spk_id: 1,
@@ -288,6 +293,41 @@ impl Client {
     }
 
     /// セッション数(デバッグ・テスト用)。
+    /// 公開投稿を署名つきで発行する(§19.2)。
+    ///
+    /// 返り値は配布用のエンベロープ CBOR。投稿は端末連番と直前投稿の
+    /// ハッシュに連鎖し、受信側は欠落・巻き戻し・分岐を検出できる(§19.3)。
+    pub fn publish_post(
+        &mut self,
+        content: &str,
+        visibility: &str,
+        now: u64,
+    ) -> ClientResult<Vec<u8>> {
+        let post = self.feed.build_post(
+            self.account.account_id(),
+            content.to_string(),
+            visibility,
+            now,
+        );
+        let signed = kamelio_core::objects::SignedObject::sign(
+            post,
+            self.account.device().signing_key(),
+        )?;
+        let envelope = signed.encode_envelope()?;
+        self.feed.commit(&envelope);
+        Ok(envelope)
+    }
+
+    /// フィード連鎖状態の参照(永続化用)。
+    pub(crate) fn feed_publisher(&self) -> &FeedPublisher {
+        &self.feed
+    }
+
+    /// フィード連鎖状態の復元(永続化用)。
+    pub(crate) fn restore_feed(&mut self, sequence: u64, last_hash: [u8; 32]) {
+        self.feed = FeedPublisher::import(self.account.device().device_id(), sequence, last_hash);
+    }
+
     pub fn session_count(&self) -> usize {
         self.sessions.len()
     }
@@ -306,7 +346,9 @@ impl Client {
         spk_id: u32,
         pqspk_id: u32,
     ) -> Self {
+        let device_id = account.device().device_id();
         Client {
+            feed: FeedPublisher::new(device_id),
             account,
             prekeys,
             spk_id,

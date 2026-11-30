@@ -17,6 +17,7 @@ pub mod error;
 pub mod hybrid;
 pub mod keys;
 pub mod labels;
+pub mod link;
 pub mod mailbox;
 pub mod objects;
 pub mod prekey;

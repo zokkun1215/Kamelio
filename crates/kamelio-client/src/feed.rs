@@ -62,6 +62,20 @@ impl FeedPublisher {
         self.last_hash = post_hash(envelope);
         self.sequence += 1;
     }
+
+    /// 永続化用に状態を書き出す。
+    pub fn export(&self) -> (u64, [u8; 32]) {
+        (self.sequence, self.last_hash)
+    }
+
+    /// 永続化した状態から復元する。
+    pub fn import(device_id: DeviceId, sequence: u64, last_hash: [u8; 32]) -> Self {
+        FeedPublisher {
+            device_id,
+            sequence,
+            last_hash,
+        }
+    }
 }
 
 /// 検証結果の診断。
@@ -364,5 +378,56 @@ mod tests {
         assert_eq!(timeline[0].payload.content, "a1");
         assert_eq!(timeline[1].payload.content, "b1");
         assert_eq!(timeline[2].payload.content, "a2");
+    }
+
+    /// クライアント統合: 発行 → 独立検証器で連鎖検証 → 永続化後も連鎖が継続。
+    #[test]
+    fn client_publish_verify_persist_cycle() {
+        use crate::client::Client;
+        use kamelio_core::account::Account;
+        use kamelio_core::objects::SignedObject;
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut alice = Client::new(Account::create(now).unwrap().account, 4, 4);
+        let entropy = [7u8; 32];
+
+        // 2 件投稿し、独立検証器で順に検証する。
+        let mut verifier = FeedVerifier::new();
+        let vk = alice.account().device().verifying_key();
+        // 検証器は投稿者の端末リストを配布経路から入手済みという前提(§17/§19.3)。
+        verifier.update_device_list(alice.account().initial_device_list(now, 30 * 86400));
+        let e1 = alice.publish_post("first post", "public", now).unwrap();
+        let e2 = alice.publish_post("second post", "public", now + 1).unwrap();
+        let d1 = SignedObject::<PublicPost>::decode_envelope(&e1).unwrap();
+        let d2 = SignedObject::<PublicPost>::decode_envelope(&e2).unwrap();
+        assert!(matches!(
+            verifier.verify(&d1, &vk, now),
+            PostVerdict::Valid
+        ));
+        assert!(matches!(
+            verifier.verify(&d2, &vk, now),
+            PostVerdict::Valid
+        ));
+
+        // 検証済み投稿の連鎖: 2 件目の previous_hash は 1 件目のエンベロープハッシュ。
+        let p2 = SignedObject::<PublicPost>::decode_envelope(&e2).unwrap();
+        assert_eq!(p2.payload.previous_hash, post_hash(&e1));
+        assert_eq!(p2.payload.device_sequence, 1);
+
+        // スナップショット経由で復元しても連鎖が継続する(§15.7 / §24)。
+        let snapshot = alice.export_state(&entropy).unwrap();
+        let (mut restored, _) = Client::import_state(&snapshot).unwrap();
+        let e3 = restored.publish_post("third post", "public", now + 2).unwrap();
+        let d3 = SignedObject::<PublicPost>::decode_envelope(&e3).unwrap();
+        assert!(matches!(
+            verifier.verify(&d3, &vk, now),
+            PostVerdict::Valid
+        ));
+        let p3 = SignedObject::<PublicPost>::decode_envelope(&e3).unwrap();
+        assert_eq!(p3.payload.previous_hash, post_hash(&e2));
+        assert_eq!(p3.payload.device_sequence, 2);
     }
 }

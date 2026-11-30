@@ -54,3 +54,12 @@ pub const KDF_RECOVERY_ROOT: &str = "kamelio-recovery-root-v1";
 pub const KDF_MAILBOX_CAP_READ: &str = "kamelio-mailbox-cap-read-v1";
 pub const KDF_MAILBOX_CAP_ACK: &str = "kamelio-mailbox-cap-ack-v1";
 pub const KDF_MAILBOX_CAP_DELETE: &str = "kamelio-mailbox-cap-delete-v1";
+
+/// 端末リンクチャネル鍵(§18.2)。
+pub const KDF_LINK_CHANNEL: &str = "kamelio-link-channel-v1";
+
+/// 端末リンクトランスクリプトのドメインラベル。
+pub const LINK_TRANSCRIPT: &str = "kamelio-link-transcript-v1";
+
+/// 端末リンクチャネルの AAD。
+pub const LINK_CHANNEL_AAD: &str = "kamelio-link-channel-aad-v1";

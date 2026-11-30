@@ -83,6 +83,8 @@ impl Client {
             ("sessions", Value::Array(sessions)),
             ("send_seqs", Value::Array(send_seqs)),
             ("receivers", Value::Array(receivers)),
+            ("feed_seq", Value::Uint(self.feed_publisher().export().0)),
+            ("feed_hash", Value::bytes(self.feed_publisher().export().1.to_vec())),
         ]);
         Ok(kamelio_cbor::encode(&v)?)
     }
@@ -120,6 +122,15 @@ impl Client {
             v.get_uint("spk_id").ok_or_else(|| ClientError::Core(err()))? as u32,
             v.get_uint("pqspk_id").ok_or_else(|| ClientError::Core(err()))? as u32,
         );
+
+        // フィード連鎖状態(§19.2)。古いスナップショットには無いので任意。
+        if let (Some(seq), Some(hash)) = (v.get_uint("feed_seq"), v.get_bytes("feed_hash")) {
+            if hash.len() == 32 {
+                let mut h = [0u8; 32];
+                h.copy_from_slice(hash);
+                client.restore_feed(seq, h);
+            }
+        }
 
         // セッション。
         for item in v
