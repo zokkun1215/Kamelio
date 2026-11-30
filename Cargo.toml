@@ -9,6 +9,7 @@ members = [
     "crates/kamelio-client",
     "crates/kamelio-net",
     "crates/kamelio-node",
+    "crates/kamelio-cli",
 ]
 
 [workspace.package]

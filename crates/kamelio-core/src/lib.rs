@@ -23,5 +23,6 @@ pub mod prekey;
 pub mod recovery;
 pub mod suite;
 pub mod vault;
+pub mod verify;
 
 pub use error::{CoreError, CoreResult};

@@ -6,7 +6,7 @@
 kamelio は、特定の企業や運営者に依存せず、利用者どうしが直接つながる分散型 P2P SNS です。
 投稿・タイムライン・フォロー・返信・DM・グループチャットなど、一般的な SNS と同じ操作感を提供しながら、通信内容・アカウントの管理権・個人データを利用者自身が管理することを目指します。
 
-> **注意**: 本リポジトリは開発初期段階です。仕様は [docs/overview.md](docs/overview.md)（概要書 v2.0）を正本とします。実装済み: 暗号プリミティブ層、Deterministic CBOR、鍵階層・リカバリーフレーズ・Vault、署名オブジェクト(端末リスト/プロフィール/公開投稿/撤回/端末リンク/ローテーション)、KIKA v1 初回鍵合意と Double Ratchet セッション、添付ファイル暗号化、メールボックスノードの保管・認証ロジック(すべてユニットテストつき)。ネットワーク/トランスポート層・アプリケーション層・UI は未実装です。実運用には使用できません。
+> **注意**: 仕様は [docs/overview.md](docs/overview.md)（概要書 v2.0）を正本とします。実装済み: 暗号プリミティブ層、Deterministic CBOR、鍵階層・リカバリーフレーズ・Vault、署名オブジェクト(端末リスト/プロフィール/公開投稿/撤回/端末リンク/ローテーション)、KIKA v1 初回鍵合意(送信者認証つき)と Double Ratchet セッション、添付ファイル暗号化、メールボックスノードの保管・認証、TCP トランスポート、クライアント状態機械、公開フィード検証、検証コード(§14)、デモ CLI(175 テストすべてパス)。未実装: Tor/arti 統合(§10)、グループセッション(MLS)、UI。実運用には使用できません。
 
 ## リポジトリ構成
 
@@ -18,7 +18,38 @@ crates/
   kamelio-core      アカウント・鍵階層・プレキー・リカバリーフレーズ・Vault・署名オブジェクト
   kamelio-session   初回鍵合意（KIKA v1）とセッション（Double Ratchet 部）
   kamelio-delivery  配送層（メールボックスノードの保管・認証ロジック）
+  kamelio-client    クライアント状態機械（セッション管理・送受信・フィード検証・永続化）
+  kamelio-net       TCP トランスポートとワイヤプロトコル v1
+  kamelio-node      デプロイ可能なメールボックスノードサーバー（バイナリ）
+  kamelio-cli       デモ CLI（アカウント作成〜E2EE 送受信の実証）
 ```
+
+## デモ（実際に動かす）
+
+```sh
+# ノードを起動
+cargo run -p kamelio-node -- 127.0.0.1:9711 &
+
+# アリスとボブのアカウント作成(リカバリーフレーズが一度だけ表示される)
+kamelio init alice.vault pass-a
+kamelio init bob.vault pass-b
+
+# ボブがメールボックスを登録し、コンタクトカードを配布
+kamelio register bob.vault pass-b 127.0.0.1:9711
+kamelio card bob.vault pass-b 127.0.0.1:9711 bob.card
+
+# アリスがボブのカードを使って送信(KIKA 初回鍵合意 + 暗号化)
+kamelio send alice.vault pass-a bob.card "hello bob"
+
+# ボブが受信・復号(ケイパビリティ証明で認証)
+kamelio fetch bob.vault pass-b 127.0.0.1:9711
+# => [seq 0] hello bob
+```
+
+セッション確立後のメッセージは Double Ratchet で小さくなります
+（初回 ~8.8KB → 以降 ~180B）。コンタクトカードは概要書 §7.2 の
+destinations 相当で、帯域外で交換する前提です。
+
 
 ## ビルドとテスト
 

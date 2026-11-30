@@ -64,6 +64,7 @@ impl Session {
     /// 暗号メッセージとともに `InitialMessage::wrap` で包んで送る。
     pub fn initiate(
         alice_ik: &X25519StaticSecret,
+        alice_signing: &kamelio_core::hybrid::HybridSigningKey,
         bob_ik_pub: &X25519PublicKey,
         bundle: &PrekeyBundle,
     ) -> SessionResult<(Session, Vec<u8>)> {
@@ -75,6 +76,7 @@ impl Session {
 
         let out = kika::initiate(
             alice_ik,
+            alice_signing,
             bob_ik_pub,
             bundle.spk_id,
             &X25519PublicKey::from_bytes(bundle.spk_public),
@@ -236,6 +238,7 @@ mod tests {
             .unwrap();
         let (mut alice, kika_bytes) = Session::initiate(
             alice_device.ikx_secret(),
+            alice_device.signing_key(),
             &bob.device.public_keys().ikx,
             &bob.bundle,
         )
@@ -273,6 +276,7 @@ mod tests {
 
         let (mut alice, kika_bytes) = Session::initiate(
             alice_device.ikx_secret(),
+            alice_device.signing_key(),
             &bob.device.public_keys().ikx,
             &bob.bundle,
         )
@@ -299,6 +303,7 @@ mod tests {
         let mut bob = make_bob();
         let (mut alice, kika_bytes) = Session::initiate(
             alice_device.ikx_secret(),
+            alice_device.signing_key(),
             &bob.device.public_keys().ikx,
             &bob.bundle,
         )

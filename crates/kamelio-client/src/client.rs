@@ -149,6 +149,7 @@ impl Client {
             // 初回: KIKA でセッション確立(§15/§16)。
             let (session, kika_bytes) = Session::initiate(
                 self.account.device().ikx_secret(),
+                self.account.device().signing_key(),
                 &peer.ikx_public,
                 &peer.bundle,
             )?;

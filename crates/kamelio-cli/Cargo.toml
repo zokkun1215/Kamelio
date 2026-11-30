@@ -1,0 +1,18 @@
+[package]
+name = "kamelio-cli"
+version = "0.1.0"
+edition.workspace = true
+description = "kamelio demo CLI: account creation, vault storage, E2EE messaging over network nodes"
+
+[[bin]]
+name = "kamelio"
+path = "src/main.rs"
+
+[dependencies]
+kamelio-cbor = { path = "../kamelio-cbor" }
+kamelio-crypto = { path = "../kamelio-crypto" }
+kamelio-core = { path = "../kamelio-core" }
+kamelio-session = { path = "../kamelio-session" }
+kamelio-client = { path = "../kamelio-client" }
+kamelio-net = { path = "../kamelio-net" }
+zeroize = "1.9.2"

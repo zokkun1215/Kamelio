@@ -382,6 +382,124 @@ impl PrekeyBundle {
     }
 }
 
+// ---------------------------------------------------------------------------
+// バンドルのワイヤ形式(配布用)
+// ---------------------------------------------------------------------------
+
+impl PrekeyBundle {
+    /// CBOR にエンコードする(公開情報のみ)。
+    pub fn encode(&self) -> CoreResult<Vec<u8>> {
+        use kamelio_cbor::Value;
+        let opks: Vec<Value> = self
+            .opks
+            .iter()
+            .map(|(id, pk)| {
+                Value::map(vec![
+                    ("id", Value::Uint(*id as u64)),
+                    ("pk", Value::bytes(pk.to_vec())),
+                ])
+            })
+            .collect();
+        let pqopks: Vec<Value> = self
+            .pqopks
+            .iter()
+            .map(|(id, ek)| {
+                Value::map(vec![
+                    ("id", Value::Uint(*id as u64)),
+                    ("ek", Value::bytes(ek.clone())),
+                ])
+            })
+            .collect();
+        Ok(kamelio_cbor::encode(&Value::map(vec![
+            ("v", Value::Uint(1)),
+            ("device_id", Value::bytes(self.device_id.to_vec())),
+            ("epoch", Value::Uint(self.epoch)),
+            ("created_at", Value::Uint(self.created_at)),
+            ("expires_at", Value::Uint(self.expires_at)),
+            ("spk_id", Value::Uint(self.spk_id as u64)),
+            ("spk", Value::bytes(self.spk_public.to_vec())),
+            ("spk_sig", Value::bytes(self.spk_signature.to_bytes())),
+            ("pqspk_id", Value::Uint(self.pqspk_id as u64)),
+            ("pqspk", Value::bytes(self.pqspk_encapsulation.clone())),
+            ("pqspk_sig", Value::bytes(self.pqspk_signature.to_bytes())),
+            ("opks", Value::Array(opks)),
+            ("pqopks", Value::Array(pqopks)),
+            ("bundle_sig", Value::bytes(self.bundle_signature.to_bytes())),
+        ]))?)
+    }
+
+    /// CBOR からデコードする。署名の検証は `verify` で行うこと。
+    pub fn decode(bytes: &[u8]) -> CoreResult<Self> {
+        use kamelio_cbor::Value;
+        let err = || CoreError::MalformedObject("prekey bundle");
+        let v = kamelio_cbor::decode(bytes)?;
+        if v.get_uint("v") != Some(1) {
+            return Err(err());
+        }
+        let dev = v.get_bytes("device_id").ok_or_else(err)?;
+        if dev.len() != 16 {
+            return Err(err());
+        }
+        let mut device_id = [0u8; 16];
+        device_id.copy_from_slice(dev);
+        let spk = v.get_bytes("spk").ok_or_else(err)?;
+        if spk.len() != 32 {
+            return Err(err());
+        }
+        let mut spk_public = [0u8; 32];
+        spk_public.copy_from_slice(spk);
+        let opks = v
+            .get("opks")
+            .and_then(|x| x.as_array())
+            .ok_or_else(err)?
+            .iter()
+            .map(|item| {
+                let pk = item.get_bytes("pk").ok_or_else(err)?;
+                if pk.len() != 32 {
+                    return Err(err());
+                }
+                let mut out = [0u8; 32];
+                out.copy_from_slice(pk);
+                Ok((item.get_uint("id").ok_or_else(err)? as u32, out))
+            })
+            .collect::<CoreResult<Vec<_>>>()?;
+        let pqopks = v
+            .get("pqopks")
+            .and_then(|x| x.as_array())
+            .ok_or_else(err)?
+            .iter()
+            .map(|item| {
+                Ok((
+                    item.get_uint("id").ok_or_else(err)? as u32,
+                    item.get_bytes("ek").ok_or_else(err)?.to_vec(),
+                ))
+            })
+            .collect::<CoreResult<Vec<_>>>()?;
+        let _ = Value::Uint(0);
+        Ok(PrekeyBundle {
+            device_id,
+            epoch: v.get_uint("epoch").ok_or_else(err)?,
+            created_at: v.get_uint("created_at").ok_or_else(err)?,
+            expires_at: v.get_uint("expires_at").ok_or_else(err)?,
+            spk_id: v.get_uint("spk_id").ok_or_else(err)? as u32,
+            spk_public,
+            spk_signature: HybridSignature::from_bytes(
+                v.get_bytes("spk_sig").ok_or_else(err)?,
+            )?,
+            pqspk_id: v.get_uint("pqspk_id").ok_or_else(err)? as u32,
+            pqspk_encapsulation: v.get_bytes("pqspk").ok_or_else(err)?.to_vec(),
+            pqspk_signature: HybridSignature::from_bytes(
+                v.get_bytes("pqspk_sig").ok_or_else(err)?,
+            )?,
+            opks,
+            pqopks,
+            bundle_signature: HybridSignature::from_bytes(
+                v.get_bytes("bundle_sig").ok_or_else(err)?,
+            )?,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -473,5 +591,21 @@ mod tests {
         // 同じ id は二度取り出せない(再使用防止、§16.2/§16.3)。
         assert!(secrets.take_opk(10).is_none());
         assert_eq!(secrets.remaining(), (1, 1));
+    }
+
+    #[test]
+    fn bundle_wire_roundtrip() {
+        let (dk, secrets) = setup();
+        let bundle = PrekeyBundle::issue(
+            &secrets, 1, 2, dk.signing_key(), dk.device_id(), 1, 1000, 2000,
+        )
+        .unwrap();
+        let bytes = bundle.encode().unwrap();
+        let decoded = PrekeyBundle::decode(&bytes).unwrap();
+        // デコードしたバンドルも同じ検証を通る。
+        decoded.verify(&dk.verifying_key(), 1500).unwrap();
+        assert_eq!(decoded.spk_public, bundle.spk_public);
+        assert_eq!(decoded.opks.len(), bundle.opks.len());
+        assert_eq!(decoded.pqopks.len(), bundle.pqopks.len());
     }
 }

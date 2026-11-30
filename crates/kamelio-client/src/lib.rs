@@ -11,6 +11,7 @@
 
 pub mod client;
 pub mod message;
+pub mod feed;
 pub mod snapshot;
 
 pub use client::{Client, ClientError, ClientResult, PeerDevice};

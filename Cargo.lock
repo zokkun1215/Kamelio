@@ -301,6 +301,19 @@ name = "kamelio-cbor"
 version = "0.1.0"
 
 [[package]]
+name = "kamelio-cli"
+version = "0.1.0"
+dependencies = [
+ "kamelio-cbor",
+ "kamelio-client",
+ "kamelio-core",
+ "kamelio-crypto",
+ "kamelio-net",
+ "kamelio-session",
+ "zeroize",
+]
+
+[[package]]
 name = "kamelio-client"
 version = "0.1.0"
 dependencies = [
