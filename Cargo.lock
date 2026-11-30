@@ -2081,6 +2081,7 @@ dependencies = [
  "kamelio-core",
  "kamelio-crypto",
  "kamelio-delivery",
+ "kamelio-group",
  "kamelio-net",
  "kamelio-session",
  "zeroize",
@@ -2118,6 +2119,15 @@ dependencies = [
 
 [[package]]
 name = "kamelio-delivery"
+version = "0.1.0"
+dependencies = [
+ "kamelio-cbor",
+ "kamelio-core",
+ "kamelio-crypto",
+]
+
+[[package]]
+name = "kamelio-group"
 version = "0.1.0"
 dependencies = [
  "kamelio-cbor",

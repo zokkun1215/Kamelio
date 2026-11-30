@@ -1,0 +1,10 @@
+[package]
+name = "kamelio-group"
+version = "0.1.0"
+edition = "2021"
+description = "kamelio group messaging: Sender Keys with Camellia-256/GCM (spec section 20, ADR 0004)"
+
+[dependencies]
+kamelio-cbor = { path = "../kamelio-cbor" }
+kamelio-crypto = { path = "../kamelio-crypto" }
+kamelio-core = { path = "../kamelio-core" }

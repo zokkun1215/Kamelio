@@ -31,6 +31,21 @@ pub struct MessageContent {
     pub created_at: u64,
     /// 本文。現行はテキストのみ。タイプ分離は将来の拡張。
     pub body: String,
+    /// 自動削除(§22):受信からこの秒数で消去する。None は永続。
+    pub expire_after_secs: Option<u64>,
+    /// View-Once(§22):一度だけ表示し、即座に消去する。
+    pub view_once: bool,
+    /// 撤回制御メッセージ(§22)。Some のとき本文は空で、
+    /// 値は署名済み MessageRevoke オブジェクトのエンベロープ CBOR。
+    /// 撤回信号も E2EE チャネル内を通るため盗聴・偽造できない。
+    pub revoke_envelope: Option<Vec<u8>>,
+    /// グループ制御メッセージ(§20, ADR 0004)。署名済み配布メッセージ。
+    /// E2EE チャネル内を流れるため、ノードはグループの存在自体を知りえない。
+    pub group_control: Option<Vec<u8>>,
+    /// グループメッセージのペイロード(Sender Keys 暗号文)。
+    /// 内側は Sender Keys で1回だけ暗号化され、外側の 1対1 チャネルが
+    /// 配送ごとの秘匿性と PQ 保護を提供する(Signal と同じ二重構造)。
+    pub group_payload: Option<Vec<u8>>,
 }
 
 impl MessageContent {
@@ -41,6 +56,35 @@ impl MessageContent {
             ("seq", Value::Uint(self.seq)),
             ("created_at", Value::Uint(self.created_at)),
             ("body", Value::text(self.body.clone())),
+            (
+                "expire",
+                match self.expire_after_secs {
+                    Some(x) => Value::Uint(x),
+                    None => Value::Uint(0),
+                },
+            ),
+            ("view_once", Value::Uint(self.view_once as u64)),
+            (
+                "revoke",
+                match &self.revoke_envelope {
+                    Some(b) => Value::bytes(b.clone()),
+                    None => Value::bytes(Vec::new()),
+                },
+            ),
+            (
+                "gctl",
+                match &self.group_control {
+                    Some(b) => Value::bytes(b.clone()),
+                    None => Value::bytes(Vec::new()),
+                },
+            ),
+            (
+                "gpay",
+                match &self.group_payload {
+                    Some(b) => Value::bytes(b.clone()),
+                    None => Value::bytes(Vec::new()),
+                },
+            ),
         ]))?)
     }
 
@@ -56,11 +100,33 @@ impl MessageContent {
         }
         let mut msg_id = [0u8; 32];
         msg_id.copy_from_slice(id);
+        let expire_after_secs = match v.get_uint("expire") {
+            Some(0) | None => None,
+            other => other,
+        };
+        let view_once = v.get_uint("view_once") == Some(1);
+        let revoke_envelope = match v.get_bytes("revoke") {
+            Some(b) if !b.is_empty() => Some(b.to_vec()),
+            _ => None,
+        };
+        let group_control = match v.get_bytes("gctl") {
+            Some(b) if !b.is_empty() => Some(b.to_vec()),
+            _ => None,
+        };
+        let group_payload = match v.get_bytes("gpay") {
+            Some(b) if !b.is_empty() => Some(b.to_vec()),
+            _ => None,
+        };
         Ok(MessageContent {
             msg_id,
             seq: v.get_uint("seq").ok_or_else(err)?,
             created_at: v.get_uint("created_at").ok_or_else(err)?,
             body: v.get_text("body").ok_or_else(err)?.to_string(),
+            expire_after_secs,
+            view_once,
+            revoke_envelope,
+            group_control,
+            group_payload,
         })
     }
 }
@@ -167,6 +233,11 @@ mod tests {
             seq,
             created_at: 1000,
             body: format!("m{seq}"),
+            expire_after_secs: None,
+            view_once: false,
+            revoke_envelope: None,
+            group_control: None,
+            group_payload: None,
         }
     }
 

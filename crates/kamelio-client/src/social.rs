@@ -227,4 +227,156 @@ impl Client {
             .map_err(|_| ClientError::Network)?;
         Ok(())
     }
+
+    /// フォロー一覧の参照(永続化用)。
+    pub fn follows(&self) -> &FollowList {
+        &self.follows
+    }
+
+    /// フォロー一覧の可変参照(永続化用)。
+    pub fn follows_mut(&mut self) -> &mut FollowList {
+        &mut self.follows
+    }
+
+    /// アカウントをフォローする。
+    pub fn follow(&mut self, account: AccountId) {
+        self.follows.follow(account);
+    }
+
+    /// フォローを外す。
+    pub fn unfollow(&mut self, account: &AccountId) {
+        self.follows.unfollow(account);
+    }
+
+    /// タイムライン収集: フォロー中全アカウントの公開投稿を取得する。
+    ///
+    /// 返り値はアカウントごとの投稿オブジェクト列。署名検証と連鎖検証は
+    /// 呼び出し側で FeedVerifier に通す(端末鍵・端末リストが必要なため)。
+    pub fn fetch_timeline<S: Read + Write>(
+        &self,
+        client: &mut NodeClient<S>,
+    ) -> Vec<(AccountId, Vec<(Vec<u8>, u64, Vec<u8>)>)> {
+        let mut out = Vec::new();
+        for account in &self.follows.accounts {
+            if let Ok(posts) = Self::fetch_post_objects(client, account) {
+                if !posts.is_empty() {
+                    out.push((*account, posts));
+                }
+            }
+        }
+        out
+    }
+
+    /// 自分の端末リストを署名してノードに公開する(§17/§19.3)。
+    ///
+    /// 投稿検証には端末リストが必要なので、公開投稿を行うアカウントは
+    /// 端末リストも公開する。version は単調増加。
+    pub fn publish_device_list<S: Read + Write>(
+        &self,
+        client: &mut NodeClient<S>,
+        version: u64,
+        now: u64,
+        ttl_secs: u64,
+        expires_at: u64,
+    ) -> ClientResult<()> {
+        use kamelio_core::objects::SignedObject;
+        let list = self.account().initial_device_list(now, ttl_secs);
+        // version を引数に合わせる(initial は 1 固定のため)。
+        let mut list = list;
+        list.version = version;
+        let signed = SignedObject::sign(list, self.account().root().signing_key())
+            .map_err(ClientError::Core)?;
+        let object = signed.encode_envelope().map_err(ClientError::Core)?;
+        client
+            .put_object(
+                kinds::DEVICE_LIST,
+                &self.account().account_id(),
+                version,
+                &object,
+                expires_at,
+            )
+            .map_err(|_| ClientError::Network)?;
+        Ok(())
+    }
+
+    /// 他アカウントの端末リストを取得して検証する。
+    pub fn fetch_device_list<S: Read + Write>(
+        client: &mut NodeClient<S>,
+        account: &AccountId,
+        root_vk: &kamelio_core::hybrid::HybridVerifyingKey,
+    ) -> ClientResult<Option<kamelio_core::objects::DeviceList>> {
+        use kamelio_core::objects::{DeviceList, SignedObject};
+        let res = client
+            .get_object(kinds::DEVICE_LIST, &account[..])
+            .map_err(|_| ClientError::Network)?;
+        let Some((_ver, bytes)) = res else {
+            return Ok(None);
+        };
+        let signed: SignedObject<DeviceList> =
+            SignedObject::decode_envelope(&bytes).map_err(ClientError::Core)?;
+        signed.verify(root_vk).map_err(ClientError::Core)?;
+        if signed.payload.account != *account {
+            return Err(ClientError::Verification);
+        }
+        Ok(Some(signed.payload))
+    }
+
+    /// タイムライン収集+検証(§19.3): フォロー中アカウントの投稿を
+    /// 署名・連鎖検証まで行う統合メソッド。
+    ///
+    /// 各アカウントについて端末リストを取得し、FeedVerifier で
+    /// 連鎖検証する。有効な投稿だけを (account, sequence, content) で返す。
+    /// 巻き戻し検査の状態は follows に記録される。
+    pub fn fetch_verified_timeline<S: Read + Write>(
+        &mut self,
+        client: &mut NodeClient<S>,
+        root_vks: &std::collections::HashMap<AccountId, kamelio_core::hybrid::HybridVerifyingKey>,
+        now: u64,
+    ) -> Vec<(AccountId, u64, String)> {
+        use crate::feed::{FeedVerifier, PostVerdict};
+        use kamelio_core::objects::{PublicPost, SignedObject};
+        let mut out = Vec::new();
+        for account in self.follows.accounts.clone() {
+            let Some(root_vk) = root_vks.get(&account) else {
+                continue;
+            };
+            // 端末リストを取得(投稿検証の前提)。
+            let Ok(Some(list)) = Self::fetch_device_list(client, &account, root_vk) else {
+                continue;
+            };
+            // 端末ごとの検証鍵をマップ化。
+            let device_vks: std::collections::HashMap<[u8; 16], Vec<u8>> = list
+                .devices
+                .iter()
+                .map(|d| (d.device_id, d.verify_key.clone()))
+                .collect();
+            let Ok(posts) = Self::fetch_post_objects(client, &account) else {
+                continue;
+            };
+            let mut verifier = FeedVerifier::new();
+            verifier.update_device_list(list);
+            // sequence 順に並べて連鎖検証。
+            let mut parsed: Vec<(u64, SignedObject<PublicPost>)> = Vec::new();
+            for (_, _, bytes) in posts {
+                if let Ok(obj) = SignedObject::<PublicPost>::decode_envelope(&bytes) {
+                    parsed.push((obj.payload.device_sequence, obj));
+                }
+            }
+            parsed.sort_by_key(|(s, _)| *s);
+            for (_, obj) in parsed {
+                let Some(vk_bytes) = device_vks.get(&obj.payload.device_id) else {
+                    continue;
+                };
+                let Ok(vk) = kamelio_core::hybrid::HybridVerifyingKey::from_bytes(vk_bytes) else {
+                    continue;
+                };
+                let verdict = verifier.verify(&obj, &vk, now);
+                if matches!(verdict, PostVerdict::Valid) {
+                    out.push((account, obj.payload.device_sequence, obj.payload.content.clone()));
+                }
+            }
+        }
+        out.sort_by_key(|(_, s, _)| *s);
+        out
+    }
 }

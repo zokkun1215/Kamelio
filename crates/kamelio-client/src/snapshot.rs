@@ -85,6 +85,46 @@ impl Client {
             ("receivers", Value::Array(receivers)),
             ("feed_seq", Value::Uint(self.feed_publisher().export().0)),
             ("feed_hash", Value::bytes(self.feed_publisher().export().1.to_vec())),
+            (
+                "groups",
+                Value::Array(
+                    self.groups
+                        .iter()
+                        .map(|(id, gs)| {
+                            Ok(Value::map(vec![
+                                ("id", Value::bytes(id.to_vec())),
+                                ("data", Value::bytes(gs.export().map_err(|_| err())?)),
+                            ]))
+                        })
+                        .collect::<ClientResult<Vec<_>>>()?,
+                ),
+            ),
+            (
+                "follows",
+                Value::Array(
+                    self.follows()
+                        .accounts
+                        .iter()
+                        .map(|a| Value::bytes(a.to_vec()))
+                        .collect(),
+                ),
+            ),
+            (
+                "follow_accepted",
+                Value::Array(
+                    self.follows()
+                        .accepted
+                        .iter()
+                        .map(|(a, ver, h)| {
+                            Value::map(vec![
+                                ("account", Value::bytes(a.to_vec())),
+                                ("version", Value::Uint(*ver)),
+                                ("hash", Value::bytes(h.to_vec())),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
         ]);
         Ok(kamelio_cbor::encode(&v)?)
     }
@@ -212,6 +252,51 @@ impl Client {
             client.insert_receiver(c, ConversationReceiver::import(next_seq, seen, ahead));
         }
 
+        // グループ状態(§20, ADR 0004)。古いスナップショットには無いので任意。
+        if let Some(arr) = v.get("groups").and_then(|x| x.as_array()) {
+            for item in arr {
+                let id_b = item.get_bytes("id").ok_or_else(|| ClientError::Core(err()))?;
+                if id_b.len() != 32 {
+                    return Err(ClientError::Core(err()));
+                }
+                let mut id = [0u8; 32];
+                id.copy_from_slice(id_b);
+                let data = item.get_bytes("data").ok_or_else(|| ClientError::Core(err()))?;
+                let gs = kamelio_group::GroupSession::import(data)
+                    .map_err(|_| ClientError::Core(err()))?;
+                client.groups.insert(id, gs);
+            }
+        }
+
+        // フォロー関係。任意フィールド。
+        if let Some(arr) = v.get("follows").and_then(|x| x.as_array()) {
+            for item in arr {
+                if let Some(b) = item.as_bytes() {
+                    if b.len() == 32 {
+                        let mut a = [0u8; 32];
+                        a.copy_from_slice(b);
+                        client.follows_mut().follow(a);
+                    }
+                }
+            }
+        }
+        if let Some(arr) = v.get("follow_accepted").and_then(|x| x.as_array()) {
+            for item in arr {
+                let acc = item.get_bytes("account");
+                let ver = item.get_uint("version");
+                let hash = item.get_bytes("hash");
+                if let (Some(acc), Some(ver), Some(hash)) = (acc, ver, hash) {
+                    if acc.len() == 32 && hash.len() == 32 {
+                        let mut a = [0u8; 32];
+                        a.copy_from_slice(acc);
+                        let mut h = [0u8; 32];
+                        h.copy_from_slice(hash);
+                        client.follows_mut().accepted.push((a, ver, h));
+                    }
+                }
+            }
+        }
+
         Ok((client, next_root))
     }
 }
@@ -262,13 +347,13 @@ mod tests {
 
     #[test]
     fn snapshot_in_vault() {
-        let (mut alice, entropy) = make_client();
+        let (alice, entropy) = make_client();
         let snapshot = alice.export_state(&entropy).unwrap();
 
         // Vault で暗号化して保管(§24.4)。
         let vault_bytes = kamelio_core::vault::Vault::seal(b"test-password", &snapshot).unwrap();
         let opened = kamelio_core::vault::Vault::open(b"test-password", &vault_bytes).unwrap();
-        let (mut restored, _) = Client::import_state(&opened).unwrap();
+        let (restored, _) = Client::import_state(&opened).unwrap();
 
         // 復元されたクライアントは同じアカウント ID を持つ。
         assert_eq!(

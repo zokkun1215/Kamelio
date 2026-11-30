@@ -11,6 +11,7 @@ members = [
     "crates/kamelio-node",
     "crates/kamelio-cli",
     "crates/kamelio-tor",
+    "crates/kamelio-group",
 ]
 
 [workspace.package]

@@ -12,6 +12,7 @@
 pub mod client;
 pub mod message;
 pub mod feed;
+pub mod group;
 pub mod snapshot;
 pub mod social;
 

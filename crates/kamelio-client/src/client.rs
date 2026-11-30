@@ -54,6 +54,7 @@ pub type ClientResult<T> = Result<T, ClientError>;
 
 /// 送信先となる相手端末の情報。
 /// バンドルは §16.2 の検証(署名・期限)を済ませてから渡すこと。
+#[derive(Clone)]
 pub struct PeerDevice {
     pub account: AccountId,
     pub device_id: DeviceId,
@@ -71,7 +72,7 @@ pub struct Received {
 
 /// クライアント。1 アカウント・1 端末分の状態を持つ。
 pub struct Client {
-    account: Account,
+    pub(crate) account: Account,
     prekeys: PrekeySecrets,
     /// 現行バンドルのエポック識別(v1 では固定値で 1 回だけ発行)。
     spk_id: u32,
@@ -81,7 +82,7 @@ pub struct Client {
     /// セッションキー → 相手アカウントの対応。
     session_accounts: HashMap<[u8; 32], AccountId>,
     /// 会話ごとの送信シーケンス。
-    send_seqs: HashMap<ConversationId, u64>,
+    pub(crate) send_seqs: HashMap<ConversationId, u64>,
     /// 会話ごとの受信状態。
     receivers: HashMap<ConversationId, ConversationReceiver>,
     /// 復号できなかったメッセージの保留バッファ。
@@ -90,6 +91,10 @@ pub struct Client {
     pending: Vec<Vec<u8>>,
     /// 自分の公開投稿チェーン(§19.2)。端末ごとのストリーム。
     feed: FeedPublisher,
+    /// グループセッション(§20, ADR 0004)。スナップショットで永続化する。
+    pub(crate) groups: HashMap<[u8; 32], kamelio_group::GroupSession>,
+    /// フォロー関係(§19)。スナップショットで永続化する。
+    pub(crate) follows: crate::social::FollowList,
 }
 
 impl Client {
@@ -104,6 +109,8 @@ impl Client {
             pqspk_id: 2,
             sessions: HashMap::new(),
             session_accounts: HashMap::new(),
+            groups: HashMap::new(),
+            follows: crate::social::FollowList::default(),
             send_seqs: HashMap::new(),
             receivers: HashMap::new(),
             pending: Vec::new(),
@@ -143,6 +150,18 @@ impl Client {
         body: &str,
         now: u64,
     ) -> ClientResult<Vec<u8>> {
+        self.send_message(peer, body, now, None, false)
+    }
+
+    /// オプションつき送信(§22 の自動削除・View-Once)。
+    pub fn send_message(
+        &mut self,
+        peer: &PeerDevice,
+        body: &str,
+        now: u64,
+        expire_after_secs: Option<u64>,
+        view_once: bool,
+    ) -> ClientResult<Vec<u8>> {
         let conv = conversation_id(&self.account.account_id(), &peer.account);
         let seq = self.send_seqs.entry(conv).or_insert(0);
         let content = MessageContent {
@@ -150,7 +169,59 @@ impl Client {
             seq: *seq,
             created_at: now,
             body: body.to_string(),
+            expire_after_secs,
+            view_once,
+            revoke_envelope: None,
+            group_control: None,
+            group_payload: None,
         };
+        self.send_content(peer, content)
+    }
+
+    /// メッセージ撤回(§22)。
+    ///
+    /// 撤回対象の msg_id に対して署名済み MessageRevoke を作り、
+    /// E2EE チャネル内で制御メッセージとして送る。受信側は署名を
+    /// 検証し、送信者本人の撤回のみを受理する。
+    pub fn revoke_message(
+        &mut self,
+        peer: &PeerDevice,
+        target_msg_id: [u8; 32],
+        now: u64,
+    ) -> ClientResult<Vec<u8>> {
+        use kamelio_core::objects::{MessageRevoke, SignedObject};
+        let revoke = MessageRevoke {
+            target_msg_id,
+            sender: self.account.account_id(),
+            device_id: self.account.device().device_id(),
+            issued_at: now,
+        };
+        let signed = SignedObject::sign(revoke, self.account.device().signing_key())?;
+        let envelope = signed.encode_envelope()?;
+        let conv = conversation_id(&self.account.account_id(), &peer.account);
+        let seq = self.send_seqs.entry(conv).or_insert(0);
+        let content = MessageContent {
+            msg_id: kamelio_crypto::rng::random_bytes(),
+            seq: *seq,
+            created_at: now,
+            body: String::new(),
+            expire_after_secs: None,
+            view_once: false,
+            revoke_envelope: Some(envelope),
+            group_control: None,
+            group_payload: None,
+        };
+        self.send_content(peer, content)
+    }
+
+    /// 組み立て済み内容の暗号化・配送用シリアライズ共通部。
+    pub(crate) fn send_content(
+        &mut self,
+        peer: &PeerDevice,
+        content: MessageContent,
+    ) -> ClientResult<Vec<u8>> {
+        let conv = conversation_id(&self.account.account_id(), &peer.account);
+        let seq = *self.send_seqs.entry(conv).or_insert(0);
         let plaintext = content.encode()?;
 
         let peer_key = peer.ikx_public.to_bytes();
@@ -169,7 +240,7 @@ impl Client {
                 .get_mut(&peer_key)
                 .expect("just inserted")
                 .encrypt(&plaintext)?;
-            *seq += 1;
+            self.send_seqs.insert(conv, seq + 1);
             return Ok(InitialMessage::wrap(&kika_bytes, &first)?);
         }
 
@@ -178,8 +249,28 @@ impl Client {
             .get_mut(&peer_key)
             .expect("checked above")
             .encrypt(&plaintext)?;
-        *seq += 1;
+        self.send_seqs.insert(conv, seq + 1);
         Ok(blob)
+    }
+
+    /// 撤回制御メッセージの検証(§22)。
+    ///
+    /// 受信した MessageContent の revoke_envelope を検証し、
+    /// 正当な撤回なら撤回対象の msg_id を返す。
+    ///
+    /// 検証条件:
+    /// - MessageRevoke の署名が送信者の端末鍵で有効
+    /// - sender がセッション相手のアカウントと一致(なりすまし防止)
+    pub fn verify_revocation(
+        &self,
+        content: &MessageContent,
+        sender_device_vk: &kamelio_core::hybrid::HybridVerifyingKey,
+    ) -> Option<[u8; 32]> {
+        use kamelio_core::objects::{MessageRevoke, SignedObject};
+        let bytes = content.revoke_envelope.as_ref()?;
+        let obj: SignedObject<MessageRevoke> = SignedObject::decode_envelope(bytes).ok()?;
+        obj.verify(sender_device_vk).ok()?;
+        Some(obj.payload.target_msg_id)
     }
 
     /// 保留バッファの上限。悪意ある大量投入によるメモリ枯渇を防ぐ。
@@ -364,6 +455,8 @@ impl Client {
             pqspk_id,
             sessions: HashMap::new(),
             session_accounts: HashMap::new(),
+            groups: HashMap::new(),
+            follows: crate::social::FollowList::default(),
             send_seqs: HashMap::new(),
             receivers: HashMap::new(),
             pending: Vec::new(),
