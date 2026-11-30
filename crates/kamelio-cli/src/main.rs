@@ -17,7 +17,10 @@ use kamelio_core::mailbox::{self, MailboxOp};
 use kamelio_core::prekey::PrekeyBundle;
 use kamelio_core::vault::Vault;
 use kamelio_net::protocol::mailbox_id_for;
-use kamelio_net::NodeClient;
+use kamelio_net::{BoxedNodeClient, NodeClient};
+use kamelio_tor::addr::NodeAddr;
+use kamelio_tor::mode::CommMode;
+use kamelio_tor::policy::{CommPolicy, Decision};
 
 fn now() -> u64 {
     std::time::SystemTime::now()
@@ -60,10 +63,59 @@ fn caps(master: &[u8; 32], node: &[u8], mbox: &[u8], op: MailboxOp) -> [u8; 32] 
     *mailbox::derive_capability(master, node, mbox, op).unwrap()
 }
 
+/// 通信モード(§5)を環境変数から読む。既定はスタンダード。
+/// `KAMELIO_MODE`: standard / relay / onion / strict
+/// `KAMELIO_ALLOWLIST`: ストリクト用の許可 .onion(カンマ区切り)
+fn comm_policy() -> CommPolicy {
+    let mode = match std::env::var("KAMELIO_MODE").as_deref() {
+        Ok("relay") => CommMode::Relay,
+        Ok("onion") => CommMode::Onion,
+        Ok("strict") => CommMode::Strict,
+        _ => CommMode::Standard,
+    };
+    if mode == CommMode::Strict {
+        let list = std::env::var("KAMELIO_ALLOWLIST").unwrap_or_default();
+        CommPolicy::strict_with_allowlist(list.split(',').filter(|s| !s.is_empty()))
+    } else {
+        CommPolicy::new(mode)
+    }
+}
+
+/// ポリシー判定(§5/§6.2)を経てノードに接続する。
+///
+/// Tor が必要な場合はここでブートストラップする(初回は数十秒)。
+/// TorRuntime はプロセス終了まで生きる必要があるためリークする —
+/// CLI はコマンドごとに終了する短命プロセスなので実害はない。
+fn connect_node(addr_str: &str) -> BoxedNodeClient {
+    let addr = NodeAddr::parse(addr_str).unwrap_or_else(|e| die(&format!("address: {e}")));
+    let policy = comm_policy();
+    match policy.decide(&addr) {
+        Decision::AllowClearnet => {
+            NodeClient::connect(addr_str)
+                .unwrap_or_else(|_| die("node: connect failed"))
+                .boxed()
+        }
+        Decision::AllowTor => {
+            eprintln!("tor: bootstrapping embedded arti (first run takes ~30-60s)...");
+            let rt = kamelio_tor::tor::TorRuntime::bootstrap()
+                .unwrap_or_else(|e| die(&format!("tor: bootstrap failed: {e}")));
+            // ランタイムをプロセス寿命まで生かす(短命 CLI 前提)。
+            let rt: &'static kamelio_tor::tor::TorRuntime = Box::leak(Box::new(rt));
+            let stream = rt
+                .connect(&addr)
+                .unwrap_or_else(|e| die(&format!("tor: connect failed: {e}")));
+            eprintln!("tor: connected");
+            NodeClient::over_stream(stream).boxed()
+        }
+        Decision::Deny(reason) => die(&format!("policy: connection denied: {reason}")),
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
         eprintln!("kamelio demo CLI");
+        eprintln!("  env: KAMELIO_MODE=standard|relay|onion|strict  KAMELIO_ALLOWLIST=a.onion,b.onion");
         eprintln!("  init <vault> <pass>                     create account");
         eprintln!("  card <vault> <pass> <node-addr> <out>   export contact card");
         eprintln!("  id <vault> <pass>                       show account id");
@@ -116,7 +168,7 @@ fn main() {
             let master = *client.account().device().mailbox_master();
             let node = args[4].as_bytes();
             let mbox = mailbox_id_for(&master, node).to_vec();
-            let mut conn = NodeClient::connect(&args[4]).unwrap_or_else(|_| die("node: connect failed"));
+            let mut conn = connect_node(&args[4]);
             conn.register(
                 &mbox,
                 &caps(&master, node, &mbox, MailboxOp::Read),
@@ -148,7 +200,7 @@ fn main() {
             let blob = client.send_text(&peer, text, now()).unwrap();
             let node = card.get_text("node").unwrap_or_else(|| die("card: missing node")).to_string();
             let mbox = getb("mbox");
-            let mut conn = NodeClient::connect(&node).unwrap_or_else(|_| die("node: connect failed"));
+            let mut conn = connect_node(&node);
             conn.deposit(&mbox, &blob, now() + 30 * 86400)
                 .unwrap_or_else(|e| die(&format!("node: deposit failed: {e:?}")));
             save_client(path, pass, &client, &entropy);
@@ -160,7 +212,7 @@ fn main() {
             let master = *client.account().device().mailbox_master();
             let node = addr.as_bytes();
             let mbox = mailbox_id_for(&master, node).to_vec();
-            let mut conn = NodeClient::connect(addr).unwrap_or_else(|_| die("node: connect failed"));
+            let mut conn = connect_node(addr);
             let (ch, exp) = conn.challenge().unwrap();
             let proof = mailbox::prove(&caps(&master, node, &mbox, MailboxOp::Read), &mbox, MailboxOp::Read, &ch, exp);
             let envs = conn.fetch(&mbox, &proof, &ch, exp).unwrap_or_else(|e| die(&format!("fetch: {e:?}")));

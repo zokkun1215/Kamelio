@@ -1,0 +1,25 @@
+[package]
+name = "kamelio-tor"
+version = "0.1.0"
+edition.workspace = true
+description = "kamelio Tor transport: communication modes, connection policy, embedded Arti integration"
+
+[dependencies]
+kamelio-cbor = { path = "../kamelio-cbor" }
+
+# arti 統合は feature でゲートする。依存ツリーが大きく、Tor 接続を
+# 使わないビルド(サーバーノード等)では不要なため。
+arti-client = { version = "0.48.0", optional = true, default-features = false, features = ["tokio", "rustls"] }
+tor-rtcompat = { version = "0.48.0", optional = true }
+tokio = { version = "1", optional = true, features = ["rt-multi-thread", "macros", "sync", "io-util", "time"] }
+futures = { version = "0.3", optional = true }
+# Windows にはシステムの sqlite3.lib がないため、C ソースからビルドする
+# bundled 機能を有効化する(arti の状態保存が rusqlite 経由で必要とする)。
+libsqlite3-sys = { version = "0.38", optional = true, features = ["bundled"] }
+# rustls 0.23 は CryptoProvider を自動判定できないと panic する。
+# ring プロバイダを依存に明示し、bootstrap 時に install する。
+rustls = { version = "0.23", optional = true, features = ["ring"] }
+
+[features]
+default = []
+arti = ["dep:arti-client", "dep:tor-rtcompat", "dep:tokio", "dep:futures", "dep:libsqlite3-sys", "dep:rustls"]

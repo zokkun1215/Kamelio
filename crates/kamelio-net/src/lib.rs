@@ -20,5 +20,5 @@ pub mod client;
 pub mod protocol;
 pub mod server;
 
-pub use client::NodeClient;
+pub use client::{BoxedNodeClient, IoStream, NodeClient};
 pub use server::NodeServer;

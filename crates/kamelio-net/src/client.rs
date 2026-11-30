@@ -34,16 +34,51 @@ impl From<kamelio_core::error::CoreError> for NetError {
 
 pub type NetResult<T> = Result<T, NetError>;
 
+/// `Read + Write` をトレイトオブジェクト化するためのトレイト。
+///
+/// TCP 直通と Tor 経由でストリーム型が異なるため、ポリシー判定後の
+/// 接続を統一的に扱う(§6.2 通信の一元管理)。
+pub trait IoStream: Read + Write {}
+impl<T: Read + Write> IoStream for T {}
+
+/// 型消去されたストリーム上のノードクライアント。
+pub type BoxedNodeClient = NodeClient<Box<dyn IoStream>>;
+
 /// ノードへの接続。
-pub struct NodeClient {
-    stream: TcpStream,
+///
+/// ストリームに対してジェネリック。TCP 直通(`connect`)のほか、
+/// Tor 経由など任意の `Read + Write` ストリーム上で動作する
+/// (`over_stream`、§5/§6 の通信モード対応)。
+pub struct NodeClient<S: Read + Write = TcpStream> {
+    stream: S,
 }
 
-impl NodeClient {
+impl NodeClient<TcpStream> {
+    /// TCP で直接接続する(clearnet。スタンダード/リレーモード用)。
     pub fn connect(addr: &str) -> NetResult<Self> {
         let stream = TcpStream::connect(addr)?;
         stream.set_nodelay(true).ok();
         Ok(NodeClient { stream })
+    }
+}
+
+impl<S: Read + Write> NodeClient<S> {
+    /// 任意の確立済みストリーム上でノードプロトコルを話す。
+    ///
+    /// Tor 経由の場合は TorTransport が作ったストリームを渡す。
+    /// ポリシー判定(kamelio-tor)は接続前に済ませること。
+    pub fn over_stream(stream: S) -> Self {
+        NodeClient { stream }
+    }
+
+    /// ストリームを型消去して返す。
+    pub fn boxed(self) -> BoxedNodeClient
+    where
+        S: 'static,
+    {
+        NodeClient {
+            stream: Box::new(self.stream),
+        }
     }
 
     fn roundtrip(&mut self, req: &Request) -> NetResult<Response> {
