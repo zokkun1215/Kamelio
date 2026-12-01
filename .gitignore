@@ -3,3 +3,5 @@
 *.rs.bk
 .idea/
 .vscode/
+ui/node_modules
+ui/dist

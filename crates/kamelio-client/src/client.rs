@@ -213,6 +213,25 @@ impl Client {
         )?)
     }
 
+    /// プレキー残数を確認し、目標数まで補充する(§16.3 の運用要件)。
+    ///
+    /// 返り値が true なら新しい鍵が追加されている。アプリケーションは
+    /// その場合に限り `issue_bundle` で新しいバンドルを publish する
+    /// こと(無駄なバンドル更新はオブジェクトストアの版を消費する)。
+    /// 永続化規律どおり、補充した状態は publish 前に永続化すること。
+    pub fn ensure_prekey_stock(
+        &mut self,
+        opk_target: usize,
+        pqopk_target: usize,
+    ) -> ClientResult<bool> {
+        Ok(self.prekeys.replenish(opk_target, pqopk_target)?)
+    }
+
+    /// 残りのワンタイムプレキー数。(opk, pqopk)
+    pub fn prekey_remaining(&self) -> (usize, usize) {
+        self.prekeys.remaining()
+    }
+
     /// 自分の X25519 公開鍵(相手から見たセッションキーになる)。
     pub fn identity_key_public(&self) -> [u8; 32] {
         self.account.device().ikx_secret().public_key().to_bytes()

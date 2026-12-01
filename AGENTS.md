@@ -44,7 +44,8 @@ cargo audit                               # 依存変更時(install: cargo insta
 - KIKA は v2(sender_vk をトランスクリプトに束縛、v1 初期メッセージは拒否)。
   メールボックス証明は v2(要求パラメータを束縛)。いずれも v1 とは非互換
   (docs/spec/session.md, docs/spec/mailbox.md)
-- プレキー補充ロジックは未実装(運用課題)
+- プレキー補充: `PrekeySecrets::replenish`(next_id は永続化済み)と
+  `Client::ensure_prekey_stock` を使う。補充後は publish 前に永続化すること
 - cargo audit の既知 3 件(rsa/crypto-bigint/libsqlite3-sys)はすべて
   arti-client 0.48(最新)の推移的依存。上流修正を追跡。詳細と露出評価は
   docs/reviews/2026-12-01-security-audit-loop.md の追記参照
@@ -56,3 +57,10 @@ cargo audit                               # 依存変更時(install: cargo insta
 - ヒアドキュメントはファイルを途中で切ることがある。パッチは write ツールで
   スクリプトを書いて python で実行する
 - バッククォートはシェルに解釈される。パッチ文字列に含めないかシングルクォートで囲む
+
+## UI(ui/)
+
+Tauri v2 + React + TypeScript。`ui/` で `npm run dev`(ブラウザ開発はモック駆動)、
+`ui/src-tauri` は独立ワークスペース(`cargo check` はそこで)。Tauri コマンド側が
+永続化規律を内包し、秘密情報はフロントの状態に残さない設計。デザインは
+DESIGN.md(X 準拠のダークモードトークン)に従う。

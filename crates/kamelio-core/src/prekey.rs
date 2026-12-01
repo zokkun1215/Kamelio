@@ -45,6 +45,10 @@ pub struct PrekeySecrets {
     /// ワンタイムプレキー。id と秘密鍵のペア。
     pub opks: Vec<(PrekeyId, X25519StaticSecret)>,
     pub pqopks: Vec<(PrekeyId, MlKemDecapsulationKey)>,
+    /// 次に採番するプレキー ID。
+    /// 消費で両方の vec が空になっても採番の連続性を保つため追跡する。
+    /// OPK と PQOPK は同一の ID 空間を共有する(generate の採番に由来)。
+    next_id: PrekeyId,
 }
 
 impl PrekeySecrets {
@@ -64,9 +68,45 @@ impl PrekeySecrets {
         PrekeySecrets {
             spk: X25519StaticSecret::generate(),
             pqspk: MlKemDecapsulationKey::generate(),
+            next_id: first_id
+                .wrapping_add(opk_count as u32)
+                .wrapping_add(pqopk_count as u32),
             opks,
             pqopks,
         }
+    }
+
+    /// プレキーを目標数まで補充する(§16.3 の運用要件)。
+    ///
+    /// 消費されたワンタイムプレキーは戻らないため、残数が目標を
+    /// 下回ったら新しい鍵を連続した ID で追加する。補充後は新しい
+    /// バンドルを publish して初めて外界から利用可能になる。
+    /// 追加があった場合 true を返す(再 publish の合図)。
+    ///
+    /// ID 空間(u32)の枯渇は checked_add で検出してエラーにする。
+    /// wrapping すると公開済み ID と衝突し、取り違えた鍵での
+    /// 復号失敗・セッション混乱につながるため許容しない。
+    pub fn replenish(&mut self, opk_target: usize, pqopk_target: usize) -> CoreResult<bool> {
+        let mut added = false;
+        while self.opks.len() < opk_target {
+            let id = self.next_id;
+            self.next_id = self
+                .next_id
+                .checked_add(1)
+                .ok_or(CoreError::MalformedObject("prekey id space exhausted"))?;
+            self.opks.push((id, X25519StaticSecret::generate()));
+            added = true;
+        }
+        while self.pqopks.len() < pqopk_target {
+            let id = self.next_id;
+            self.next_id = self
+                .next_id
+                .checked_add(1)
+                .ok_or(CoreError::MalformedObject("prekey id space exhausted"))?;
+            self.pqopks.push((id, MlKemDecapsulationKey::generate()));
+            added = true;
+        }
+        Ok(added)
     }
 
     /// 使用済み OPK を取り出して削除する(§16.3)。
@@ -115,6 +155,7 @@ impl PrekeySecrets {
         Ok(Zeroizing::new(Value::map(vec![
             ("spk", Value::bytes(self.spk.to_bytes().to_vec())),
             ("pqspk_seed", Value::bytes(pqspk_seed.to_vec())),
+            ("next_id", Value::Uint(self.next_id as u64)),
             ("opks", Value::Array(std::mem::take(&mut *opk_arr))),
             ("pqopks", Value::Array(std::mem::take(&mut *pqopk_arr))),
         ])))
@@ -168,9 +209,30 @@ impl PrekeySecrets {
             pqopks.push((id, MlKemDecapsulationKey::from_seed_bytes(&b)));
         }
         let spk = b32("spk")?;
+        // next_id は後方互換で任意。古いスナップショットには存在しない。
+        // なければ既存 ID の最大+1で再構成する。両方空なら連続性は
+        // 失われるが、公開済みバンドルとの衝突を避けるため大きめの
+        // オフセットから再開する(初期採番は 10 からの連番のため)。
+        let next_id = match v.get_uint("next_id") {
+            Some(n) => u32::try_from(n).map_err(|_| err())?,
+            None => {
+                let max_id = opks
+                    .iter()
+                    .map(|(id, _)| *id)
+                    .max()
+                    .into_iter()
+                    .chain(pqopks.iter().map(|(id, _)| *id))
+                    .max();
+                match max_id {
+                    Some(m) => m.checked_add(1).ok_or_else(err)?,
+                    None => 1024,
+                }
+            }
+        };
         Ok(PrekeySecrets {
             spk: X25519StaticSecret::from_bytes(*spk),
             pqspk: MlKemDecapsulationKey::from_seed_bytes(&pqspk_seed),
+            next_id,
             opks,
             pqopks,
         })
@@ -521,6 +583,53 @@ mod tests {
 
     fn setup() -> (DeviceKeys, PrekeySecrets) {
         (DeviceKeys::generate(1000), PrekeySecrets::generate(3, 2, 1))
+    }
+
+
+    #[test]
+    fn replenish_adds_continuous_ids() {
+        let mut secrets = PrekeySecrets::generate(2, 1, 10);
+        // 初期: opk 2 + pqopk 1、id は 10,11,12
+        // 1 個消費して補充すると、既存と重複しない連続 id で追加される。
+        let first_opk_id = secrets.opks[0].0;
+        secrets.take_opk(first_opk_id);
+        assert_eq!(secrets.remaining().0, 1);
+        assert!(secrets.replenish(2, 1).unwrap());
+        assert_eq!(secrets.remaining(), (2, 1));
+        // id の一意性
+        let mut ids: Vec<u32> = secrets.opks.iter().map(|(i, _)| *i).collect();
+        ids.extend(secrets.pqopks.iter().map(|(i, _)| *i));
+        let mut sorted = ids.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(ids.len(), sorted.len(), "ids must be unique");
+        // 消費済み id は再利用されていない
+        assert!(!ids.contains(&first_opk_id));
+    }
+
+    #[test]
+    fn replenish_noop_when_sufficient() {
+        let mut secrets = PrekeySecrets::generate(3, 2, 10);
+        // 十分なら追加なし(false)
+        assert!(!secrets.replenish(2, 1).unwrap());
+        assert_eq!(secrets.remaining(), (3, 2));
+    }
+
+    #[test]
+    fn replenish_survives_full_consumption_via_persistence() {
+        // 全消費後も永続化経由で採番が連続する(next_id の永続化)。
+        let mut secrets = PrekeySecrets::generate(1, 1, 10);
+        let opk_id = secrets.opks[0].0;
+        let pqopk_id = secrets.pqopks[0].0;
+        secrets.take_opk(opk_id);
+        secrets.take_pqopk(pqopk_id);
+        assert_eq!(secrets.remaining(), (0, 0));
+        let cbor = secrets.to_secret_cbor().unwrap();
+        let mut restored = PrekeySecrets::from_secret_cbor(&cbor).unwrap();
+        assert!(restored.replenish(1, 1).unwrap());
+        let mut ids: Vec<u32> = restored.opks.iter().map(|(i, _)| *i).collect();
+        ids.extend(restored.pqopks.iter().map(|(i, _)| *i));
+        assert!(!ids.contains(&opk_id) && !ids.contains(&pqopk_id));
     }
 
     #[test]

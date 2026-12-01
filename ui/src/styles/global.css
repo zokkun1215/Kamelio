@@ -1,0 +1,129 @@
+/* kamelio デザイントークン — ui/DESIGN.md (X Design System) 準拠 */
+
+:root {
+  /* Primary colors */
+  --black: #000000;
+  --white: #ffffff;
+  --blue: #1d9bf0;
+  --blue-hover: #1a8cd8;
+
+  /* Neutral grays (dark mode) */
+  --text-primary: #e7e9ea;
+  --text-secondary: #71767b;
+  --text-dark: #0f1419;
+  --border: #2f3336;
+  --surface: #16181c;
+  --elevated: #1d1f23;
+  --search-bg: #202327;
+  --input-border: #333639;
+
+  /* Semantic colors */
+  --green: #00ba7c;
+  --pink: #f91880;
+  --yellow: #ffd400;
+  --red: #f4212e;
+  --gold: #e2b719;
+
+  /* Typography */
+  --font-stack: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto,
+    Helvetica, Arial, sans-serif;
+
+  /* Spacing (4px base unit) */
+  --sp-xs: 4px;
+  --sp-sm: 8px;
+  --sp-md: 12px;
+  --sp-lg: 16px;
+  --sp-xl: 20px;
+  --sp-2xl: 24px;
+  --sp-3xl: 32px;
+  --sp-4xl: 48px;
+
+  /* Layout */
+  --content-width: 600px;
+  --sidebar-width: 275px;
+  --sidebar-collapsed: 68px;
+  --rightbar-width: 350px;
+
+  /* Radii */
+  --radius-pill: 9999px;
+  --radius-card: 16px;
+  --radius-input: 4px;
+  --radius-dropdown: 12px;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--black);
+  color: var(--text-primary);
+  font-family: var(--font-stack);
+  font-size: 15px;
+  line-height: 20px;
+  -webkit-font-smoothing: antialiased;
+}
+
+a {
+  color: var(--blue);
+  text-decoration: none;
+}
+a:hover {
+  text-decoration: underline;
+}
+
+button {
+  font-family: inherit;
+}
+
+::-webkit-scrollbar {
+  width: 8px;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--border);
+  border-radius: 4px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+/* ---- 共通ユーティリティ ---- */
+
+.divider {
+  border-bottom: 1px solid var(--border);
+}
+
+/* スケルトンローディング(DESIGN.md: shimmer pattern) */
+@keyframes skeleton-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.5;
+  }
+}
+.skeleton {
+  background: var(--border);
+  border-radius: 4px;
+  animation: skeleton-pulse 1.5s ease-in-out infinite;
+}
+
+/* モーダル遷移(200ms 以下の規律) */
+@keyframes modal-enter {
+  from {
+    opacity: 0;
+    transform: scale(0.95);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
