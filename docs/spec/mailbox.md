@@ -29,24 +29,49 @@ cap_key = HKDF(master,
 
 ## 操作証明
 
+証明 v2(要求パラメータの束縛):
+
 ```
 proof = HMAC-SHA-256(cap_key,
-    "kamelio-mailbox-proof-v1" || 0x00 ||
-    len(mailbox_id)16be || mailbox_id ||
+    "kamelio-mailbox-proof-v2" || 0x00 ||
+    len(mailbox_id)32be || mailbox_id ||
     op_tag || 0x00 ||
-    len(challenge)16be || challenge ||
-    expiry64be)
+    len(challenge)32be || challenge ||
+    expiry64be ||
+    params_digest)
+
+params_digest = SHA-256("kamelio-mailbox-proof-params-v2" || 0x00 ||
+    op_tag || 0x00 || params)
 ```
 
-- `challenge` はノードが発行する使い捨て乱数。リプレイを防ぐ
+| 要求 | op_tag | 証明に使う鍵 | params |
+|------|--------|--------------|--------|
+| 取得(Fetch) | `read` | read | (なし) |
+| 受領確認(Ack) | `ack` | ack | 件数 64be ‖ 対象 id 列(送信順) |
+| 削除(Delete) | `delete` | delete | 件数 64be ‖ 対象 id 列(送信順) |
+| 鍵上書き(Register) | `register-overwrite` | **旧** delete | 新 read ‖ 新 ack ‖ 新 delete |
+
+- `challenge` はノードが発行する使い捨て値。ノードは発行時に保存せず、
+  `nonce(16) || HMAC(ノード鍵, nonce || expiry)[..16]` で自己検証する
+  (大量発行で正規の未使用チャレンジが失効しない)。使い捨てはメールボックス
+  ごとの使用済み記録で強制し、記録は証明の検証に成功したときだけ追加する
+  (第三者が記録を押し流して捕獲済みの証明を再利用できない)
+- ノードは受領確認されないエンベロープを次回以降の取得で後回しにする
+  (返却が古い順)。一時的に処理できないものを残しても新着の取得を塞がない
 - `expiry` は証明の有効期限(エポック秒)。ノードは期限切れを拒否する
 - 検証は定数時間比較(`verify_hmac_sha256`)
+- v1 は要求パラメータを束縛しておらず、平文経路上の攻撃者が
+  (1) 正規の上書き登録の新ケイパビリティを差し替える、(2) 横取りした
+  削除要求の証明で上書き登録する、(3) 受領確認の対象 id を差し替えて
+  未取得メッセージを消す、ことができた。v2 でいずれも証明不一致になる
+  (v1 のノード・クライアントとは互換性がない。ワイヤのフィールドは同一)
 
 ## 脅威への対応
 
 | 脅威 | 対策 |
 |------|------|
 | 証明の別操作への流用 | op_tag への束縛 + 鍵のドメイン分離 |
+| 要求内容の差し替え(対象 id・新ケイパビリティ) | params_digest への束縛(v2) |
 | リプレイ | ノード発行チャレンジ + expiry |
 | ノード間の横流し | node_id / mailbox_id への束縛 |
 | 端末失効時の全書き換え | 端末別マスターのため影響はその端末のみ |

@@ -18,6 +18,7 @@ use crate::error::{GroupError, GroupResult};
 use kamelio_cbor::Value;
 use kamelio_core::hybrid::{HybridSignature, HybridSigningKey, HybridVerifyingKey};
 use kamelio_core::keys::{AccountId, DeviceId};
+use zeroize::Zeroizing;
 
 /// v1 のグループ人数上限(配布コストは O(n^2) で増える)。
 pub const MAX_GROUP_MEMBERS: usize = 32;
@@ -83,6 +84,28 @@ fn member_list_encode(members: &[MemberEntry]) -> Value {
     )
 }
 
+fn validate_roster(members: &[MemberEntry]) -> GroupResult<()> {
+    let err = || {
+        GroupError::Core(kamelio_core::error::CoreError::MalformedObject(
+            "member list",
+        ))
+    };
+    if members.len() > MAX_GROUP_MEMBERS {
+        return Err(err());
+    }
+    let mut seen = std::collections::HashSet::with_capacity(members.len());
+    for m in members {
+        if m.device_vk.len() != kamelio_core::hybrid::HYBRID_VK_LEN {
+            return Err(err());
+        }
+        HybridVerifyingKey::from_bytes(&m.device_vk).map_err(|_| err())?;
+        if !seen.insert((m.account, m.device)) {
+            return Err(err());
+        }
+    }
+    Ok(())
+}
+
 fn member_list_decode(v: &Value) -> GroupResult<Vec<MemberEntry>> {
     let err = || {
         GroupError::Core(kamelio_core::error::CoreError::MalformedObject(
@@ -93,14 +116,27 @@ fn member_list_decode(v: &Value) -> GroupResult<Vec<MemberEntry>> {
         Value::Array(a) => a,
         _ => return Err(err()),
     };
-    let mut out = Vec::new();
+    // 名簿は相手(作成者)由来の未信頼入力。人数・重複・鍵妥当性を検査し、
+    // 招待による状態の肥大や重複エントリによる鍵束縛迂回を防ぐ。
+    if arr.len() > MAX_GROUP_MEMBERS {
+        return Err(err());
+    }
+    let mut out = Vec::with_capacity(arr.len());
     for item in arr {
+        if item.as_map().map(|m| m.len()) != Some(3) {
+            return Err(err());
+        }
+        let vk = item.get_bytes("vk").ok_or_else(err)?;
+        if vk.len() != kamelio_core::hybrid::HYBRID_VK_LEN {
+            return Err(err());
+        }
         out.push(MemberEntry {
             account: account_bytes(item, "account")?,
             device: device_bytes(item, "device")?,
-            device_vk: item.get_bytes("vk").ok_or_else(err)?.to_vec(),
+            device_vk: vk.to_vec(),
         });
     }
+    validate_roster(&out)?;
     Ok(out)
 }
 
@@ -121,15 +157,17 @@ pub struct DistributionMessage {
     pub sender: AccountId,
     pub sender_device: DeviceId,
     /// 送信鍵チェーンのシード。roster_only のときゼロ。
-    pub seed: [u8; 32],
+    /// 秘密値なので Zeroizing で保持する。
+    pub seed: Zeroizing<[u8; 32]>,
     pub roster_only: bool,
     /// 現在の名簿(作成者が権威)。
     pub roster: Vec<MemberEntry>,
 }
 
 impl DistributionMessage {
-    fn encode_body(&self) -> GroupResult<Vec<u8>> {
-        Ok(kamelio_cbor::encode(&Value::map(vec![
+    fn encode_body(&self) -> GroupResult<Zeroizing<Vec<u8>>> {
+        // 本体はシードを含むため、値ツリー・出力ともにゼロ化する。
+        Ok(kamelio_cbor::encode_secret(&Zeroizing::new(Value::map(vec![
             ("v", Value::Uint(1)),
             ("group", Value::bytes(self.group_id.to_vec())),
             ("epoch", Value::Uint(self.epoch)),
@@ -138,17 +176,44 @@ impl DistributionMessage {
             ("seed", Value::bytes(self.seed.to_vec())),
             ("roster_only", Value::Uint(self.roster_only as u64)),
             ("roster", member_list_encode(&self.roster)),
-        ]))?)
+        ])))?)
     }
 
-    /// 署名つきでエンコードする。
-    pub fn encode_signed(&self, key: &HybridSigningKey) -> GroupResult<Vec<u8>> {
+    /// 署名つきでエンコードする。シードを含むので結果はゼロ化つきで返す。
+    pub fn encode_signed(&self, key: &HybridSigningKey) -> GroupResult<Zeroizing<Vec<u8>>> {
         let body = self.encode_body()?;
         let sig = key.sign(LABEL_DISTRIBUTION, &body)?;
-        Ok(kamelio_cbor::encode(&Value::map(vec![
-            ("body", Value::bytes(body)),
+        Ok(kamelio_cbor::encode_secret(&Zeroizing::new(Value::map(vec![
+            ("body", Value::bytes(body.to_vec())),
             ("sig", Value::bytes(sig.to_bytes())),
-        ]))?)
+        ])))?)
+    }
+
+    /// 署名を検証せずに送信者情報だけを覗き見る。
+    ///
+    /// 検証鍵の選択(名簿のどのエントリで検証すべきか)のために使う。
+    /// 返り値は (sender, sender_device, group_id)。この情報自体は
+    /// 未検証なので、鍵の選択以外に使ってはならない。
+    pub fn peek_sender(bytes: &[u8]) -> GroupResult<(AccountId, DeviceId, [u8; 32])> {
+        let err = || {
+            GroupError::Core(kamelio_core::error::CoreError::MalformedObject(
+                "distribution",
+            ))
+        };
+        let outer = Zeroizing::new(kamelio_cbor::decode(bytes)?);
+        let body = outer.get_bytes("body").ok_or_else(err)?;
+        let v = Zeroizing::new(kamelio_cbor::decode(body)?);
+        let mut group_id = [0u8; 32];
+        let g = v.get_bytes("group").ok_or_else(err)?;
+        if g.len() != 32 {
+            return Err(err());
+        }
+        group_id.copy_from_slice(g);
+        Ok((
+            account_bytes(&v, "sender")?,
+            device_bytes(&v, "sender_device")?,
+            group_id,
+        ))
     }
 
     /// デコードして署名検証する。`sender_vk` は自称 sender の検証鍵。
@@ -158,14 +223,14 @@ impl DistributionMessage {
                 "distribution",
             ))
         };
-        let outer = kamelio_cbor::decode(bytes)?;
+        let outer = Zeroizing::new(kamelio_cbor::decode(bytes)?);
         let body = outer.get_bytes("body").ok_or_else(err)?;
         let sig_bytes = outer.get_bytes("sig").ok_or_else(err)?;
         let sig = HybridSignature::from_bytes(sig_bytes).map_err(GroupError::Core)?;
         sender_vk
             .verify(LABEL_DISTRIBUTION, body, &sig)
             .map_err(|_| GroupError::InvalidSignature)?;
-        let v = kamelio_cbor::decode(body)?;
+        let v = Zeroizing::new(kamelio_cbor::decode(body)?);
         if v.get_uint("v") != Some(1) {
             return Err(err());
         }
@@ -173,7 +238,7 @@ impl DistributionMessage {
         if seed_b.len() != 32 {
             return Err(err());
         }
-        let mut seed = [0u8; 32];
+        let mut seed = Zeroizing::new([0u8; 32]);
         seed.copy_from_slice(seed_b);
         let mut group_id = [0u8; 32];
         let g = v.get_bytes("group").ok_or_else(err)?;
@@ -181,13 +246,18 @@ impl DistributionMessage {
             return Err(err());
         }
         group_id.copy_from_slice(g);
+        let roster_only = match v.get_uint("roster_only") {
+            Some(0) => false,
+            Some(1) => true,
+            _ => return Err(err()),
+        };
         Ok(DistributionMessage {
             group_id,
             epoch: v.get_uint("epoch").ok_or_else(err)?,
             sender: account_bytes(&v, "sender")?,
             sender_device: device_bytes(&v, "sender_device")?,
             seed,
-            roster_only: v.get_uint("roster_only") == Some(1),
+            roster_only,
             roster: member_list_decode(v.get("roster").ok_or_else(err)?)?,
         })
     }
@@ -314,14 +384,24 @@ impl GroupSession {
         own_account: AccountId,
         own_device: DeviceId,
     ) -> GroupResult<Self> {
+        validate_roster(&dist.roster)?;
         if !dist.roster.iter().any(|m| m.account == own_account && m.device == own_device) {
+            return Err(GroupError::Unauthorized);
+        }
+        // 作成者(=配布の送信者)自身が名簿にいない配布は不正。
+        // 作成者は常にメンバーなので、これを欠く配布は偽造か破損。
+        if !dist
+            .roster
+            .iter()
+            .any(|m| m.account == dist.sender && m.device == dist.sender_device)
+        {
             return Err(GroupError::Unauthorized);
         }
         let mut peer_chains = std::collections::HashMap::new();
         if !dist.roster_only {
             peer_chains.insert(
                 (dist.sender, dist.sender_device),
-                ReceiverChain::from_seed(dist.seed),
+                ReceiverChain::from_seed(&dist.seed),
             );
         }
         Ok(GroupSession {
@@ -341,18 +421,35 @@ impl GroupSession {
         &self.members
     }
 
+    /// 指定メンバーの検証鍵(名簿内の登録値)。
+    pub fn member_vk(&self, account: &AccountId, device: &DeviceId) -> Option<Vec<u8>> {
+        self.members
+            .iter()
+            .find(|m| m.account == *account && m.device == *device)
+            .map(|m| m.device_vk.clone())
+    }
+
     /// 自分の送信チェーンの配布メッセージを組み立てる。
     ///
     /// 新メンバー加入時や自分の参加直後に、他メンバーへ送る。
     pub fn distribution_for_self(&self) -> DistributionMessage {
+        // 名簿を載せるのは作成者の配布だけ。非作成者の配布に名簿を
+        // 載せると、招待より先にメンバー配布が届いた受信者がメンバーを
+        // 作成者と誤認して join しうる(権威の混同)。非作成者の名簿は
+        // apply_distribution でも無視されるため、空でよい。
+        let roster = if self.own_account == self.creator {
+            self.members.clone()
+        } else {
+            Vec::new()
+        };
         DistributionMessage {
             group_id: self.group_id,
             epoch: self.epoch,
             sender: self.own_account,
             sender_device: self.own_device,
-            seed: self.own_chain.seed,
+            seed: Zeroizing::new(*self.own_chain.seed()),
             roster_only: false,
-            roster: self.members.clone(),
+            roster,
         }
     }
 
@@ -371,6 +468,14 @@ impl GroupSession {
         if dist.group_id != self.group_id {
             return Err(GroupError::UnknownGroupOrSender);
         }
+        // 現行名簿に在籍する端末からの配布のみ受理(追放済みの作成者別端末等を拒否)。
+        if !self
+            .members
+            .iter()
+            .any(|m| m.account == dist.sender && m.device == dist.sender_device)
+        {
+            return Err(GroupError::UnknownGroupOrSender);
+        }
         if dist.epoch < self.epoch {
             return Err(GroupError::EpochMismatch {
                 current: self.epoch,
@@ -378,31 +483,75 @@ impl GroupSession {
             });
         }
         let creator_update = dist.sender == self.creator;
-        // 名簿更新は作成者のものだけ受理(§20 v1 の権威)。
-        if creator_update && dist.epoch >= self.epoch {
-            if dist.epoch > self.epoch {
-                // エポックが進んだ: 受信チェーンは全破棄。各送信者の
-                // 新しいチェーンシードが別途届くまで復号できない。
-                self.peer_chains.clear();
-                self.epoch = dist.epoch;
-                // 自分も新しいチェーンに切り替える。
-                self.own_chain = SenderChain::generate();
-            }
-            self.members = dist.roster.clone();
+        if !creator_update && dist.epoch != self.epoch {
+            return Err(GroupError::EpochMismatch {
+                current: self.epoch,
+                received: dist.epoch,
+            });
         }
+
+        // すべての検証を self 変更前に完了し、失敗時に半端な状態破壊を起こさない。
+        let advancing_epoch = creator_update && dist.epoch > self.epoch;
+        if advancing_epoch {
+            validate_roster(&dist.roster)?;
+            // 作成者自身が名簿から欠落している配布は不正(join と同一基準)。
+            if !dist
+                .roster
+                .iter()
+                .any(|m| m.account == dist.sender && m.device == dist.sender_device)
+            {
+                return Err(GroupError::Unauthorized);
+            }
+        } else if creator_update && dist.roster != self.members {
+            // 同一エポック内での名簿差し替えは禁止(メンバー一時除外→再追加による
+            // 受信チェーンコミットメント消去・リプレイを防ぐ)。
+            return Err(GroupError::EpochMismatch {
+                current: self.epoch,
+                received: dist.epoch,
+            });
+        }
+
+        let effective_members = if advancing_epoch {
+            &dist.roster
+        } else {
+            &self.members
+        };
+        let key = (dist.sender, dist.sender_device);
+        let mut install_seed = false;
         if !dist.roster_only {
             // 送信者が名簿にいる場合のみチェーンを受理。
-            let known = self
-                .members
+            let known = effective_members
                 .iter()
                 .any(|m| m.account == dist.sender && m.device == dist.sender_device);
             if !known {
                 return Err(GroupError::UnknownGroupOrSender);
             }
-            self.peer_chains.insert(
-                (dist.sender, dist.sender_device),
-                ReceiverChain::from_seed(dist.seed),
-            );
+            if advancing_epoch {
+                install_seed = true;
+            } else if let Some(existing) = self.peer_chains.get(&key) {
+                // 同一エポック内で既に受信チェーンがある場合:
+                // 同一シードの重複配送は no-op、別シードへの上書きはチェーン巻き戻し
+                // (S1 -> S2 -> S1 のリプレイ)につながるため拒否する。
+                if !existing.matches_seed(&dist.seed) {
+                    return Err(GroupError::IterationRollback);
+                }
+            } else {
+                install_seed = true;
+            }
+        }
+
+        // ここから状態更新(すべての検証に通過済み)。
+        if advancing_epoch {
+            // エポックが進んだ: 受信チェーンは全破棄。各送信者の
+            // 新しいチェーンシードが別途届くまで復号できない。
+            self.peer_chains.clear();
+            self.epoch = dist.epoch;
+            // 自分も新しいチェーンに切り替える。
+            self.own_chain = SenderChain::generate();
+            self.members = dist.roster.clone();
+        }
+        if install_seed {
+            self.peer_chains.insert(key, ReceiverChain::from_seed(&dist.seed));
         }
         // 自分が名簿から外れていないか確認。
         let still_member = self
@@ -427,11 +576,18 @@ impl GroupSession {
         if self.members.len() >= MAX_GROUP_MEMBERS {
             return Err(GroupError::CapacityExceeded);
         }
+        // 鍵は検証可能な形式であること(名簿のデコードと同じ基準)。不正な鍵を
+        // 載せると、自分のスナップショットが読み戻せなくなる。
+        HybridVerifyingKey::from_bytes(&entry.device_vk).map_err(GroupError::Core)?;
         if self.members.iter().any(|m| m.account == entry.account && m.device == entry.device) {
             return Ok(()); // 既にメンバー
         }
+        let next_epoch = self
+            .epoch
+            .checked_add(1)
+            .ok_or(GroupError::CapacityExceeded)?;
         self.members.push(entry);
-        self.bump_epoch();
+        self.bump_epoch(next_epoch);
         Ok(())
     }
 
@@ -443,14 +599,18 @@ impl GroupSession {
         if *account == self.own_account && *device == self.own_device {
             return Err(GroupError::SelfTargeted);
         }
+        let next_epoch = self
+            .epoch
+            .checked_add(1)
+            .ok_or(GroupError::CapacityExceeded)?;
         self.members
             .retain(|m| !(m.account == *account && m.device == *device));
-        self.bump_epoch();
+        self.bump_epoch(next_epoch);
         Ok(())
     }
 
-    fn bump_epoch(&mut self) {
-        self.epoch += 1;
+    fn bump_epoch(&mut self, next_epoch: u64) {
+        self.epoch = next_epoch;
         self.peer_chains.clear();
         self.own_chain = SenderChain::generate();
     }
@@ -462,7 +622,7 @@ impl GroupSession {
             epoch: self.epoch,
             sender: self.own_account,
             sender_device: self.own_device,
-            seed: [0u8; 32],
+            seed: Zeroizing::new([0u8; 32]),
             roster_only: true,
             roster: self.members.clone(),
         }
@@ -473,7 +633,7 @@ impl GroupSession {
     /// 1 回の Camellia-256/GCM 暗号化で全メンバーに届く
     /// (ペアワイズではなく、同じ暗号文を各配送先に複製する)。
     pub fn encrypt(&mut self, plaintext: &[u8], key: &HybridSigningKey) -> GroupResult<Vec<u8>> {
-        let (iteration, msg_key, nonce) = self.own_chain.next_message_key();
+        let (iteration, msg_key, nonce) = self.own_chain.next_message_key()?;
         // AAD: ヘッダー情報を認証に束縛。
         let aad = self.aad_bytes(iteration)?;
         let ciphertext = kamelio_crypto::aead::encrypt(&msg_key, &nonce, &aad, plaintext)?;
@@ -527,12 +687,13 @@ impl GroupSession {
         let sig = HybridSignature::from_bytes(&msg.signature).map_err(GroupError::Core)?;
         vk.verify(LABEL_GROUP_MSG, &msg.signing_bytes()?, &sig)
             .map_err(|_| GroupError::InvalidSignature)?;
-        // 復号。
+        // 復号(投機的実行: AEAD 成功後にのみチェーン状態を確定する)。
         let chain = self
             .peer_chains
             .get_mut(&(msg.sender, msg.sender_device))
             .ok_or(GroupError::UnknownGroupOrSender)?;
-        let (key, nonce) = chain.message_key_for(msg.iteration)?;
+        let mut work = chain.clone_state();
+        let (key, nonce) = work.message_key_for(msg.iteration)?;
         let aad = kamelio_cbor::encode(&Value::map(vec![
             ("group", Value::bytes(msg.group_id.to_vec())),
             ("epoch", Value::Uint(msg.epoch)),
@@ -540,25 +701,30 @@ impl GroupSession {
             ("sender_device", Value::bytes(msg.sender_device.to_vec())),
             ("iteration", Value::Uint(msg.iteration)),
         ]))?;
-        Ok(kamelio_crypto::aead::decrypt(&key, &nonce, &aad, &msg.ciphertext)?)
+        let pt = kamelio_crypto::aead::decrypt(&key, &nonce, &aad, &msg.ciphertext)?;
+        *chain = work;
+        Ok(pt)
     }
 
     /// 状態を CBOR にエクスポートする(永続化用、秘密情報を含む)。
     ///
     /// 送信チェーン・受信チェーンのシードを含むため、平文で保存せず
     /// Vault 等で暗号化して保管すること。
-    pub fn export(&self) -> GroupResult<Vec<u8>> {
+    pub fn export(&self) -> GroupResult<Zeroizing<Vec<u8>>> {
         let members = member_list_encode(&self.members);
         let (own_iter, own_ck) = self.own_chain.export();
         let peers: Vec<Value> = self
             .peer_chains
             .iter()
             .map(|((acc, dev), chain)| {
-                let (ck, iter, skipped) = chain.export();
+                let (ck, iter, skipped, commitment) = chain.export();
                 Value::map(vec![
                     ("account", Value::bytes(acc.to_vec())),
                     ("device", Value::bytes(dev.to_vec())),
                     ("chain_key", Value::bytes(ck.to_vec())),
+                    // FS のため受信チェーンの初期シードは保存しない
+                    // (重複配布検出用のコミットメントのみ)。
+                    ("seed_commitment", Value::bytes(commitment.to_vec())),
                     ("iteration", Value::Uint(iter)),
                     (
                         "skipped",
@@ -577,7 +743,7 @@ impl GroupSession {
                 ])
             })
             .collect();
-        Ok(kamelio_cbor::encode(&Value::map(vec![
+        let v = Zeroizing::new(Value::map(vec![
             ("v", Value::Uint(1)),
             ("group", Value::bytes(self.group_id.to_vec())),
             ("epoch", Value::Uint(self.epoch)),
@@ -585,11 +751,12 @@ impl GroupSession {
             ("own_account", Value::bytes(self.own_account.to_vec())),
             ("own_device", Value::bytes(self.own_device.to_vec())),
             ("members", members),
-            ("own_seed", Value::bytes(self.own_chain.seed.to_vec())),
+            ("own_seed", Value::bytes(self.own_chain.seed().to_vec())),
             ("own_chain_key", Value::bytes(own_ck.to_vec())),
             ("own_iteration", Value::Uint(own_iter)),
             ("peers", Value::Array(peers)),
-        ]))?)
+        ]));
+        Ok(kamelio_cbor::encode_secret(&v)?)
     }
 
     /// エクスポート状態から復元する。
@@ -599,7 +766,7 @@ impl GroupSession {
                 "group session export",
             ))
         };
-        let v = kamelio_cbor::decode(bytes)?;
+        let v = Zeroizing::new(kamelio_cbor::decode(bytes)?);
         if v.get_uint("v") != Some(1) {
             return Err(err());
         }
@@ -612,39 +779,66 @@ impl GroupSession {
             out.copy_from_slice(x);
             Ok(out)
         };
-        let mut seed = [0u8; 32];
-        let sb = v.get_bytes("own_seed").ok_or_else(err)?;
-        if sb.len() != 32 {
-            return Err(err());
-        }
-        seed.copy_from_slice(sb);
-        let own_ck = b32("own_chain_key")?;
-        let own_iter = v.get_uint("own_iteration").ok_or_else(err)?;
-        let mut peer_chains = std::collections::HashMap::new();
-        for item in v.get("peers").and_then(|x| x.as_array()).ok_or_else(err)? {
-            let acc = account_bytes(item, "account")?;
-            let dev = device_bytes(item, "device")?;
-            let ckb = item.get_bytes("chain_key").ok_or_else(err)?;
-            if ckb.len() != 32 {
+        let secret32 = |item: &Value, key: &str| -> GroupResult<Zeroizing<[u8; 32]>> {
+            let x = item.get_bytes(key).ok_or_else(err)?;
+            if x.len() != 32 {
                 return Err(err());
             }
-            let mut ck = [0u8; 32];
-            ck.copy_from_slice(ckb);
+            let mut out = Zeroizing::new([0u8; 32]);
+            out.copy_from_slice(x);
+            Ok(out)
+        };
+        let seed = secret32(&v, "own_seed")?;
+        let own_ck = secret32(&v, "own_chain_key")?;
+        let own_iter = v.get_uint("own_iteration").ok_or_else(err)?;
+        let members = member_list_decode(v.get("members").ok_or_else(err)?)?;
+        let mut peer_chains = std::collections::HashMap::new();
+        let peers = v.get("peers").and_then(|x| x.as_array()).ok_or_else(err)?;
+        for item in peers {
+            let acc = account_bytes(item, "account")?;
+            let dev = device_bytes(item, "device")?;
+            // 名簿外の受信チェーンは読み飛ばす。旧版では同一エポックの名簿差し替えで
+            // 残骸のチェーンが溜まりえたため、拒否ではなく整理して読み込む。
+            if !members.iter().any(|m| m.account == acc && m.device == dev) {
+                continue;
+            }
+            let ck = secret32(item, "chain_key")?;
             let iter = item.get_uint("iteration").ok_or_else(err)?;
             let mut skipped = Vec::new();
             if let Some(arr) = item.get("skipped").and_then(|x| x.as_array()) {
+                if arr.len() > crate::chain::MAX_SKIPPED {
+                    return Err(err());
+                }
                 for sk in arr {
                     let i = sk.get_uint("i").ok_or_else(err)?;
-                    let sb2 = sk.get_bytes("s").ok_or_else(err)?;
-                    if sb2.len() != 32 {
-                        return Err(err());
-                    }
-                    let mut s32 = [0u8; 32];
-                    s32.copy_from_slice(sb2);
-                    skipped.push((i, s32));
+                    skipped.push((i, secret32(sk, "s")?));
                 }
             }
-            peer_chains.insert((acc, dev), crate::chain::ReceiverChain::import(ck, iter, skipped));
+            // 新形式はコミットメントのみ。旧形式(シードを保存していた)は
+            // 読み込み時にコミットメントへ変換し、シード自体は保持しない。
+            let commitment = match (item.get_bytes("seed_commitment"), item.get_bytes("seed")) {
+                (Some(c), _) if c.len() == 32 => {
+                    let mut out = [0u8; 32];
+                    out.copy_from_slice(c);
+                    out
+                }
+                (None, Some(sb)) if sb.len() == 32 => {
+                    let mut s32 = Zeroizing::new([0u8; 32]);
+                    s32.copy_from_slice(sb);
+                    crate::chain::seed_commitment(&s32)
+                }
+                // 最古形式: シード未記録。チェーン鍵で代用(限界は既知)。
+                (None, None) => crate::chain::seed_commitment(&ck),
+                _ => return Err(err()),
+            };
+            peer_chains.insert(
+                (acc, dev),
+                crate::chain::ReceiverChain::import(&ck, iter, skipped, commitment)?,
+            );
+        }
+        // 名簿の部分集合なので MAX_GROUP_MEMBERS 以下(防御的に再検査)。
+        if peer_chains.len() > MAX_GROUP_MEMBERS {
+            return Err(err());
         }
         Ok(GroupSession {
             group_id: b32("group")?,
@@ -652,8 +846,8 @@ impl GroupSession {
             creator: b32("creator")?,
             own_account: b32("own_account")?,
             own_device: device_bytes(&v, "own_device")?,
-            members: member_list_decode(v.get("members").ok_or_else(err)?)?,
-            own_chain: crate::chain::SenderChain::import(seed, own_iter, own_ck),
+            members,
+            own_chain: crate::chain::SenderChain::import(&seed, own_iter, &own_ck),
             peer_chains,
         })
     }
@@ -699,6 +893,257 @@ mod tests {
         )
         .expect("bob joins");
         (alice_gs, bob_gs, alice, bob)
+    }
+
+    #[test]
+    fn same_epoch_roster_churn_does_not_accumulate_chains() {
+        // 作成者が同一エポックで名簿の端末を入れ替え続けても、名簿外の
+        // 受信チェーンは破棄され、状態は名簿の大きさで頭打ちになる。
+        let (mut alice_gs, mut bob_gs, alice, _bob) = alice_creates_with_bob();
+        let sk = alice.device().signing_key();
+        let base = alice_gs.members.clone();
+        for _ in 0..10 {
+            // 新しい「端末」を名簿に載せた同エポックの配布を、その端末の
+            // 署名なしで適用できる経路(作成者の名簿更新 + シード配布)を再現する。
+            let fake = Account::create(1000).unwrap().account;
+            let mut roster = base.clone();
+            roster.push(entry_of(&fake));
+            alice_gs.members = roster.clone();
+            let mut dist = alice_gs.distribution_for_self();
+            dist.roster = roster;
+            // 同一エポック内での名簿差し替えは EpochMismatch で拒否される。
+            assert!(matches!(
+                bob_gs.apply_distribution(&dist),
+                Err(GroupError::EpochMismatch { .. })
+            ));
+            let mut seed_dist = dist.clone();
+            seed_dist.sender = fake.account_id();
+            seed_dist.sender_device = fake.device().device_id();
+            seed_dist.roster_only = false;
+            let _ = bob_gs.apply_distribution(&seed_dist);
+        }
+        assert!(bob_gs.peer_chains.len() <= bob_gs.members.len());
+        let _ = sk;
+        // 復元時も peers の件数は名簿上限を超えない。
+        let exported = bob_gs.export().unwrap();
+        assert!(GroupSession::import(&exported).is_ok());
+    }
+
+    #[test]
+    fn add_member_rejects_malformed_vk() {
+        let (mut alice_gs, _bob_gs, _alice, _bob) = alice_creates_with_bob();
+        let bad = MemberEntry {
+            account: [7u8; 32],
+            device: [8u8; 16],
+            device_vk: vec![1, 2, 3],
+        };
+        assert!(alice_gs.add_member(bad).is_err());
+        // 正しい鍵なら追加でき、エクスポートは読み戻せる。
+        let ok = Account::create(1000).unwrap().account;
+        alice_gs.add_member(entry_of(&ok)).unwrap();
+        assert!(GroupSession::import(&alice_gs.export().unwrap()).is_ok());
+    }
+
+    #[test]
+    fn oversized_or_malformed_roster_rejected() {
+        // 名簿は未信頼入力: 人数上限超過・不正な鍵長は拒否する。
+        let one = |vk_len: usize| {
+            Value::map(vec![
+                ("account", Value::bytes(vec![1u8; 32])),
+                ("device", Value::bytes(vec![2u8; 16])),
+                ("vk", Value::bytes(vec![3u8; vk_len])),
+            ])
+        };
+        let ok = Value::Array(vec![one(kamelio_core::hybrid::HYBRID_VK_LEN)]);
+        assert!(member_list_decode(&ok).is_ok());
+        let bad_vk = Value::Array(vec![one(1024 * 1024)]);
+        assert!(member_list_decode(&bad_vk).is_err());
+        let too_many = Value::Array(
+            (0..=MAX_GROUP_MEMBERS)
+                .map(|_| one(kamelio_core::hybrid::HYBRID_VK_LEN))
+                .collect(),
+        );
+        assert!(member_list_decode(&too_many).is_err());
+    }
+
+    #[test]
+    fn duplicate_distribution_does_not_reset_chain() {
+        // 回帰テスト(BUG-5): 同じチェーンシードの配布が重複して届いても、
+        // 進行済みの受信チェーンを初期化してはならない。
+        // 初期化されると消費済みメッセージの再復号(リプレイ)が可能になる。
+        // store-and-forward 配送は at-least-once なので重複は通常経路。
+        let (mut alice_gs, mut bob_gs, alice, _bob) = alice_creates_with_bob();
+        let sk = alice.device().signing_key();
+        let m0 = alice_gs.encrypt(b"m0", sk).unwrap();
+        let m1 = alice_gs.encrypt(b"m1", sk).unwrap();
+        let m2 = alice_gs.encrypt(b"m2", sk).unwrap();
+        // bob は m0, m1 を消費し、チェーンは iteration 2 まで進む。
+        assert_eq!(bob_gs.decrypt(&m0).unwrap(), b"m0");
+        assert_eq!(bob_gs.decrypt(&m1).unwrap(), b"m1");
+        // 同じ配布が重複到着(store-and-forward の再送)。
+        let dist = alice_gs.distribution_for_self();
+        bob_gs
+            .apply_distribution(&dist)
+            .expect("duplicate distribution is a no-op, not an error");
+        // チェーンがリセットされていなければ、次の新規メッセージは復号できる。
+        assert_eq!(
+            bob_gs.decrypt(&m2).unwrap(),
+            b"m2",
+            "chain must continue after duplicate distribution"
+        );
+        // そして消費済みの m0 は二度と復号できない(リプレイ不可)。
+        assert!(
+            bob_gs.decrypt(&m0).is_err(),
+            "consumed message must not be re-decryptable after duplicate distribution"
+        );
+    }
+
+    fn contains_subslice(hay: &[u8], needle: &[u8]) -> bool {
+        hay.windows(needle.len()).any(|w| w == needle)
+    }
+
+    #[test]
+    fn receiver_export_does_not_retain_peer_seed() {
+        // 前方秘匿性: 受信側の永続化状態から送信者の初期シードを復元できては
+        // ならない(シードがあればエポック内の全メッセージ鍵を再導出できる)。
+        let (mut alice_gs, mut bob_gs, alice, _bob) = alice_creates_with_bob();
+        let sk = alice.device().signing_key();
+        let alice_seed = *alice_gs.own_chain.seed();
+        let m0 = alice_gs.encrypt(b"past", sk).unwrap();
+        assert_eq!(bob_gs.decrypt(&m0).unwrap(), b"past");
+        let exported = bob_gs.export().unwrap();
+        assert!(
+            !contains_subslice(&exported, &alice_seed),
+            "receiver snapshot must not contain the sender's initial seed"
+        );
+        // 復元後も重複配布の検出(BUG-5 の防御)は機能する。
+        let mut restored = GroupSession::import(&exported).unwrap();
+        let dist = alice_gs.distribution_for_self();
+        restored.apply_distribution(&dist).unwrap();
+        assert!(
+            restored.decrypt(&m0).is_err(),
+            "duplicate distribution after restore must not reset the chain"
+        );
+        let m1 = alice_gs.encrypt(b"next", sk).unwrap();
+        assert_eq!(restored.decrypt(&m1).unwrap(), b"next");
+    }
+
+    #[test]
+    fn legacy_export_with_seed_is_converted_to_commitment() {
+        // 旧形式(受信チェーンのシードを保存)を読み込んでも、シードは保持せず
+        // コミットメントに変換され、重複配布の検出が維持される。
+        let (mut alice_gs, mut bob_gs, alice, _bob) = alice_creates_with_bob();
+        let sk = alice.device().signing_key();
+        let alice_seed = *alice_gs.own_chain.seed();
+        let m0 = alice_gs.encrypt(b"m0", sk).unwrap();
+        bob_gs.decrypt(&m0).unwrap();
+        let exported = bob_gs.export().unwrap();
+        // seed_commitment を旧形式の seed に差し替える。
+        let v = kamelio_cbor::decode(&exported).unwrap();
+        let legacy = match v {
+            Value::Map(entries) => Value::map(
+                entries
+                    .into_iter()
+                    .map(|(k, val)| {
+                        if k == "peers" {
+                            let peers = val
+                                .as_array()
+                                .unwrap()
+                                .iter()
+                                .map(|p| match p {
+                                    Value::Map(pe) => Value::map(
+                                        pe.iter()
+                                            .map(|(pk, pv)| {
+                                                if pk == "seed_commitment" {
+                                                    ("seed".to_string(), Value::bytes(alice_seed.to_vec()))
+                                                } else {
+                                                    (pk.clone(), pv.clone())
+                                                }
+                                            })
+                                            .collect(),
+                                    ),
+                                    other => other.clone(),
+                                })
+                                .collect();
+                            (k, Value::Array(peers))
+                        } else {
+                            (k, val)
+                        }
+                    })
+                    .collect(),
+            ),
+            _ => panic!("map"),
+        };
+        let legacy_bytes = kamelio_cbor::encode(&legacy).unwrap();
+        let mut restored = GroupSession::import(&legacy_bytes).unwrap();
+        // 再エクスポートにシードが残らない。
+        let re = restored.export().unwrap();
+        assert!(!contains_subslice(&re, &alice_seed));
+        // 重複配布の検出は維持。
+        restored
+            .apply_distribution(&alice_gs.distribution_for_self())
+            .unwrap();
+        assert!(restored.decrypt(&m0).is_err());
+    }
+
+    #[test]
+    fn replayed_distribution_after_progress_preserves_consumption() {
+        // より直接的な downgrade 再現: 配布の再適用後に、
+        // 消費済みメッセージの暗号文を再送しても復号されないこと。
+        let (mut alice_gs, mut bob_gs, alice, _bob) = alice_creates_with_bob();
+        let sk = alice.device().signing_key();
+        let m0 = alice_gs.encrypt(b"secret", sk).unwrap();
+        assert_eq!(bob_gs.decrypt(&m0).unwrap(), b"secret");
+        // 攻撃者(または混乱した配送層)が初期配布と m0 を再送する。
+        let dist = alice_gs.distribution_for_self();
+        bob_gs.apply_distribution(&dist).ok();
+        assert!(
+            bob_gs.decrypt(&m0).is_err(),
+            "replayed ciphertext must be rejected"
+        );
+    }
+
+    #[test]
+    fn non_creator_distribution_has_empty_roster() {
+        // メンバー(非作成者)のシード配布は名簿を載せない。
+        // 載せると、招待より先に届いた受信者がメンバーを作成者と
+        // 誤認して join しうる(権威の混同)。
+        let (alice_gs, bob_gs, _alice, _bob) = alice_creates_with_bob();
+        drop(alice_gs);
+        let dist = bob_gs.distribution_for_self();
+        assert!(
+            dist.roster.is_empty(),
+            "non-creator distribution must not carry a roster"
+        );
+    }
+
+    #[test]
+    fn creator_distribution_carries_roster() {
+        let (alice_gs, _bob_gs, _alice, _bob) = alice_creates_with_bob();
+        let dist = alice_gs.distribution_for_self();
+        assert!(
+            !dist.roster.is_empty(),
+            "creator distribution must carry the roster for invitations"
+        );
+    }
+
+    #[test]
+    fn join_rejects_distribution_without_creator_in_roster() {
+        // 作成者(=配布の送信者)が名簿にいない配布での join は拒否。
+        let alice = Account::create(1000).unwrap().account;
+        let bob = Account::create(1000).unwrap().account;
+        let alice_gs = GroupSession::create(
+            alice.account_id(),
+            alice.device().device_id(),
+            &alice.device().verifying_key().to_bytes(),
+        );
+        let mut dist = alice_gs.distribution_for_self();
+        // bob を入れるが alice(作成者=送信者)を外した偽名簿。
+        dist.roster = vec![entry_of(&bob)];
+        assert!(matches!(
+            GroupSession::join(&dist, bob.account_id(), bob.device().device_id()),
+            Err(GroupError::Unauthorized)
+        ));
     }
 
     #[test]
@@ -883,6 +1328,54 @@ mod tests {
             bob_gs.remove_member(&bob.account_id(), &bob.device().device_id()),
             Err(GroupError::Unauthorized) | Err(GroupError::SelfTargeted)
         ));
+    }
+
+    #[test]
+    fn non_creator_future_epoch_distribution_rejected() {
+        let (mut alice_gs, bob_gs, _alice, _bob) = alice_creates_with_bob();
+        let mut forged = bob_gs.distribution_for_self();
+        forged.epoch = alice_gs.epoch + 1;
+        assert!(matches!(
+            alice_gs.apply_distribution(&forged),
+            Err(GroupError::EpochMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn same_epoch_different_seed_overwrite_rejected() {
+        let (alice_gs, mut bob_gs, _alice, _bob) = alice_creates_with_bob();
+        let mut dist = alice_gs.distribution_for_self();
+        dist.seed = Zeroizing::new([0x42u8; 32]);
+        assert!(matches!(
+            bob_gs.apply_distribution(&dist),
+            Err(GroupError::IterationRollback)
+        ));
+    }
+
+    #[test]
+    fn duplicate_member_and_missing_creator_rejected_without_corruption() {
+        let (alice_gs, mut bob_gs, alice, _bob) = alice_creates_with_bob();
+        let orig_epoch = bob_gs.epoch;
+        let orig_len = bob_gs.members.len();
+
+        // 1. 作成者を名簿から欠落させた更新は失敗し、状態が破損しない。
+        let mut bad = alice_gs.roster_update_distribution();
+        bad.epoch += 1;
+        bad.roster.retain(|m| m.account != alice.account_id());
+        assert!(matches!(
+            bob_gs.apply_distribution(&bad),
+            Err(GroupError::Unauthorized)
+        ));
+        assert_eq!(bob_gs.epoch, orig_epoch);
+        assert_eq!(bob_gs.members.len(), orig_len);
+
+        // 2. 重複エントリを含む名簿のデコードは拒否。
+        let mut dup = alice_gs.distribution_for_self();
+        dup.roster.push(dup.roster[0].clone());
+        let signed = dup.encode_signed(alice.device().signing_key()).unwrap();
+        assert!(
+            DistributionMessage::decode_signed(&signed, &alice.device().verifying_key()).is_err()
+        );
     }
 
     #[test]

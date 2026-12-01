@@ -42,6 +42,15 @@ pub struct QrPayload {
 }
 
 impl QrPayload {
+    /// 検証鍵の妥当性と `device_id == device_id_of(dvk)` の一致を検査する。
+    pub fn validate(&self) -> CoreResult<()> {
+        let vk = HybridVerifyingKey::from_bytes(&self.device_verify_key).map_err(|_| malformed())?;
+        if crate::keys::device_id_of(&vk) != self.device_id {
+            return Err(malformed());
+        }
+        Ok(())
+    }
+
     pub fn encode(&self) -> CoreResult<Vec<u8>> {
         Ok(kamelio_cbor::encode(&Value::map(vec![
             ("v", Value::Uint(1)),
@@ -57,7 +66,7 @@ impl QrPayload {
 
     pub fn decode(bytes: &[u8]) -> CoreResult<Self> {
         let v = kamelio_cbor::decode(bytes).map_err(|_| malformed())?;
-        if v.get_uint("v") != Some(1) {
+        if v.as_map().map(|m| m.len()) != Some(5) || v.get_uint("v") != Some(1) {
             return Err(malformed());
         }
         let eph = v.get_bytes("eph").ok_or_else(malformed)?;
@@ -78,12 +87,14 @@ impl QrPayload {
         }
         let mut dev_arr = [0u8; 16];
         dev_arr.copy_from_slice(dev);
-        Ok(QrPayload {
+        let qr = QrPayload {
             ephemeral_public: X25519PublicKey::from_bytes(eph_arr),
             nonce: nonce_arr,
             device_id: dev_arr,
             device_verify_key: v.get_bytes("dvk").ok_or_else(malformed)?.to_vec(),
-        })
+        };
+        qr.validate()?;
+        Ok(qr)
     }
 }
 
@@ -91,16 +102,18 @@ impl QrPayload {
 // セレモニー状態
 // ---------------------------------------------------------------------------
 
-
-/// チャネル鍵導出とトランスクリプト計算。両側で同一の結果になるよう、
-/// 公開鍵・ID はソートして正規化する。
+/// 方向分離されたチャネル鍵 `(a2j_key, j2a_key)` とトランスクリプトハッシュを計算する。
+/// 既存端末の公開検証鍵のみを参照し、秘密鍵構造体を受け取らない(§13.1)。
+#[allow(clippy::type_complexity)]
 fn derive_channel(
     dh: &[u8; 32],
     joiner_qr: &QrPayload,
     acceptor_eph: &X25519PublicKey,
-    acceptor_device: &DeviceKeys,
+    acceptor_vk: &HybridVerifyingKey,
     account: &AccountId,
-) -> CoreResult<(Zeroizing<[u8; 32]>, Vec<u8>)> {
+) -> CoreResult<(Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>, [u8; 32])> {
+    joiner_qr.validate()?;
+    let acceptor_device_id = crate::keys::device_id_of(acceptor_vk);
     // トランスクリプト: 双方の端末公開鍵・アカウント・nonce・ephemeral(§18.2)。
     let transcript = kamelio_cbor::encode(&Value::map(vec![
         ("label", Value::text(labels::LINK_TRANSCRIPT)),
@@ -110,18 +123,19 @@ fn derive_channel(
         ("nonce", Value::bytes(joiner_qr.nonce.to_vec())),
         ("j_device", Value::bytes(joiner_qr.device_id.to_vec())),
         ("j_dvk", Value::bytes(joiner_qr.device_verify_key.clone())),
-        (
-            "a_device",
-            Value::bytes(acceptor_device.device_id().to_vec()),
-        ),
-        (
-            "a_dvk",
-            Value::bytes(acceptor_device.verifying_key().to_bytes()),
-        ),
-    ]));
-    let th = kamelio_crypto::hash::sha256(&transcript.expect("fixed transcript fields"));
-    let key = derive_key32(None, dh, labels::KDF_LINK_CHANNEL, &th)?;
-    Ok((key, th.to_vec()))
+        ("a_device", Value::bytes(acceptor_device_id.to_vec())),
+        ("a_dvk", Value::bytes(acceptor_vk.to_bytes())),
+    ]))?;
+    let th = kamelio_crypto::hash::sha256(&transcript);
+    let mut ctx_a2j = [0u8; 35];
+    ctx_a2j[..32].copy_from_slice(&th);
+    ctx_a2j[32..].copy_from_slice(b"a2j");
+    let mut ctx_j2a = [0u8; 35];
+    ctx_j2a[..32].copy_from_slice(&th);
+    ctx_j2a[32..].copy_from_slice(b"j2a");
+    let a2j_key = derive_key32(None, dh, labels::KDF_LINK_CHANNEL, &ctx_a2j)?;
+    let j2a_key = derive_key32(None, dh, labels::KDF_LINK_CHANNEL, &ctx_j2a)?;
+    Ok((a2j_key, j2a_key, th))
 }
 
 /// 新端末側。
@@ -151,19 +165,29 @@ impl LinkJoiner {
         &self.qr
     }
 
-    /// 既存端末の応答(その ephemeral 公開鍵)を受け取り、チャネルを確立する。
+    /// 既存端末の応答(ephemeral 公開鍵と既存端末の検証鍵)を受け取り、チャネルを確立する。
     /// 返り値は `(チャネル, 検証コード)`。検証コードを目視で照合する(§18.2)。
     pub fn complete(
         self,
         acceptor_eph_bytes: &[u8; 32],
-        acceptor_device: &DeviceKeys,
+        acceptor_vk: &HybridVerifyingKey,
         account: &AccountId,
     ) -> CoreResult<(LinkChannel, String)> {
         let acceptor_eph = X25519PublicKey::from_bytes(*acceptor_eph_bytes);
         let dh = self.ephemeral.diffie_hellman(&acceptor_eph)?;
-        let (key, _th) = derive_channel(&dh, &self.qr, &acceptor_eph, acceptor_device, account)?;
-        let code = pairing_code(account, &self.qr, &acceptor_eph, acceptor_device);
-        Ok((LinkChannel { key }, code))
+        let (a2j_key, j2a_key, th) =
+            derive_channel(&dh, &self.qr, &acceptor_eph, acceptor_vk, account)?;
+        let code = pairing_code(account, &self.qr, &acceptor_eph, acceptor_vk);
+        Ok((
+            LinkChannel {
+                send_key: j2a_key,
+                recv_key: a2j_key,
+                transcript_hash: th,
+                send_counter: 0,
+                recv_counter: 0,
+            },
+            code,
+        ))
     }
 }
 
@@ -190,31 +214,46 @@ impl LinkAcceptor {
         acceptor_device: &DeviceKeys,
         account: &AccountId,
     ) -> CoreResult<(LinkChannel, String)> {
+        qr.validate()?;
+        let acceptor_vk = acceptor_device.verifying_key();
         let dh = self.ephemeral.diffie_hellman(&qr.ephemeral_public)?;
-        let (key, th) = derive_channel(
+        let (a2j_key, j2a_key, th) = derive_channel(
             &dh,
             qr,
             &self.ephemeral.public_key(),
-            acceptor_device,
+            &acceptor_vk,
             account,
         )?;
-        let _ = th;
-        let code = pairing_code(account, qr, &self.ephemeral.public_key(), acceptor_device);
-        Ok((LinkChannel { key }, code))
+        let code = pairing_code(account, qr, &self.ephemeral.public_key(), &acceptor_vk);
+        Ok((
+            LinkChannel {
+                send_key: a2j_key,
+                recv_key: j2a_key,
+                transcript_hash: th,
+                send_counter: 0,
+                recv_counter: 0,
+            },
+            code,
+        ))
     }
 }
 
-/// 検証コード(§18.2): 双方の端末公開鍵(永続+ephemeral)・アカウント・
-/// ペアリング nonce から導出する。両側で joiner 先の固定順に並べる。
+/// 検証コード(§18.2): 双方の端末 ID・公開鍵(永続+ephemeral)・アカウント・
+/// ペアリング nonce から導出する。
 fn pairing_code(
     account: &AccountId,
     qr: &QrPayload,
     acceptor_eph: &X25519PublicKey,
-    acceptor_device: &DeviceKeys,
+    acceptor_vk: &HybridVerifyingKey,
 ) -> String {
-    let mut j_material = qr.device_verify_key.clone();
+    let mut j_material = Vec::with_capacity(16 + qr.device_verify_key.len() + 32);
+    j_material.extend_from_slice(&qr.device_id);
+    j_material.extend_from_slice(&qr.device_verify_key);
     j_material.extend_from_slice(&qr.ephemeral_public.to_bytes());
-    let mut a_material = acceptor_device.verifying_key().to_bytes();
+    let a_vk_bytes = acceptor_vk.to_bytes();
+    let mut a_material = Vec::with_capacity(16 + a_vk_bytes.len() + 32);
+    a_material.extend_from_slice(&crate::keys::device_id_of(acceptor_vk));
+    a_material.extend_from_slice(&a_vk_bytes);
     a_material.extend_from_slice(&acceptor_eph.to_bytes());
     verify::verification_code(account, &j_material, account, &a_material, &qr.nonce)
 }
@@ -229,34 +268,58 @@ impl Default for LinkAcceptor {
 // 暗号化チャネル
 // ---------------------------------------------------------------------------
 
-/// ペアリング DH 上の暗号化チャネル。1 回限りの転送に使う。
+/// ペアリング DH 上の暗号化チャネル。方向別鍵・トランスクリプト束縛 AAD・
+/// 単調増加カウンタノンスによりリフレクションとノンス再利用を防ぐ(§12.4)。
 pub struct LinkChannel {
-    key: Zeroizing<[u8; 32]>,
+    send_key: Zeroizing<[u8; 32]>,
+    recv_key: Zeroizing<[u8; 32]>,
+    transcript_hash: [u8; 32],
+    send_counter: u64,
+    recv_counter: u64,
 }
 
 impl LinkChannel {
-    /// 転送ペイロードを暗号化する。AAD にチャネル用途ラベルを置く。
-    pub fn seal(&self, plaintext: &[u8]) -> CoreResult<Vec<u8>> {
-        let nonce: [u8; 12] = kamelio_crypto::rng::random_bytes();
-        let ct = aead::encrypt(&self.key, &nonce, labels::LINK_CHANNEL_AAD.as_bytes(), plaintext)?;
-        let mut out = nonce.to_vec();
+    fn aad(&self) -> Vec<u8> {
+        let mut aad = Vec::with_capacity(labels::LINK_CHANNEL_AAD.len() + 1 + 32);
+        aad.extend_from_slice(labels::LINK_CHANNEL_AAD.as_bytes());
+        aad.push(0);
+        aad.extend_from_slice(&self.transcript_hash);
+        aad
+    }
+
+    /// 転送ペイロードを暗号化する。AAD にチャネル用途ラベルとトランスクリプトを束縛する。
+    pub fn seal(&mut self, plaintext: &[u8]) -> CoreResult<Vec<u8>> {
+        let next = self.send_counter.checked_add(1).ok_or_else(malformed)?;
+        let mut nonce = [0u8; 12];
+        nonce[4..].copy_from_slice(&self.send_counter.to_be_bytes());
+        let ct = aead::encrypt(&self.send_key, &nonce, &self.aad(), plaintext)?;
+        self.send_counter = next;
+        let mut out = Vec::with_capacity(12 + ct.len());
+        out.extend_from_slice(&nonce);
         out.extend_from_slice(&ct);
         Ok(out)
     }
 
-    pub fn open(&self, blob: &[u8]) -> CoreResult<Zeroizing<Vec<u8>>> {
+    pub fn open(&mut self, blob: &[u8]) -> CoreResult<Zeroizing<Vec<u8>>> {
         if blob.len() < 12 {
             return Err(malformed());
         }
         let (nonce, ct) = blob.split_at(12);
+        if nonce[..4] != [0u8; 4] {
+            return Err(malformed());
+        }
+        let counter = u64::from_be_bytes([
+            nonce[4], nonce[5], nonce[6], nonce[7], nonce[8], nonce[9], nonce[10], nonce[11],
+        ]);
+        if counter < self.recv_counter {
+            return Err(malformed());
+        }
+        let next = counter.checked_add(1).ok_or_else(malformed)?;
         let mut nonce_arr = [0u8; 12];
         nonce_arr.copy_from_slice(nonce);
-        Ok(Zeroizing::new(aead::decrypt(
-            &self.key,
-            &nonce_arr,
-            labels::LINK_CHANNEL_AAD.as_bytes(),
-            ct,
-        )?))
+        let pt = Zeroizing::new(aead::decrypt(&self.recv_key, &nonce_arr, &self.aad(), ct)?);
+        self.recv_counter = next;
+        Ok(pt)
     }
 }
 
@@ -283,6 +346,10 @@ impl LinkTransfer {
         new_device_pq: Vec<u8>,
         now: u64,
     ) -> CoreResult<Self> {
+        qr.validate()?;
+        if root_vk.key_id() != *account || new_device_pq.len() != kamelio_crypto::mlkem::EK_LEN {
+            return Err(malformed());
+        }
         let link = DeviceLink {
             account: *account,
             new_device_id: qr.device_id,
@@ -308,14 +375,19 @@ impl LinkTransfer {
 
     pub fn decode(bytes: &[u8]) -> CoreResult<Self> {
         let v = kamelio_cbor::decode(bytes).map_err(|_| malformed())?;
-        if v.get_uint("v") != Some(1) {
+        if v.as_map().map(|m| m.len()) != Some(3) || v.get_uint("v") != Some(1) {
+            return Err(malformed());
+        }
+        let device_link: SignedObject<DeviceLink> =
+            SignedObject::decode_envelope(v.get_bytes("link").ok_or_else(malformed)?)?;
+        let rvk_bytes = v.get_bytes("rvk").ok_or_else(malformed)?;
+        let rvk = HybridVerifyingKey::from_bytes(rvk_bytes).map_err(|_| malformed())?;
+        if rvk.key_id() != device_link.payload.account {
             return Err(malformed());
         }
         Ok(LinkTransfer {
-            device_link: SignedObject::decode_envelope(
-                v.get_bytes("link").ok_or_else(malformed)?,
-            )?,
-            root_verify_key: v.get_bytes("rvk").ok_or_else(malformed)?.to_vec(),
+            device_link,
+            root_verify_key: rvk_bytes.to_vec(),
         })
     }
 }
@@ -336,7 +408,8 @@ mod tests {
     #[test]
     fn full_linking_ceremony() {
         let (acc, new_device, account_id) = setup();
-        let existing = acc.device().clone();
+        let existing = acc.device();
+        let existing_vk = existing.verifying_key();
 
         // 1. 新端末: QR ペイロード生成(一時鍵 + nonce + 公開情報のみ)。
         let joiner = LinkJoiner::new(&new_device);
@@ -347,13 +420,13 @@ mod tests {
         let acceptor = LinkAcceptor::new();
         let acceptor_eph = acceptor.ephemeral_public();
         let root_vk = acc.root().verifying_key();
-        let (a_channel, a_code) = acceptor
-            .accept(&qr, &existing, &account_id)
+        let (mut a_channel, a_code) = acceptor
+            .accept(&qr, existing, &account_id)
             .unwrap();
 
-        // 3. 新端末: 既存端末の ephemeral でチャネル完成。
-        let (j_channel, j_code) = joiner
-            .complete(&acceptor_eph, &existing, &account_id)
+        // 3. 新端末: 既存端末の ephemeral と公開検証鍵のみでチャネル完成。
+        let (mut j_channel, j_code) = joiner
+            .complete(&acceptor_eph, &existing_vk, &account_id)
             .unwrap();
 
         // 4. 検証コードは両側で一致(目視照合の対象)。
@@ -361,23 +434,27 @@ mod tests {
 
         // 5. 承認オブジェクトを暗号化して転送(§18.3)。
         let transfer = LinkTransfer::build(
-            &existing,
+            existing,
             &account_id,
             &root_vk,
             &qr,
             new_device.ikx_secret().public_key().to_bytes(),
-            vec![1u8; 100], // PQ カプセル化鍵(テスト用ダミー)
+            new_device.public_keys().pq_encapsulation,
             2000,
         )
         .unwrap();
         let blob = a_channel.seal(&transfer.encode().unwrap()).unwrap();
+        // リフレクション攻撃: 送信側自身へ反射しても方向別鍵により復号失敗する。
+        assert!(a_channel.open(&blob).is_err());
         let opened = j_channel.open(&blob).unwrap();
+        // リプレイ攻撃: 同一暗号文の再投入は単調カウンタにより拒否される。
+        assert!(j_channel.open(&blob).is_err());
         let received = LinkTransfer::decode(&opened).unwrap();
 
         // 6. 新端末は DeviceLink を検証し、自分の端末 ID を確認できる。
         received
             .device_link
-            .verify(&existing.verifying_key())
+            .verify(&existing_vk)
             .unwrap();
         assert_eq!(received.device_link.payload.new_device_id, new_device.device_id());
         assert_eq!(received.root_verify_key, root_vk.to_bytes());
@@ -387,7 +464,8 @@ mod tests {
     #[test]
     fn mitm_changes_verification_codes() {
         let (acc, new_device, account_id) = setup();
-        let existing = acc.device().clone();
+        let existing = acc.device();
+        let existing_vk = existing.verifying_key();
 
         let joiner = LinkJoiner::new(&new_device);
         let qr = joiner.qr_payload().clone();
@@ -403,10 +481,10 @@ mod tests {
         // joiner が攻撃者の ephemeral で完成させた場合のコードと、
         // 正規 acceptor が計算したコードは一致しない → 目視照合で検出。
         let (_jc, j_code) = joiner
-            .complete(&attacker_eph, &existing, &account_id)
+            .complete(&attacker_eph, &existing_vk, &account_id)
             .unwrap();
         let (_ac, a_code) = real_acceptor
-            .accept(&qr, &existing, &account_id)
+            .accept(&qr, existing, &account_id)
             .unwrap();
         assert_ne!(j_code, a_code);
 
@@ -415,8 +493,8 @@ mod tests {
         let qr2 = joiner2.qr_payload().clone();
         let acceptor2 = LinkAcceptor::new();
         let eph2 = acceptor2.ephemeral_public();
-        let (_c1, code_a) = acceptor2.accept(&qr2, &existing, &account_id).unwrap();
-        let (_c2, code_j) = joiner2.complete(&eph2, &existing, &account_id).unwrap();
+        let (_c1, code_a) = acceptor2.accept(&qr2, existing, &account_id).unwrap();
+        let (_c2, code_j) = joiner2.complete(&eph2, &existing_vk, &account_id).unwrap();
         assert_eq!(code_a, code_j);
         let _ = real_eph;
     }
@@ -425,14 +503,15 @@ mod tests {
     #[test]
     fn tampered_transfer_rejected() {
         let (acc, new_device, account_id) = setup();
-        let existing = acc.device().clone();
+        let existing = acc.device();
+        let existing_vk = existing.verifying_key();
 
         let joiner = LinkJoiner::new(&new_device);
         let qr = joiner.qr_payload().clone();
         let acceptor = LinkAcceptor::new();
         let eph = acceptor.ephemeral_public();
-        let (a_channel, _) = acceptor.accept(&qr, &existing, &account_id).unwrap();
-        let (j_channel, _) = joiner.complete(&eph, &existing, &account_id).unwrap();
+        let (mut a_channel, _) = acceptor.accept(&qr, existing, &account_id).unwrap();
+        let (mut j_channel, _) = joiner.complete(&eph, &existing_vk, &account_id).unwrap();
 
         let blob = a_channel.seal(b"transfer payload").unwrap();
         let mut tampered = blob.clone();
@@ -443,7 +522,7 @@ mod tests {
         assert_eq!(&*j_channel.open(&blob).unwrap(), b"transfer payload");
     }
 
-    /// QR ペイロードのワイヤ往復。
+    /// QR ペイロードのワイヤ往復と不正 device_id 拒否。
     #[test]
     fn qr_roundtrip() {
         let (_acc, new_device, _id) = setup();
@@ -452,5 +531,11 @@ mod tests {
         let qr = QrPayload::decode(&bytes).unwrap();
         assert_eq!(qr.device_id, new_device.device_id());
         assert!(QrPayload::decode(&bytes[..bytes.len() - 2]).is_err());
+
+        // device_id と dvk の不一致はデコード時点で拒否される。
+        let mut mismatched = qr.clone();
+        mismatched.device_id[0] ^= 1;
+        let bad_bytes = mismatched.encode().unwrap();
+        assert!(QrPayload::decode(&bad_bytes).is_err());
     }
 }

@@ -3,3 +3,7 @@ name = "kamelio-cbor"
 version = "0.1.0"
 edition.workspace = true
 description = "Deterministic CBOR codec with strict decoder for kamelio signed objects"
+
+[dependencies]
+# 秘密素材を含む値ツリー・エンコード結果のゼロ化(ワークスペース既存依存)。
+zeroize = "1.9.2"

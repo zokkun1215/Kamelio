@@ -204,8 +204,7 @@ mod tests {
         use cipher::BlockCipherEncrypt;
         let cipher = Camellia256::new_from_slice(&key).unwrap();
         let mut block = cipher::array::Array::<u8, U16>::try_from(&plaintext[..])
-            .unwrap()
-            .clone();
+            .unwrap();
         cipher.encrypt_block(&mut block);
         assert_eq!(block.as_slice(), &expected);
     }

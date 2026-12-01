@@ -9,6 +9,7 @@ kamelio-cbor = { path = "../kamelio-cbor" }
 kamelio-crypto = { path = "../kamelio-crypto" }
 kamelio-core = { path = "../kamelio-core" }
 kamelio-delivery = { path = "../kamelio-delivery" }
+zeroize = "1.9.2"
 
 [dev-dependencies]
 kamelio-client = { path = "../kamelio-client" }

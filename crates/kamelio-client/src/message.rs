@@ -48,9 +48,20 @@ pub struct MessageContent {
     pub group_payload: Option<Vec<u8>>,
 }
 
+impl Drop for MessageContent {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        if let Some(g) = self.group_control.as_mut() {
+            g.zeroize();
+        }
+    }
+}
+
 impl MessageContent {
-    pub fn encode(&self) -> CoreResult<Vec<u8>> {
-        Ok(kamelio_cbor::encode(&Value::map(vec![
+    /// エンコードする。平文(本文・グループ制御のシード等)を含むため、
+    /// 値ツリー・出力ともにゼロ化つきで扱う。
+    pub fn encode(&self) -> CoreResult<zeroize::Zeroizing<Vec<u8>>> {
+        Ok(kamelio_cbor::encode_secret(&zeroize::Zeroizing::new(Value::map(vec![
             ("v", Value::Uint(1)),
             ("msg_id", Value::bytes(self.msg_id.to_vec())),
             ("seq", Value::Uint(self.seq)),
@@ -85,12 +96,12 @@ impl MessageContent {
                     None => Value::bytes(Vec::new()),
                 },
             ),
-        ]))?)
+        ])))?)
     }
 
     pub fn decode(bytes: &[u8]) -> CoreResult<Self> {
         let err = || CoreError::MalformedObject("message content");
-        let v = kamelio_cbor::decode(bytes)?;
+        let v = zeroize::Zeroizing::new(kamelio_cbor::decode(bytes)?);
         if v.get_uint("v") != Some(1) {
             return Err(err());
         }
@@ -147,30 +158,51 @@ pub struct ConversationReceiver {
     next_seq: u64,
     /// 受信済み msg_id(重複排除)。上限を設けてメモリを抑える。
     seen: HashSet<MessageId>,
+    /// seen の挿入順(古い順)。上限到達時に最古から押し出す。
+    seen_order: std::collections::VecDeque<MessageId>,
     /// 将来の欠落穴埋め用: 先に届いた大きい seq。
     received_ahead: HashSet<u64>,
 }
 
-/// seen セットの上限。超えたら古いものから間引く設計は将来作業。
-/// 現行はメモリ上限として十分大きい値を置く。
-const MAX_SEEN: usize = 100_000;
+/// seen セットの上限(会話ごと)。重複検出はベストエフォート(正しさは
+/// セッション層が保証)なので、上限に達したら最古の記録から押し出す。
+/// 悪意あるピアの大量メッセージで成長し、スナップショットを肥大化させる
+/// 枯渇攻撃を防ぐ(1 会話あたり約 140 KB に収まる)。
+const MAX_SEEN: usize = 4096;
+
+/// 先行受信 seq セットの上限。巨大 seq のばらまきによる枯渇を防ぐ。
+const MAX_AHEAD: usize = 4096;
 
 impl ConversationReceiver {
     pub fn new() -> Self {
         ConversationReceiver {
             next_seq: 0,
             seen: HashSet::new(),
+            seen_order: std::collections::VecDeque::new(),
             received_ahead: HashSet::new(),
         }
     }
 
     /// 受信メッセージを処理する。
     pub fn accept(&mut self, content: MessageContent) -> ReceivedMessage {
-        let duplicate = !self.seen.insert(content.msg_id);
-        if self.seen.len() > MAX_SEEN {
-            // 上限超過時は重複検出精度が落ちることを許容する(§7.3 は
-            // ベストエフォートの検出であり、正しさはセッション層が保証)。
-        }
+        // 上限に達したら最古の記録から押し出す(メモリ上限の執行)。
+        let duplicate = if self.seen.contains(&content.msg_id) {
+            true
+        } else {
+            while self.seen.len() >= MAX_SEEN {
+                match self.seen_order.pop_front() {
+                    Some(old) => {
+                        self.seen.remove(&old);
+                    }
+                    None => {
+                        self.seen.clear();
+                    }
+                }
+            }
+            self.seen.insert(content.msg_id);
+            self.seen_order.push_back(content.msg_id);
+            false
+        };
         let mut gap = false;
         if !duplicate {
             if content.seq == self.next_seq {
@@ -181,7 +213,9 @@ impl ConversationReceiver {
                 }
             } else if content.seq > self.next_seq {
                 gap = true;
-                self.received_ahead.insert(content.seq);
+                if self.received_ahead.len() < MAX_AHEAD {
+                    self.received_ahead.insert(content.seq);
+                }
             }
             // content.seq < next_seq は重複 seq(別 msg_id)の可能性。
             // msg_id での重複検出が主なのでここでは扱わない。
@@ -193,6 +227,11 @@ impl ConversationReceiver {
         }
     }
 
+    /// seen セットのサイズ(テスト・診断用)。
+    pub fn seen_len(&self) -> usize {
+        self.seen.len()
+    }
+
     /// 現在の受信欠落状態。欠落している seq 数の下限を返す。
     pub fn pending_gap(&self) -> usize {
         self.received_ahead.len()
@@ -202,17 +241,33 @@ impl ConversationReceiver {
     pub fn export(&self) -> (u64, Vec<MessageId>, Vec<u64>) {
         (
             self.next_seq,
-            self.seen.iter().copied().collect(),
+            // 古い順(復元後も押し出し順を保つ)。
+            self.seen_order
+                .iter()
+                .filter(|m| self.seen.contains(*m))
+                .copied()
+                .collect(),
             self.received_ahead.iter().copied().collect(),
         )
     }
 
     /// 復元する。
+    /// 上限を超える記録は新しい側を残して切り詰める。
     pub fn import(next_seq: u64, seen: Vec<MessageId>, ahead: Vec<u64>) -> Self {
+        let skip = seen.len().saturating_sub(MAX_SEEN);
+        let mut seen_order = std::collections::VecDeque::new();
+        let mut seen_set = HashSet::new();
+        for m in seen.into_iter().skip(skip) {
+            if seen_set.insert(m) {
+                seen_order.push_back(m);
+            }
+        }
+        let ahead_skip = ahead.len().saturating_sub(MAX_AHEAD);
         ConversationReceiver {
             next_seq,
-            seen: seen.into_iter().collect(),
-            received_ahead: ahead.into_iter().collect(),
+            seen: seen_set,
+            seen_order,
+            received_ahead: ahead.into_iter().skip(ahead_skip).collect(),
         }
     }
 }
@@ -285,5 +340,65 @@ mod tests {
         let r = rx.accept(msg(1, 2));
         assert!(!r.gap && !r.duplicate);
         assert_eq!(rx.pending_gap(), 0);
+    }
+}
+
+#[cfg(test)]
+mod cap_tests {
+    use super::*;
+
+    fn content(seq: u64, id_byte: u8) -> MessageContent {
+        MessageContent {
+            msg_id: [id_byte; 32],
+            seq,
+            created_at: 0,
+            body: String::new(),
+            expire_after_secs: None,
+            view_once: false,
+            revoke_envelope: None,
+            group_control: None,
+            group_payload: None,
+        }
+    }
+
+    #[test]
+    fn seen_set_bounded() {
+        let mut r = ConversationReceiver::new();
+        for i in 0..(MAX_SEEN + 100) {
+            let mut id = [0u8; 32];
+            id[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            let mut c = content(i as u64, 0);
+            c.msg_id = id;
+            r.accept(c);
+        }
+        assert!(r.seen_len() <= MAX_SEEN, "seen must be bounded");
+        // 押し出し後も直近の id の重複は検出される。
+        let mut id = [0u8; 32];
+        id[..8].copy_from_slice(&((MAX_SEEN + 99) as u64).to_le_bytes());
+        let mut c = content(0, 0);
+        c.msg_id = id;
+        assert!(r.accept(c).duplicate);
+        // 復元時も上限を超えない。
+        let (n, seen, ahead) = r.export();
+        let mut big = seen.clone();
+        big.extend(seen);
+        big.push([0xEE; 32]);
+        let restored = ConversationReceiver::import(n, big, ahead);
+        assert!(restored.seen_len() <= MAX_SEEN);
+    }
+
+    #[test]
+    fn ahead_set_bounded() {
+        let mut r = ConversationReceiver::new();
+        for i in 1..(MAX_AHEAD + 100) {
+            let mut c = content((i * 1000) as u64, 0);
+            c.msg_id = {
+                let mut id = [0u8; 32];
+                id[..8].copy_from_slice(&(i as u64).to_le_bytes());
+                id
+            };
+            r.accept(c);
+        }
+        assert!(r.pending_gap() <= MAX_AHEAD, "ahead must be bounded");
     }
 }

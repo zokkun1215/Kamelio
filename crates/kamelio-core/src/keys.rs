@@ -66,15 +66,15 @@ impl RootKeys {
     }
 
     /// Vault 保存用にシリアライズする。
-    pub fn to_secret_cbor(&self) -> Value {
-        Value::map(vec![
+    pub fn to_secret_cbor(&self) -> Zeroizing<Value> {
+        Zeroizing::new(Value::map(vec![
             ("ed_seed", Value::bytes(self.signing.ed_seed().to_vec())),
             ("pq_seed", Value::bytes(self.signing.pq_seed().to_vec())),
             (
                 "next_commitment",
                 Value::bytes(self.next_root_commitment.to_vec()),
             ),
-        ])
+        ]))
     }
 
     /// `next_commitment` は復元時に照合して検証する(改ざん検出)。
@@ -91,8 +91,8 @@ impl RootKeys {
         if ed.len() != 32 || pq.len() != 32 {
             return Err(CoreError::MalformedObject("root seed length"));
         }
-        let mut ed_seed = [0u8; 32];
-        let mut pq_seed = [0u8; 32];
+        let mut ed_seed = Zeroizing::new([0u8; 32]);
+        let mut pq_seed = Zeroizing::new([0u8; 32]);
         ed_seed.copy_from_slice(ed);
         pq_seed.copy_from_slice(pq);
         let signing = HybridSigningKey::from_seeds(&ed_seed, &pq_seed);
@@ -173,32 +173,28 @@ impl DeviceKeys {
     }
 
     /// Vault 保存用にシリアライズする。
-    pub fn to_secret_cbor(&self) -> Value {
-        let pq_seed = self
-            .pq
-            .to_seed_bytes()
-            .map(|s| s.to_vec())
-            .unwrap_or_default();
-        Value::map(vec![
+    pub fn to_secret_cbor(&self) -> CoreResult<Zeroizing<Value>> {
+        let pq_seed = self.pq.to_seed_bytes().map_err(CoreError::Crypto)?;
+        Ok(Zeroizing::new(Value::map(vec![
             ("ed_seed", Value::bytes(self.signing.ed_seed().to_vec())),
             ("pq_sig_seed", Value::bytes(self.signing.pq_seed().to_vec())),
             ("ikx", Value::bytes(self.ikx.to_bytes().to_vec())),
-            ("pq_kem_seed", Value::bytes(pq_seed)),
+            ("pq_kem_seed", Value::bytes(pq_seed.to_vec())),
             (
                 "mailbox_master",
                 Value::bytes(self.mailbox_master.to_vec()),
             ),
             ("created_epoch", Value::Uint(self.created_epoch)),
-        ])
+        ])))
     }
 
     pub fn from_secret_cbor(v: &Value) -> CoreResult<Self> {
-        let get32 = |key: &str, what: &'static str| -> CoreResult<[u8; 32]> {
+        let get32 = |key: &str, what: &'static str| -> CoreResult<Zeroizing<[u8; 32]>> {
             let b = v.get_bytes(key).ok_or(CoreError::MalformedObject(what))?;
             if b.len() != 32 {
                 return Err(CoreError::MalformedObject(what));
             }
-            let mut out = [0u8; 32];
+            let mut out = Zeroizing::new([0u8; 32]);
             out.copy_from_slice(b);
             Ok(out)
         };
@@ -211,7 +207,7 @@ impl DeviceKeys {
         if kem_seed_bytes.len() != DK_SEED_LEN {
             return Err(CoreError::MalformedObject("device pq_kem_seed length"));
         }
-        let mut kem_seed = [0u8; DK_SEED_LEN];
+        let mut kem_seed = Zeroizing::new([0u8; DK_SEED_LEN]);
         kem_seed.copy_from_slice(kem_seed_bytes);
         let mailbox = get32("mailbox_master", "device mailbox_master")?;
         let created_epoch = v
@@ -219,9 +215,9 @@ impl DeviceKeys {
             .ok_or(CoreError::MalformedObject("device created_epoch"))?;
         Ok(DeviceKeys {
             signing: HybridSigningKey::from_seeds(&ed_seed, &pq_seed),
-            ikx: X25519StaticSecret::from_bytes(ikx_bytes),
+            ikx: X25519StaticSecret::from_bytes(*ikx_bytes),
             pq: MlKemDecapsulationKey::from_seed_bytes(&kem_seed),
-            mailbox_master: Zeroizing::new(mailbox),
+            mailbox_master: mailbox,
             created_epoch,
         })
     }
@@ -258,7 +254,7 @@ mod tests {
     #[test]
     fn device_keys_roundtrip() {
         let dk = DeviceKeys::generate(1_700_000_000);
-        let cbor = dk.to_secret_cbor();
+        let cbor = dk.to_secret_cbor().unwrap();
         let restored = DeviceKeys::from_secret_cbor(&cbor).unwrap();
         assert_eq!(dk.device_id(), restored.device_id());
         assert_eq!(dk.created_epoch(), restored.created_epoch());

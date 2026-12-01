@@ -102,6 +102,11 @@ impl Vault {
         }
         let header_bytes = &data[12..12 + header_len];
         let ct = &data[12 + header_len..];
+        // Argon2id KDF や AEAD 復号の前に暗号文長の上下限を検査し、
+        // 巨大な不正ファイルによるメモリ確保・CPU 消費を防ぐ。
+        if ct.len() < aead::TAG_LEN || ct.len() > MAX_PAYLOAD_LEN + aead::TAG_LEN {
+            return Err(CoreError::VaultFormat);
+        }
         let header = kamelio_cbor::decode(header_bytes).map_err(|_| CoreError::VaultFormat)?;
 
         // フォーマットとスイートの検証(ダウングレード防止、§12.2)。
@@ -109,7 +114,8 @@ impl Vault {
             return Err(CoreError::VaultFormat);
         }
         let suite = header.get_uint("suite").ok_or(CoreError::VaultFormat)?;
-        if CryptoSuite::from_id(suite as u16) != Some(CryptoSuite::V1) {
+        let suite = u16::try_from(suite).map_err(|_| CoreError::SuiteMismatch)?;
+        if CryptoSuite::from_id(suite) != Some(CryptoSuite::V1) {
             return Err(CoreError::SuiteMismatch);
         }
 
@@ -117,13 +123,29 @@ impl Vault {
         if kdf.get_text("algo") != Some("argon2id") {
             return Err(CoreError::VaultFormat);
         }
+        // u32 への暗黙切詰で上限検査をすり抜けないよう、範囲外は拒否する。
+        let param = |k: &str| -> CoreResult<u32> {
+            let x = kdf.get_uint(k).ok_or(CoreError::VaultFormat)?;
+            u32::try_from(x).map_err(|_| CoreError::VaultFormat)
+        };
         let params = Argon2idParams {
-            m_cost_kib: kdf.get_uint("m").ok_or(CoreError::VaultFormat)? as u32,
-            t_cost: kdf.get_uint("t").ok_or(CoreError::VaultFormat)? as u32,
-            p_cost: kdf.get_uint("p").ok_or(CoreError::VaultFormat)? as u32,
+            m_cost_kib: param("m")?,
+            t_cost: param("t")?,
+            p_cost: param("p")?,
         };
         // 弱いパラメータへの書き換え(ダウングレード)を拒否する。
         if params.m_cost_kib < 1024 || params.t_cost < 1 || params.p_cost < 1 {
+            return Err(CoreError::VaultFormat);
+        }
+        // 過大なパラメータも拒否する。上限がないと、Vault ファイルを
+        // 改ざんできる攻撃者が m_cost を巨大値に書き換え、open 時の
+        // Argon2 メモリ確保でプロセスを落とせる(可用性攻撃)。
+        // 上限は RFC 9106 の最大推奨(2 GiB)程度を許容しつつ、
+        // TiB 級の確保を防ぐ値にする。
+        if params.m_cost_kib > 2 * 1024 * 1024
+            || params.t_cost > 32
+            || params.p_cost > 16
+        {
             return Err(CoreError::VaultFormat);
         }
         let salt = kdf.get_bytes("salt").ok_or(CoreError::VaultFormat)?;
@@ -146,12 +168,13 @@ impl Vault {
         nonce.copy_from_slice(nonce_bytes);
 
         let enc_key = derive_enc_key(password, salt, &params, &write_salt)?;
-        let pt = aead::decrypt(&enc_key, &nonce, header_bytes, ct)
-            .map_err(|_| CoreError::VaultAuth)?;
+        let pt = Zeroizing::new(
+            aead::decrypt(&enc_key, &nonce, header_bytes, ct).map_err(|_| CoreError::VaultAuth)?,
+        );
         if pt.len() > MAX_PAYLOAD_LEN {
             return Err(CoreError::VaultFormat);
         }
-        Ok(Zeroizing::new(pt))
+        Ok(pt)
     }
 }
 
@@ -190,6 +213,83 @@ mod tests {
         let data = Vault::seal_with_params(b"password", b"secret payload", &fast_params()).unwrap();
         let pt = Vault::open(b"password", &data).unwrap();
         assert_eq!(&pt[..], b"secret payload");
+    }
+
+    #[test]
+    fn excessive_kdf_params_rejected() {
+        // m_cost を巨大値に書き換えた Vault は、認証以前にパラメータ
+        // 検証で VaultFormat として拒否される(DoS 防止)。
+        let data = Vault::seal_with_params(b"password", b"secret", &fast_params()).unwrap();
+        let header_len = u32::from_be_bytes([data[8], data[9], data[10], data[11]]) as usize;
+        let ct = &data[12 + header_len..];
+        let header = kamelio_cbor::decode(&data[12..12 + header_len]).unwrap();
+        // ヘッダの kdf.m を巨大値に差し替えて再シリアライズする。
+        let entries = match &header {
+            Value::Map(e) => e.clone(),
+            _ => panic!("header is map"),
+        };
+        let mut rebuilt = Vec::new();
+        for (k, v) in entries {
+            if k == "kdf" {
+                let mut kdf_entries = match v {
+                    Value::Map(ke) => ke,
+                    _ => panic!("kdf is map"),
+                };
+                kdf_entries.retain(|(kk, _)| kk != "m");
+                kdf_entries.push(("m".to_string(), Value::Uint(u64::from(u32::MAX))));
+                rebuilt.push((k, Value::Map(kdf_entries)));
+            } else {
+                rebuilt.push((k, v));
+            }
+        }
+        let evil_header = kamelio_cbor::encode(&Value::Map(rebuilt)).unwrap();
+        let mut evil = Vec::new();
+        evil.extend_from_slice(MAGIC);
+        evil.extend_from_slice(&(evil_header.len() as u32).to_be_bytes());
+        evil.extend_from_slice(&evil_header);
+        evil.extend_from_slice(ct);
+        assert!(
+            matches!(Vault::open(b"password", &evil), Err(CoreError::VaultFormat)),
+            "oversized m_cost must be rejected before KDF execution"
+        );
+    }
+
+    #[test]
+    fn kdf_param_truncation_rejected() {
+        // m = 2^32 + 1024 は u32 切詰で 1024(下限ちょうど)に化けていた。
+        // 範囲外は切り詰めずに形式不正として拒否する。
+        let data = Vault::seal_with_params(b"password", b"secret", &fast_params()).unwrap();
+        let header_len = u32::from_be_bytes([data[8], data[9], data[10], data[11]]) as usize;
+        let ct = &data[12 + header_len..];
+        let header = kamelio_cbor::decode(&data[12..12 + header_len]).unwrap();
+        let entries = match &header {
+            Value::Map(e) => e.clone(),
+            _ => panic!("header is map"),
+        };
+        let mut rebuilt = Vec::new();
+        for (k, v) in entries {
+            if k == "kdf" {
+                let mut kdf_entries = match v {
+                    Value::Map(ke) => ke,
+                    _ => panic!("kdf is map"),
+                };
+                kdf_entries.retain(|(kk, _)| kk != "m");
+                kdf_entries.push(("m".to_string(), Value::Uint((1u64 << 32) + 1024)));
+                rebuilt.push((k, Value::map(kdf_entries)));
+            } else {
+                rebuilt.push((k, v));
+            }
+        }
+        let evil_header = kamelio_cbor::encode(&Value::map(rebuilt)).unwrap();
+        let mut evil = Vec::new();
+        evil.extend_from_slice(MAGIC);
+        evil.extend_from_slice(&(evil_header.len() as u32).to_be_bytes());
+        evil.extend_from_slice(&evil_header);
+        evil.extend_from_slice(ct);
+        assert!(matches!(
+            Vault::open(b"password", &evil),
+            Err(CoreError::VaultFormat)
+        ));
     }
 
     #[test]
@@ -244,5 +344,17 @@ mod tests {
         // 本番パラメータでも開けることだけ確認(重いので1回だけ)。
         let data = Vault::seal(b"password", b"x").unwrap();
         assert_eq!(&Vault::open(b"password", &data).unwrap()[..], b"x");
+    }
+
+    #[test]
+    fn truncated_ciphertext_rejected_before_kdf() {
+        let data = Vault::seal_with_params(b"password", b"x", &fast_params()).unwrap();
+        let header_len = u32::from_be_bytes([data[8], data[9], data[10], data[11]]) as usize;
+        // 暗号文が TAG_LEN 未満なら Argon2id 実行前に VaultFormat で拒否される。
+        let truncated = &data[..12 + header_len + 4];
+        assert!(matches!(
+            Vault::open(b"password", truncated),
+            Err(CoreError::VaultFormat)
+        ));
     }
 }

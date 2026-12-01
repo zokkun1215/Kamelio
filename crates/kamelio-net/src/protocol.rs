@@ -60,16 +60,20 @@ pub fn mailbox_id_for(master: &[u8; 32], node_id: &[u8]) -> [u8; 32] {
 }
 
 /// 操作種別。
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum Request {
     /// チャレンジ発行要求。
     Challenge,
-    /// メールボックス登録。鍵更新時は旧 delete 鍵での証明を添える。
+    /// メールボックス登録。既存メールボックスの鍵上書き時は、旧 delete
+    /// ケイパビリティでの証明(チャレンジ応答)を添える。新規登録では不要。
     Register {
         mailbox_id: Vec<u8>,
         read: [u8; 32],
         ack: [u8; 32],
         delete: [u8; 32],
+        /// 上書き証明。(challenge, expiry, proof)。proof は旧 delete
+        /// ケイパビリティで MailboxOp::Delete として計算する。
+        overwrite_proof: Option<([u8; 32], u64, [u8; HMAC_LEN])>,
     },
     /// 暗号文の預け入れ。
     Deposit {
@@ -111,6 +115,92 @@ pub enum Request {
     ///
     /// 公開投稿は公開情報なので列挙に認証は要らない。
     ListObjects { kind: u64, prefix: Vec<u8> },
+}
+
+impl Drop for Request {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        if let Request::Register {
+            read, ack, delete, ..
+        } = self
+        {
+            read.zeroize();
+            ack.zeroize();
+            delete.zeroize();
+        }
+    }
+}
+
+impl std::fmt::Debug for Request {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Request::Challenge => f.write_str("Request::Challenge"),
+            Request::Register {
+                mailbox_id,
+                overwrite_proof,
+                ..
+            } => f
+                .debug_struct("Request::Register")
+                .field("mailbox_id", mailbox_id)
+                .field("caps", &"[redacted]")
+                .field("has_overwrite_proof", &overwrite_proof.is_some())
+                .finish(),
+            Request::Deposit {
+                mailbox_id,
+                blob,
+                expires_at,
+            } => f
+                .debug_struct("Request::Deposit")
+                .field("mailbox_id", mailbox_id)
+                .field("blob_len", &blob.len())
+                .field("expires_at", expires_at)
+                .finish(),
+            Request::Fetch {
+                mailbox_id, expiry, ..
+            } => f
+                .debug_struct("Request::Fetch")
+                .field("mailbox_id", mailbox_id)
+                .field("expiry", expiry)
+                .finish(),
+            Request::Remove {
+                op,
+                mailbox_id,
+                ids,
+                expiry,
+                ..
+            } => f
+                .debug_struct("Request::Remove")
+                .field("op", op)
+                .field("mailbox_id", mailbox_id)
+                .field("ids_len", &ids.len())
+                .field("expiry", expiry)
+                .finish(),
+            Request::PutObject {
+                kind,
+                key,
+                version,
+                object,
+                expires_at,
+            } => f
+                .debug_struct("Request::PutObject")
+                .field("kind", kind)
+                .field("key", key)
+                .field("version", version)
+                .field("object_len", &object.len())
+                .field("expires_at", expires_at)
+                .finish(),
+            Request::GetObject { kind, key } => f
+                .debug_struct("Request::GetObject")
+                .field("kind", kind)
+                .field("key", key)
+                .finish(),
+            Request::ListObjects { kind, prefix } => f
+                .debug_struct("Request::ListObjects")
+                .field("kind", kind)
+                .field("prefix", prefix)
+                .finish(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -163,7 +253,7 @@ fn b32(v: &Value, key: &str) -> CoreResult<[u8; 32]> {
 }
 
 impl Request {
-    pub fn encode(&self) -> CoreResult<Vec<u8>> {
+    pub fn encode(&self) -> CoreResult<zeroize::Zeroizing<Vec<u8>>> {
         let v = match self {
             Request::Challenge => Value::map(vec![("op", Value::text("challenge"))]),
             Request::Register {
@@ -171,13 +261,22 @@ impl Request {
                 read,
                 ack,
                 delete,
-            } => Value::map(vec![
-                ("op", Value::text("register")),
-                ("mbox", Value::bytes(mailbox_id.clone())),
-                ("read", Value::bytes(read.to_vec())),
-                ("ack", Value::bytes(ack.to_vec())),
-                ("delete", Value::bytes(delete.to_vec())),
-            ]),
+                overwrite_proof,
+            } => {
+                let mut entries = vec![
+                    ("op", Value::text("register")),
+                    ("mbox", Value::bytes(mailbox_id.clone())),
+                    ("read", Value::bytes(read.to_vec())),
+                    ("ack", Value::bytes(ack.to_vec())),
+                    ("delete", Value::bytes(delete.to_vec())),
+                ];
+                if let Some((ch, exp, proof)) = overwrite_proof {
+                    entries.push(("ochallenge", Value::bytes(ch.to_vec())));
+                    entries.push(("oexpiry", Value::Uint(*exp)));
+                    entries.push(("oproof", Value::bytes(proof.to_vec())));
+                }
+                Value::map(entries)
+            }
             Request::Deposit {
                 mailbox_id,
                 blob,
@@ -249,21 +348,44 @@ impl Request {
                 ("prefix", Value::bytes(prefix.clone())),
             ]),
         };
-        Ok(kamelio_cbor::encode(&v)?)
+        let v = zeroize::Zeroizing::new(v);
+        Ok(kamelio_cbor::encode_secret(&v)?)
     }
 
     pub fn decode(bytes: &[u8]) -> CoreResult<Self> {
-        let v = kamelio_cbor::decode(bytes)?;
+        let v = zeroize::Zeroizing::new(kamelio_cbor::decode(bytes)?);
         let op = v.get_text("op").ok_or_else(err)?;
         let mbox = v.get_bytes("mbox").map(|b| b.to_vec());
         match op {
             "challenge" => Ok(Request::Challenge),
-            "register" => Ok(Request::Register {
-                mailbox_id: mbox.ok_or_else(err)?,
-                read: b32(&v, "read")?,
-                ack: b32(&v, "ack")?,
-                delete: b32(&v, "delete")?,
-            }),
+            "register" => {
+                let overwrite_proof = match (
+                    v.get_bytes("ochallenge"),
+                    v.get_uint("oexpiry"),
+                    v.get_bytes("oproof"),
+                ) {
+                    (Some(ch), Some(exp), Some(pr)) => {
+                        if ch.len() != 32 || pr.len() != HMAC_LEN {
+                            return Err(err());
+                        }
+                        let mut ch_a = [0u8; 32];
+                        ch_a.copy_from_slice(ch);
+                        let mut pr_a = [0u8; HMAC_LEN];
+                        pr_a.copy_from_slice(pr);
+                        Some((ch_a, exp, pr_a))
+                    }
+                    (None, None, None) => None,
+                    // 一部だけ存在するのは形式不正。
+                    _ => return Err(err()),
+                };
+                Ok(Request::Register {
+                    mailbox_id: mbox.ok_or_else(err)?,
+                    read: b32(&v, "read")?,
+                    ack: b32(&v, "ack")?,
+                    delete: b32(&v, "delete")?,
+                    overwrite_proof,
+                })
+            }
             "deposit" => Ok(Request::Deposit {
                 mailbox_id: mbox.ok_or_else(err)?,
                 blob: v.get_bytes("blob").ok_or_else(err)?.to_vec(),
@@ -321,7 +443,7 @@ impl Request {
 }
 
 impl Response {
-    pub fn encode(&self) -> CoreResult<Vec<u8>> {
+    pub fn encode(&self) -> CoreResult<zeroize::Zeroizing<Vec<u8>>> {
         let v = match self {
             Response::Challenge { challenge, expiry } => Value::map(vec![
                 ("ok", Value::Uint(1)),
@@ -383,11 +505,12 @@ impl Response {
                 ("err", Value::text(e.clone())),
             ]),
         };
-        Ok(kamelio_cbor::encode(&v)?)
+        let v = zeroize::Zeroizing::new(v);
+        Ok(kamelio_cbor::encode_secret(&v)?)
     }
 
     pub fn decode(bytes: &[u8]) -> CoreResult<Self> {
-        let v = kamelio_cbor::decode(bytes)?;
+        let v = zeroize::Zeroizing::new(kamelio_cbor::decode(bytes)?);
         if v.get_uint("ok") != Some(1) {
             return Ok(Response::Error(
                 v.get_text("err").unwrap_or("unknown").to_string(),
@@ -464,6 +587,14 @@ mod tests {
                 read: [1; 32],
                 ack: [2; 32],
                 delete: [3; 32],
+                overwrite_proof: None,
+            },
+            Request::Register {
+                mailbox_id: b"m".to_vec(),
+                read: [1; 32],
+                ack: [2; 32],
+                delete: [3; 32],
+                overwrite_proof: Some(([9; 32], 100, [8; 32])),
             },
             Request::Deposit {
                 mailbox_id: b"m".to_vec(),

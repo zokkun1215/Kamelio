@@ -21,7 +21,7 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
 
-use arti_client::{TorClient, TorClientConfig};
+use arti_client::{HasKind, TorClient, TorClientConfig};
 use tor_rtcompat::PreferredRuntime;
 
 type ArtiClient = TorClient<PreferredRuntime>;
@@ -68,6 +68,9 @@ pub struct TorRuntime {
     isolated: Mutex<HashMap<[u8; 32], Arc<ArtiClient>>>,
 }
 
+const TOR_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+const TOR_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 impl TorRuntime {
     /// 既定の設定で Tor をブートストラップする。
     pub fn bootstrap() -> TorResult<Self> {
@@ -87,7 +90,7 @@ impl TorRuntime {
             .map_err(|e| TorError::Arti(format!("runtime build: {e}")))?;
         let client = runtime
             .block_on(async { TorClient::create_bootstrapped(config).await })
-            .map_err(|e| TorError::Arti(format!("bootstrap: {e:?}")))?;
+            .map_err(|e| TorError::Arti(sanitized("bootstrap", &e)))?;
         Ok(TorRuntime {
             runtime,
             client,
@@ -126,13 +129,26 @@ impl TorRuntime {
         let port = addr.port();
         let stream = self
             .runtime
-            .block_on(async move { client.connect((host.as_str(), port)).await })
-            .map_err(|e| TorError::Arti(format!("connect: {e:?}")))?;
+            .block_on(async move {
+                tokio::time::timeout(TOR_CONNECT_TIMEOUT, client.connect((host.as_str(), port)))
+                    .await
+            })
+            .map_err(|_| TorError::Arti("connect timed out".into()))?
+            .map_err(|e| TorError::Arti(sanitized("connect", &e)))?;
         Ok(TorStream {
             inner: Arc::new(tokio::sync::Mutex::new(stream)),
             handle: self.runtime.handle().clone(),
         })
     }
+}
+
+/// arti のエラーを、接続先を含まない分類だけの文字列にする。
+///
+/// arti のエラーの `Debug`/`Display` は宛先ホスト・ポート・.onion アドレス
+/// などを含みうる。Tor モードではエラー文言がログや標準エラーに出ても
+/// 接続先と相関できないよう、エラー種別(`ErrorKind`)だけを残す。
+fn sanitized<E: HasKind>(stage: &str, e: &E) -> String {
+    format!("{stage} failed ({})", e.kind())
 }
 
 /// Tor 経由のストリームを `std::io::Read + Write` に適合させたもの。
@@ -151,7 +167,11 @@ impl Read for TorStream {
         self.handle.block_on(async move {
             use tokio::io::AsyncReadExt;
             let mut guard = inner.lock().await;
-            guard.read(buf).await
+            tokio::time::timeout(TOR_IO_TIMEOUT, guard.read(buf))
+                .await
+                .map_err(|_| {
+                    std::io::Error::new(std::io::ErrorKind::TimedOut, "tor read timed out")
+                })?
         })
     }
 }
@@ -159,15 +179,21 @@ impl Read for TorStream {
 impl Write for TorStream {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         let inner = Arc::clone(&self.inner);
-        // buf のライフタイムを async ブロック内に限定するためコピーする。
-        let data = buf.to_vec();
+        // buf のライフタイムを async ブロック内に限定するためコピーする(秘密鍵送信時のゼロ化付き)。
+        let data = zeroize::Zeroizing::new(buf.to_vec());
         let len = data.len();
         self.handle.block_on(async move {
             use tokio::io::AsyncWriteExt;
             let mut guard = inner.lock().await;
-            guard.write_all(&data).await?;
-            guard.flush().await?;
-            Ok::<usize, std::io::Error>(len)
+            tokio::time::timeout(TOR_IO_TIMEOUT, async {
+                guard.write_all(&data).await?;
+                guard.flush().await?;
+                Ok::<usize, std::io::Error>(len)
+            })
+            .await
+            .map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "tor write timed out")
+            })?
         })
     }
 
@@ -176,7 +202,11 @@ impl Write for TorStream {
         self.handle.block_on(async move {
             use tokio::io::AsyncWriteExt;
             let mut guard = inner.lock().await;
-            guard.flush().await
+            tokio::time::timeout(TOR_IO_TIMEOUT, guard.flush())
+                .await
+                .map_err(|_| {
+                    std::io::Error::new(std::io::ErrorKind::TimedOut, "tor flush timed out")
+                })?
         })
     }
 }

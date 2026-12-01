@@ -15,6 +15,7 @@ use crate::keys::DeviceId;
 use crate::labels;
 use kamelio_crypto::mlkem::MlKemDecapsulationKey;
 use kamelio_crypto::x25519::{X25519PublicKey, X25519StaticSecret};
+use zeroize::Zeroizing;
 
 /// プレキー識別子。端末・エポック内で一意(§13.5)。
 pub type PrekeyId = u32;
@@ -50,12 +51,12 @@ impl PrekeySecrets {
     /// 新規生成する。OPK は `opk_count` 個、PQOPK は `pqopk_count` 個。
     pub fn generate(opk_count: usize, pqopk_count: usize, first_id: PrekeyId) -> Self {
         let opks = (0..opk_count as u32)
-            .map(|i| (first_id + i, X25519StaticSecret::generate()))
+            .map(|i| (first_id.wrapping_add(i), X25519StaticSecret::generate()))
             .collect();
         let pqopks = (0..pqopk_count as u32)
             .map(|i| {
                 (
-                    first_id.wrapping_add(opk_count as u32) + i,
+                    first_id.wrapping_add(opk_count as u32).wrapping_add(i),
                     MlKemDecapsulationKey::generate(),
                 )
             })
@@ -87,23 +88,21 @@ impl PrekeySecrets {
     }
 
     /// Vault 保存用にシリアライズする(§15.7)。
-    pub fn to_secret_cbor(&self) -> CoreResult<kamelio_cbor::Value> {
+    pub fn to_secret_cbor(&self) -> CoreResult<Zeroizing<kamelio_cbor::Value>> {
         use kamelio_cbor::Value;
         let pqspk_seed = self
             .pqspk
             .to_seed_bytes()
             .map_err(crate::error::CoreError::Crypto)?;
-        let opk_arr: Vec<Value> = self
-            .opks
-            .iter()
-            .map(|(id, k)| {
-                Value::map(vec![
-                    ("id", Value::Uint(*id as u64)),
-                    ("sk", Value::bytes(k.to_bytes().to_vec())),
-                ])
-            })
-            .collect();
-        let mut pqopk_arr = Vec::new();
+        let mut opk_arr: Zeroizing<Vec<Value>> = Zeroizing::new(Vec::with_capacity(self.opks.len()));
+        for (id, k) in &self.opks {
+            opk_arr.push(Value::map(vec![
+                ("id", Value::Uint(*id as u64)),
+                ("sk", Value::bytes(k.to_bytes().to_vec())),
+            ]));
+        }
+        let mut pqopk_arr: Zeroizing<Vec<Value>> =
+            Zeroizing::new(Vec::with_capacity(self.pqopks.len()));
         for (id, k) in &self.pqopks {
             let seed = k
                 .to_seed_bytes()
@@ -113,23 +112,23 @@ impl PrekeySecrets {
                 ("seed", Value::bytes(seed.to_vec())),
             ]));
         }
-        Ok(Value::map(vec![
+        Ok(Zeroizing::new(Value::map(vec![
             ("spk", Value::bytes(self.spk.to_bytes().to_vec())),
             ("pqspk_seed", Value::bytes(pqspk_seed.to_vec())),
-            ("opks", Value::Array(opk_arr)),
-            ("pqopks", Value::Array(pqopk_arr)),
-        ]))
+            ("opks", Value::Array(std::mem::take(&mut *opk_arr))),
+            ("pqopks", Value::Array(std::mem::take(&mut *pqopk_arr))),
+        ])))
     }
 
     /// シリアライズから復元する。
     pub fn from_secret_cbor(v: &kamelio_cbor::Value) -> CoreResult<Self> {
         let err = || CoreError::MalformedObject("prekey secrets");
-        let b32 = |key: &str| -> CoreResult<[u8; 32]> {
+        let b32 = |key: &str| -> CoreResult<Zeroizing<[u8; 32]>> {
             let x = v.get_bytes(key).ok_or_else(err)?;
             if x.len() != 32 {
                 return Err(err());
             }
-            let mut out = [0u8; 32];
+            let mut out = Zeroizing::new([0u8; 32]);
             out.copy_from_slice(x);
             Ok(out)
         };
@@ -137,7 +136,7 @@ impl PrekeySecrets {
         if pqspk_seed_bytes.len() != kamelio_crypto::mlkem::DK_SEED_LEN {
             return Err(err());
         }
-        let mut pqspk_seed = [0u8; kamelio_crypto::mlkem::DK_SEED_LEN];
+        let mut pqspk_seed = Zeroizing::new([0u8; kamelio_crypto::mlkem::DK_SEED_LEN]);
         pqspk_seed.copy_from_slice(pqspk_seed_bytes);
         let opks = v
             .get("opks")
@@ -149,12 +148,11 @@ impl PrekeySecrets {
                 if sk.len() != 32 {
                     return Err(err());
                 }
-                let mut b = [0u8; 32];
+                let mut b = Zeroizing::new([0u8; 32]);
                 b.copy_from_slice(sk);
-                Ok((
-                    item.get_uint("id").ok_or_else(err)? as u32,
-                    X25519StaticSecret::from_bytes(b),
-                ))
+                let id = u32::try_from(item.get_uint("id").ok_or_else(err)?)
+                    .map_err(|_| err())?;
+                Ok((id, X25519StaticSecret::from_bytes(*b)))
             })
             .collect::<CoreResult<Vec<_>>>()?;
         let mut pqopks = Vec::new();
@@ -163,15 +161,15 @@ impl PrekeySecrets {
             if seed.len() != kamelio_crypto::mlkem::DK_SEED_LEN {
                 return Err(err());
             }
-            let mut b = [0u8; kamelio_crypto::mlkem::DK_SEED_LEN];
+            let mut b = Zeroizing::new([0u8; kamelio_crypto::mlkem::DK_SEED_LEN]);
             b.copy_from_slice(seed);
-            pqopks.push((
-                item.get_uint("id").ok_or_else(err)? as u32,
-                MlKemDecapsulationKey::from_seed_bytes(&b),
-            ));
+            let id = u32::try_from(item.get_uint("id").ok_or_else(err)?)
+                .map_err(|_| err())?;
+            pqopks.push((id, MlKemDecapsulationKey::from_seed_bytes(&b)));
         }
+        let spk = b32("spk")?;
         Ok(PrekeySecrets {
-            spk: X25519StaticSecret::from_bytes(b32("spk")?),
+            spk: X25519StaticSecret::from_bytes(*spk),
             pqspk: MlKemDecapsulationKey::from_seed_bytes(&pqspk_seed),
             opks,
             pqopks,
@@ -260,6 +258,7 @@ struct BundleUnsigned<'a> {
 
 impl PrekeyBundle {
     /// 秘密鍵セットから公開バンドルを構築し、端末鍵で署名する。
+    #[allow(clippy::too_many_arguments)]
     pub fn issue(
         secrets: &PrekeySecrets,
         spk_id: PrekeyId,
@@ -334,6 +333,9 @@ impl PrekeyBundle {
     ///
     /// エポックの新しさや端末リストとの整合は呼び出し側で確認する。
     pub fn verify(&self, device_vk: &HybridVerifyingKey, now: u64) -> CoreResult<()> {
+        if self.device_id != crate::keys::device_id_of(device_vk) {
+            return Err(CoreError::InvalidSignatureChain);
+        }
         if now >= self.expires_at {
             return Err(CoreError::Expired);
         }
@@ -430,9 +432,11 @@ impl PrekeyBundle {
 
     /// CBOR からデコードする。署名の検証は `verify` で行うこと。
     pub fn decode(bytes: &[u8]) -> CoreResult<Self> {
-        use kamelio_cbor::Value;
         let err = || CoreError::MalformedObject("prekey bundle");
         let v = kamelio_cbor::decode(bytes)?;
+        if v.as_map().map(|m| m.len()) != Some(14) {
+            return Err(err());
+        }
         if v.get_uint("v") != Some(1) {
             return Err(err());
         }
@@ -454,13 +458,18 @@ impl PrekeyBundle {
             .ok_or_else(err)?
             .iter()
             .map(|item| {
+                if item.as_map().map(|m| m.len()) != Some(2) {
+                    return Err(err());
+                }
                 let pk = item.get_bytes("pk").ok_or_else(err)?;
                 if pk.len() != 32 {
                     return Err(err());
                 }
                 let mut out = [0u8; 32];
                 out.copy_from_slice(pk);
-                Ok((item.get_uint("id").ok_or_else(err)? as u32, out))
+                let id = u32::try_from(item.get_uint("id").ok_or_else(err)?)
+                    .map_err(|_| err())?;
+                Ok((id, out))
             })
             .collect::<CoreResult<Vec<_>>>()?;
         let pqopks = v
@@ -469,24 +478,29 @@ impl PrekeyBundle {
             .ok_or_else(err)?
             .iter()
             .map(|item| {
-                Ok((
-                    item.get_uint("id").ok_or_else(err)? as u32,
-                    item.get_bytes("ek").ok_or_else(err)?.to_vec(),
-                ))
+                if item.as_map().map(|m| m.len()) != Some(2) {
+                    return Err(err());
+                }
+                let id = u32::try_from(item.get_uint("id").ok_or_else(err)?)
+                    .map_err(|_| err())?;
+                Ok((id, item.get_bytes("ek").ok_or_else(err)?.to_vec()))
             })
             .collect::<CoreResult<Vec<_>>>()?;
-        let _ = Value::Uint(0);
+        let spk_id =
+            u32::try_from(v.get_uint("spk_id").ok_or_else(err)?).map_err(|_| err())?;
+        let pqspk_id =
+            u32::try_from(v.get_uint("pqspk_id").ok_or_else(err)?).map_err(|_| err())?;
         Ok(PrekeyBundle {
             device_id,
             epoch: v.get_uint("epoch").ok_or_else(err)?,
             created_at: v.get_uint("created_at").ok_or_else(err)?,
             expires_at: v.get_uint("expires_at").ok_or_else(err)?,
-            spk_id: v.get_uint("spk_id").ok_or_else(err)? as u32,
+            spk_id,
             spk_public,
             spk_signature: HybridSignature::from_bytes(
                 v.get_bytes("spk_sig").ok_or_else(err)?,
             )?,
-            pqspk_id: v.get_uint("pqspk_id").ok_or_else(err)? as u32,
+            pqspk_id,
             pqspk_encapsulation: v.get_bytes("pqspk").ok_or_else(err)?.to_vec(),
             pqspk_signature: HybridSignature::from_bytes(
                 v.get_bytes("pqspk_sig").ok_or_else(err)?,
@@ -544,6 +558,63 @@ mod tests {
             bundle.verify(&dk.verifying_key(), 2000),
             Err(CoreError::Expired)
         ));
+    }
+
+    #[test]
+    fn verify_rejects_mismatched_device_id() {
+        let (dk, secrets) = setup();
+        let fake_id = [0xAAu8; 16];
+        let bundle = PrekeyBundle::issue(
+            &secrets,
+            1,
+            2,
+            dk.signing_key(),
+            fake_id,
+            1,
+            1000,
+            2000,
+        )
+        .unwrap();
+        assert!(matches!(
+            bundle.verify(&dk.verifying_key(), 1500),
+            Err(CoreError::InvalidSignatureChain)
+        ));
+    }
+
+    #[test]
+    fn decode_rejects_extra_key_and_u32_truncation() {
+        let (dk, secrets) = setup();
+        let bundle = PrekeyBundle::issue(
+            &secrets,
+            1,
+            2,
+            dk.signing_key(),
+            dk.device_id(),
+            1,
+            1000,
+            2000,
+        )
+        .unwrap();
+        let bytes = bundle.encode().unwrap();
+        let v = kamelio_cbor::decode(&bytes).unwrap();
+        let mut entries = match v {
+            kamelio_cbor::Value::Map(m) => m,
+            _ => panic!("map"),
+        };
+        // 1. 未知キーの追記は拒否。
+        let mut with_extra = entries.clone();
+        with_extra.push(("z".into(), kamelio_cbor::Value::Uint(0)));
+        let evil1 = kamelio_cbor::encode(&kamelio_cbor::Value::map(with_extra)).unwrap();
+        assert!(PrekeyBundle::decode(&evil1).is_err());
+
+        // 2. spk_id の上位 32bit 改変(暗黙切詰)は拒否。
+        for (k, val) in &mut entries {
+            if k == "spk_id" {
+                *val = kamelio_cbor::Value::Uint((1u64 << 32) + 1);
+            }
+        }
+        let evil2 = kamelio_cbor::encode(&kamelio_cbor::Value::map(entries)).unwrap();
+        assert!(PrekeyBundle::decode(&evil2).is_err());
     }
 
     #[test]

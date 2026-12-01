@@ -19,7 +19,7 @@ fn register_mailbox(node: &mut MailboxNode, client: &Client, node_id: &[u8], mai
         ack: *mailbox::derive_capability(master, node_id, mailbox_id, MailboxOp::Ack).unwrap(),
         delete: *mailbox::derive_capability(master, node_id, mailbox_id, MailboxOp::Delete).unwrap(),
     };
-    node.register(mailbox_id, caps);
+    node.register(mailbox_id, caps, None, 1000).unwrap();
 }
 
 /// ノードから証明つきで取得する。
@@ -33,7 +33,7 @@ fn fetch_all(
     let (ch, exp) = node.issue_challenge(now);
     let master = client.account().device().mailbox_master();
     let cap = mailbox::derive_capability(master, node_id, mailbox_id, MailboxOp::Read).unwrap();
-    let proof: [u8; HMAC_LEN] = mailbox::prove(&cap, mailbox_id, MailboxOp::Read, &ch, exp);
+    let proof: [u8; HMAC_LEN] = mailbox::prove(&cap, mailbox_id, &mailbox::ProofRequest::Read, &ch, exp);
     node.fetch(mailbox_id, &ch, exp, &proof, now)
         .unwrap()
         .into_iter()
@@ -87,8 +87,8 @@ fn full_delivery_roundtrip() {
         let (ch, exp) = node_a.issue_challenge(now + 11);
         let master = bob.account().device().mailbox_master();
         let cap = mailbox::derive_capability(master, b"node-a", b"bob-mbox-a", MailboxOp::Ack).unwrap();
-        let proof = mailbox::prove(&cap, b"bob-mbox-a", MailboxOp::Ack, &ch, exp);
         let id = kamelio_crypto::hash::sha256(&msgs[0]);
+        let proof = mailbox::prove(&cap, b"bob-mbox-a", &mailbox::ProofRequest::Ack(&[id]), &ch, exp);
         assert_eq!(node_a.ack(b"bob-mbox-a", &[id], &ch, exp, &proof, now + 11).unwrap(), 1);
     }
 

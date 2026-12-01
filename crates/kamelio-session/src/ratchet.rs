@@ -25,6 +25,8 @@ use zeroize::Zeroizing;
 pub const MAX_SKIP: u32 = 512;
 /// 保持するスキップ済みメッセージ鍵の総数上限。
 pub const MAX_SKIPPED_KEYS: usize = 2048;
+/// 重複判定用に覚えておく過去の受信チェーンの数。
+pub const MAX_PREV_DHRS: usize = 16;
 
 /// メッセージヘッダー(公開情報)。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -50,6 +52,10 @@ impl RatchetHeader {
 
     pub fn decode(bytes: &[u8]) -> SessionResult<Self> {
         let v = kamelio_cbor::decode(bytes)?;
+        // バージョンは厳格に検査する(未知形式の誤処理を防ぐ)。
+        if v.get_uint("v") != Some(1) {
+            return Err(SessionError::MalformedMessage("header version"));
+        }
         let dh = v
             .get_bytes("dh")
             .ok_or(SessionError::MalformedMessage("header dh"))?;
@@ -58,10 +64,15 @@ impl RatchetHeader {
         }
         let mut out = [0u8; 32];
         out.copy_from_slice(dh);
+        // u32 への暗黙切詰で番号が別の値に化けないよう、範囲外は拒否する。
+        let u32field = |k: &'static str| -> SessionResult<u32> {
+            let x = v.get_uint(k).ok_or(SessionError::MalformedMessage(k))?;
+            u32::try_from(x).map_err(|_| SessionError::MalformedMessage("header counter range"))
+        };
         Ok(RatchetHeader {
             dh: out,
-            pn: v.get_uint("pn").ok_or(SessionError::MalformedMessage("header pn"))? as u32,
-            n: v.get_uint("n").ok_or(SessionError::MalformedMessage("header n"))? as u32,
+            pn: u32field("pn")?,
+            n: u32field("n")?,
         })
     }
 }
@@ -129,6 +140,9 @@ pub struct Ratchet {
     skipped: HashMap<SkipKey, Zeroizing<[u8; 32]>>,
     /// DH ラチェットのコンテキスト(セッション識別子で分離)。
     context: Vec<u8>,
+    /// 直近の過去の受信チェーンのラチェット公開鍵(新しい順ではなく古い順、上限つき)。
+    /// 過去チェーンへの重複配送(取得済みメッセージの再着)を判定するために使う。
+    prev_dhrs: std::collections::VecDeque<[u8; 32]>,
 }
 
 impl Ratchet {
@@ -144,7 +158,7 @@ impl Ratchet {
     ) -> SessionResult<Self> {
         let dhs = X25519ReusableSecret::generate();
         let dh_out = dhs.diffie_hellman(&X25519PublicKey::from_bytes(their_ratchet_pub))?;
-        let (rk, cks) = ratchet_root_and_chain(&sk, &dh_out, &context)?;
+        let (rk, cks) = ratchet_root_and_chain(&sk, &dh_out[..], &context)?;
         Ok(Ratchet {
             rk,
             dhs,
@@ -156,6 +170,7 @@ impl Ratchet {
             pn: 0,
             skipped: HashMap::new(),
             context,
+            prev_dhrs: std::collections::VecDeque::new(),
         })
     }
 
@@ -179,7 +194,38 @@ impl Ratchet {
             pn: 0,
             skipped: HashMap::new(),
             context,
+            prev_dhrs: std::collections::VecDeque::new(),
         }
+    }
+
+    /// メッセージのヘッダーのラチェット公開鍵が、このセッションで既知
+    /// (現在の受信チェーン、またはスキップ鍵を持つ過去のチェーン)か。
+    /// DH 計算なしで判定できる(保留の再試行候補の絞り込み用)。
+    pub fn knows_message_chain(&self, bytes: &[u8]) -> bool {
+        let Ok((h, _)) = decode_message(bytes) else {
+            return false;
+        };
+        let Ok(header) = RatchetHeader::decode(&h) else {
+            return false;
+        };
+        self.dhr == Some(header.dh) || self.skipped.keys().any(|(d, _)| *d == header.dh)
+    }
+
+    /// 既に処理済み(または二度と復号できない)メッセージの重複か。
+    /// 既知のチェーン上で、受信位置より前かつスキップ鍵が残っていない番号なら
+    /// 重複配送(取得済みメッセージの再着)である。DH 計算なしで判定する。
+    pub fn is_stale_duplicate(&self, bytes: &[u8]) -> bool {
+        let Ok((h, _)) = decode_message(bytes) else {
+            return false;
+        };
+        let Ok(header) = RatchetHeader::decode(&h) else {
+            return false;
+        };
+        let has_key = self.skipped.contains_key(&(header.dh, header.n));
+        if self.dhr == Some(header.dh) {
+            return header.n < self.nr && !has_key;
+        }
+        self.prev_dhrs.contains(&header.dh) && !has_key
     }
 
     /// 現在の自分のラチェット公開鍵。
@@ -197,6 +243,10 @@ impl Ratchet {
         let mk = expand_message_key_input(&mk_input)?;
         let (key, nonce) = expand_message_key(&mk)?;
 
+        let next_ns = self
+            .ns
+            .checked_add(1)
+            .ok_or(SessionError::ChainTooFarAhead)?;
         let header = RatchetHeader {
             dh: self.public_key(),
             pn: self.pn,
@@ -206,7 +256,7 @@ impl Ratchet {
         let ct = aead::encrypt(&key, &nonce, &header_bytes, plaintext)?;
 
         self.cks = Some(next_cks);
-        self.ns += 1;
+        self.ns = next_ns;
         encode_message(&header_bytes, &ct)
     }
 
@@ -225,7 +275,7 @@ impl Ratchet {
     fn clone_state(&self) -> Ratchet {
         Ratchet {
             rk: Zeroizing::new(*self.rk),
-            dhs: X25519ReusableSecret::from_bytes(*self.dhs.to_bytes()),
+            dhs: self.dhs.duplicate(),
             dhr: self.dhr,
             cks: self.cks.as_ref().map(|c| Zeroizing::new(**c)),
             ckr: self.ckr.as_ref().map(|c| Zeroizing::new(**c)),
@@ -234,6 +284,7 @@ impl Ratchet {
             pn: self.pn,
             skipped: self.skipped.clone(),
             context: self.context.clone(),
+            prev_dhrs: self.prev_dhrs.clone(),
         }
     }
 
@@ -260,7 +311,14 @@ impl Ratchet {
         }
 
         // 3. 現在の受信チェーンで必要分だけ前進する。
+        if header.n < self.nr {
+            return Err(SessionError::DuplicateMessage);
+        }
         self.skip_message_keys(header.n)?;
+        let next_nr = self
+            .nr
+            .checked_add(1)
+            .ok_or(SessionError::ChainTooFarAhead)?;
         let ckr = self
             .ckr
             .as_ref()
@@ -269,7 +327,7 @@ impl Ratchet {
         let mk = expand_message_key_input(&mk_input)?;
         let pt = decrypt_with_mk(&mk, &header_bytes, &ct)?;
         self.ckr = Some(next_ckr);
-        self.nr += 1;
+        self.nr = next_nr;
         Ok(pt)
     }
 
@@ -278,19 +336,25 @@ impl Ratchet {
         self.pn = self.ns;
         self.ns = 0;
         self.nr = 0;
+        if let Some(old) = self.dhr {
+            if self.prev_dhrs.len() >= MAX_PREV_DHRS {
+                self.prev_dhrs.pop_front();
+            }
+            self.prev_dhrs.push_back(old);
+        }
         self.dhr = Some(header.dh);
 
         // 受信チェーン: 相手の新しい鍵と自分の現在の鍵で。
         let their_pub = X25519PublicKey::from_bytes(header.dh);
         let dh_in = self.dhs.diffie_hellman(&their_pub)?;
-        let (rk1, ckr) = ratchet_root_and_chain(&self.rk, &dh_in, &self.context)?;
+        let (rk1, ckr) = ratchet_root_and_chain(&self.rk, &dh_in[..], &self.context)?;
         self.rk = rk1;
         self.ckr = Some(ckr);
 
         // 送信チェーン: 自分の鍵を更新してから。
         self.dhs = X25519ReusableSecret::generate();
         let dh_out = self.dhs.diffie_hellman(&their_pub)?;
-        let (rk2, cks) = ratchet_root_and_chain(&self.rk, &dh_out, &self.context)?;
+        let (rk2, cks) = ratchet_root_and_chain(&self.rk, &dh_out[..], &self.context)?;
         self.rk = rk2;
         self.cks = Some(cks);
         Ok(())
@@ -312,7 +376,10 @@ impl Ratchet {
             if self.skipped.len() >= MAX_SKIPPED_KEYS {
                 return Err(SessionError::ChainTooFarAhead);
             }
-            let ckr = self.ckr.take().expect("checked above");
+            let ckr = self
+                .ckr
+                .take()
+                .ok_or(SessionError::InvalidState("no receiving chain"))?;
             let (next, mk_input) = ratchet_chain_step(&ckr, &self.context)?;
             let mk = expand_message_key_input(&mk_input)?;
             let dh = self
@@ -352,7 +419,8 @@ fn decrypt_with_mk(
 impl Ratchet {
     /// 状態を CBOR にエクスポートする。秘密鍵素材を含むので、
     /// 必ず Vault などの暗号化ストレージに保管すること。
-    pub fn export(&self) -> SessionResult<Vec<u8>> {
+    pub fn export(&self) -> SessionResult<Zeroizing<Vec<u8>>> {
+        // 中間の値ツリー・出力ともに秘密素材を含むため、破棄時にゼロ化する。
         let skipped_arr: Vec<Value> = self
             .skipped
             .iter()
@@ -372,7 +440,7 @@ impl Ratchet {
             Some(x) => Value::bytes(x.to_vec()),
             None => Value::Array(vec![]),
         };
-        let v = Value::map(vec![
+        let v = Zeroizing::new(Value::map(vec![
             ("v", Value::Uint(1)),
             ("rk", Value::bytes(self.rk.to_vec())),
             ("dhs", Value::bytes(self.dhs.to_bytes().to_vec())),
@@ -383,24 +451,28 @@ impl Ratchet {
             ("nr", Value::Uint(self.nr as u64)),
             ("pn", Value::Uint(self.pn as u64)),
             ("context", Value::bytes(self.context.clone())),
+            (
+                "prev_dhrs",
+                Value::Array(self.prev_dhrs.iter().map(|d| Value::bytes(d.to_vec())).collect()),
+            ),
             ("skipped", Value::Array(skipped_arr)),
-        ]);
-        Ok(kamelio_cbor::encode(&v)?)
+        ]));
+        Ok(kamelio_cbor::encode_secret(&v)?)
     }
 
     /// エクスポートされた状態から復元する。
     pub fn import(bytes: &[u8]) -> SessionResult<Ratchet> {
         let err = || SessionError::MalformedMessage("ratchet state");
-        let v = kamelio_cbor::decode(bytes)?;
+        let v = Zeroizing::new(kamelio_cbor::decode(bytes)?);
         if v.get_uint("v") != Some(1) {
             return Err(err());
         }
-        let b32 = |key: &str| -> SessionResult<[u8; 32]> {
+        let b32 = |key: &str| -> SessionResult<Zeroizing<[u8; 32]>> {
             let x = v.get_bytes(key).ok_or_else(err)?;
             if x.len() != 32 {
                 return Err(err());
             }
-            let mut out = [0u8; 32];
+            let mut out = Zeroizing::new([0u8; 32]);
             out.copy_from_slice(x);
             Ok(out)
         };
@@ -431,11 +503,14 @@ impl Ratchet {
             _ => return Err(err()),
         };
         let skipped_v = v.get("skipped").and_then(|x| x.as_array()).ok_or_else(err)?;
-        let mut skipped = HashMap::new();
+        if skipped_v.len() > MAX_SKIPPED_KEYS {
+            return Err(err());
+        }
+        let mut skipped = HashMap::with_capacity(skipped_v.len());
         for item in skipped_v {
             let dh = item.get_bytes("dh").ok_or_else(err)?;
             let mk = item.get_bytes("mk").ok_or_else(err)?;
-            let n = item.get_uint("n").ok_or_else(err)? as u32;
+            let n = u32::try_from(item.get_uint("n").ok_or_else(err)?).map_err(|_| err())?;
             if dh.len() != 32 || mk.len() != 32 {
                 return Err(err());
             }
@@ -445,17 +520,39 @@ impl Ratchet {
             mk_arr.copy_from_slice(mk);
             skipped.insert((dh_arr, n), mk_arr);
         }
+        let u32field = |key: &str| -> SessionResult<u32> {
+            u32::try_from(v.get_uint(key).ok_or_else(err)?).map_err(|_| err())
+        };
+        // 旧形式には無いので任意。
+        let mut prev_dhrs = std::collections::VecDeque::new();
+        if let Some(arr) = v.get("prev_dhrs").and_then(|x| x.as_array()) {
+            if arr.len() > MAX_PREV_DHRS {
+                return Err(err());
+            }
+            for d in arr {
+                let b = d.as_bytes().ok_or_else(err)?;
+                if b.len() != 32 {
+                    return Err(err());
+                }
+                let mut out = [0u8; 32];
+                out.copy_from_slice(b);
+                prev_dhrs.push_back(out);
+            }
+        }
+        let rk = b32("rk")?;
+        let dhs_bytes = b32("dhs")?;
         Ok(Ratchet {
-            rk: Zeroizing::new(b32("rk")?),
-            dhs: X25519ReusableSecret::from_bytes(b32("dhs")?),
+            rk,
+            dhs: X25519ReusableSecret::from_bytes(*dhs_bytes),
             dhr,
             cks: opt32("cks")?,
             ckr: opt32("ckr")?,
-            ns: v.get_uint("ns").ok_or_else(err)? as u32,
-            nr: v.get_uint("nr").ok_or_else(err)? as u32,
-            pn: v.get_uint("pn").ok_or_else(err)? as u32,
+            ns: u32field("ns")?,
+            nr: u32field("nr")?,
+            pn: u32field("pn")?,
             skipped,
             context: v.get_bytes("context").ok_or_else(err)?.to_vec(),
+            prev_dhrs,
         })
     }
 }
@@ -585,6 +682,67 @@ mod tests {
             bob.decrypt(&forged),
             Err(SessionError::ChainTooFarAhead)
         ));
+    }
+
+    #[test]
+    fn header_counter_truncation_rejected() {
+        // n = 2^32 + 5 は u32 切詰で 5 に化けていた。範囲外は形式不正。
+        for (pn, n) in [(0u64, (1u64 << 32) + 5), ((1u64 << 32) + 1, 0u64)] {
+            let raw = kamelio_cbor::encode(&Value::map(vec![
+                ("v", Value::Uint(1)),
+                ("dh", Value::bytes(vec![9u8; 32])),
+                ("pn", Value::Uint(pn)),
+                ("n", Value::Uint(n)),
+            ]))
+            .unwrap();
+            assert!(matches!(
+                RatchetHeader::decode(&raw),
+                Err(SessionError::MalformedMessage(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn header_without_version_rejected() {
+        let raw = kamelio_cbor::encode(&Value::map(vec![
+            ("dh", Value::bytes(vec![9u8; 32])),
+            ("pn", Value::Uint(0)),
+            ("n", Value::Uint(0)),
+        ]))
+        .unwrap();
+        assert!(RatchetHeader::decode(&raw).is_err());
+    }
+
+    #[test]
+    fn import_rejects_oversized_skipped_cache() {
+        // 改ざん・破損した保存状態でスキップ鍵上限を超えるものは拒否。
+        let (alice, _bob) = setup();
+        let exported = alice.export().unwrap();
+        let v = kamelio_cbor::decode(&exported).unwrap();
+        let entries: Vec<(String, Value)> = match v {
+            Value::Map(e) => e
+                .into_iter()
+                .map(|(k, val)| {
+                    if k == "skipped" {
+                        let items = (0..(MAX_SKIPPED_KEYS as u64 + 1))
+                            .map(|i| {
+                                Value::map(vec![
+                                    ("dh", Value::bytes(vec![1u8; 32])),
+                                    ("n", Value::Uint(i)),
+                                    ("mk", Value::bytes(vec![2u8; 32])),
+                                ])
+                            })
+                            .collect();
+                        (k, Value::Array(items))
+                    } else {
+                        (k, val)
+                    }
+                })
+                .collect(),
+            _ => panic!("map"),
+        };
+        let evil = kamelio_cbor::encode(&Value::map(entries)).unwrap();
+        assert!(Ratchet::import(&evil).is_err());
     }
 
     #[test]

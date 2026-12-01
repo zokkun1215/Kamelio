@@ -3,7 +3,7 @@
 //! 時刻はテスト容易性のため引数で受け取る。ネットワーク実装時は
 //! システム時刻を渡せばよい。
 
-use kamelio_core::mailbox::{self, MailboxOp};
+use kamelio_core::mailbox::{self, MailboxOp, ProofRequest};
 use kamelio_crypto::hash::sha256;
 use kamelio_crypto::mac::HMAC_LEN;
 use std::collections::HashMap;
@@ -13,8 +13,51 @@ use std::collections::HashMap;
 pub const MAX_BLOB_LEN: usize = 1024 * 1024;
 /// メールボックスあたりの保管上限。
 pub const MAX_ENVELOPES_PER_MAILBOX: usize = 1024;
+/// メールボックスあたりの保管バイト上限(blob 合計)。
+pub const MAX_MAILBOX_BYTES: usize = 32 * 1024 * 1024;
+/// ノード全体のエンベロープ保管バイト上限(blob 合計)。
+/// 預け入れ・新規登録は無認証なので、全体上限がないと
+/// メールボックスの大量作成と充填でノードのメモリを枯渇させられる。
+pub const MAX_TOTAL_ENVELOPE_BYTES: usize = 1024 * 1024 * 1024;
+/// 登録できるメールボックス数の上限(無認証の新規登録による枯渇対策)。
+pub const MAX_MAILBOXES: usize = 100_000;
+/// エンベロープ 1 件あたりの保管オーバーヘッド見積もり(構造体・id・確保)。
+/// 容量計上は `blob.len() + ENVELOPE_OVERHEAD` で行う。blob 長だけを数えると、
+/// 極小 blob を大量に預けて計上の数十倍のメモリを消費させられる。
+pub const ENVELOPE_OVERHEAD: usize = 128;
+/// 受領確認・削除要求 1 回で指定できる id の最大数。
+/// (メールボックスの件数上限と同じ。超過は処理せず拒否する)
+pub const MAX_IDS_PER_REQUEST: usize = MAX_ENVELOPES_PER_MAILBOX;
+/// メールボックス ID の最大長。正規の ID は 32 バイト(HMAC 出力)。
+/// 長さ無制限だと ID 自体でメモリを枯渇させられる。
+pub const MAX_MAILBOX_ID_LEN: usize = 64;
+/// エンベロープの保管期間の上限(秒)。30 日。
+/// 送信者が遠未来の期限を指定しても、ここで丸める(ノードローカル方針)。
+pub const MAX_ENVELOPE_TTL_SECS: u64 = 30 * 24 * 3600;
+/// 1 回の取得で返す blob 合計バイトの上限。
+///
+/// 応答はワイヤのフレーム上限(kamelio-net の 2 MiB)に収まらなければ
+/// クライアントに拒否され、メールボックスが恒久的に取得不能になる
+/// (2 通の 1 MiB 預け入れで誰でも起こせる DoS)。古い順にこの予算まで
+/// 返し、残りは受領確認後の次回取得で返す。1 件は必ず収まる。
+pub const MAX_FETCH_BYTES: usize = MAX_BLOB_LEN + MAX_BLOB_LEN / 2;
+/// 取得応答 1 件あたりのエンコード上のオーバーヘッド見積もり(id・ヘッダー)。
+pub const FETCH_ENTRY_OVERHEAD: usize = 64;
+/// メールボックスごとの使用済みチャレンジ記録の上限。
+///
+/// チャレンジ自体はノードの MAC で自己検証できる(発行時に保存しない)ため、
+/// 発行の大量要求で正規の未使用チャレンジが失効することはない。使い捨ては
+/// メールボックスごとの使用済み記録で強制する。記録は証明の検証に成功した
+/// ときだけ追加される(= そのメールボックスのケイパビリティ保持者しか増やせない)
+/// ため、第三者が記録を押し流して捕獲済みの証明を再利用することはできない。
+/// 有効期限内の記録は忘れず、上限に達したら新たな操作を拒否する。
+pub const MAX_CONSUMED_PER_MAILBOX: usize = 1024;
 /// チャレンジの有効期間(秒)。
 pub const CHALLENGE_TTL_SECS: u64 = 60;
+/// ノード全体で同時に保持する使用済みチャレンジ記録の上限。
+/// メールボックスごとの上限(1024)だけでは 10 万メールボックス × 1024 件で
+/// 数 GiB を恒久占有されうるため、全体上限と期限切れ一括掃除を併用する。
+pub const MAX_TOTAL_CONSUMED: usize = 65_536;
 
 #[derive(Debug, PartialEq)]
 pub enum DeliveryError {
@@ -32,6 +75,8 @@ pub enum DeliveryError {
     UnknownEnvelope,
     /// オブジェクトの版が巻き戻っている(配布層の巻き戻し防止)。
     VersionRollback,
+    /// 既に期限切れのオブジェクトを保管しようとした。
+    ObjectExpired,
 }
 
 impl std::fmt::Display for DeliveryError {
@@ -44,11 +89,21 @@ impl std::error::Error for DeliveryError {}
 pub type DeliveryResult<T> = Result<T, DeliveryError>;
 
 /// メールボックスに登録されるケイパビリティ鍵(操作ごとに分離、§18.4)。
+/// 破棄時にすべての秘密鍵をゼロ化する。
 #[derive(Clone)]
 pub struct Caps {
     pub read: [u8; 32],
     pub ack: [u8; 32],
     pub delete: [u8; 32],
+}
+
+impl Drop for Caps {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.read.zeroize();
+        self.ack.zeroize();
+        self.delete.zeroize();
+    }
 }
 
 /// 保管されたエンベロープ。blob はノードにとって不透明な暗号文。
@@ -59,9 +114,18 @@ pub struct Envelope {
     pub blob: Vec<u8>,
     pub deposited_at: u64,
     pub expires_at: u64,
+    /// 最後に取得応答で返した順番(0 = 未返却)。取得は返却が古い順に行い、
+    /// 受領確認されないまま残るエンベロープ(ごみ・一時的に処理できないもの)が
+    /// 取得の先頭を塞がないようにする(ノードローカルの方針)。
+    pub fetched: u64,
 }
 
 impl Envelope {
+    /// 容量計上上のコスト(blob + 1 件あたりのオーバーヘッド)。
+    pub fn cost(&self) -> usize {
+        self.blob.len() + ENVELOPE_OVERHEAD
+    }
+
     /// 新しいエンベロープを作る。id は内容ハッシュ。
     pub fn new(blob: Vec<u8>, deposited_at: u64, expires_at: u64) -> Self {
         Envelope {
@@ -69,6 +133,7 @@ impl Envelope {
             blob,
             deposited_at,
             expires_at,
+            fetched: 0,
         }
     }
 }
@@ -76,13 +141,69 @@ impl Envelope {
 struct Mailbox {
     caps: Caps,
     envelopes: Vec<Envelope>,
+    /// envelopes の容量計上の合計(`Envelope::cost` の和)。
+    bytes: usize,
+    /// 使用済みチャレンジ → 期限(使い捨ての強制、証明成功時のみ記録)。
+    consumed: HashMap<[u8; 32], u64>,
+}
+
+impl Mailbox {
+    /// 空または過剰に余った envelopes の容量を返還する(メールボックス大量作成時の
+    /// Vec 容量残留によるヒープ枯渇を防ぐ)。
+    fn shrink_envelopes(&mut self) {
+        if self.envelopes.is_empty() {
+            self.envelopes = Vec::new();
+        } else if self.envelopes.capacity() > 16 && self.envelopes.len() * 4 < self.envelopes.capacity() {
+            self.envelopes.shrink_to_fit();
+        }
+    }
+
+    /// 期限切れを除去し、除去した計上バイト数を返す。
+    fn purge_expired(&mut self, now: u64) -> usize {
+        let before = self.bytes;
+        self.envelopes.retain(|e| e.expires_at > now);
+        self.shrink_envelopes();
+        self.bytes = self.envelopes.iter().map(Envelope::cost).sum();
+        before.saturating_sub(self.bytes)
+    }
+
+    /// 期限切れの使用済みチャレンジ記録を除去し、空きバケットを返還する。
+    /// 除去した件数を返す。
+    fn purge_consumed(&mut self, now: u64) -> usize {
+        let before = self.consumed.len();
+        if before == 0 {
+            return 0;
+        }
+        self.consumed.retain(|_, exp| *exp > now);
+        let after = self.consumed.len();
+        if after == 0 {
+            // 空になったハッシュテーブルは再生成して確保済み容量を確実に解放する。
+            self.consumed = HashMap::new();
+        } else if self.consumed.capacity() > 64 && after * 4 < self.consumed.capacity() {
+            self.consumed.shrink_to_fit();
+        }
+        before.saturating_sub(after)
+    }
 }
 
 /// メールボックスノード。
 pub struct MailboxNode {
     mailboxes: HashMap<Vec<u8>, Mailbox>,
-    /// 発行済みチャレンジ。消費時に削除する(使い捨て)。
-    challenges: HashMap<[u8; 32], u64>,
+    /// チャレンジの MAC 鍵(ノード起動ごとに生成)。
+    /// チャレンジ = nonce(16) || HMAC(鍵, nonce || expiry) の先頭 16 バイト。
+    challenge_key: kamelio_crypto::aead::AeadKey,
+    /// 取得応答の返却順を数えるカウンタ(Envelope::fetched)。
+    fetch_counter: u64,
+    /// 全メールボックスの容量計上の合計。
+    total_bytes: usize,
+    /// 全メールボックスの使用済みチャレンジ記録の合計件数。
+    total_consumed: usize,
+    /// 直近の全体掃除の時刻(全体ミューテックスを握った全件走査を
+    /// 上限付近の預け入れのたびに行わないよう、1 秒に 1 回へ制限する)。
+    last_sweep: Option<u64>,
+    /// 直近の使用済みチャレンジ全体掃除の時刻(1 秒に 1 回へ制限)。
+    last_consumed_sweep: Option<u64>,
+
     /// 公開オブジェクトストア(§7.2/§19.1)。
     pub objects: crate::objects::ObjectStore,
 }
@@ -97,30 +218,134 @@ impl MailboxNode {
     pub fn new() -> Self {
         MailboxNode {
             mailboxes: HashMap::new(),
-            challenges: HashMap::new(),
+            challenge_key: kamelio_crypto::aead::generate_key(),
+            fetch_counter: 0,
+            total_bytes: 0,
+            total_consumed: 0,
+            last_sweep: None,
+            last_consumed_sweep: None,
             objects: crate::objects::ObjectStore::new(),
         }
     }
 
-    /// メールボックスを登録する。端末との初期登録手続きでケイパビリティ
-    /// 鍵を共有する(登録自体の認証はネットワーク層の責務)。
-    pub fn register(&mut self, mailbox_id: &[u8], caps: Caps) {
+    /// メールボックスを登録する。
+    ///
+    /// 新規登録は認証なしで受け付ける(メールボックス ID はマスター秘密から
+    /// 一方向に導出され、推測不能であることが前提)。既存メールボックスの
+    /// 上書きは乗っ取りにあたるため、旧 delete ケイパビリティでの証明
+    /// (チャレンジ応答、MailboxOp::Delete として計算)を要求する。
+    /// 証明のチャレンジは成否にかかわらず消費する。
+    pub fn register(
+        &mut self,
+        mailbox_id: &[u8],
+        caps: Caps,
+        overwrite_proof: Option<(&[u8; 32], u64, &[u8; HMAC_LEN])>,
+        now: u64,
+    ) -> DeliveryResult<()> {
+        if mailbox_id.is_empty() || mailbox_id.len() > MAX_MAILBOX_ID_LEN {
+            return Err(DeliveryError::CapacityExceeded);
+        }
+        if self.mailboxes.contains_key(mailbox_id) {
+            // 上書き: 旧 delete 鍵の証明が必須。
+            let (challenge, expiry, proof) =
+                overwrite_proof.ok_or(DeliveryError::ProofInvalid)?;
+            // 証明は新しいケイパビリティに束縛される(経路上での差し替え・
+            // 削除要求の証明の流用による乗っ取りを防ぐ)。
+            let req = ProofRequest::RegisterOverwrite {
+                read: &caps.read,
+                ack: &caps.ack,
+                delete: &caps.delete,
+            };
+            self.verify(mailbox_id, challenge, expiry, proof, &req, now)?;
+            // 鍵だけを差し替え、保管中のエンベロープと使用済み記録は保持する
+            // (再登録で未配達のメッセージが消えないように)。
+            let mbox = self
+                .mailboxes
+                .get_mut(mailbox_id)
+                .ok_or(DeliveryError::UnknownMailbox)?;
+            mbox.caps = caps;
+            return Ok(());
+        } else if self.mailboxes.len() >= MAX_MAILBOXES {
+            // 登録済み ID は回収しない。回収すると公開されている ID が無認証の
+            // 新規登録に開放され、第三者に乗っ取られる(上書きには旧 delete
+            // ケイパビリティの証明が要るが、回収後はそれが失われる)。
+            // 上限到達時の新規登録拒否は受容済みの設計判断(AGENTS.md)。
+            return Err(DeliveryError::CapacityExceeded);
+        }
         self.mailboxes.insert(
             mailbox_id.to_vec(),
             Mailbox {
                 caps,
                 envelopes: Vec::new(),
+                bytes: 0,
+                consumed: HashMap::new(),
             },
         );
+        Ok(())
     }
 
     /// チャレンジを発行する(§18.4: ノード発行の使い捨て乱数)。
     /// 返り値は `(challenge, expiry)`。
+    ///
+    /// チャレンジは `nonce || MAC(nonce, expiry)` で自己検証でき、発行時には
+    /// 何も保存しない。無認証の大量発行でもメモリは増えず、正規の未使用
+    /// チャレンジが押し出されて失効することもない。使い捨ては検証時に
+    /// 使用済み記録で強制する。ワイヤ上は従来どおり 32 バイトの不透明値。
     pub fn issue_challenge(&mut self, now: u64) -> ([u8; 32], u64) {
-        let challenge: [u8; 32] = kamelio_crypto::rng::random_bytes();
-        let expiry = now + CHALLENGE_TTL_SECS;
-        self.challenges.insert(challenge, expiry);
+        let nonce: [u8; 16] = kamelio_crypto::rng::random_bytes();
+        let expiry = now.saturating_add(CHALLENGE_TTL_SECS);
+        let tag = challenge_tag(&self.challenge_key, &nonce, expiry);
+        let mut challenge = [0u8; 32];
+        challenge[..16].copy_from_slice(&nonce);
+        challenge[16..].copy_from_slice(&tag);
         (challenge, expiry)
+    }
+
+    /// チャレンジの真正性(ノードの MAC)と期限を検査する。
+    fn check_challenge(&self, challenge: &[u8; 32], expiry: u64, now: u64) -> DeliveryResult<()> {
+        let tag = challenge_tag(&self.challenge_key, &challenge[..16], expiry);
+        if !ct_eq(&tag, &challenge[16..]) {
+            return Err(DeliveryError::ChallengeInvalid);
+        }
+        if expiry > now.saturating_add(CHALLENGE_TTL_SECS) {
+            return Err(DeliveryError::ChallengeInvalid);
+        }
+        if now >= expiry {
+            // 真正だが期限切れ(クライアントは新しいチャレンジで再試行すればよい)。
+            return Err(DeliveryError::ProofExpired);
+        }
+        Ok(())
+    }
+
+    /// 全メールボックスの期限切れエンベロープ・使用済みチャレンジを掃除する。
+    /// 1 秒に 1 回に制限する。
+    fn purge_all_expired(&mut self, now: u64) {
+        if self.last_sweep == Some(now) {
+            return;
+        }
+        self.last_sweep = Some(now);
+        let mut freed = 0usize;
+        let mut freed_consumed = 0usize;
+        for mbox in self.mailboxes.values_mut() {
+            freed += mbox.purge_expired(now);
+            freed_consumed += mbox.purge_consumed(now);
+        }
+        self.total_bytes = self.total_bytes.saturating_sub(freed);
+        self.total_consumed = self.total_consumed.saturating_sub(freed_consumed);
+        self.last_consumed_sweep = Some(now);
+    }
+
+    /// 全メールボックスの期限切れ使用済みチャレンジを掃除する(1 秒に 1 回)。
+    fn purge_all_consumed(&mut self, now: u64) {
+        if self.last_consumed_sweep == Some(now) {
+            return;
+        }
+        self.last_consumed_sweep = Some(now);
+        let mut freed = 0usize;
+        for mbox in self.mailboxes.values_mut() {
+            freed += mbox.purge_consumed(now);
+        }
+        self.total_consumed = self.total_consumed.saturating_sub(freed);
     }
 
     /// 暗号文を預ける。送信側は認証なしで預けられる
@@ -135,24 +360,65 @@ impl MailboxNode {
         if blob.len() > MAX_BLOB_LEN {
             return Err(DeliveryError::CapacityExceeded);
         }
+        if expires_at <= now {
+            return Err(DeliveryError::ObjectExpired);
+        }
+        if !self.mailboxes.contains_key(mailbox_id) {
+            return Err(DeliveryError::UnknownMailbox);
+        }
+        // 保管期間はノードの上限で丸める(遠未来の期限による恒久占有を防ぐ)。
+        let expires_at = expires_at.min(now.saturating_add(MAX_ENVELOPE_TTL_SECS));
+        // 同一内容の再送(保管済み)は容量に関わらず成功扱い(冪等)。
+        // ただし先回りして短い期限で預け入れられた場合でも正規送信者の期限を
+        // 反映できるよう、期限切れなら更新し、期限内なら長い方へ延長する。
+        let dup_id = sha256(&blob);
+        if let Some(mbox) = self.mailboxes.get_mut(mailbox_id) {
+            if let Some(existing) = mbox.envelopes.iter_mut().find(|e| e.id == dup_id) {
+                if existing.expires_at <= now {
+                    existing.deposited_at = now;
+                    existing.expires_at = expires_at;
+                } else {
+                    existing.expires_at = existing.expires_at.max(expires_at);
+                }
+                return Ok(dup_id);
+            }
+        }
+        // 全体上限に達していれば期限切れを掃除してから再判定する。
+        let cost = blob.len() + ENVELOPE_OVERHEAD;
+        if self.total_bytes.saturating_add(cost) > MAX_TOTAL_ENVELOPE_BYTES {
+            self.purge_all_expired(now);
+            if self.total_bytes.saturating_add(cost) > MAX_TOTAL_ENVELOPE_BYTES {
+                return Err(DeliveryError::CapacityExceeded);
+            }
+        }
         let mbox = self
             .mailboxes
             .get_mut(mailbox_id)
             .ok_or(DeliveryError::UnknownMailbox)?;
-        if mbox.envelopes.len() >= MAX_ENVELOPES_PER_MAILBOX {
-            return Err(DeliveryError::CapacityExceeded);
-        }
         let env = Envelope::new(blob, now, expires_at);
         let id = env.id;
-        // 同一内容の重複保管はしない(§7.3: 重複は受信側でも排除するが、
-        // ノード側で無駄な保管を増やさない)。
-        if !mbox.envelopes.iter().any(|e| e.id == id) {
-            mbox.envelopes.push(env);
+        if mbox.envelopes.len() >= MAX_ENVELOPES_PER_MAILBOX
+            || mbox.bytes.saturating_add(cost) > MAX_MAILBOX_BYTES
+        {
+            let freed = mbox.purge_expired(now);
+            self.total_bytes = self.total_bytes.saturating_sub(freed);
+            if mbox.envelopes.len() >= MAX_ENVELOPES_PER_MAILBOX
+                || mbox.bytes.saturating_add(cost) > MAX_MAILBOX_BYTES
+            {
+                return Err(DeliveryError::CapacityExceeded);
+            }
         }
+        mbox.bytes += cost;
+        self.total_bytes += cost;
+        mbox.envelopes.push(env);
         Ok(id)
     }
 
     /// 暗号文を取得する(Read)。取得しても削除はしない(§7.3)。
+    ///
+    /// 応答は古い順に `MAX_FETCH_BYTES` の予算内で返す(フレーム上限超過で
+    /// メールボックスが取得不能になるのを防ぐ)。残りは受領確認後の
+    /// 次回取得で返る。
     pub fn fetch(
         &mut self,
         mailbox_id: &[u8],
@@ -161,15 +427,36 @@ impl MailboxNode {
         proof: &[u8; HMAC_LEN],
         now: u64,
     ) -> DeliveryResult<Vec<Envelope>> {
-        let caps = self.verify(mailbox_id, challenge, expiry, proof, MailboxOp::Read, now)?;
-        let _ = caps;
+        self.verify(mailbox_id, challenge, expiry, proof, &ProofRequest::Read, now)?;
         let mbox = self
             .mailboxes
             .get_mut(mailbox_id)
             .ok_or(DeliveryError::UnknownMailbox)?;
         // 期限切れは purge してから返す。
-        mbox.envelopes.retain(|e| e.expires_at > now);
-        Ok(mbox.envelopes.clone())
+        let freed = mbox.purge_expired(now);
+        // 返却が古い順(未返却を最優先、同順位は預け入れ順)に予算まで返す。
+        // 受領確認されずに残るものは次回以降は後回しになり、先頭を塞がない。
+        let mut order: Vec<usize> = (0..mbox.envelopes.len()).collect();
+        order.sort_by_key(|&i| (mbox.envelopes[i].fetched, i));
+        let mut page = Vec::new();
+        let mut chosen = Vec::new();
+        let mut budget = 0usize;
+        for i in order {
+            let e = &mbox.envelopes[i];
+            let cost = e.blob.len() + FETCH_ENTRY_OVERHEAD;
+            if !page.is_empty() && budget + cost > MAX_FETCH_BYTES {
+                break;
+            }
+            budget += cost;
+            page.push(e.clone());
+            chosen.push(i);
+        }
+        for i in chosen {
+            self.fetch_counter = self.fetch_counter.saturating_add(1);
+            mbox.envelopes[i].fetched = self.fetch_counter;
+        }
+        self.total_bytes = self.total_bytes.saturating_sub(freed);
+        Ok(page)
     }
 
     /// 受領確認(Ack)。確認済みのエンベロープを削除する。
@@ -184,7 +471,10 @@ impl MailboxNode {
         proof: &[u8; HMAC_LEN],
         now: u64,
     ) -> DeliveryResult<usize> {
-        self.verify(mailbox_id, challenge, expiry, proof, MailboxOp::Ack, now)?;
+        if envelope_ids.len() > MAX_IDS_PER_REQUEST {
+            return Err(DeliveryError::CapacityExceeded);
+        }
+        self.verify(mailbox_id, challenge, expiry, proof, &ProofRequest::Ack(envelope_ids), now)?;
         self.remove_envelopes(mailbox_id, envelope_ids)
     }
 
@@ -198,7 +488,10 @@ impl MailboxNode {
         proof: &[u8; HMAC_LEN],
         now: u64,
     ) -> DeliveryResult<usize> {
-        self.verify(mailbox_id, challenge, expiry, proof, MailboxOp::Delete, now)?;
+        if envelope_ids.len() > MAX_IDS_PER_REQUEST {
+            return Err(DeliveryError::CapacityExceeded);
+        }
+        self.verify(mailbox_id, challenge, expiry, proof, &ProofRequest::Delete(envelope_ids), now)?;
         self.remove_envelopes(mailbox_id, envelope_ids)
     }
 
@@ -212,7 +505,15 @@ impl MailboxNode {
             .get_mut(mailbox_id)
             .ok_or(DeliveryError::UnknownMailbox)?;
         let before = mbox.envelopes.len();
-        mbox.envelopes.retain(|e| !ids.contains(&e.id));
+        let before_bytes = mbox.bytes;
+        // 件数 × id 数の線形探索を避ける(全体ミューテックスの占有対策)。
+        let targets: std::collections::HashSet<&[u8; 32]> = ids.iter().collect();
+        mbox.envelopes.retain(|e| !targets.contains(&e.id));
+        mbox.shrink_envelopes();
+        mbox.bytes = mbox.envelopes.iter().map(Envelope::cost).sum();
+        self.total_bytes = self
+            .total_bytes
+            .saturating_sub(before_bytes.saturating_sub(mbox.bytes));
         Ok(before - mbox.envelopes.len())
     }
 
@@ -223,34 +524,72 @@ impl MailboxNode {
         challenge: &[u8; 32],
         expiry: u64,
         proof: &[u8; HMAC_LEN],
-        op: MailboxOp,
+        req: &ProofRequest<'_>,
         now: u64,
     ) -> DeliveryResult<()> {
-        // チャレンジは一度きり。取り出して消費する。
-        let ch_expiry = self
-            .challenges
-            .remove(challenge)
-            .ok_or(DeliveryError::ChallengeInvalid)?;
-        if now >= ch_expiry || expiry != ch_expiry {
-            return Err(DeliveryError::ChallengeInvalid);
+        self.check_challenge(challenge, expiry, now)?;
+        if !self.mailboxes.contains_key(mailbox_id) {
+            return Err(DeliveryError::UnknownMailbox);
         }
-        if now >= expiry {
-            return Err(DeliveryError::ProofExpired);
+        // ノード全体の使用済みチャレンジ数が上限に近ければ期限切れを掃除する。
+        if self.total_consumed >= MAX_TOTAL_CONSUMED {
+            self.purge_all_consumed(now);
         }
         let mbox = self
             .mailboxes
-            .get(mailbox_id)
+            .get_mut(mailbox_id)
             .ok_or(DeliveryError::UnknownMailbox)?;
-        let cap = match op {
+        // 使い捨て: このメールボックスで使用済みなら拒否する。
+        let freed = mbox.purge_consumed(now);
+        self.total_consumed = self.total_consumed.saturating_sub(freed);
+        if mbox.consumed.contains_key(challenge) {
+            return Err(DeliveryError::ChallengeInvalid);
+        }
+        if mbox.consumed.len() >= MAX_CONSUMED_PER_MAILBOX
+            || self.total_consumed >= MAX_TOTAL_CONSUMED
+        {
+            // 有効期限内の記録は忘れない(忘れると捕獲済み証明を再利用される)。
+            return Err(DeliveryError::ChallengeInvalid);
+        }
+        let cap = match req.capability() {
             MailboxOp::Read => &mbox.caps.read,
             MailboxOp::Ack => &mbox.caps.ack,
             MailboxOp::Delete => &mbox.caps.delete,
         };
-        if !mailbox::verify_proof(cap, mailbox_id, op, challenge, expiry, proof) {
+        // 証明(HMAC-SHA-256)は推測不能なので、失敗した試行ではチャレンジを
+        // 消費しない。成功時だけ記録する(第三者は記録を増やせない)。
+        if !mailbox::verify_proof(cap, mailbox_id, req, challenge, expiry, proof) {
             return Err(DeliveryError::ProofInvalid);
         }
+        mbox.consumed.insert(*challenge, expiry);
+        self.total_consumed += 1;
         Ok(())
     }
+}
+
+/// チャレンジの MAC(先頭 16 バイト)。
+fn challenge_tag(key: &[u8; 32], nonce: &[u8], expiry: u64) -> [u8; 16] {
+    let mut msg = Vec::with_capacity(32 + nonce.len());
+    msg.extend_from_slice(b"kamelio-node-challenge-v1");
+    msg.push(0);
+    msg.extend_from_slice(nonce);
+    msg.extend_from_slice(&expiry.to_be_bytes());
+    let full = kamelio_crypto::mac::hmac_sha256(key, &msg);
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&full[..16]);
+    out
+}
+
+/// 定数時間の比較。
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut acc = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        acc |= x ^ y;
+    }
+    std::hint::black_box(acc) == 0
 }
 
 #[cfg(test)]
@@ -267,13 +606,17 @@ mod tests {
             delete: *mailbox::derive_capability(&master, b"node-1", &mbox, MailboxOp::Delete)
                 .unwrap(),
         };
-        node.register(&mbox, caps);
+        node.register(&mbox, caps, None, 1000).unwrap();
         (node, mbox, master)
     }
 
-    fn prove_for(master: &[u8; 32], mbox: &[u8], op: MailboxOp, ch: &[u8; 32], exp: u64) -> [u8; HMAC_LEN] {
-        let cap = mailbox::derive_capability(master, b"node-1", mbox, op).unwrap();
-        mailbox::prove(&cap, mbox, op, ch, exp)
+    fn prove_for(master: &[u8; 32], mbox: &[u8], req: ProofRequest<'_>, ch: &[u8; 32], exp: u64) -> [u8; HMAC_LEN] {
+        let cap = mailbox::derive_capability(master, b"node-1", mbox, req.capability()).unwrap();
+        mailbox::prove(&cap, mbox, &req, ch, exp)
+    }
+
+    fn overwrite_req(c: &Caps) -> ProofRequest<'_> {
+        ProofRequest::RegisterOverwrite { read: &c.read, ack: &c.ack, delete: &c.delete }
     }
 
     #[test]
@@ -282,21 +625,21 @@ mod tests {
         let id = node.deposit(&mbox, b"ciphertext".to_vec(), 1000, 2000).unwrap();
 
         let (ch, exp) = node.issue_challenge(1000);
-        let proof = prove_for(&master, &mbox, MailboxOp::Read, &ch, exp);
+        let proof = prove_for(&master, &mbox, ProofRequest::Read, &ch, exp);
         let envs = node.fetch(&mbox, &ch, exp, &proof, 1001).unwrap();
         assert_eq!(envs.len(), 1);
         assert_eq!(envs[0].id, id);
         // 取得しても消えない(§7.3)。
         let (ch2, exp2) = node.issue_challenge(1002);
-        let proof2 = prove_for(&master, &mbox, MailboxOp::Read, &ch2, exp2);
+        let proof2 = prove_for(&master, &mbox, ProofRequest::Read, &ch2, exp2);
         assert_eq!(node.fetch(&mbox, &ch2, exp2, &proof2, 1002).unwrap().len(), 1);
 
         // Ack で削除される。
         let (ch3, exp3) = node.issue_challenge(1003);
-        let proof3 = prove_for(&master, &mbox, MailboxOp::Ack, &ch3, exp3);
+        let proof3 = prove_for(&master, &mbox, ProofRequest::Ack(&[id]), &ch3, exp3);
         assert_eq!(node.ack(&mbox, &[id], &ch3, exp3, &proof3, 1003).unwrap(), 1);
         let (ch4, exp4) = node.issue_challenge(1004);
-        let proof4 = prove_for(&master, &mbox, MailboxOp::Read, &ch4, exp4);
+        let proof4 = prove_for(&master, &mbox, ProofRequest::Read, &ch4, exp4);
         assert!(node.fetch(&mbox, &ch4, exp4, &proof4, 1004).unwrap().is_empty());
     }
 
@@ -307,7 +650,7 @@ mod tests {
         let (ch, exp) = node.issue_challenge(1000);
         // read の証明は正しい操作で作る必要がある。delete 用鍵の証明で read はできない。
         let delete_cap = mailbox::derive_capability(&master, b"node-1", &mbox, MailboxOp::Delete).unwrap();
-        let bad = mailbox::prove(&delete_cap, &mbox, MailboxOp::Delete, &ch, exp);
+        let bad = mailbox::prove(&delete_cap, &mbox, &ProofRequest::Delete(&[]), &ch, exp);
         assert!(matches!(
             node.fetch(&mbox, &ch, exp, &bad, 1000),
             Err(DeliveryError::ProofInvalid)
@@ -319,7 +662,7 @@ mod tests {
         let (mut node, mbox, master) = setup();
         node.deposit(&mbox, b"x".to_vec(), 1000, 2000).unwrap();
         let (ch, exp) = node.issue_challenge(1000);
-        let proof = prove_for(&master, &mbox, MailboxOp::Read, &ch, exp);
+        let proof = prove_for(&master, &mbox, ProofRequest::Read, &ch, exp);
         node.fetch(&mbox, &ch, exp, &proof, 1000).unwrap();
         // 同じチャレンジの再利用はリプレイとして拒否(§18.4)。
         assert!(matches!(
@@ -329,14 +672,19 @@ mod tests {
     }
 
     #[test]
-    fn failed_proof_still_consumes_challenge() {
-        // 総当たり対策: 証明が間違っていてもチャレンジは消費する。
+    fn failed_proof_is_rejected_and_not_recorded() {
+        // 証明(HMAC-SHA-256)の総当たりは不可能なので、失敗した試行は記録しない
+        // (第三者が使用済み記録を増やせないようにする)。成功後は再使用不可。
         let (mut node, mbox, master) = setup();
         let (ch, exp) = node.issue_challenge(1000);
-        let mut bad = prove_for(&master, &mbox, MailboxOp::Read, &ch, exp);
+        let mut bad = prove_for(&master, &mbox, ProofRequest::Read, &ch, exp);
         bad[0] ^= 1;
-        assert!(node.fetch(&mbox, &ch, exp, &bad, 1000).is_err());
-        let good = prove_for(&master, &mbox, MailboxOp::Read, &ch, exp);
+        assert!(matches!(
+            node.fetch(&mbox, &ch, exp, &bad, 1000),
+            Err(DeliveryError::ProofInvalid)
+        ));
+        let good = prove_for(&master, &mbox, ProofRequest::Read, &ch, exp);
+        assert!(node.fetch(&mbox, &ch, exp, &good, 1000).is_ok());
         assert!(matches!(
             node.fetch(&mbox, &ch, exp, &good, 1000),
             Err(DeliveryError::ChallengeInvalid)
@@ -348,7 +696,7 @@ mod tests {
         let (mut node, mbox, master) = setup();
         node.deposit(&mbox, b"x".to_vec(), 1000, 1500).unwrap();
         let (ch, exp) = node.issue_challenge(1600);
-        let proof = prove_for(&master, &mbox, MailboxOp::Read, &ch, exp);
+        let proof = prove_for(&master, &mbox, ProofRequest::Read, &ch, exp);
         // 期限切れのエンベロープは返さない。
         assert!(node.fetch(&mbox, &ch, exp, &proof, 1601).unwrap().is_empty());
     }
@@ -358,7 +706,7 @@ mod tests {
         let (mut node, mbox, master) = setup();
         let id = node.deposit(&mbox, b"to-revoke".to_vec(), 1000, 2000).unwrap();
         let (ch, exp) = node.issue_challenge(1000);
-        let proof = prove_for(&master, &mbox, MailboxOp::Delete, &ch, exp);
+        let proof = prove_for(&master, &mbox, ProofRequest::Delete(&[id]), &ch, exp);
         assert_eq!(node.delete(&mbox, &[id], &ch, exp, &proof, 1000).unwrap(), 1);
     }
 
@@ -381,15 +729,394 @@ mod tests {
         ));
     }
 
+
+    #[test]
+    fn fetch_response_is_paged_within_frame_budget() {
+        // 1 MiB 級の blob を複数預けても、1 回の応答は予算内に収まる
+        // (以前は全件を返し、2 MiB のフレーム上限を超えて取得不能になった)。
+        let (mut node, mbox, master) = setup();
+        for i in 0..4u8 {
+            let mut blob = vec![i; MAX_BLOB_LEN];
+            blob[0] = i;
+            node.deposit(&mbox, blob, 1000, 2000).unwrap();
+        }
+        let (ch, exp) = node.issue_challenge(1000);
+        let proof = prove_for(&master, &mbox, ProofRequest::Read, &ch, exp);
+        let page = node.fetch(&mbox, &ch, exp, &proof, 1000).unwrap();
+        let bytes: usize = page.iter().map(|e| e.blob.len() + FETCH_ENTRY_OVERHEAD).sum();
+        assert_eq!(page.len(), 1, "only one 1 MiB envelope fits the budget");
+        assert!(bytes <= MAX_FETCH_BYTES);
+        // 受領確認すると次のページが返る(進行が保証される)。
+        let ids: Vec<[u8; 32]> = page.iter().map(|e| e.id).collect();
+        let (ch2, exp2) = node.issue_challenge(1000);
+        let ack = prove_for(&master, &mbox, ProofRequest::Ack(&ids), &ch2, exp2);
+        node.ack(&mbox, &ids, &ch2, exp2, &ack, 1000).unwrap();
+        let (ch3, exp3) = node.issue_challenge(1000);
+        let proof3 = prove_for(&master, &mbox, ProofRequest::Read, &ch3, exp3);
+        let page2 = node.fetch(&mbox, &ch3, exp3, &proof3, 1000).unwrap();
+        assert_eq!(page2.len(), 1);
+        assert_ne!(page2[0].id, page[0].id);
+    }
+
+    #[test]
+    fn small_envelopes_fill_page_in_order() {
+        let (mut node, mbox, master) = setup();
+        let mut ids = Vec::new();
+        for i in 0..10u32 {
+            ids.push(node.deposit(&mbox, i.to_be_bytes().to_vec(), 1000, 2000).unwrap());
+        }
+        let (ch, exp) = node.issue_challenge(1000);
+        let proof = prove_for(&master, &mbox, ProofRequest::Read, &ch, exp);
+        let page = node.fetch(&mbox, &ch, exp, &proof, 1000).unwrap();
+        let got: Vec<[u8; 32]> = page.iter().map(|e| e.id).collect();
+        assert_eq!(got, ids, "small envelopes all fit, oldest first");
+    }
+
+    #[test]
+    fn envelope_expiry_is_capped() {
+        // 遠未来の期限は MAX_ENVELOPE_TTL_SECS に丸められ、恒久占有できない。
+        let (mut node, mbox, master) = setup();
+        node.deposit(&mbox, b"junk".to_vec(), 1000, u64::MAX).unwrap();
+        let later = 1000 + MAX_ENVELOPE_TTL_SECS;
+        let (ch, exp) = node.issue_challenge(later);
+        let proof = prove_for(&master, &mbox, ProofRequest::Read, &ch, exp);
+        assert!(node.fetch(&mbox, &ch, exp, &proof, later).unwrap().is_empty());
+    }
+
+    #[test]
+    fn mailbox_byte_quota_enforced_and_released() {
+        let (mut node, mbox, master) = setup();
+        let per = MAX_BLOB_LEN;
+        let fit = MAX_MAILBOX_BYTES / (per + ENVELOPE_OVERHEAD);
+        let mut ids = Vec::new();
+        for i in 0..fit {
+            let mut blob = vec![0u8; per];
+            blob[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            ids.push(node.deposit(&mbox, blob, 1000, 2000).unwrap());
+        }
+        let mut over = vec![1u8; per];
+        over[0] = 0xff;
+        assert!(matches!(
+            node.deposit(&mbox, over.clone(), 1000, 2000),
+            Err(DeliveryError::CapacityExceeded)
+        ));
+        assert_eq!(node.total_bytes, fit * (per + ENVELOPE_OVERHEAD));
+        // 受領確認で容量が解放され、全体計上も減る。
+        let (ch, exp) = node.issue_challenge(1000);
+        let ack = prove_for(&master, &mbox, ProofRequest::Ack(&ids[..1]), &ch, exp);
+        node.ack(&mbox, &ids[..1], &ch, exp, &ack, 1000).unwrap();
+        assert_eq!(node.total_bytes, (fit - 1) * (per + ENVELOPE_OVERHEAD));
+        node.deposit(&mbox, over, 1000, 2000).unwrap();
+    }
+
+    #[test]
+    fn tiny_envelopes_are_charged_overhead() {
+        // 極小 blob でも 1 件ごとにオーバーヘッドが計上され、件数 × 構造体の
+        // 実メモリが計上をすり抜けない。
+        let (mut node, mbox, _) = setup();
+        for i in 0..100u32 {
+            node.deposit(&mbox, i.to_be_bytes()[2..].to_vec(), 1000, 2000).unwrap();
+        }
+        assert_eq!(node.total_bytes, 100 * (2 + ENVELOPE_OVERHEAD));
+        // 上限 = 件数 1024 か計上バイトの早い方。
+        const { assert!(MAX_MAILBOX_BYTES / (2 + ENVELOPE_OVERHEAD) >= MAX_ENVELOPES_PER_MAILBOX) };
+    }
+
+    #[test]
+    fn oversized_id_list_rejected() {
+        let (mut node, mbox, master) = setup();
+        let ids = vec![[0u8; 32]; MAX_IDS_PER_REQUEST + 1];
+        let (ch, exp) = node.issue_challenge(1000);
+        let proof = prove_for(&master, &mbox, ProofRequest::Ack(&ids), &ch, exp);
+        assert!(matches!(
+            node.ack(&mbox, &ids, &ch, exp, &proof, 1000),
+            Err(DeliveryError::CapacityExceeded)
+        ));
+    }
+
+    #[test]
+    fn mailbox_count_capped() {
+        let mut node = MailboxNode::new();
+        let caps = Caps { read: [1; 32], ack: [2; 32], delete: [3; 32] };
+        for i in 0..MAX_MAILBOXES as u64 {
+            node.register(&i.to_be_bytes(), caps.clone(), None, 1000).unwrap();
+        }
+        assert!(matches!(
+            node.register(b"one-more", caps.clone(), None, 1000),
+            Err(DeliveryError::CapacityExceeded)
+        ));
+        // 登録済み ID は時間が経っても回収されない(回収すると公開 ID が
+        // 第三者の新規登録に開放され乗っ取られる)。
+        assert!(matches!(
+            node.register(b"one-more", caps, None, 1000 + 365 * 24 * 3600),
+            Err(DeliveryError::CapacityExceeded)
+        ));
+    }
+
+    #[test]
+    fn challenge_flood_does_not_invalidate_legit_challenge() {
+        // 無認証の大量発行でも、正規の未使用チャレンジは失効しない(保存しないため)。
+        let (mut node, mbox, master) = setup();
+        let (ch, exp) = node.issue_challenge(1000);
+        for _ in 0..100_000 {
+            node.issue_challenge(1000);
+        }
+        let p = prove_for(&master, &mbox, ProofRequest::Read, &ch, exp);
+        assert!(node.fetch(&mbox, &ch, exp, &p, 1001).is_ok());
+    }
+
+    #[test]
+    fn register_overwrite_requires_proof() {
+        let (mut node, mbox, master) = setup();
+        // 証明なしの上書きは乗っ取りとして拒否。
+        let evil = Caps { read: [9; 32], ack: [9; 32], delete: [9; 32] };
+        assert!(matches!(
+            node.register(&mbox, evil.clone(), None, 1000),
+            Err(DeliveryError::ProofInvalid)
+        ));
+        // 誤った証明でも拒否。
+        let (ch, exp) = node.issue_challenge(1000);
+        let wrong_cap = [0u8; 32];
+        let bad_proof = mailbox::prove(&wrong_cap, &mbox, &overwrite_req(&evil), &ch, exp);
+        assert!(matches!(
+            node.register(&mbox, evil.clone(), Some((&ch, exp, &bad_proof)), 1000),
+            Err(DeliveryError::ProofInvalid)
+        ));
+        // 正しい旧 delete 鍵の証明があれば上書きできる。
+        let (ch2, exp2) = node.issue_challenge(1000);
+        let delete_cap =
+            mailbox::derive_capability(&master, b"node-1", &mbox, MailboxOp::Delete).unwrap();
+        let good_proof = mailbox::prove(&delete_cap, &mbox, &overwrite_req(&evil), &ch2, exp2);
+        node.register(&mbox, evil, Some((&ch2, exp2, &good_proof)), 1000)
+            .unwrap();
+    }
+
+    #[test]
+    fn overwrite_with_substituted_caps_rejected() {
+        // 経路上の攻撃者が正規の上書き登録要求の新ケイパビリティを差し替えても、
+        // 証明が新ケイパビリティに束縛されているため拒否される。
+        let (mut node, mbox, master) = setup();
+        let mine = Caps { read: [1; 32], ack: [2; 32], delete: [3; 32] };
+        let evil = Caps { read: [9; 32], ack: [9; 32], delete: [9; 32] };
+        let (ch, exp) = node.issue_challenge(1000);
+        let delete_cap =
+            mailbox::derive_capability(&master, b"node-1", &mbox, MailboxOp::Delete).unwrap();
+        let proof = mailbox::prove(&delete_cap, &mbox, &overwrite_req(&mine), &ch, exp);
+        assert!(matches!(
+            node.register(&mbox, evil, Some((&ch, exp, &proof)), 1000),
+            Err(DeliveryError::ProofInvalid)
+        ));
+    }
+
+    #[test]
+    fn intercepted_delete_proof_cannot_overwrite() {
+        // 横取りした削除要求の証明(同じ旧 delete 鍵)では上書き登録できない。
+        let (mut node, mbox, master) = setup();
+        let id = node.deposit(&mbox, b"x".to_vec(), 1000, 2000).unwrap();
+        let (ch, exp) = node.issue_challenge(1000);
+        let del = prove_for(&master, &mbox, ProofRequest::Delete(&[id]), &ch, exp);
+        let evil = Caps { read: [9; 32], ack: [9; 32], delete: [9; 32] };
+        assert!(matches!(
+            node.register(&mbox, evil, Some((&ch, exp, &del)), 1000),
+            Err(DeliveryError::ProofInvalid)
+        ));
+    }
+
+    #[test]
+    fn ack_with_substituted_ids_rejected() {
+        // 受領確認の対象 id を差し替えた要求は拒否され、未取得分は消えない。
+        let (mut node, mbox, master) = setup();
+        let a = node.deposit(&mbox, b"a".to_vec(), 1000, 2000).unwrap();
+        let b = node.deposit(&mbox, b"b".to_vec(), 1000, 2000).unwrap();
+        let (ch, exp) = node.issue_challenge(1000);
+        let proof = prove_for(&master, &mbox, ProofRequest::Ack(&[a]), &ch, exp);
+        assert!(matches!(
+            node.ack(&mbox, &[a, b], &ch, exp, &proof, 1000),
+            Err(DeliveryError::ProofInvalid)
+        ));
+        let (ch2, exp2) = node.issue_challenge(1000);
+        let read = prove_for(&master, &mbox, ProofRequest::Read, &ch2, exp2);
+        assert_eq!(node.fetch(&mbox, &ch2, exp2, &read, 1000).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn overwrite_proof_challenge_single_use() {
+        let (mut node, mbox, master) = setup();
+        let evil = Caps { read: [9; 32], ack: [9; 32], delete: [9; 32] };
+        let (ch, exp) = node.issue_challenge(1000);
+        let delete_cap =
+            mailbox::derive_capability(&master, b"node-1", &mbox, MailboxOp::Delete).unwrap();
+        let proof = mailbox::prove(&delete_cap, &mbox, &overwrite_req(&evil), &ch, exp);
+        node.register(&mbox, evil.clone(), Some((&ch, exp, &proof)), 1000)
+            .unwrap();
+        // 同じチャレンジの再利用は拒否(リプレイ防止)。
+        let delete_cap2 =
+            mailbox::derive_capability(&master, b"node-1", &mbox, MailboxOp::Delete).unwrap();
+        let _ = delete_cap2;
+        // evil caps で上書きされたので、旧 delete 鍵は evil のもの。
+        // いずれにせよチャレンジは消費済みで拒否される。
+        assert!(matches!(
+            node.register(&mbox, evil, Some((&ch, exp, &proof)), 1000),
+            Err(DeliveryError::ChallengeInvalid)
+        ));
+    }
+
+    #[test]
+    fn consumed_records_expire_and_are_bounded() {
+        let (mut node, mbox, master) = setup();
+        for _ in 0..100 {
+            let (ch, exp) = node.issue_challenge(1000);
+            let p = prove_for(&master, &mbox, ProofRequest::Read, &ch, exp);
+            node.fetch(&mbox, &ch, exp, &p, 1000).unwrap();
+        }
+        assert_eq!(node.mailboxes[&mbox].consumed.len(), 100);
+        // 期限後の検証で期限切れの使用済み記録は掃除される。
+        let t = 1000 + CHALLENGE_TTL_SECS + 1;
+        let (ch, exp) = node.issue_challenge(t);
+        let p = prove_for(&master, &mbox, ProofRequest::Read, &ch, exp);
+        node.fetch(&mbox, &ch, exp, &p, t).unwrap();
+        assert_eq!(node.mailboxes[&mbox].consumed.len(), 1);
+    }
+
+    #[test]
+    fn third_party_cannot_flush_consumed_records() {
+        // 第三者は他人のメールボックスの使用済み記録を増やせない(証明失敗は
+        // 記録されない)ので、捕獲済みの証明を再利用できない。
+        let (mut node, mbox, master) = setup();
+        let (ch, exp) = node.issue_challenge(1000);
+        let p = prove_for(&master, &mbox, ProofRequest::Read, &ch, exp);
+        node.fetch(&mbox, &ch, exp, &p, 1000).unwrap();
+        for _ in 0..(MAX_CONSUMED_PER_MAILBOX + 10) {
+            let (c2, e2) = node.issue_challenge(1000);
+            let _ = node.fetch(&mbox, &c2, e2, &[0u8; HMAC_LEN], 1000);
+        }
+        assert!(matches!(
+            node.fetch(&mbox, &ch, exp, &p, 1001),
+            Err(DeliveryError::ChallengeInvalid)
+        ));
+    }
+
+    #[test]
+    fn unacked_envelopes_do_not_block_fetch() {
+        // 受領確認されないエンベロープは次回以降後回しになり、新着を塞がない。
+        let (mut node, mbox, master) = setup();
+        for i in 0..2u8 {
+            let mut junk = vec![i; MAX_BLOB_LEN];
+            junk[1] = 0xee;
+            node.deposit(&mbox, junk, 1000, 2000).unwrap();
+        }
+        let fresh = node.deposit(&mbox, b"fresh".to_vec(), 1000, 2000).unwrap();
+        let mut seen_fresh = false;
+        for _ in 0..3 {
+            let (ch, exp) = node.issue_challenge(1000);
+            let p = prove_for(&master, &mbox, ProofRequest::Read, &ch, exp);
+            let page = node.fetch(&mbox, &ch, exp, &p, 1000).unwrap();
+            if page.iter().any(|e| e.id == fresh) {
+                seen_fresh = true;
+            }
+        }
+        assert!(seen_fresh, "fresh envelope must surface despite unacked junk");
+    }
+
+    #[test]
+    fn re_register_keeps_queued_envelopes() {
+        let (mut node, mbox, master) = setup();
+        node.deposit(&mbox, b"waiting".to_vec(), 1000, 2000).unwrap();
+        let caps = node.mailboxes[&mbox].caps.clone();
+        let (ch, exp) = node.issue_challenge(1000);
+        let delete_cap =
+            mailbox::derive_capability(&master, b"node-1", &mbox, MailboxOp::Delete).unwrap();
+        let proof = mailbox::prove(&delete_cap, &mbox, &overwrite_req(&caps), &ch, exp);
+        node.register(&mbox, caps, Some((&ch, exp, &proof)), 1000).unwrap();
+        assert_eq!(node.mailboxes[&mbox].envelopes.len(), 1);
+    }
+
+    #[test]
+    fn forged_or_altered_challenges_rejected() {
+        let (mut node, mbox, master) = setup();
+        let (mut ch, exp) = node.issue_challenge(1000);
+        // 自作のチャレンジ(MAC 不正)。
+        let fake = [7u8; 32];
+        let p = prove_for(&master, &mbox, ProofRequest::Read, &fake, exp);
+        assert!(matches!(node.fetch(&mbox, &fake, exp, &p, 1000), Err(DeliveryError::ChallengeInvalid)));
+        // 期限の改ざん(延命)。
+        let p = prove_for(&master, &mbox, ProofRequest::Read, &ch, exp + 1000);
+        assert!(matches!(node.fetch(&mbox, &ch, exp + 1000, &p, 1000), Err(DeliveryError::ChallengeInvalid)));
+        // MAC 部分の改ざん。
+        ch[20] ^= 1;
+        let p = prove_for(&master, &mbox, ProofRequest::Read, &ch, exp);
+        assert!(matches!(node.fetch(&mbox, &ch, exp, &p, 1000), Err(DeliveryError::ChallengeInvalid)));
+        // 別ノード(別鍵)のチャレンジは使えない。
+        let mut other = MailboxNode::new();
+        let (och, oexp) = other.issue_challenge(1000);
+        let p = prove_for(&master, &mbox, ProofRequest::Read, &och, oexp);
+        assert!(matches!(node.fetch(&mbox, &och, oexp, &p, 1000), Err(DeliveryError::ChallengeInvalid)));
+    }
+
     #[test]
     fn unknown_mailbox_rejected() {
         let (mut node, _mbox, master) = setup();
         let (ch, exp) = node.issue_challenge(1000);
         let cap = mailbox::derive_capability(&master, b"node-1", b"other", MailboxOp::Read).unwrap();
-        let proof = mailbox::prove(&cap, b"other", MailboxOp::Read, &ch, exp);
+        let proof = mailbox::prove(&cap, b"other", &ProofRequest::Read, &ch, exp);
         assert!(matches!(
             node.fetch(b"other", &ch, exp, &proof, 1000),
             Err(DeliveryError::UnknownMailbox)
         ));
+    }
+
+    #[test]
+    fn deposit_rejects_already_expired() {
+        let (mut node, mbox, _master) = setup();
+        assert!(matches!(
+            node.deposit(&mbox, b"dead".to_vec(), 1000, 1000),
+            Err(DeliveryError::ObjectExpired)
+        ));
+        assert!(matches!(
+            node.deposit(&mbox, b"dead".to_vec(), 1000, 0),
+            Err(DeliveryError::ObjectExpired)
+        ));
+    }
+
+    #[test]
+    fn preemptive_short_ttl_deposit_is_extended_by_legitimate_sender() {
+        let (mut node, mbox, master) = setup();
+        let blob = b"ciphertext-blob".to_vec();
+        // 攻撃者が短い期限で先回り預け入れ。
+        node.deposit(&mbox, blob.clone(), 1000, 1001).unwrap();
+        // 正規送信者が 3600 秒の期限で再預け入れ -> 期限が延長される。
+        node.deposit(&mbox, blob.clone(), 1000, 4600).unwrap();
+        let (ch, exp) = node.issue_challenge(1100);
+        let p = prove_for(&master, &mbox, ProofRequest::Read, &ch, exp);
+        let got = node.fetch(&mbox, &ch, exp, &p, 1100).unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].blob, blob);
+
+        // 期限切れ後に未掃除のまま残っていた重複も、再預け入れで復活・延長される。
+        let blob2 = b"ciphertext-blob-2".to_vec();
+        node.deposit(&mbox, blob2.clone(), 1000, 1005).unwrap();
+        // t=1010 では期限切れだが purge 前。正規送信者が t=1010 で再預け入れ。
+        node.deposit(&mbox, blob2.clone(), 1010, 5000).unwrap();
+        let (ch2, exp2) = node.issue_challenge(1100);
+        let p2 = prove_for(&master, &mbox, ProofRequest::Read, &ch2, exp2);
+        let got2 = node.fetch(&mbox, &ch2, exp2, &p2, 1100).unwrap();
+        assert_eq!(got2.len(), 2);
+    }
+
+    #[test]
+    fn envelopes_vec_shrinks_after_purge_and_ack() {
+        let (mut node, mbox, master) = setup();
+        let mut ids = Vec::new();
+        for i in 0..64u32 {
+            let id = node
+                .deposit(&mbox, i.to_be_bytes().to_vec(), 1000, 1010)
+                .unwrap();
+            ids.push(id);
+        }
+        assert!(node.mailboxes.get(&mbox).unwrap().envelopes.capacity() >= 64);
+        let (ch, exp) = node.issue_challenge(1005);
+        let p = prove_for(&master, &mbox, ProofRequest::Ack(&ids), &ch, exp);
+        node.ack(&mbox, &ids, &ch, exp, &p, 1005).unwrap();
+        assert_eq!(node.mailboxes.get(&mbox).unwrap().envelopes.capacity(), 0);
     }
 }

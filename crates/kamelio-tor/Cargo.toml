@@ -6,6 +6,7 @@ description = "kamelio Tor transport: communication modes, connection policy, em
 
 [dependencies]
 kamelio-cbor = { path = "../kamelio-cbor" }
+zeroize = "1.9.2"
 
 # arti 統合は feature でゲートする。依存ツリーが大きく、Tor 接続を
 # 使わないビルド(サーバーノード等)では不要なため。

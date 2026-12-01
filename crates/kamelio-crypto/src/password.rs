@@ -42,7 +42,7 @@ impl Default for Argon2idParams {
 }
 
 impl Argon2idParams {
-    fn to_params(&self) -> CryptoResult<Params> {
+    fn to_params(self) -> CryptoResult<Params> {
         Params::new(self.m_cost_kib, self.t_cost, self.p_cost, None)
             .map_err(|_| CryptoError::PasswordKdf)
     }

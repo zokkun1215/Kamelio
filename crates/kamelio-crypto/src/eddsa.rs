@@ -5,7 +5,7 @@
 //! 合成する。ここでは Ed25519 単独のプリミティブだけを提供する。
 
 use crate::{CryptoError, CryptoResult};
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 
 /// 公開鍵長(バイト)。
 pub const PUBLIC_KEY_LEN: usize = 32;
@@ -19,7 +19,8 @@ pub struct Ed25519SigningKey(SigningKey);
 
 impl Ed25519SigningKey {
     pub fn generate() -> Self {
-        Ed25519SigningKey(SigningKey::from_bytes(&crate::rng::random_bytes()))
+        let seed = zeroize::Zeroizing::new(crate::rng::random_bytes());
+        Ed25519SigningKey(SigningKey::from_bytes(&seed))
     }
 
     /// 32 バイトのシードから復元する。
@@ -46,23 +47,22 @@ pub struct Ed25519VerifyingKey(VerifyingKey);
 
 impl Ed25519VerifyingKey {
     pub fn from_bytes(bytes: &[u8; PUBLIC_KEY_LEN]) -> CryptoResult<Self> {
-        VerifyingKey::from_bytes(bytes)
-            .map(Ed25519VerifyingKey)
-            .map_err(|_| CryptoError::InvalidPublicKey)
+        let vk = VerifyingKey::from_bytes(bytes).map_err(|_| CryptoError::InvalidPublicKey)?;
+        if vk.is_weak() {
+            return Err(CryptoError::InvalidPublicKey);
+        }
+        Ok(Ed25519VerifyingKey(vk))
     }
 
     pub fn to_bytes(&self) -> [u8; PUBLIC_KEY_LEN] {
         self.0.to_bytes()
     }
 
-    /// 厳格検証ではなく通常の検証を使う。
-    ///
-    /// 署名はすべて自分たちの実装が生成するため、RFC 8032 準拠の通常検証で十分。
-    /// 相互運用性で問題が出た場合は verify_strict への切り替えを検討する。
+    /// 厳格検証(`verify_strict`)で小位数点・非正規エンコードを拒否する。
     pub fn verify(&self, message: &[u8], signature: &[u8; SIGNATURE_LEN]) -> CryptoResult<()> {
         let sig = Signature::from_bytes(signature);
         self.0
-            .verify(message, &sig)
+            .verify_strict(message, &sig)
             .map_err(|_| CryptoError::InvalidSignature)
     }
 }

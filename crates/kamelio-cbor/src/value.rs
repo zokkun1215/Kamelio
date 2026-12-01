@@ -122,3 +122,35 @@ impl Value {
         self.get(key).and_then(|v| v.as_text())
     }
 }
+
+/// 値ツリーのゼロ化。
+///
+/// 秘密鍵・チェーン鍵などを含むスナップショットの中間表現は
+/// `Zeroizing<Value>` で保持し、破棄時にバイト列・テキストを確実に消去する。
+/// (`Value` 自体に `Drop` を実装しないのは、パターンマッチでのムーブを
+/// 妨げないため。秘密を含む値ツリーは呼び出し側で明示的に包む。)
+impl zeroize::Zeroize for Value {
+    fn zeroize(&mut self) {
+        match self {
+            Value::Uint(n) => n.zeroize(),
+            Value::Nint(n) => n.zeroize(),
+            Value::Bytes(b) => b.zeroize(),
+            Value::Text(t) => t.zeroize(),
+            Value::Array(items) => {
+                for item in items.iter_mut() {
+                    item.zeroize();
+                }
+                items.clear();
+            }
+            Value::Map(entries) => {
+                for (k, v) in entries.iter_mut() {
+                    k.zeroize();
+                    v.zeroize();
+                }
+                entries.clear();
+            }
+            Value::Bool(b) => b.zeroize(),
+            Value::Null => {}
+        }
+    }
+}

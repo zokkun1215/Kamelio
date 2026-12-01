@@ -33,11 +33,27 @@ fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-fn unhex(s: &str) -> Vec<u8> {
-    (0..s.len())
-        .step_by(2)
-        .filter_map(|i| u8::from_str_radix(s.get(i..i + 2).unwrap_or(""), 16).ok())
-        .collect()
+fn unhex(s: &str) -> Result<Vec<u8>, &'static str> {
+    if !s.is_ascii() || !s.len().is_multiple_of(2) {
+        return Err("invalid hex length or encoding");
+    }
+    let bytes = s.as_bytes();
+    if !bytes.iter().all(|b| b.is_ascii_hexdigit()) {
+        return Err("invalid hex");
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        let hex_pair = std::str::from_utf8(pair).map_err(|_| "invalid hex")?;
+        let byte = u8::from_str_radix(hex_pair, 16).map_err(|_| "invalid hex")?;
+        out.push(byte);
+    }
+    Ok(out)
+}
+
+fn require_args(args: &[String], expected: usize, usage: &str) {
+    if args.len() < expected {
+        die(&format!("usage: kamelio {usage}"));
+    }
 }
 
 fn die(msg: &str) -> ! {
@@ -45,29 +61,97 @@ fn die(msg: &str) -> ! {
     std::process::exit(1)
 }
 
-fn load_client(path: &str, password: &str) -> (Client, [u8; 32]) {
+fn load_client(path: &str, password: &str) -> (Client, zeroize::Zeroizing<[u8; 32]>) {
     let data = std::fs::read(path).unwrap_or_else(|_| die("vault: cannot read file"));
     let opened = Vault::open(password.as_bytes(), &data)
         .unwrap_or_else(|_| die("vault: wrong password or corrupted"));
     // entropy はスナップショット内に含まれる(再保存のために取り出す)。
-    let v = kamelio_cbor::decode(&opened).unwrap_or_else(|_| die("vault: bad snapshot"));
+    // 値ツリー・取り出した値ともに秘密なのでゼロ化つきで保持する。
+    let v = zeroize::Zeroizing::new(
+        kamelio_cbor::decode_with_limits(
+            &opened,
+            kamelio_client::snapshot::MAX_SNAPSHOT_LEN,
+            kamelio_cbor::DEFAULT_MAX_DEPTH,
+        )
+        .unwrap_or_else(|_| die("vault: bad snapshot")),
+    );
     let entropy_bytes = v.get_bytes("entropy").unwrap_or_else(|| die("vault: no entropy"));
-    let entropy: [u8; 32] = entropy_bytes
-        .try_into()
-        .unwrap_or_else(|_| die("vault: bad entropy"));
+    if entropy_bytes.len() != 32 {
+        die("vault: bad entropy");
+    }
+    let mut entropy = zeroize::Zeroizing::new([0u8; 32]);
+    entropy.copy_from_slice(entropy_bytes);
     let (client, _next_root) =
         Client::import_state(&opened).unwrap_or_else(|_| die("vault: bad snapshot"));
     (client, entropy)
 }
 
-fn save_client(path: &str, password: &str, client: &Client, entropy: &[u8; 32]) {
-    let snapshot = client.export_state(entropy).unwrap();
-    let data = Vault::seal(password.as_bytes(), &snapshot).unwrap();
-    std::fs::write(path, data).unwrap_or_else(|_| die("vault: cannot write"));
+/// Vault を原子的に置き換える(§15.7 の永続化規律)。
+///
+/// 直接上書きすると書き込み途中のクラッシュで Vault が破損し、鍵素材を
+/// 失う。同じディレクトリの一時ファイルに書いて同期してから rename する。
+fn write_atomic(path: &str, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let target = std::path::Path::new(path);
+    // 一時ファイル名は一意にし(同時実行の衝突防止)、新規作成のみ許す。
+    let mut tmp_name = target
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_default();
+    tmp_name.push(format!(".{}.tmp", hex(&kamelio_crypto::rng::random_bytes::<8>())));
+    let tmp = target.with_file_name(tmp_name);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    // Vault は本人だけが読めるように作る(置き換えで 0644 に広がらないように)。
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let written = (|| -> std::io::Result<()> {
+        let mut f = opts.open(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    // Unix では rename 自体の永続化に親ディレクトリの fsync が必要。
+    #[cfg(unix)]
+    {
+        let parent = match target.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => std::path::Path::new("."),
+        };
+        std::fs::File::open(parent)?.sync_all()?;
+    }
+    Ok(())
 }
 
-fn caps(master: &[u8; 32], node: &[u8], mbox: &[u8], op: MailboxOp) -> [u8; 32] {
-    *mailbox::derive_capability(master, node, mbox, op).unwrap()
+
+fn save_client(path: &str, password: &str, client: &Client, entropy: &[u8; 32]) {
+    let snapshot = client
+        .export_state(entropy)
+        .unwrap_or_else(|_| die("vault: cannot export state"));
+    let data = Vault::seal(password.as_bytes(), &snapshot)
+        .unwrap_or_else(|_| die("vault: cannot seal"));
+    write_atomic(path, &data).unwrap_or_else(|_| die("vault: cannot write"));
+}
+
+fn caps(
+    master: &[u8; 32],
+    node: &[u8],
+    mbox: &[u8],
+    op: MailboxOp,
+) -> zeroize::Zeroizing<[u8; 32]> {
+    mailbox::derive_capability(master, node, mbox, op)
+        .unwrap_or_else(|_| die("capability derivation failed"))
 }
 
 /// 通信モード(§5)を環境変数から読む。既定はスタンダード。
@@ -132,11 +216,12 @@ fn main() {
         eprintln!("  profile <vault> <pass> <node> <name> <bio>   publish signed profile");
         eprintln!("  read-profile <node> <account-hex> <rootvk-hex>   fetch + verify profile");
         eprintln!("  post <vault> <pass> <node> <text>       publish public post");
-        eprintln!("  read-posts <node> <account-hex> <devvk-hex>    fetch + verify posts");
+        eprintln!("  read-posts <node> <account-hex> <rootvk-hex>   fetch + verify posts via DeviceList");
         std::process::exit(2);
     }
     match args[1].as_str() {
         "init" => {
+            require_args(&args, 4, "init <vault> <pass>");
             let (path, pass) = (&args[2], &args[3]);
             let new = Account::create(now()).unwrap();
             let phrase = new.recovery_phrase.as_str().to_string();
@@ -149,6 +234,7 @@ fn main() {
             println!("vault saved: {path}");
         }
         "id" => {
+            require_args(&args, 4, "id <vault> <pass>");
             let (client, _) = load_client(&args[2], &args[3]);
             println!("account:  {}", hex(&client.account().account_id()));
             println!("root-vk:  {}", hex(&client.account().root().verifying_key().to_bytes()));
@@ -156,10 +242,11 @@ fn main() {
             println!("dev-vk:   {}", hex(&client.account().device().verifying_key().to_bytes()));
         }
         "card" => {
+            require_args(&args, 6, "card <vault> <pass> <node-addr> <out>");
             let (path, pass, addr, out) = (&args[2], &args[3], &args[4], &args[5]);
             let (client, _) = load_client(path, pass);
-            let master = *client.account().device().mailbox_master();
-            let mbox = mailbox_id_for(&master, addr.as_bytes()).to_vec();
+            let master = client.account().device().mailbox_master();
+            let mbox = mailbox_id_for(master, addr.as_bytes()).to_vec();
             let bundle = client.issue_bundle(1, now(), now() + 30 * 86400).unwrap();
             let device = client.account().device();
             use kamelio_cbor::Value;
@@ -178,31 +265,45 @@ fn main() {
             println!("card written: {out} ({} bytes)", card.len());
         }
         "register" => {
+            require_args(&args, 5, "register <vault> <pass> <node-addr>");
             let (client, _) = load_client(&args[2], &args[3]);
-            let master = *client.account().device().mailbox_master();
+            let master = client.account().device().mailbox_master();
             let node = args[4].as_bytes();
-            let mbox = mailbox_id_for(&master, node).to_vec();
+            let mbox = mailbox_id_for(master, node).to_vec();
             let mut conn = connect_node(&args[4]);
-            conn.register(
-                &mbox,
-                &caps(&master, node, &mbox, MailboxOp::Read),
-                &caps(&master, node, &mbox, MailboxOp::Ack),
-                &caps(&master, node, &mbox, MailboxOp::Delete),
-            )
-            .unwrap_or_else(|e| die(&format!("node: register failed: {e:?}")));
+            let read_cap = caps(master, node, &mbox, MailboxOp::Read);
+            let ack_cap = caps(master, node, &mbox, MailboxOp::Ack);
+            let delete_cap = caps(master, node, &mbox, MailboxOp::Delete);
+            if conn
+                .register(&mbox, &read_cap, &ack_cap, &delete_cap)
+                .is_err()
+            {
+                // 既存メールボックスへの再登録は旧 delete 鍵の証明が必要。
+                // 同一マスターからの再登録では鍵が同一なのでそのまま使える。
+                conn.register_overwrite(&mbox, &read_cap, &ack_cap, &delete_cap, &delete_cap)
+                    .unwrap_or_else(|e| die(&format!("node: register failed: {e:?}")));
+            }
             println!("mailbox registered: {}", hex(&mbox));
         }
         "send" => {
+            require_args(&args, 6, "send <vault> <pass> <card-file> <text>");
             let (path, pass, card_path, text) = (&args[2], &args[3], &args[4], &args[5]);
             let (mut client, entropy) = load_client(path, pass);
             let card_bytes = std::fs::read(card_path).unwrap_or_else(|_| die("card: cannot read"));
             let card = kamelio_cbor::decode(&card_bytes).unwrap_or_else(|_| die("card: invalid"));
+            if card.get_uint("v") != Some(1) {
+                die("card: unsupported version");
+            }
             let getb = |k: &str| card.get_bytes(k).unwrap_or_else(|| die("card: missing field")).to_vec();
             let account: [u8; 32] = getb("account").try_into().unwrap_or_else(|_| die("card: bad account"));
             let device_id: [u8; 16] = getb("device_id").try_into().unwrap_or_else(|_| die("card: bad device"));
             let ikx: [u8; 32] = getb("ikx").try_into().unwrap_or_else(|_| die("card: bad ikx"));
             let bundle = PrekeyBundle::decode(&getb("bundle")).unwrap_or_else(|_| die("card: bad bundle"));
             let vk = HybridVerifyingKey::from_bytes(&getb("vk")).unwrap_or_else(|_| die("card: bad vk"));
+            // 端末 ID と検証鍵・バンドル端末 ID の一致を必須検証する。
+            if kamelio_core::keys::device_id_of(&vk) != device_id || bundle.device_id != device_id {
+                die("card: device_id does not match vk or bundle");
+            }
             // バンドルの署名検証(§16.2)。カード自体の交換は帯域外。
             bundle.verify(&vk, now()).unwrap_or_else(|_| die("card: bundle verification failed"));
             let peer = PeerDevice {
@@ -211,72 +312,130 @@ fn main() {
                 ikx_public: kamelio_crypto::x25519::X25519PublicKey::from_bytes(ikx),
                 bundle,
             };
-            let blob = client.send_text(&peer, text, now()).unwrap();
+            let blob = client
+                .send_text(&peer, text, now())
+                .unwrap_or_else(|e| die(&format!("send: {e:?}")));
+            // 永続化規律(§15.7): 暗号化で前進したラチェット状態を
+            // 送信「前」に永続化する。逆順だと、送信後・永続化前の
+            // クラッシュでチェーン位置が巻き戻り、メッセージ鍵が再利用される。
+            save_client(path, pass, &client, &entropy);
             let node = card.get_text("node").unwrap_or_else(|| die("card: missing node")).to_string();
             let mbox = getb("mbox");
             let mut conn = connect_node(&node);
             conn.deposit(&mbox, &blob, now() + 30 * 86400)
                 .unwrap_or_else(|e| die(&format!("node: deposit failed: {e:?}")));
-            save_client(path, pass, &client, &entropy);
             println!("sent ({} bytes) to {}", blob.len(), hex(&account[..8]));
         }
         "fetch" => {
+            require_args(&args, 5, "fetch <vault> <pass> <node-addr>");
             let (path, pass, addr) = (&args[2], &args[3], &args[4]);
             let (mut client, entropy) = load_client(path, pass);
-            let master = *client.account().device().mailbox_master();
             let node = addr.as_bytes();
-            let mbox = mailbox_id_for(&master, node).to_vec();
+            let mbox = mailbox_id_for(client.account().device().mailbox_master(), node).to_vec();
             let mut conn = connect_node(addr);
-            let (ch, exp) = conn.challenge().unwrap();
-            let proof = mailbox::prove(&caps(&master, node, &mbox, MailboxOp::Read), &mbox, MailboxOp::Read, &ch, exp);
-            let envs = conn.fetch(&mbox, &proof, &ch, exp).unwrap_or_else(|e| die(&format!("fetch: {e:?}")));
             let mut count = 0;
-            let mut ids = Vec::new();
-            for (id, blob) in &envs {
-                match client.receive(blob, now()) {
-                    Ok(events) => {
-                        for e in events {
-                            if !e.message.duplicate {
-                                println!("[seq {}] {}", e.message.content.seq, e.message.content.body);
-                                count += 1;
+            // ノードは 1 回の取得をフレーム予算内のページで返す。受領確認すると
+            // 次のページが返るので、進捗がある限り繰り返す(上限つき)。
+            for _page in 0..64 {
+                let (ch, exp) = conn
+                    .challenge()
+                    .unwrap_or_else(|e| die(&format!("challenge: {e:?}")));
+                let read_cap = caps(
+                    client.account().device().mailbox_master(),
+                    node,
+                    &mbox,
+                    MailboxOp::Read,
+                );
+                let proof = mailbox::prove(&read_cap, &mbox, &mailbox::ProofRequest::Read, &ch, exp);
+                let envs = conn.fetch(&mbox, &proof, &ch, exp).unwrap_or_else(|e| die(&format!("fetch: {e:?}")));
+                if envs.is_empty() {
+                    break;
+                }
+                let mut ids = Vec::new();
+                for (id, blob) in &envs {
+                    match client.receive(blob, now()) {
+                        Ok(events) => {
+                            for e in events {
+                                if !e.message.duplicate {
+                                    println!("[seq {}] {}", e.message.content.seq, e.message.content.body);
+                                    count += 1;
+                                }
                             }
                         }
+                        // 一時的な失敗(保留満杯)はノードに残して後で再処理する。
+                        // ノードは未受領確認のものを後回しにするので先頭は塞がらない。
+                        Err(e) if e.is_retryable() => {
+                            eprintln!("(message deferred: {e:?})");
+                            continue;
+                        }
+                        // 復号できないもの(順序逆転)はクライアントの保留バッファに
+                        // 入り、次の保存で永続化される。リプレイ・ごみは破棄してよい。
+                        Err(_) => eprintln!("(undecryptable message held or discarded)"),
+                    }
+                    // 処理済み・保留済み(永続化される)・破棄すべきものは受領確認する。
+                    // ノードに残すと先頭ページを塞ぐ。
+                    if id.len() == 32 {
                         let mut a = [0u8; 32];
                         a.copy_from_slice(id);
                         ids.push(a);
                     }
-                    Err(_) => eprintln!("(undecryptable message skipped)"),
                 }
-            }
-            if !ids.is_empty() {
-                let (ch2, exp2) = conn.challenge().unwrap();
-                let ack_cap = caps(&master, node, &mbox, MailboxOp::Ack);
-                let proof2 = mailbox::prove(&ack_cap, &mbox, MailboxOp::Ack, &ch2, exp2);
-                conn.ack(&mbox, &ids, &proof2, &ch2, exp2).ok();
+                if ids.is_empty() {
+                    // このページに受領確認できるものがない(すべて後回し)。
+                    break;
+                }
+                // 永続化規律(受信側): 復号でラチェットが前進した状態と保留分を
+                // Vault に永続化してから受領確認する。逆順だと「ack 後・保存前」
+                // のクラッシュでメッセージがノードからもローカルからも失われる。
+                save_client(path, pass, &client, &entropy);
+                let (ch2, exp2) = conn
+                    .challenge()
+                    .unwrap_or_else(|e| die(&format!("challenge: {e:?}")));
+                let ack_cap = caps(
+                    client.account().device().mailbox_master(),
+                    node,
+                    &mbox,
+                    MailboxOp::Ack,
+                );
+                let proof2 = mailbox::prove(&ack_cap, &mbox, &mailbox::ProofRequest::Ack(&ids), &ch2, exp2);
+                if conn.ack(&mbox, &ids, &proof2, &ch2, exp2).is_err() {
+                    // ack できないと同じページが返り続けるので打ち切る(次回再試行)。
+                    break;
+                }
             }
             save_client(path, pass, &client, &entropy);
             println!("{count} message(s)");
         }
         "profile" => {
+            require_args(&args, 7, "profile <vault> <pass> <node> <name> <bio>");
             let (path, pass, addr, name, bio) = (&args[2], &args[3], &args[4], &args[5], &args[6]);
-            let (client, entropy) = load_client(path, pass);
+            let (mut client, entropy) = load_client(path, pass);
             let mut conn = connect_node(addr);
             let aid = client.account().account_id();
-            // 現在の版を取得して +1(§17 の単調増加)。無ければ 1。
+            // ローカル永続版とノード上の版のうち大きい方に +1(未信頼ノードの巻き戻しに騙されない)。
             let cur = Client::fetch_profile(&mut conn, &aid, &client.account().root().verifying_key())
-                .ok().flatten();
-            let version = cur.map(|(v, _, _)| v + 1).unwrap_or(1);
+                .ok()
+                .flatten()
+                .map(|(v, _, _)| v);
+            let version = client
+                .advance_profile_version(cur)
+                .unwrap_or_else(|_| die("profile version overflow"));
+            // 永続化規律: 公開前にローカル版を保存し、クラッシュ時の同版別内容署名を防ぐ。
+            save_client(path, pass, &client, &entropy);
             client
                 .publish_profile(&mut conn, name, bio, version, now(), now() + 30 * 86400)
                 .unwrap_or_else(|e| die(&format!("profile publish failed: {e:?}")));
-            save_client(path, pass, &client, &entropy);
             println!("profile published: name={name} version={version}");
         }
         "read-profile" => {
+            require_args(&args, 5, "read-profile <node> <account-hex> <rootvk-hex>");
             let (addr, acct_hex, vk_hex) = (&args[2], &args[3], &args[4]);
             let mut conn = connect_node(addr);
-            let account: [u8; 32] = unhex(acct_hex).try_into().unwrap_or_else(|_| die("bad account hex"));
-            let vk_bytes = unhex(vk_hex);
+            let account: [u8; 32] = unhex(acct_hex)
+                .unwrap_or_else(|e| die(e))
+                .try_into()
+                .unwrap_or_else(|_| die("bad account hex"));
+            let vk_bytes = unhex(vk_hex).unwrap_or_else(|e| die(e));
             let vk = HybridVerifyingKey::from_bytes(&vk_bytes).unwrap_or_else(|_| die("bad vk"));
             match Client::fetch_profile(&mut conn, &account, &vk) {
                 Ok(Some((version, name, bio))) => {
@@ -287,6 +446,7 @@ fn main() {
             }
         }
         "post" => {
+            require_args(&args, 6, "post <vault> <pass> <node> <text>");
             let (path, pass, addr, text) = (&args[2], &args[3], &args[4], &args[5]);
             let (mut client, entropy) = load_client(path, pass);
             let mut conn = connect_node(addr);
@@ -294,36 +454,107 @@ fn main() {
             let dev = client.account().device().device_id();
             // 連番はフィード状態の export から。
             let (seq, _) = client.feed_sequence();
-            let bytes = client.publish_post(text, "public", now()).unwrap();
+            let bytes = client
+                .publish_post(text, "public", now())
+                .unwrap_or_else(|e| die(&format!("post: {e:?}")));
+            // 永続化規律: 前進したフィード連鎖(連番・直前ハッシュ)を配布の前に
+            // 保存する。逆順だと配布後のクラッシュで同じ連番を別内容で再発行し、
+            // フォロワーから分岐として拒否される。
+            save_client(path, pass, &client, &entropy);
             Client::distribute_post(&mut conn, &aid, &dev, seq, &bytes, now() + 30 * 86400)
                 .unwrap_or_else(|e| die(&format!("post distribute failed: {e:?}")));
-            save_client(path, pass, &client, &entropy);
             println!("post published (seq {seq}) and distributed to node");
         }
         "read-posts" => {
+            require_args(&args, 5, "read-posts <node> <account-hex> <rootvk-hex>");
             let (addr, acct_hex, vk_hex) = (&args[2], &args[3], &args[4]);
             let mut conn = connect_node(addr);
-            let account: [u8; 32] = unhex(acct_hex).try_into().unwrap_or_else(|_| die("bad account hex"));
-            let vk_bytes = unhex(vk_hex);
-            let vk = HybridVerifyingKey::from_bytes(&vk_bytes).unwrap_or_else(|_| die("bad vk"));
+            let account: [u8; 32] = unhex(acct_hex)
+                .unwrap_or_else(|e| die(e))
+                .try_into()
+                .unwrap_or_else(|_| die("bad account hex"));
+            let vk_bytes = unhex(vk_hex).unwrap_or_else(|e| die(e));
+            let root_vk = HybridVerifyingKey::from_bytes(&vk_bytes).unwrap_or_else(|_| die("bad root vk"));
+            let list = Client::fetch_device_list(&mut conn, &account, &root_vk)
+                .unwrap_or_else(|e| die(&format!("device list fetch/verify failed: {e:?}")))
+                .unwrap_or_else(|| die("no device list published for account"));
+            let device_vks: std::collections::HashMap<[u8; 16], HybridVerifyingKey> = list
+                .devices
+                .iter()
+                .filter_map(|d| {
+                    HybridVerifyingKey::from_bytes(&d.verify_key)
+                        .ok()
+                        .map(|vk| (d.device_id, vk))
+                })
+                .collect();
+            let mut verifier = kamelio_client::feed::FeedVerifier::new();
+            verifier.update_device_list(list);
             let posts = Client::fetch_post_objects(&mut conn, &account)
                 .unwrap_or_else(|e| die(&format!("fetch failed: {e:?}")));
-            let mut verified = 0;
+            let mut parsed = Vec::new();
             for (_, _, bytes) in &posts {
-                let obj: kamelio_core::objects::SignedObject<kamelio_core::objects::PublicPost> =
-                    match kamelio_core::objects::SignedObject::decode_envelope(bytes) {
-                        Ok(o) => o,
-                        Err(_) => continue,
-                    };
-                if obj.verify(&vk).is_ok() {
-                    println!("[seq {}] {}", obj.payload.device_sequence, obj.payload.content);
-                    verified += 1;
-                } else {
-                    eprintln!("(signature invalid — skipped)");
+                if let Ok(obj) =
+                    kamelio_core::objects::SignedObject::<kamelio_core::objects::PublicPost>::decode_envelope(bytes)
+                {
+                    parsed.push(obj);
+                }
+            }
+            parsed.sort_by_key(|o| o.payload.device_sequence);
+            let t = now();
+            let mut verified = 0;
+            for obj in &parsed {
+                let Some(dev_vk) = device_vks.get(&obj.payload.device_id) else {
+                    eprintln!("(unknown or revoked device — skipped)");
+                    continue;
+                };
+                match verifier.verify(obj, dev_vk, t) {
+                    kamelio_client::feed::PostVerdict::Valid => {
+                        println!("[seq {}] {}", obj.payload.device_sequence, obj.payload.content);
+                        verified += 1;
+                    }
+                    kamelio_client::feed::PostVerdict::Buffered { gap } => {
+                        eprintln!("(seq {} buffered: missing {gap} preceding post(s))", obj.payload.device_sequence);
+                    }
+                    kamelio_client::feed::PostVerdict::Duplicate => {}
+                    kamelio_client::feed::PostVerdict::Invalid(reason) => {
+                        eprintln!("(invalid post skipped: {reason})");
+                    }
                 }
             }
             println!("{verified} verified post(s)");
         }
         other => die(&format!("unknown command: {other}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_atomic_replaces_and_leaves_no_temp() {
+        let dir = std::env::temp_dir().join(format!(
+            "kamelio-cli-test-{}",
+            hex(&kamelio_crypto::rng::random_bytes::<8>())
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("vault.bin");
+        let p = path.to_str().unwrap();
+        write_atomic(p, b"first").unwrap();
+        write_atomic(p, b"second").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"second");
+        // 一時ファイルが残らない。
+        let leftovers = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter(|e| e.as_ref().unwrap().file_name() != "vault.bin")
+            .count();
+        assert_eq!(leftovers, 0);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

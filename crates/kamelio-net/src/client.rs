@@ -3,7 +3,13 @@
 use crate::protocol::{RemoveOp, Request, Response, MAX_FRAME_LEN};
 use kamelio_crypto::mac::HMAC_LEN;
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
+use std::time::{Duration, Instant};
+
+const CLIENT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(30);
+const CLIENT_FRAME_DEADLINE: Duration = Duration::from_secs(60);
+const READ_CHUNK: usize = 16 * 1024;
 
 #[derive(Debug)]
 pub enum NetError {
@@ -55,8 +61,29 @@ pub struct NodeClient<S: Read + Write = TcpStream> {
 
 impl NodeClient<TcpStream> {
     /// TCP で直接接続する(clearnet。スタンダード/リレーモード用)。
+    /// 悪意あるノードによる無期限ハングを防ぐため接続・読み書きタイムアウトを設定する。
     pub fn connect(addr: &str) -> NetResult<Self> {
-        let stream = TcpStream::connect(addr)?;
+        let mut last_err = None;
+        let mut stream = None;
+        for sa in addr.to_socket_addrs()? {
+            match TcpStream::connect_timeout(&sa, CLIENT_CONNECT_TIMEOUT) {
+                Ok(s) => {
+                    stream = Some(s);
+                    break;
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        let stream = match stream {
+            Some(s) => s,
+            None => {
+                return Err(NetError::Io(last_err.unwrap_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidInput, "no socket addresses")
+                })));
+            }
+        };
+        stream.set_read_timeout(Some(CLIENT_IO_TIMEOUT))?;
+        stream.set_write_timeout(Some(CLIENT_IO_TIMEOUT))?;
         stream.set_nodelay(true).ok();
         Ok(NodeClient { stream })
     }
@@ -81,19 +108,72 @@ impl<S: Read + Write> NodeClient<S> {
         }
     }
 
+    fn write_all_deadline(&mut self, data: &[u8], deadline: Instant) -> std::io::Result<()> {
+        let mut sent = 0usize;
+        while sent < data.len() {
+            if Instant::now() >= deadline {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "client write deadline exceeded",
+                ));
+            }
+            match self.stream.write(&data[sent..]) {
+                Ok(0) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::WriteZero,
+                        "failed to write frame",
+                    ));
+                }
+                Ok(n) => sent += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    fn read_chunked_deadline(&mut self, len: usize, deadline: Instant) -> std::io::Result<Vec<u8>> {
+        let mut buf = Vec::with_capacity(len.min(READ_CHUNK));
+        let mut chunk = [0u8; READ_CHUNK];
+        while buf.len() < len {
+            if Instant::now() >= deadline {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "client read deadline exceeded",
+                ));
+            }
+            let want = (len - buf.len()).min(READ_CHUNK);
+            let n = match self.stream.read(&mut chunk[..want]) {
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "connection closed mid-frame",
+                ));
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        Ok(buf)
+    }
+
     fn roundtrip(&mut self, req: &Request) -> NetResult<Response> {
         let payload = req.encode()?;
-        self.stream
-            .write_all(&(payload.len() as u32).to_be_bytes())?;
-        self.stream.write_all(&payload)?;
-        let mut len_buf = [0u8; 4];
-        self.stream.read_exact(&mut len_buf)?;
-        let len = u32::from_be_bytes(len_buf);
+        let frame_len = u32::try_from(payload.len())
+            .ok()
+            .filter(|&n| n <= MAX_FRAME_LEN)
+            .ok_or(NetError::BadResponse)?;
+        let deadline = Instant::now() + CLIENT_FRAME_DEADLINE;
+        self.write_all_deadline(&frame_len.to_be_bytes(), deadline)?;
+        self.write_all_deadline(&payload, deadline)?;
+        let len_buf = self.read_chunked_deadline(4, deadline)?;
+        let len = u32::from_be_bytes([len_buf[0], len_buf[1], len_buf[2], len_buf[3]]);
         if len > MAX_FRAME_LEN {
             return Err(NetError::BadResponse);
         }
-        let mut buf = vec![0u8; len as usize];
-        self.stream.read_exact(&mut buf)?;
+        let buf = self.read_chunked_deadline(len as usize, deadline)?;
         let resp = Response::decode(&buf)?;
         if let Response::Error(e) = resp {
             return Err(NetError::NodeError(e));
@@ -117,13 +197,50 @@ impl<S: Read + Write> NodeClient<S> {
         ack: &[u8; 32],
         delete: &[u8; 32],
     ) -> NetResult<()> {
-        self.roundtrip(&Request::Register {
+        match self.roundtrip(&Request::Register {
+            overwrite_proof: None,
             mailbox_id: mailbox_id.to_vec(),
             read: *read,
             ack: *ack,
             delete: *delete,
-        })?;
-        Ok(())
+        })? {
+            Response::Ok => Ok(()),
+            _ => Err(NetError::BadResponse),
+        }
+    }
+
+    /// 既存メールボックスの鍵を上書き登録する。
+    ///
+    /// ノードは旧 delete ケイパビリティでの証明を要求する。
+    /// `old_delete_cap` は登録済みメールボックスの現行 delete 鍵。
+    /// 証明はノード発行のチャレンジに束縛され、使い捨てとなる。
+    pub fn register_overwrite(
+        &mut self,
+        mailbox_id: &[u8],
+        read: &[u8; 32],
+        ack: &[u8; 32],
+        delete: &[u8; 32],
+        old_delete_cap: &[u8; 32],
+    ) -> NetResult<()> {
+        let (challenge, expiry) = self.challenge()?;
+        // 証明は新しいケイパビリティに束縛する(差し替え・流用による乗っ取り防止)。
+        let proof = kamelio_core::mailbox::prove(
+            old_delete_cap,
+            mailbox_id,
+            &kamelio_core::mailbox::ProofRequest::RegisterOverwrite { read, ack, delete },
+            &challenge,
+            expiry,
+        );
+        match self.roundtrip(&Request::Register {
+            overwrite_proof: Some((challenge, expiry, proof)),
+            mailbox_id: mailbox_id.to_vec(),
+            read: *read,
+            ack: *ack,
+            delete: *delete,
+        })? {
+            Response::Ok => Ok(()),
+            _ => Err(NetError::BadResponse),
+        }
     }
 
     /// 暗号文を預ける。エンベロープ id を返す。

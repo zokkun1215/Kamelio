@@ -30,9 +30,12 @@ fn words() -> Vec<&'static str> {
 }
 
 /// リカバリーフレーズ(24 語)。
+///
+/// フレーズはエントロピーと等価な秘密なので、文字列は `Zeroizing` で保持し
+/// 破棄時に消去する。
 #[derive(Clone)]
 pub struct RecoveryPhrase {
-    phrase: String,
+    phrase: Zeroizing<String>,
 }
 
 impl RecoveryPhrase {
@@ -40,12 +43,7 @@ impl RecoveryPhrase {
     pub fn generate() -> (Self, Zeroizing<[u8; ENTROPY_LEN]>) {
         let entropy = Zeroizing::new(kamelio_crypto::rng::random_bytes());
         let phrase = encode_entropy(&entropy);
-        (
-            RecoveryPhrase {
-                phrase: phrase.clone(),
-            },
-            entropy,
-        )
+        (RecoveryPhrase { phrase }, entropy)
     }
 
     /// フレーズ文字列を返す。表示は利用者の明示操作時のみとすること。
@@ -62,34 +60,45 @@ impl RecoveryPhrase {
     /// 文字列からパースする(検証は `to_entropy` で行う)。
     pub fn parse(input: &str) -> Self {
         RecoveryPhrase {
-            phrase: input.trim().to_string(),
+            phrase: Zeroizing::new(input.trim().to_string()),
         }
     }
 }
 
+/// 1 語あたりのビット数。
+const BITS_PER_WORD: usize = 11;
+
 /// エントロピーを 24 語にエンコードする(BIP-39 方式)。
-fn encode_entropy(entropy: &[u8; ENTROPY_LEN]) -> String {
+///
+/// ビット列を文字列で組み立てると秘密がゼロ化されない一時バッファに
+/// 残るため、ビット演算で直接語の索引を取り出す。
+fn encode_entropy(entropy: &[u8; ENTROPY_LEN]) -> Zeroizing<String> {
     let wordlist = words();
     debug_assert_eq!(wordlist.len(), 2048);
 
     // チェックサム: SHA-256 の先頭 8 bit(256/32)。
-    let hash = sha256(entropy);
-    let checksum = hash[0];
+    // 264 bit = エントロピー 256 bit || チェックサム 8 bit。
+    let mut data = Zeroizing::new([0u8; ENTROPY_LEN + 1]);
+    data[..ENTROPY_LEN].copy_from_slice(entropy);
+    data[ENTROPY_LEN] = sha256(entropy)[0];
 
-    // 264 bit を 11 bit ずつ 24 語に分割する。
-    let mut bits = String::with_capacity(264);
-    for b in entropy.iter() {
-        bits.push_str(&format!("{b:08b}"));
-    }
-    bits.push_str(&format!("{checksum:08b}"));
-
-    let mut out = Vec::with_capacity(WORD_COUNT);
+    // 最長 8 文字 × 24 語 + 区切り 23 個に収まる容量を先に確保し、
+    // 再確保による秘密のコピー残留を避ける。
+    let mut out = Zeroizing::new(String::with_capacity(WORD_COUNT * 9));
     for i in 0..WORD_COUNT {
-        let chunk = &bits[i * 11..(i + 1) * 11];
-        let idx = usize::from_str_radix(chunk, 2).expect("11-bit chunk is valid binary");
-        out.push(wordlist[idx]);
+        let mut idx = 0usize;
+        for b in 0..BITS_PER_WORD {
+            let pos = i * BITS_PER_WORD + b;
+            let bit = (data[pos / 8] >> (7 - (pos % 8))) & 1;
+            idx = (idx << 1) | bit as usize;
+        }
+        if i > 0 {
+            out.push(' ');
+        }
+        // idx は 11 bit なので常に 2048 語のリスト内。
+        out.push_str(wordlist.get(idx).copied().unwrap_or_default());
     }
-    out.join(" ")
+    out
 }
 
 /// 24 語をエントロピーにデコードし、チェックサムを検証する。
@@ -100,22 +109,22 @@ fn decode_entropy(phrase: &str) -> CoreResult<Zeroizing<[u8; ENTROPY_LEN]>> {
         return Err(CoreError::InvalidRecoveryPhrase);
     }
 
-    let mut bits = String::with_capacity(264);
-    for w in &parts {
+    let mut data = Zeroizing::new([0u8; ENTROPY_LEN + 1]);
+    for (i, w) in parts.iter().enumerate() {
         let idx = wordlist
             .iter()
             .position(|x| x == w)
             .ok_or(CoreError::InvalidRecoveryPhrase)?;
-        bits.push_str(&format!("{idx:011b}"));
+        for b in 0..BITS_PER_WORD {
+            let bit = ((idx >> (BITS_PER_WORD - 1 - b)) & 1) as u8;
+            let pos = i * BITS_PER_WORD + b;
+            data[pos / 8] |= bit << (7 - (pos % 8));
+        }
     }
 
     let mut entropy = Zeroizing::new([0u8; ENTROPY_LEN]);
-    for i in 0..ENTROPY_LEN {
-        entropy[i] = u8::from_str_radix(&bits[i * 8..(i + 1) * 8], 2)
-            .map_err(|_| CoreError::InvalidRecoveryPhrase)?;
-    }
-    let checksum = u8::from_str_radix(&bits[256..264], 2)
-        .map_err(|_| CoreError::InvalidRecoveryPhrase)?;
+    entropy.copy_from_slice(&data[..ENTROPY_LEN]);
+    let checksum = data[ENTROPY_LEN];
 
     let hash = sha256(&entropy[..]);
     if hash[0] != checksum {
@@ -153,6 +162,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn bip39_known_vectors() {
+        // BIP-39 公式テストベクタ(256 bit)。ビット演算での分割が正しいこと。
+        let zero = [0u8; 32];
+        let phrase = encode_entropy(&zero);
+        let expected_zero = format!("{} art", vec!["abandon"; 23].join(" "));
+        assert_eq!(phrase.as_str(), expected_zero);
+        assert_eq!(*decode_entropy(&phrase).unwrap(), zero);
+
+        let ff = [0xffu8; 32];
+        let phrase = encode_entropy(&ff);
+        let expected_ff = format!("{} vote", vec!["zoo"; 23].join(" "));
+        assert_eq!(phrase.as_str(), expected_ff);
+        assert_eq!(*decode_entropy(&phrase).unwrap(), ff);
+
+        let x80 = [0x80u8; 32];
+        let phrase = encode_entropy(&x80);
+        assert_eq!(
+            phrase.as_str(),
+            "letter advice cage absurd amount doctor acoustic avoid letter advice cage absurd \
+             amount doctor acoustic avoid letter advice cage absurd amount doctor acoustic bless"
+        );
+    }
+
+    #[test]
+    fn checksum_mismatch_rejected() {
+        // 末尾語を変えるとチェックサム不一致。
+        let zero_bad = format!("{} abandon", vec!["abandon"; 23].join(" "));
+        assert!(decode_entropy(&zero_bad).is_err());
+    }
+
+    #[test]
     fn phrase_roundtrip() {
         let (phrase, entropy) = RecoveryPhrase::generate();
         let restored = phrase.to_entropy().unwrap();
@@ -174,12 +214,19 @@ mod tests {
 
     #[test]
     fn wrong_word_rejected() {
+        // 語リストにない語は必ず拒否する。
         let (phrase, _) = RecoveryPhrase::generate();
         let mut parts: Vec<&str> = phrase.as_str().split_whitespace().collect();
-        // 先頭語を別の語に差し替える(チェックサムは変わらないので検出されるはず)。
-        parts[0] = if parts[0] == "abandon" { "ability" } else { "abandon" };
+        parts[0] = "notaword";
         let bad = RecoveryPhrase::parse(&parts.join(" "));
         assert!(bad.to_entropy().is_err());
+        // 語の差し替えはチェックサム(8 bit)で検出される。乱数フレーズでは
+        // 1/256 で偶然一致するため、決定的なベクタで確認する
+        // (全ゼロのエントロピー: 先頭語 abandon → ability でチェックサム不一致)。
+        let zero = encode_entropy(&[0u8; ENTROPY_LEN]);
+        let mut zparts: Vec<&str> = zero.split_whitespace().collect();
+        zparts[0] = "ability";
+        assert!(decode_entropy(&zparts.join(" ")).is_err());
     }
 
     #[test]

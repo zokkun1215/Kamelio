@@ -43,12 +43,18 @@ impl InitialMessage {
     /// 初期メッセージを開く。`(kika_bytes, inner_message)` を返す。
     pub fn unwrap(bytes: &[u8]) -> SessionResult<(Vec<u8>, Vec<u8>)> {
         let v = kamelio_cbor::decode(bytes)?;
+        if v.as_map().map(|m| m.len()) != Some(3) || v.get_uint("v") != Some(1) {
+            return Err(SessionError::MalformedMessage("initial version"));
+        }
         let kika = v
             .get_bytes("kika")
             .ok_or(SessionError::MalformedMessage("initial kika"))?;
         let inner = v
             .get_bytes("inner")
             .ok_or(SessionError::MalformedMessage("initial inner"))?;
+        if Self::wrap(kika, inner)? != bytes {
+            return Err(SessionError::MalformedMessage("non-canonical initial"));
+        }
         Ok((kika.to_vec(), inner.to_vec()))
     }
 }
@@ -99,10 +105,12 @@ impl Session {
     /// 応答側:初期メッセージを処理し、セッションと最初の平文を返す。
     ///
     /// `keys` は自分のプレキー秘密鍵群。OPK/PQOPK は使用後に破棄すること。
+    /// 返り値の検証鍵はトランスクリプト署名の検証に成功した送信端末の鍵で、
+    /// セッション相手の身元束縛(端末リスト照合・制御メッセージ検証)に使う。
     pub fn respond(
         keys: &ResponderKeys,
         initial_blob: &[u8],
-    ) -> SessionResult<(Session, Zeroizing<Vec<u8>>)> {
+    ) -> SessionResult<(Session, Zeroizing<Vec<u8>>, Vec<u8>)> {
         let (kika_bytes, inner) = InitialMessage::unwrap(initial_blob)?;
         let msg = KikaInitialMessage::decode(&kika_bytes)?;
 
@@ -121,16 +129,16 @@ impl Session {
 
         // 応答側の初期ラチェット鍵は自分の SPK(§15)。
         // 再利用可能な鍵として同じ素材で作り直す。
-        let spk_reusable = X25519ReusableSecret::from_bytes(*keys.spk.to_bytes());
+        let spk_reusable = X25519ReusableSecret::from_static(keys.spk);
         let ratchet = Ratchet::init_responder(out.shared_secret, spk_reusable, out.transcript.to_vec());
         let mut session = Session { ratchet };
         let pt = session.decrypt(&inner)?;
-        Ok((session, pt))
+        Ok((session, pt, out.sender_verify_key))
     }
 
     /// セッション状態をエクスポートする(§15.7)。
     /// 秘密鍵素材を含むので Vault などの暗号化ストレージに保管すること。
-    pub fn export(&self) -> SessionResult<Vec<u8>> {
+    pub fn export(&self) -> SessionResult<Zeroizing<Vec<u8>>> {
         self.ratchet.export()
     }
 
@@ -144,6 +152,24 @@ impl Session {
     /// メッセージを暗号化する。
     pub fn encrypt(&mut self, plaintext: &[u8]) -> SessionResult<Vec<u8>> {
         self.ratchet.encrypt(plaintext)
+    }
+
+    /// 処理済みメッセージの重複配送か(DH 計算なし)。
+    pub fn is_stale_duplicate(&self, bytes: &[u8]) -> bool {
+        self.ratchet.is_stale_duplicate(bytes)
+    }
+
+    /// メッセージのラチェット鍵がこのセッションで既知か(DH 計算なし)。
+    pub fn knows_message_chain(&self, bytes: &[u8]) -> bool {
+        self.ratchet.knows_message_chain(bytes)
+    }
+
+    /// ラチェット付きメッセージとして形式が正しいか(復号はしない)。
+    pub fn is_well_formed_message(bytes: &[u8]) -> bool {
+        match crate::ratchet::decode_message(bytes) {
+            Ok((h, _)) => crate::ratchet::RatchetHeader::decode(&h).is_ok(),
+            Err(_) => false,
+        }
     }
 
     /// メッセージを復号する(順序外対応)。
@@ -250,8 +276,13 @@ mod tests {
 
         // Bob: 初期メッセージを処理。使用された OPK は事前に取り出す。
         let keys = bob_responder_keys(&mut bob, true);
-        let (mut bob_session, pt) = Session::respond(&keys, &blob).unwrap();
+        let (mut bob_session, pt, sender_vk) = Session::respond(&keys, &blob).unwrap();
         assert_eq!(&pt[..], b"hello bob");
+        // 応答側は送信者の検証鍵を取得できる(身分束縛の基礎)。
+        assert_eq!(
+            sender_vk,
+            alice_device.signing_key().verifying_key().to_bytes()
+        );
 
         // 以降は普通に往復できる。
         for i in 0..5 {
@@ -285,7 +316,7 @@ mod tests {
         let blob = InitialMessage::wrap(&kika_bytes, &first).unwrap();
 
         let keys = bob_responder_keys(&mut bob, false);
-        let (_bob_session, pt) = Session::respond(&keys, &blob).unwrap();
+        let (_bob_session, pt, _vk) = Session::respond(&keys, &blob).unwrap();
         assert_eq!(&pt[..], b"no opk");
     }
 
@@ -295,6 +326,100 @@ mod tests {
         assert!(bob.prekeys.take_opk(1).is_some());
         // 二度目は取り出せない(§16.2/§16.3: ワンタイムプレキーの再使用防止)。
         assert!(bob.prekeys.take_opk(1).is_none());
+    }
+
+    /// 攻撃者が初期メッセージの送信端末鍵・署名を自分のものに差し替える。
+    /// トランスクリプトは公開値だけで再計算できるので、署名自体は正当に作れる。
+    fn substitute_sender(blob: &[u8], bob: &Bob, use_opk: bool, mallory: &kamelio_core::hybrid::HybridSigningKey) -> Vec<u8> {
+        use crate::kika::Transcript;
+        let (kika_bytes, inner) = InitialMessage::unwrap(blob).unwrap();
+        let mut msg = KikaInitialMessage::decode(&kika_bytes).unwrap();
+        let mallory_vk = mallory.verifying_key().to_bytes();
+        let transcript = Transcript {
+            ik_a: msg.ik_a,
+            ik_b: bob.device.public_keys().ikx.to_bytes(),
+            ek_a: msg.ek_a,
+            spk_id: msg.spk_id,
+            spk_pub: bob.bundle.spk_public,
+            pqspk_id: msg.pqspk_id,
+            pqspk_ek: bob.bundle.pqspk_encapsulation.clone(),
+            opk: if use_opk {
+                bob.bundle.opks.first().map(|(id, pk)| (*id, *pk))
+            } else {
+                None
+            },
+            pqopk: if use_opk {
+                bob.bundle.pqopks.first().map(|(id, ek)| (*id, ek.clone()))
+            } else {
+                None
+            },
+            pqspk_ct: msg.pqspk_ct.clone(),
+            pqopk_ct: msg.pqopk_ct.clone(),
+            sender_vk: mallory_vk.clone(),
+        };
+        let th = transcript.hash().unwrap();
+        let sig = mallory.sign("kamelio-kika-transcript-v1", &th).unwrap();
+        msg.sender_verify_key = mallory_vk;
+        msg.sender_signature = sig.to_bytes();
+        InitialMessage::wrap(&msg.encode().unwrap(), &inner).unwrap()
+    }
+
+    #[test]
+    fn substituted_sender_key_is_rejected_uks() {
+        // UKS 回帰テスト: 経路上の攻撃者が sender_vk/sender_sig を自分の鍵に
+        // 差し替えても、応答側は攻撃者の鍵をセッション相手として受理しない。
+        // (v1 では署名検証が通り、攻撃者の鍵が session_vks に束縛された。)
+        let alice_device = DeviceKeys::generate(1000);
+        let mallory = kamelio_core::hybrid::HybridSigningKey::generate();
+        for use_opk in [true, false] {
+            let mut bob = make_bob();
+            if !use_opk {
+                bob.bundle.opks.clear();
+                bob.bundle.pqopks.clear();
+            }
+            let (mut alice, kika_bytes) = Session::initiate(
+                alice_device.ikx_secret(),
+                alice_device.signing_key(),
+                &bob.device.public_keys().ikx,
+                &bob.bundle,
+            )
+            .unwrap();
+            let first = alice.encrypt(b"from alice").unwrap();
+            let blob = InitialMessage::wrap(&kika_bytes, &first).unwrap();
+            let forged = substitute_sender(&blob, &bob, use_opk, &mallory);
+
+            let keys = bob_responder_keys(&mut bob, use_opk);
+            assert!(
+                Session::respond(&keys, &forged).is_err(),
+                "substituted sender key must not establish a session (opk={use_opk})"
+            );
+            // 正規のメッセージは同じ鍵で受理され、正しい送信者鍵が束縛される。
+            let (_s, pt, vk) = Session::respond(&keys, &blob).unwrap();
+            assert_eq!(&pt[..], b"from alice");
+            assert_eq!(vk, alice_device.signing_key().verifying_key().to_bytes());
+        }
+    }
+
+    #[test]
+    fn one_sided_signature_tampering_rejected() {
+        // AND モード: Ed25519 部分だけ・ML-DSA 部分だけの改ざんでも拒否される。
+        let alice_device = DeviceKeys::generate(1000);
+        let mut bob = make_bob();
+        let (mut alice, kika_bytes) = Session::initiate(
+            alice_device.ikx_secret(),
+            alice_device.signing_key(),
+            &bob.device.public_keys().ikx,
+            &bob.bundle,
+        )
+        .unwrap();
+        let first = alice.encrypt(b"x").unwrap();
+        let keys = bob_responder_keys(&mut bob, true);
+        for offset in [0usize, 64 + 100] {
+            let mut msg = KikaInitialMessage::decode(&kika_bytes).unwrap();
+            msg.sender_signature[offset] ^= 1;
+            let blob = InitialMessage::wrap(&msg.encode().unwrap(), &first).unwrap();
+            assert!(Session::respond(&keys, &blob).is_err(), "offset {offset}");
+        }
     }
 
     #[test]

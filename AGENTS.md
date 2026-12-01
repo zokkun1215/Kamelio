@@ -1,0 +1,58 @@
+# kamelio — エージェント向けプロジェクト情報
+
+分散 P2P E2EE SNS(Camellia-256/GCM + X25519/ML-KEM-1024 + Ed25519/ML-DSA-65
+ハイブリッド)の Rust ワークスペース(11 クレート)。概要書: `docs/overview.md`、
+ADR: `docs/adr/`、セキュリティレビュー: `docs/reviews/`。
+
+## 検証コマンド(すべて警告ゼロが基準)
+
+```
+cargo check --workspace
+cargo check --workspace --all-features   # Tor(arti) 含む
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace                    # ベースライン 250+ 件
+cargo audit                               # 依存変更時(install: cargo install cargo-audit --locked)
+```
+
+## セキュリティ不変条件(変更時に必ず守る)
+
+- 未信頼入力(ネットワーク・CBOR デコード)経路で panic/unwrap/expect/範囲外アクセス禁止
+- 秘密鍵・チェーン鍵・共有秘密は `Zeroizing` で保持。平文配列で残さない
+- AEAD ノンスはメッセージ鍵から導出(鍵の一意性に由来)。ラチェット巻き戻しは
+  ノンス再使用に直結するため、あらゆる状態巻き戻しを拒否する
+- ハイブリッド署名は AND モード(Ed25519 と ML-DSA の両方が必須)
+
+## 永続化規律(§15.7)
+
+送信は「暗号化 → export_state → Vault 永続化 → ネットワーク送信」の順序を守る。
+永続化前に送信すると、クラッシュ時にラチェット位置が巻き戻りメッセージ鍵が
+再利用される。CLI(`crates/kamelio-cli`)が参照実装。
+
+## 既知の設計判断事項(docs/reviews/2026-12-01-security-audit-loop.md)
+
+- put_object は無認証(version-floor DoS は expiry キャップ 90 日で時間限定緩和)
+- メールボックスの新規登録・預け入れは無認証。ノード資源は有界化済み
+  (登録数 10 万・保管 1 GiB・メールボックス 32 MiB・件数あたりオーバーヘッド計上・
+  期限 30 日・取得はフレーム予算内のページング)だが、シビル攻撃で上限を埋める
+  ノード全体の DoS は残る。登録済み ID は回収しない(回収すると公開 ID が第三者の
+  新規登録に開放され乗っ取られるため)。完全な対策(認証付き登録/PoW)は
+  将来のプロトコル課題として受容済み(2026-12-01 監査ループ 2 回目)
+- クライアントの相手由来状態は有界: 未関連付けセッション 16 件(LRU で追い出し、
+  返信で関連付け)、参加グループ 16・名簿 32 人(鍵長検査)、既読記録 4096 件/会話、
+  保留バッファ 1 MiB。スナップショットは Vault 上限(16 MiB)以内に収めて書き、
+  同じ上限で読む。応答側セッションは端末リスト検証後に関連付けること
+- KIKA は v2(sender_vk をトランスクリプトに束縛、v1 初期メッセージは拒否)。
+  メールボックス証明は v2(要求パラメータを束縛)。いずれも v1 とは非互換
+  (docs/spec/session.md, docs/spec/mailbox.md)
+- プレキー補充ロジックは未実装(運用課題)
+- cargo audit の既知 3 件(rsa/crypto-bigint/libsqlite3-sys)はすべて
+  arti-client 0.48(最新)の推移的依存。上流修正を追跡。詳細と露出評価は
+  docs/reviews/2026-12-01-security-audit-loop.md の追記参照
+- グループ制御メッセージは `handle_group_control_for_session` を使うこと
+  (ヒントの手動受け渡しは取り違えリスク)
+
+## Windows/git-bash 注意
+
+- ヒアドキュメントはファイルを途中で切ることがある。パッチは write ツールで
+  スクリプトを書いて python で実行する
+- バッククォートはシェルに解釈される。パッチ文字列に含めないかシングルクォートで囲む

@@ -106,8 +106,32 @@ pub fn decrypt_attachment(blob: &[u8], manifest: &AttachmentManifest) -> CoreRes
     if total != manifest.chunk_count {
         return Err(CoreError::MalformedObject("chunk count mismatch"));
     }
+    // manifest は送信者(未信頼の相手)由来。宣言長をそのまま確保に使うと
+    // 容量オーバーフローのパニックや巨大確保によるアボートになるため、
+    // 上限と blob の実長で先に検査する。平文長は暗号文長を超えない。
+    // 32bit ターゲットでも溢れないよう、上限計算は checked で行う。
+    let max_blob = (total as usize)
+        .checked_mul(20)
+        .and_then(|t| t.checked_add(MAX_ATTACHMENT_LEN + 64))
+        .ok_or(CoreError::MalformedObject("attachment too large"))?;
+    if blob.len() > max_blob {
+        return Err(CoreError::MalformedObject("attachment too large"));
+    }
+    let declared_len = usize::try_from(manifest.plaintext_len)
+        .map_err(|_| CoreError::MalformedObject("attachment too large"))?;
+    if declared_len > MAX_ATTACHMENT_LEN || declared_len > blob.len() {
+        return Err(CoreError::MalformedObject("length mismatch"));
+    }
+    if total == 0 {
+        // 暗号化側は空の平文でも 1 チャンク作る。0 チャンクは形式不正。
+        return Err(CoreError::MalformedObject("empty chunk table"));
+    }
+    let expected_chunks = declared_len.div_ceil(CHUNK_SIZE).max(1);
+    if total as usize != expected_chunks {
+        return Err(CoreError::MalformedObject("chunk count mismatch"));
+    }
     let mut pos = 12;
-    let mut out = Zeroizing::new(Vec::with_capacity(manifest.plaintext_len as usize));
+    let mut out = Zeroizing::new(Vec::with_capacity(declared_len));
     for index in 0..total {
         if pos + 4 > blob.len() {
             return Err(CoreError::MalformedObject("truncated chunk table"));
@@ -120,15 +144,22 @@ pub fn decrypt_attachment(blob: &[u8], manifest: &AttachmentManifest) -> CoreRes
         let ct = &blob[pos..pos + len];
         pos += len;
         let is_final = index == total - 1;
-        let chunk = aead::decrypt(
-            &manifest.key,
-            &nonce_for(index),
-            &aad_for(index, total, is_final),
-            ct,
-        )
-        .map_err(|_| CoreError::VaultAuth)?;
+        let chunk = Zeroizing::new(
+            aead::decrypt(
+                &manifest.key,
+                &nonce_for(index),
+                &aad_for(index, total, is_final),
+                ct,
+            )
+            .map_err(|_| CoreError::VaultAuth)?,
+        );
         if chunk.len() > CHUNK_SIZE {
             return Err(CoreError::MalformedObject("oversized chunk"));
+        }
+        // 宣言長を超える平文は拒否する(確保済み容量を超えた再確保で
+        // 平文のコピーが解放済みヒープに残るのも防ぐ)。
+        if out.len() + chunk.len() > declared_len {
+            return Err(CoreError::MalformedObject("length mismatch"));
         }
         out.extend_from_slice(&chunk);
     }
@@ -149,6 +180,45 @@ pub fn decrypt_attachment(blob: &[u8], manifest: &AttachmentManifest) -> CoreRes
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn clone_manifest(m: &AttachmentManifest) -> AttachmentManifest {
+        AttachmentManifest {
+            key: m.key.clone(),
+            plaintext_hash: m.plaintext_hash,
+            plaintext_len: m.plaintext_len,
+            chunk_count: m.chunk_count,
+        }
+    }
+
+    #[test]
+    fn hostile_manifest_length_rejected_without_panic() {
+        // 送信者が manifest の平文長を巨大値にしても、確保前に拒否される
+        // (以前は with_capacity が容量オーバーフローでパニック/アボートした)。
+        let (blob, m) = encrypt_attachment(b"payload").unwrap();
+        for evil_len in [u64::MAX, u64::MAX / 2, 1 << 40, blob.len() as u64 + 1] {
+            let mut evil = clone_manifest(&m);
+            evil.plaintext_len = evil_len;
+            assert!(decrypt_attachment(&blob, &evil).is_err(), "len {evil_len}");
+        }
+    }
+
+    #[test]
+    fn understated_manifest_length_rejected() {
+        let (blob, m) = encrypt_attachment(&vec![5u8; CHUNK_SIZE + 10]).unwrap();
+        let mut evil = clone_manifest(&m);
+        evil.plaintext_len = 3;
+        assert!(decrypt_attachment(&blob, &evil).is_err());
+    }
+
+    #[test]
+    fn zero_chunk_table_rejected() {
+        let (_, m) = encrypt_attachment(b"").unwrap();
+        let mut evil = clone_manifest(&m);
+        evil.chunk_count = 0;
+        let mut blob = MAGIC.to_vec();
+        blob.extend_from_slice(&0u32.to_be_bytes());
+        assert!(decrypt_attachment(&blob, &evil).is_err());
+    }
 
     #[test]
     fn roundtrip_single_chunk() {

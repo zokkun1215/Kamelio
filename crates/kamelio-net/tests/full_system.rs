@@ -50,7 +50,7 @@ fn fetch_and_ack(client: &Client, addr: &str, mbox: &[u8]) -> Vec<Vec<u8>> {
     let ack_cap = mailbox::derive_capability(master, node_id, mbox, MailboxOp::Ack).unwrap();
 
     let (ch, exp) = conn.challenge().unwrap();
-    let proof = mailbox::prove(&read_cap, mbox, MailboxOp::Read, &ch, exp);
+    let proof = mailbox::prove(&read_cap, mbox, &mailbox::ProofRequest::Read, &ch, exp);
     let envs = conn.fetch(mbox, &proof, &ch, exp).unwrap();
 
     if !envs.is_empty() {
@@ -63,7 +63,7 @@ fn fetch_and_ack(client: &Client, addr: &str, mbox: &[u8]) -> Vec<Vec<u8>> {
             })
             .collect();
         let (ch2, exp2) = conn.challenge().unwrap();
-        let proof2 = mailbox::prove(&ack_cap, mbox, MailboxOp::Ack, &ch2, exp2);
+        let proof2 = mailbox::prove(&ack_cap, mbox, &mailbox::ProofRequest::Ack(&ids), &ch2, exp2);
         conn.ack(mbox, &ids, &proof2, &ch2, exp2).unwrap();
     }
     envs.into_iter().map(|(_, blob)| blob).collect()

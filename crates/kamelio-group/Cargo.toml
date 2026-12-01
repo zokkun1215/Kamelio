@@ -8,3 +8,4 @@ description = "kamelio group messaging: Sender Keys with Camellia-256/GCM (spec 
 kamelio-cbor = { path = "../kamelio-cbor" }
 kamelio-crypto = { path = "../kamelio-crypto" }
 kamelio-core = { path = "../kamelio-core" }
+zeroize = "1"

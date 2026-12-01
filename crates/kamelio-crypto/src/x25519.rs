@@ -50,12 +50,16 @@ impl X25519StaticSecret {
     }
 
     /// 共有秘密を計算する。非 contributory(全ゼロ)の共有秘密は拒否する。
-    pub fn diffie_hellman(&self, their_public: &X25519PublicKey) -> CryptoResult<[u8; 32]> {
+    pub fn diffie_hellman(
+        &self,
+        their_public: &X25519PublicKey,
+    ) -> CryptoResult<zeroize::Zeroizing<[u8; 32]>> {
         let shared = self.0.diffie_hellman(their_public.inner());
         if !shared.was_contributory() {
             return Err(CryptoError::NonContributorySecret);
         }
-        Ok(shared.to_bytes())
+        // 共有秘密は平文配列で返さない(呼び出し側の破棄時にゼロ化)。
+        Ok(zeroize::Zeroizing::new(shared.to_bytes()))
     }
 }
 
@@ -68,6 +72,16 @@ impl X25519StaticSecret {
 pub struct X25519ReusableSecret(StaticSecret);
 
 impl X25519ReusableSecret {
+    /// 秘密鍵を複製する(内部表現のクローン。平文配列の一時コピーを作らない)。
+    pub fn duplicate(&self) -> Self {
+        X25519ReusableSecret(self.0.clone())
+    }
+
+    /// 静的鍵と同じ素材の再利用鍵を作る(SPK を初期ラチェット鍵にする用途)。
+    pub fn from_static(secret: &X25519StaticSecret) -> Self {
+        X25519ReusableSecret(secret.0.clone())
+    }
+
     pub fn generate() -> Self {
         X25519ReusableSecret(StaticSecret::random_from_rng(&mut crate::rng::csprng()))
     }
@@ -84,12 +98,16 @@ impl X25519ReusableSecret {
         X25519PublicKey(PublicKey::from(&self.0))
     }
 
-    pub fn diffie_hellman(&self, their_public: &X25519PublicKey) -> CryptoResult<[u8; 32]> {
+    pub fn diffie_hellman(
+        &self,
+        their_public: &X25519PublicKey,
+    ) -> CryptoResult<zeroize::Zeroizing<[u8; 32]>> {
         let shared = self.0.diffie_hellman(their_public.inner());
         if !shared.was_contributory() {
             return Err(CryptoError::NonContributorySecret);
         }
-        Ok(shared.to_bytes())
+        // 共有秘密は平文配列で返さない(呼び出し側の破棄時にゼロ化)。
+        Ok(zeroize::Zeroizing::new(shared.to_bytes()))
     }
 }
 

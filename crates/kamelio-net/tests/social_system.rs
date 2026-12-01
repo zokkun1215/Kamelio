@@ -55,7 +55,7 @@ fn fetch_and_ack(client: &Client, addr: &str, mbox: &[u8]) -> Vec<Vec<u8>> {
     let read_cap = mailbox::derive_capability(master, node_id, mbox, MailboxOp::Read).unwrap();
     let ack_cap = mailbox::derive_capability(master, node_id, mbox, MailboxOp::Ack).unwrap();
     let (ch, exp) = conn.challenge().unwrap();
-    let proof = mailbox::prove(&read_cap, mbox, MailboxOp::Read, &ch, exp);
+    let proof = mailbox::prove(&read_cap, mbox, &mailbox::ProofRequest::Read, &ch, exp);
     let envs = conn.fetch(mbox, &proof, &ch, exp).unwrap();
     if !envs.is_empty() {
         let ids: Vec<[u8; 32]> = envs
@@ -67,7 +67,7 @@ fn fetch_and_ack(client: &Client, addr: &str, mbox: &[u8]) -> Vec<Vec<u8>> {
             })
             .collect();
         let (ch2, exp2) = conn.challenge().unwrap();
-        let proof2 = mailbox::prove(&ack_cap, mbox, MailboxOp::Ack, &ch2, exp2);
+        let proof2 = mailbox::prove(&ack_cap, mbox, &mailbox::ProofRequest::Ack(&ids), &ch2, exp2);
         conn.ack(mbox, &ids, &proof2, &ch2, exp2).unwrap();
     }
     envs.into_iter().map(|(_, blob)| blob).collect()
@@ -235,5 +235,85 @@ fn sns_distribution_over_tcp() {
             &alice.account().root().verifying_key(),
         );
         assert!(result.is_err(), "forged profile must fail verification");
+    }
+}
+
+/// §17 のクライアント側巻き戻しゲートを実ノードで検証する。
+///
+/// ノード側の版管理は最善努力でしかない: 期限切れで掃除されると
+/// 版の床を忘れ、古い版の再公開を受理してしまう。
+/// クライアントが (kind, key) ごとに受理済み版を記録していれば、
+/// この巻き戻しを検出できる。
+#[test]
+fn client_version_gate_detects_rollback_after_node_forgets() {
+    let addr = start_server();
+    let now = now_secs();
+
+    let alice_account = Account::create(now).unwrap();
+    let alice = Client::new(alice_account.account, 10, 10);
+    let bob_account = Account::create(now).unwrap();
+    let mut bob = Client::new(bob_account.account, 10, 10);
+    let alice_aid = alice.account().account_id();
+    let alice_root_vk = alice.account().root().verifying_key();
+
+    // v2 のプロフィールを 1 秒で切れる期限で公開。
+    {
+        let mut conn = NodeClient::connect(&addr).unwrap();
+        alice
+            .publish_profile(&mut conn, "Alice", "v2 bio", 2, now, now + 1)
+            .unwrap();
+    }
+    // Bob が gated 取得 → v2 を受理し、ゲートに記録。
+    {
+        let mut conn = NodeClient::connect(&addr).unwrap();
+        let prof = bob
+            .fetch_profile_gated(&mut conn, &alice_aid, &alice_root_vk)
+            .unwrap()
+            .expect("profile v2");
+        assert_eq!(prof.0, 2);
+    }
+    // kind の独立性: 同じアカウントの端末リストが v1 でも誤検出しない。
+    // (アカウント単位の単一カウンタだと v2 からの巻き戻しに見えてしまう)
+    {
+        let mut conn = NodeClient::connect(&addr).unwrap();
+        alice
+            .publish_device_list(&mut conn, 1, now, 86400, now + 86400)
+            .unwrap();
+        let dl = bob.fetch_device_list_gated(&mut conn, &alice_aid, &alice_root_vk);
+        assert!(
+            dl.ok().flatten().is_some(),
+            "device list v1 must be accepted independently of profile v2"
+        );
+    }
+
+    // 期限切れを待ち、ノードの掃除を起動してから古い版を再公開する。
+    std::thread::sleep(std::time::Duration::from_millis(1600));
+    {
+        let mut conn = NodeClient::connect(&addr).unwrap();
+        // 期限切れの掃除を起動(get は期限切れを除去して NotFound)。
+        let gone = conn.get_object(kinds::PROFILE, &alice_aid).unwrap();
+        assert!(gone.is_none(), "expired object must be gone");
+        // ノードは版の床を忘れたので、古い v1 の再公開を受理してしまう。
+        alice
+            .publish_profile(&mut conn, "Alice", "v1 bio", 1, now + 2, now + 86400)
+            .unwrap();
+    }
+
+    // ゲートなしの素の取得は v1 をそのまま受理する(対照)。
+    {
+        let mut conn = NodeClient::connect(&addr).unwrap();
+        let prof = Client::fetch_profile(&mut conn, &alice_aid, &alice_root_vk)
+            .unwrap()
+            .expect("ungated fetch accepts the rollback");
+        assert_eq!(prof.0, 1, "node now serves the rolled-back v1");
+    }
+    // ゲートつき取得は巻き戻しを拒否する。これが §17 のクライアント側防御。
+    {
+        let mut conn = NodeClient::connect(&addr).unwrap();
+        let result = bob.fetch_profile_gated(&mut conn, &alice_aid, &alice_root_vk);
+        assert!(
+            result.is_err(),
+            "client gate must reject rollback to v1 after accepting v2"
+        );
     }
 }

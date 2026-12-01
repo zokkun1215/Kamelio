@@ -47,19 +47,19 @@ fn full_tcp_roundtrip() {
 
     // 取得: チャレンジ→証明→fetch。
     let (ch, exp) = client.challenge().unwrap();
-    let proof = mailbox::prove(&read, &mbox, MailboxOp::Read, &ch, exp);
+    let proof = mailbox::prove(&read, &mbox, &mailbox::ProofRequest::Read, &ch, exp);
     let envs = client.fetch(&mbox, &proof, &ch, exp).unwrap();
     assert_eq!(envs.len(), 1);
     assert_eq!(envs[0].1, b"encrypted payload");
 
     // Ack で削除。
     let (ch2, exp2) = client.challenge().unwrap();
-    let proof2 = mailbox::prove(&ack, &mbox, MailboxOp::Ack, &ch2, exp2);
+    let proof2 = mailbox::prove(&ack, &mbox, &mailbox::ProofRequest::Ack(&[id]), &ch2, exp2);
     assert_eq!(client.ack(&mbox, &[id], &proof2, &ch2, exp2).unwrap(), 1);
 
     // もう空。
     let (ch3, exp3) = client.challenge().unwrap();
-    let proof3 = mailbox::prove(&read, &mbox, MailboxOp::Read, &ch3, exp3);
+    let proof3 = mailbox::prove(&read, &mbox, &mailbox::ProofRequest::Read, &ch3, exp3);
     assert!(client.fetch(&mbox, &proof3, &ch3, exp3).unwrap().is_empty());
 }
 
@@ -82,10 +82,12 @@ fn wrong_proof_rejected_over_tcp() {
     let (ch, exp) = client.challenge().unwrap();
     let evil_master = [0u8; 32];
     let evil_cap = mailbox::derive_capability(&evil_master, node_id, &mbox, MailboxOp::Read).unwrap();
-    let bad_proof = mailbox::prove(&evil_cap, &mbox, MailboxOp::Read, &ch, exp);
+    let bad_proof = mailbox::prove(&evil_cap, &mbox, &mailbox::ProofRequest::Read, &ch, exp);
     assert!(client.fetch(&mbox, &bad_proof, &ch, exp).is_err());
 
-    // チャレンジは消費されたので正しい証明でも同じチャレンジでは失敗する。
-    let good = mailbox::prove(&read, &mbox, MailboxOp::Read, &ch, exp);
+    // 失敗した証明は記録されない(HMAC は総当たり不能、第三者に使用済み記録を
+    // 増やさせない)。正しい証明は一度だけ通り、再使用は拒否される。
+    let good = mailbox::prove(&read, &mbox, &mailbox::ProofRequest::Read, &ch, exp);
+    assert!(client.fetch(&mbox, &good, &ch, exp).is_ok());
     assert!(client.fetch(&mbox, &good, &ch, exp).is_err());
 }

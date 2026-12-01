@@ -85,8 +85,9 @@ impl Party {
 
     /// メールボックスから全件取得・ack し、各 blob を receive に通す。
     ///
-    /// 返り値は受信した MessageContent の列。
-    fn poll(&mut self, now: u64) -> Vec<kamelio_client::message::MessageContent> {
+    /// 返り値は (送信元セッションの ikx 公開鍵, MessageContent) の列。
+    /// 送信者の解決はセッション単位で行う(処理側の責任)。
+    fn poll(&mut self, now: u64) -> Vec<([u8; 32], kamelio_client::message::MessageContent)> {
         let master = self.client.account().device().mailbox_master();
         let node_id = self.node.as_bytes();
         let mut conn = NodeClient::connect(&self.node).unwrap();
@@ -95,14 +96,14 @@ impl Party {
         let ack_cap =
             mailbox::derive_capability(master, node_id, &self.mbox, MailboxOp::Ack).unwrap();
         let (ch, exp) = conn.challenge().unwrap();
-        let proof = mailbox::prove(&read_cap, &self.mbox, MailboxOp::Read, &ch, exp);
+        let proof = mailbox::prove(&read_cap, &self.mbox, &mailbox::ProofRequest::Read, &ch, exp);
         let envs = conn.fetch(&self.mbox, &proof, &ch, exp).unwrap();
         let mut out = Vec::new();
         let mut ids = Vec::new();
         for (id, blob) in &envs {
             if let Ok(events) = self.client.receive(blob, now) {
                 for e in events {
-                    out.push(e.message.content.clone());
+                    out.push((e.peer_key, e.message.content.clone()));
                 }
                 let mut a = [0u8; 32];
                 a.copy_from_slice(id);
@@ -111,7 +112,7 @@ impl Party {
         }
         if !ids.is_empty() {
             let (ch2, exp2) = conn.challenge().unwrap();
-            let proof2 = mailbox::prove(&ack_cap, &self.mbox, MailboxOp::Ack, &ch2, exp2);
+            let proof2 = mailbox::prove(&ack_cap, &self.mbox, &mailbox::ProofRequest::Ack(&ids), &ch2, exp2);
             conn.ack(&self.mbox, &ids, &proof2, &ch2, exp2).ok();
         }
         out
@@ -120,14 +121,39 @@ impl Party {
     fn vk(&self) -> kamelio_core::hybrid::HybridVerifyingKey {
         self.client.account().device().verifying_key()
     }
+
+    fn aid(&self) -> [u8; 32] {
+        self.client.account().account_id()
+    }
+
+    fn ikx(&self) -> [u8; 32] {
+        self.client.account().device().ikx_secret().public_key().to_bytes()
+    }
 }
 
 /// 制御メッセージとペイロードを処理するヘルパー。
-fn process(contents: &[kamelio_client::message::MessageContent], party: &mut Party, sender_vk: &kamelio_core::hybrid::HybridVerifyingKey) -> Vec<GroupEvent> {
+///
+/// 各メッセージの送信元をセッションの ikx 鍵で解決し、正しい
+/// (account, vk) の対で検証に通す。これは本番クライアントが
+/// セッション単位で行うべき処理そのもの。
+fn process(
+    polled: &[([u8; 32], kamelio_client::message::MessageContent)],
+    party: &mut Party,
+    senders: &[&Party],
+) -> Vec<GroupEvent> {
     let mut events = Vec::new();
-    for c in contents {
+    for (peer_key, c) in polled {
+        let sender = senders.iter().find(|s| s.ikx() == *peer_key);
         if let Some(ctl) = &c.group_control {
-            events.push(party.client.handle_group_control(ctl, sender_vk));
+            match sender {
+                Some(s) => {
+                    events.push(party.client.handle_group_control(ctl, &s.aid(), &s.vk()));
+                }
+                None => events.push(GroupEvent::Error {
+                    group_id: None,
+                    reason: "unknown sender session".into(),
+                }),
+            }
         }
         if let Some(pay) = &c.group_payload {
             events.push(party.client.handle_group_payload(pay));
@@ -176,13 +202,13 @@ fn three_person_group_over_tcp() {
     }
     // Bob/Carol が参加。
     let bob_in = bob.poll(now + 1);
-    let ev = process(&bob_in, &mut bob, &alice.vk());
+    let ev = process(&bob_in, &mut bob, &[&alice]);
     assert!(
         ev.iter().any(|e| matches!(e, GroupEvent::Invited { group_id } if *group_id == gid)),
         "bob invited: {ev:?}"
     );
     let carol_in = carol.poll(now + 1);
-    let ev = process(&carol_in, &mut carol, &alice.vk());
+    let ev = process(&carol_in, &mut carol, &[&alice]);
     assert!(
         ev.iter().any(|e| matches!(e, GroupEvent::Invited { group_id } if *group_id == gid)),
         "carol invited: {ev:?}"
@@ -215,19 +241,11 @@ fn three_person_group_over_tcp() {
     }
     // 全員が配布を処理。
     let a_in = alice.poll(now + 3);
-    let ev1 = process(&a_in, &mut alice, &bob.vk());
-    // carol からの分は vk が違うので個別に処理し直す必要があるが、
-    // テストでは両者の vk で順に試す。
-    for c in &a_in {
-        if let Some(ctl) = &c.group_control {
-            let e = alice.client.handle_group_control(ctl, &carol.vk());
-            let _ = e;
-        }
-    }
+    let ev1 = process(&a_in, &mut alice, &[&bob, &carol]);
     let b_in = bob.poll(now + 3);
-    process(&b_in, &mut bob, &carol.vk());
+    process(&b_in, &mut bob, &[&carol]);
     let c_in = carol.poll(now + 3);
-    process(&c_in, &mut carol, &bob.vk());
+    process(&c_in, &mut carol, &[&bob]);
     drop(ev1);
 
     // --- 5. Alice のグループメッセージを Bob/Carol が復号 ---
@@ -244,13 +262,13 @@ fn three_person_group_over_tcp() {
         }
     }
     let bob_in = bob.poll(now + 5);
-    let ev = process(&bob_in, &mut bob, &alice.vk());
+    let ev = process(&bob_in, &mut bob, &[&alice]);
     assert!(
         ev.iter().any(|e| matches!(e, GroupEvent::Message { body, .. } if body == b"hello group")),
         "bob decrypted group message: {ev:?}"
     );
     let carol_in = carol.poll(now + 5);
-    let ev = process(&carol_in, &mut carol, &alice.vk());
+    let ev = process(&carol_in, &mut carol, &[&alice]);
     assert!(
         ev.iter().any(|e| matches!(e, GroupEvent::Message { body, .. } if body == b"hello group")),
         "carol decrypted group message: {ev:?}"
@@ -269,7 +287,7 @@ fn three_person_group_over_tcp() {
         .unwrap();
     bob.deposit(&carol, &blob, now);
     let a_in = alice.poll(now + 7);
-    let ev = process(&a_in, &mut alice, &bob.vk());
+    let ev = process(&a_in, &mut alice, &[&bob, &carol]);
     assert!(
         ev.iter().any(|e| matches!(e, GroupEvent::Message { body, .. } if body == b"bob here")),
         "alice decrypted bob's message: {ev:?}"
@@ -302,14 +320,14 @@ fn three_person_group_over_tcp() {
     }
     // Carol は自分の追放を検出する。
     let carol_in = carol.poll(now + 9);
-    let ev = process(&carol_in, &mut carol, &alice.vk());
+    let ev = process(&carol_in, &mut carol, &[&alice]);
     assert!(
         ev.iter().any(|e| matches!(e, GroupEvent::Removed { group_id } if *group_id == gid)),
         "carol detects removal: {ev:?}"
     );
     // Bob は新エポックに移行。
     let bob_in = bob.poll(now + 9);
-    process(&bob_in, &mut bob, &alice.vk());
+    process(&bob_in, &mut bob, &[&alice]);
 
     // --- 8. 追放後のメッセージ: Bob は読め、Carol は読めない ---
     let payload = alice.client.group_encrypt(&gid, b"after eviction").unwrap();
@@ -325,15 +343,40 @@ fn three_person_group_over_tcp() {
     alice.deposit(&carol, &blob, now);
 
     let bob_in = bob.poll(now + 11);
-    let ev = process(&bob_in, &mut bob, &alice.vk());
+    let ev = process(&bob_in, &mut bob, &[&alice]);
     assert!(
         ev.iter().any(|e| matches!(e, GroupEvent::Message { body, .. } if body == b"after eviction")),
         "bob reads post-eviction message: {ev:?}"
     );
     let carol_in = carol.poll(now + 11);
-    let ev = process(&carol_in, &mut carol, &alice.vk());
+    let ev = process(&carol_in, &mut carol, &[&alice]);
     assert!(
         !ev.iter().any(|e| matches!(e, GroupEvent::Message { body, .. } if body == b"after eviction")),
         "carol must NOT read post-eviction message: {ev:?}"
+    );
+
+    // --- 9. 追放後の全メンバー通信: Bob も新チェーンを配布し発言できる ---
+    // エポック更新で Bob の送信チェーンも再生成されている。
+    // 残メンバーが双方向に通信を続けられるには、各自が新シードを
+    // 再配布する必要がある(§20 のエポック運用)。
+    let blob = bob
+        .client
+        .send_group_distribution(&alice_peer, &gid, false, now + 12)
+        .unwrap();
+    bob.deposit(&alice, &blob, now);
+    let a_in = alice.poll(now + 13);
+    process(&a_in, &mut alice, &[&bob]);
+    // Bob が発言し、Alice が復号できる(追放後も残メンバーの通信は継続)。
+    let payload = bob.client.group_encrypt(&gid, b"bob after eviction").unwrap();
+    let blob = bob
+        .client
+        .send_group_payload(&alice_peer, payload, now + 14)
+        .unwrap();
+    bob.deposit(&alice, &blob, now);
+    let a_in = alice.poll(now + 15);
+    let ev = process(&a_in, &mut alice, &[&bob]);
+    assert!(
+        ev.iter().any(|e| matches!(e, GroupEvent::Message { body, .. } if body == b"bob after eviction")),
+        "alice must read bob's post-eviction message after reseeding: {ev:?}"
     );
 }

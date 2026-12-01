@@ -2,13 +2,95 @@
 //!
 //! スレッドモデル: 接続ごとに 1 スレッド。ノード状態は共有ミューテックスで
 //! 保護する。小規模ノードには十分で、非同期ランタイムへの依存を避けられる。
+//!
+//! ## 資源枯渇対策(接続は無認証で張れるため)
+//!
+//! - 同時接続数を `MAX_CONNECTIONS` で制限する(超過分は即切断)
+//! - フレーム本体は宣言長を一括確保せず、受信に応じて伸ばす
+//!   (ヘッダーだけ送って放置する接続で 2 MiB ずつ確保させられない)
+//! - 1 フレームの受信に総時間の上限を設ける(1 バイトずつの低速送信対策)
+//! - 接続の寿命に上限を設ける(スロットの恒久占有対策)
 
 use crate::protocol::{RemoveOp, Request, Response, MAX_FRAME_LEN};
 use kamelio_delivery::{Caps, MailboxNode};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// 同時接続数の上限。
+pub const MAX_CONNECTIONS: usize = 256;
+/// 読み書き 1 回あたりのタイムアウト(アイドル接続の切断)。
+const IO_TIMEOUT: Duration = Duration::from_secs(30);
+/// 1 フレームの受信に許す総時間。
+const FRAME_DEADLINE: Duration = Duration::from_secs(60);
+/// 1 接続の最大寿命。
+const MAX_CONN_LIFETIME: Duration = Duration::from_secs(600);
+/// フレーム受信時の読み込み単位。
+const READ_CHUNK: usize = 16 * 1024;
+
+/// 送信元ごとの同時接続数の上限(1 送信元による全枠の占有対策)。
+/// ループバック(Tor オニオンサービス経由の接続はすべてここから来る)は
+/// 送信元を区別できないため対象外。
+pub const MAX_CONNECTIONS_PER_SOURCE: usize = 16;
+
+type SourceCounts = Arc<Mutex<std::collections::HashMap<std::net::IpAddr, usize>>>;
+
+/// 送信元ごとの接続数を接続終了時に戻すガード。
+struct SourceGuard {
+    counts: SourceCounts,
+    ip: std::net::IpAddr,
+}
+
+impl SourceGuard {
+    fn try_acquire(counts: &SourceCounts, ip: std::net::IpAddr) -> Option<SourceGuard> {
+        let mut map = counts.lock().ok()?;
+        let c = map.entry(ip).or_insert(0);
+        if *c >= MAX_CONNECTIONS_PER_SOURCE {
+            return None;
+        }
+        *c += 1;
+        Some(SourceGuard {
+            counts: Arc::clone(counts),
+            ip,
+        })
+    }
+}
+
+impl Drop for SourceGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.counts.lock() {
+            if let Some(c) = map.get_mut(&self.ip) {
+                *c = c.saturating_sub(1);
+                if *c == 0 {
+                    map.remove(&self.ip);
+                }
+            }
+        }
+    }
+}
+
+/// 同時接続数のカウンタを接続終了時に必ず戻すためのガード。
+struct ConnGuard(Arc<AtomicUsize>);
+
+impl ConnGuard {
+    /// 上限未満なら枠を確保する。
+    fn try_acquire(active: &Arc<AtomicUsize>) -> Option<ConnGuard> {
+        let prev = active.fetch_add(1, Ordering::SeqCst);
+        if prev >= MAX_CONNECTIONS {
+            active.fetch_sub(1, Ordering::SeqCst);
+            return None;
+        }
+        Some(ConnGuard(Arc::clone(active)))
+    }
+}
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 fn now() -> u64 {
     SystemTime::now()
@@ -37,16 +119,57 @@ impl NodeServer {
     /// リッスンしてリクエストを処理し続ける。戻らない。
     pub fn serve(&self, addr: &str) -> std::io::Result<()> {
         let listener = TcpListener::bind(addr)?;
+        let active = Arc::new(AtomicUsize::new(0));
+        let sources: SourceCounts = Arc::new(Mutex::new(std::collections::HashMap::new()));
         for stream in listener.incoming() {
-            match stream {
-                Ok(s) => {
-                    let node = Arc::clone(&self.node);
-                    std::thread::spawn(move || {
-                        let _ = handle_conn(s, node);
-                    });
-                }
+            let s = match stream {
+                Ok(s) => s,
                 Err(_) => continue,
-            }
+            };
+            // 送信元ごとの上限(ループバックは対象外。IPv4-mapped IPv6 を正規化し、
+            // IPv6 は /64 プレフィックス単位で計上して単一ホストの多数アドレス取得を防ぐ)。
+            let source_guard = match s.peer_addr() {
+                Ok(a) => {
+                    let ip = a.ip().to_canonical();
+                    if !ip.is_loopback() {
+                        let key_ip = match ip {
+                            std::net::IpAddr::V4(_) => ip,
+                            std::net::IpAddr::V6(v6) => {
+                                let segs = v6.segments();
+                                std::net::IpAddr::V6(std::net::Ipv6Addr::new(
+                                    segs[0], segs[1], segs[2], segs[3], 0, 0, 0, 0,
+                                ))
+                            }
+                        };
+                        match SourceGuard::try_acquire(&sources, key_ip) {
+                            Some(g) => Some(g),
+                            None => {
+                                drop(s);
+                                continue;
+                            }
+                        }
+                    } else {
+                        None
+                    }
+                }
+                Err(_) => {
+                    drop(s);
+                    continue;
+                }
+            };
+            // 上限超過の接続は即座に閉じる(スレッドもバッファも作らない)。
+            let Some(guard) = ConnGuard::try_acquire(&active) else {
+                drop(s);
+                continue;
+            };
+            let node = Arc::clone(&self.node);
+            // スレッド生成に失敗した場合はクロージャごとガードが破棄され、
+            // カウンタは戻る(パニックしない Builder を使う)。
+            let _ = std::thread::Builder::new().spawn(move || {
+                let _guard = guard;
+                let _source_guard = source_guard;
+                let _ = handle_conn(s, node);
+            });
         }
         Ok(())
     }
@@ -71,16 +194,24 @@ impl NodeServer {
                 read,
                 ack,
                 delete,
+                overwrite_proof,
             } => {
-                node.register(
+                let proof_ref = overwrite_proof
+                    .as_ref()
+                    .map(|(ch, exp, pr)| (ch, *exp, pr));
+                match node.register(
                     mailbox_id,
                     Caps {
                         read: *read,
                         ack: *ack,
                         delete: *delete,
                     },
-                );
-                Response::Ok
+                    proof_ref,
+                    t,
+                ) {
+                    Ok(()) => Response::Ok,
+                    Err(e) => Response::Error(format!("{e:?}")),
+                }
             }
             Request::Deposit {
                 mailbox_id,
@@ -144,17 +275,31 @@ impl NodeServer {
 
 /// 接続 1 本を処理する。フレームを読み、レスポンスを返すループ。
 fn handle_conn(mut stream: TcpStream, node: Arc<Mutex<MailboxNode>>) -> std::io::Result<()> {
+    // 低速読み書きによるスレッド占有(slow-loris 系の枯渇)を防ぐ。
+    // アイドル接続はタイムアウトで切断される。通常の要求/応答は
+    // ごく短時間で完了するため、正当な利用には影響しない。
+    // タイムアウトを設定できない接続は安全側で閉じる(無期限ブロックを避ける)。
+    stream.set_read_timeout(Some(IO_TIMEOUT))?;
+    stream.set_write_timeout(Some(IO_TIMEOUT))?;
+    let opened = Instant::now();
+    let conn_deadline = opened + MAX_CONN_LIFETIME;
     loop {
-        let mut len_buf = [0u8; 4];
-        if stream.read_exact(&mut len_buf).is_err() {
-            return Ok(()); // 切断
+        if Instant::now() >= conn_deadline {
+            return Ok(()); // 寿命切れ。クライアントは再接続する。
         }
-        let len = u32::from_be_bytes(len_buf);
+        // ヘッダー 4 バイトにも総時間の期限を設ける(1 バイトずつの低速送信で
+        // 読み込みごとのタイムアウトを延々とリセットされないように)。
+        let hdr_deadline = (Instant::now() + IO_TIMEOUT).min(conn_deadline);
+        let len_buf = match read_frame_body_tcp(&mut stream, 4, hdr_deadline) {
+            Ok(b) => b,
+            Err(_) => return Ok(()), // 切断・期限切れ
+        };
+        let len = u32::from_be_bytes([len_buf[0], len_buf[1], len_buf[2], len_buf[3]]);
         if len > MAX_FRAME_LEN {
             return Ok(()); // 過大フレームは接続を閉じる
         }
-        let mut buf = vec![0u8; len as usize];
-        stream.read_exact(&mut buf)?;
+        let body_deadline = (Instant::now() + FRAME_DEADLINE).min(conn_deadline);
+        let buf = read_frame_body_tcp(&mut stream, len as usize, body_deadline)?;
         let response = match Request::decode(&buf) {
             Ok(req) => NodeServer::handle(&node, &req),
             Err(_) => Response::Error("malformed-request".into()),
@@ -163,7 +308,197 @@ fn handle_conn(mut stream: TcpStream, node: Arc<Mutex<MailboxNode>>) -> std::io:
             Ok(p) => p,
             Err(_) => return Ok(()),
         };
-        stream.write_all(&(payload.len() as u32).to_be_bytes())?;
-        stream.write_all(&payload)?;
+        // 応答もフレーム上限に従う(超過はクライアントに拒否されるため、
+        // 送らずにエラーを返す)。通常はノード側の取得ページングで収まる。
+        let payload = if payload.len() > MAX_FRAME_LEN as usize {
+            match Response::Error("response-too-large".into()).encode() {
+                Ok(p) => p,
+                Err(_) => return Ok(()),
+            }
+        } else {
+            payload
+        };
+        let frame_len = u32::try_from(payload.len()).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "frame too large")
+        })?;
+        // 応答送信にも総時間期限を課す(Slow-Read DoS でスレッドを無期限占有させない)。
+        let write_deadline = (Instant::now() + FRAME_DEADLINE).min(conn_deadline);
+        write_frame_all_tcp(&mut stream, &frame_len.to_be_bytes(), write_deadline)?;
+        write_frame_all_tcp(&mut stream, &payload, write_deadline)?;
+    }
+}
+
+/// TCP ストリームから総時間期限つきでフレーム本体を受信する。
+/// 各 read 前にソケットの read timeout を残り時間以下に縮める。
+fn read_frame_body_tcp(
+    stream: &mut TcpStream,
+    len: usize,
+    deadline: Instant,
+) -> std::io::Result<zeroize::Zeroizing<Vec<u8>>> {
+    let mut buf = zeroize::Zeroizing::new(Vec::with_capacity(len.min(READ_CHUNK)));
+    let mut chunk = zeroize::Zeroizing::new([0u8; READ_CHUNK]);
+    while buf.len() < len {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "frame deadline exceeded",
+            ));
+        }
+        stream.set_read_timeout(Some(remaining.min(IO_TIMEOUT)))?;
+        let want = (len - buf.len()).min(READ_CHUNK);
+        let n = match stream.read(&mut chunk[..want]) {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "connection closed mid-frame",
+            ));
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    Ok(buf)
+}
+
+/// TCP ストリームへ総時間期限つきで全バイトを送信する(Slow-Read DoS 対策)。
+fn write_frame_all_tcp(
+    stream: &mut TcpStream,
+    data: &[u8],
+    deadline: Instant,
+) -> std::io::Result<()> {
+    let mut sent = 0usize;
+    while sent < data.len() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "write deadline exceeded",
+            ));
+        }
+        stream.set_write_timeout(Some(remaining.min(IO_TIMEOUT)))?;
+        match stream.write(&data[sent..]) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "failed to write response frame",
+                ));
+            }
+            Ok(n) => sent += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// フレーム本体を受信する(テスト用の汎用 Read 版)。宣言長を一括確保せず、受信に応じて伸ばす。
+/// `deadline` を過ぎたら打ち切る(低速送信による占有対策)。
+#[cfg(test)]
+fn read_frame_body<R: Read>(stream: &mut R, len: usize, deadline: Instant) -> std::io::Result<Vec<u8>> {
+    let mut buf = Vec::with_capacity(len.min(READ_CHUNK));
+    let mut chunk = [0u8; READ_CHUNK];
+    while buf.len() < len {
+        if Instant::now() >= deadline {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "frame deadline exceeded",
+            ));
+        }
+        let want = (len - buf.len()).min(READ_CHUNK);
+        let n = match stream.read(&mut chunk[..want]) {
+            Ok(n) => n,
+            // シグナル割り込みは再試行する(read_exact と同じ挙動)。
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "connection closed mid-frame",
+            ));
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    Ok(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn conn_guard_caps_and_releases() {
+        let active = Arc::new(AtomicUsize::new(0));
+        let mut guards = Vec::new();
+        for _ in 0..MAX_CONNECTIONS {
+            guards.push(ConnGuard::try_acquire(&active).expect("under cap"));
+        }
+        assert!(ConnGuard::try_acquire(&active).is_none(), "cap enforced");
+        assert_eq!(active.load(Ordering::SeqCst), MAX_CONNECTIONS);
+        guards.pop();
+        assert!(ConnGuard::try_acquire(&active).is_some(), "slot released on drop");
+    }
+
+    #[test]
+    fn frame_body_not_preallocated_and_truncation_detected() {
+        // 宣言長 2 MiB だが 10 バイトしか来ない: 一括確保せず EOF で失敗する。
+        let mut src: &[u8] = &[7u8; 10];
+        let r = read_frame_body(&mut src, MAX_FRAME_LEN as usize, Instant::now() + FRAME_DEADLINE);
+        assert!(r.is_err());
+        let mut src2: &[u8] = &[7u8; 10];
+        let ok = read_frame_body(&mut src2, 10, Instant::now() + FRAME_DEADLINE).unwrap();
+        assert_eq!(ok, vec![7u8; 10]);
+    }
+
+    #[test]
+    fn per_source_cap_and_release() {
+        let counts: SourceCounts = Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let ip: std::net::IpAddr = "192.0.2.1".parse().unwrap();
+        let other: std::net::IpAddr = "192.0.2.2".parse().unwrap();
+        let mut gs = Vec::new();
+        for _ in 0..MAX_CONNECTIONS_PER_SOURCE {
+            gs.push(SourceGuard::try_acquire(&counts, ip).unwrap());
+        }
+        assert!(SourceGuard::try_acquire(&counts, ip).is_none());
+        assert!(SourceGuard::try_acquire(&counts, other).is_some());
+        gs.pop();
+        assert!(SourceGuard::try_acquire(&counts, ip).is_some());
+    }
+
+    #[test]
+    fn interrupted_reads_are_retried() {
+        struct Flaky(u8, Vec<u8>);
+        impl Read for Flaky {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.0 < 3 {
+                    self.0 += 1;
+                    return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "eintr"));
+                }
+                let n = buf.len().min(self.1.len());
+                buf[..n].copy_from_slice(&self.1[..n]);
+                self.1.drain(..n);
+                Ok(n)
+            }
+        }
+        let mut f = Flaky(0, vec![9u8; 10]);
+        let out = read_frame_body(&mut f, 10, Instant::now() + FRAME_DEADLINE).unwrap();
+        assert_eq!(out, vec![9u8; 10]);
+    }
+
+    #[test]
+    fn frame_deadline_enforced() {
+        let mut src: &[u8] = &[1u8; 100];
+        let past = Instant::now() - Duration::from_secs(1);
+        assert!(read_frame_body(&mut src, 100, past).is_err());
+    }
+
+    #[test]
+    fn fetch_budget_fits_frame() {
+        // ノードの取得ページ予算 + エンコードのオーバーヘッドがフレーム上限に収まる。
+        let worst = kamelio_delivery::node::MAX_FETCH_BYTES + 4096;
+        assert!(worst <= MAX_FRAME_LEN as usize);
     }
 }

@@ -15,13 +15,13 @@ use kamelio_core::objects::{check_version, Profile, SignedObject};
 use kamelio_net::client::NodeClient;
 use std::io::{Read, Write};
 
-/// ノード上のオブジェクト種別。
-pub mod kinds {
-    pub const PROFILE: u64 = 1;
-    pub const BUNDLE: u64 = 2;
-    pub const DEVICE_LIST: u64 = 3;
-    pub const POST: u64 = 4;
-}
+/// ノード上のオブジェクト種別(`kamelio_net::protocol::objkind` を単一定義として再エクスポート)。
+pub use kamelio_net::protocol::objkind as kinds;
+
+/// 1 回の投稿取得での最大件数上限(悪意あるノードによる OOM 防止)。
+pub const MAX_FETCH_POSTS: usize = 256;
+/// 1 回の投稿取得での合計バイト数上限(8 MiB)。
+pub const MAX_FETCH_POST_BYTES: usize = 8 * 1024 * 1024;
 
 /// 投稿オブジェクトのキーを構成する: account ‖ device ‖ seq(BE)。
 pub fn post_key(account: &AccountId, device: &[u8; 16], seq: u64) -> Vec<u8> {
@@ -37,8 +37,6 @@ pub fn post_key(account: &AccountId, device: &[u8; 16], seq: u64) -> Vec<u8> {
 pub struct FollowList {
     /// フォロー中のアカウント。
     pub accounts: Vec<AccountId>,
-    /// アカウントごとの受理済み (version, hash)(§17 の巻き戻し検査用)。
-    pub accepted: Vec<(AccountId, u64, [u8; 32])>,
 }
 
 impl FollowList {
@@ -50,34 +48,102 @@ impl FollowList {
 
     pub fn unfollow(&mut self, account: &AccountId) {
         self.accounts.retain(|a| a != account);
-        self.accepted.retain(|(a, _, _)| a != account);
     }
 
     pub fn is_following(&self, account: &AccountId) -> bool {
         self.accounts.contains(account)
     }
+}
+
+/// 版の巻き戻し検査状態(§17)。
+///
+/// ノードは信頼しない。ノード側の版管理は最善努力の防御でしかなく、
+/// 期限切れで掃除されれば版の床を忘れる。クライアント側で
+/// (kind, key) ごとに受理済みの (version, hash) を記録し、
+/// 巻き戻りと同版差し替えを検出する。
+///
+/// kind 別にする理由: プロフィール・端末リスト・バンドルは独立した
+/// 版カウンタを持つため、アカウント単位の単一カウンタでは
+/// 種別をまたいだ誤検出が起きる。キーはノード上のオブジェクトキー
+/// そのもの(バンドルは account ‖ device で端末別になる)。
+#[derive(Clone, Default)]
+pub struct VersionGate {
+    /// (kind, key) → (version, hash)。O(1) 検索用。
+    map: std::collections::HashMap<(u64, Vec<u8>), (u64, [u8; 32])>,
+    /// 登録順(上限到達時の追い出し用)。
+    order: std::collections::VecDeque<(u64, Vec<u8>)>,
+}
+
+impl VersionGate {
+    /// 保持エントリの総数上限(スナップショット 16 MiB 予算を圧迫しないサイズ)。
+    pub const MAX_ENTRIES: usize = 4096;
+    /// 記録を許すキー長の最大値。
+    pub const MAX_KEY_LEN: usize = 128;
 
     /// 受信オブジェクトの版検査(§17)。受理したら状態を更新する。
+    ///
+    /// 初回(記録なし)は無条件受理(TOFU)。巻き戻りは VersionRollback、
+    /// 同版で内容が違えば VersionConflict を返す。
     pub fn check_and_accept(
         &mut self,
-        account: &AccountId,
+        kind: u64,
+        key: &[u8],
         version: u64,
         hash: [u8; 32],
     ) -> kamelio_core::error::CoreResult<()> {
-        let current = self
-            .accepted
-            .iter()
-            .find(|(a, _, _)| a == account)
-            .map(|(_, v, h)| (*v, *h));
-        check_version(current, version, hash)?;
-        match self.accepted.iter_mut().find(|(a, _, _)| a == account) {
-            Some(entry) => {
-                entry.1 = version;
-                entry.2 = hash;
-            }
-            None => self.accepted.push((*account, version, hash)),
+        if key.len() > Self::MAX_KEY_LEN {
+            return Err(kamelio_core::error::CoreError::MalformedObject(
+                "version gate key too long",
+            ));
         }
+        let lookup = (kind, key.to_vec());
+        let current = self.map.get(&lookup).copied();
+        check_version(current, version, hash)?;
+        if let Some(entry) = self.map.get_mut(&lookup) {
+            *entry = (version, hash);
+            return Ok(());
+        }
+        if self.map.len() >= Self::MAX_ENTRIES {
+            // バンドルは端末ごとに増やされやすいため優先的に古いものから追い出し、
+            // なければ最古のエントリを FIFO で追い出す。
+            let victim_pos = self
+                .order
+                .iter()
+                .position(|(k, _)| *k == kinds::BUNDLE)
+                .unwrap_or(0);
+            if let Some(victim) = self.order.remove(victim_pos) {
+                self.map.remove(&victim);
+            }
+        }
+        self.map.insert(lookup.clone(), (version, hash));
+        self.order.push_back(lookup);
         Ok(())
+    }
+
+    /// 永続化用のエントリ一覧(登録順)。
+    pub fn entries(&self) -> Vec<(u64, Vec<u8>, u64, [u8; 32])> {
+        self.order
+            .iter()
+            .filter_map(|k| {
+                let (ver, hash) = self.map.get(k)?;
+                Some((k.0, k.1.clone(), *ver, *hash))
+            })
+            .collect()
+    }
+
+    /// 永続化からの復元(上限を超える分・過大キーは無視して安全に読み込む)。
+    pub fn restore(&mut self, entries: Vec<(u64, Vec<u8>, u64, [u8; 32])>) {
+        self.map.clear();
+        self.order.clear();
+        for (kind, key, ver, hash) in entries {
+            if key.len() > Self::MAX_KEY_LEN || self.map.len() >= Self::MAX_ENTRIES {
+                continue;
+            }
+            let k = (kind, key);
+            if self.map.insert(k.clone(), (ver, hash)).is_none() {
+                self.order.push_back(k);
+            }
+        }
     }
 }
 
@@ -191,6 +257,7 @@ impl Client {
     ///
     /// 戻り値は (account, key, version, object_bytes) の列。署名検証は
     /// 呼び出し側で FeedVerifier に通す(端末鍵が必要なため)。
+    #[allow(clippy::type_complexity)]
     pub fn fetch_post_objects<S: Read + Write>(
         client: &mut NodeClient<S>,
         account: &AccountId,
@@ -199,11 +266,28 @@ impl Client {
             .list_objects(kinds::POST, account)
             .map_err(|_| ClientError::Network)?;
         let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut attempts = 0usize;
+        let mut total_bytes = 0usize;
         for (key, _ver) in keys {
+            // NotFound 連発による大量逐次 RPC を防ぐため、取得試行回数そのものを制限する。
+            if attempts >= MAX_FETCH_POSTS {
+                break;
+            }
+            // 正規の投稿キー(account(32) || device(16) || seq(8) = 56B)のみ対象。重複も除外。
+            if key.len() != 56 || !key.starts_with(account) || !seen.insert(key.clone()) {
+                continue;
+            }
+            attempts += 1;
             if let Some((v, obj)) = client
                 .get_object(kinds::POST, &key)
                 .map_err(|_| ClientError::Network)?
             {
+                let next_total = total_bytes.saturating_add(key.len()).saturating_add(obj.len());
+                if next_total > MAX_FETCH_POST_BYTES {
+                    break;
+                }
+                total_bytes = next_total;
                 out.push((key, v, obj));
             }
         }
@@ -252,6 +336,7 @@ impl Client {
     ///
     /// 返り値はアカウントごとの投稿オブジェクト列。署名検証と連鎖検証は
     /// 呼び出し側で FeedVerifier に通す(端末鍵・端末リストが必要なため)。
+    #[allow(clippy::type_complexity)]
     pub fn fetch_timeline<S: Read + Write>(
         &self,
         client: &mut NodeClient<S>,
@@ -321,6 +406,105 @@ impl Client {
         Ok(Some(signed.payload))
     }
 
+    /// プロフィールを取得し、§17 の巻き戻しゲートにかける。
+    ///
+    /// 署名検証に加えて、(kind, key) ごとの受理済み版と照合する。
+    /// 巻き戻り・同版差し替えを検出した場合は Err を返し、
+    /// ゲート状態は更新しない。初回は無条件受理(TOFU)。
+    pub fn fetch_profile_gated<S: Read + Write>(
+        &mut self,
+        client: &mut NodeClient<S>,
+        account: &AccountId,
+        root_vk: &kamelio_core::hybrid::HybridVerifyingKey,
+    ) -> ClientResult<Option<(u64, String, String)>> {
+        let res = client
+            .get_object(kinds::PROFILE, account)
+            .map_err(|_| ClientError::Network)?;
+        let Some((_ver, bytes)) = res else {
+            return Ok(None);
+        };
+        let hash = kamelio_crypto::hash::sha256(&bytes);
+        let signed: SignedObject<Profile> =
+            SignedObject::decode_envelope(&bytes).map_err(ClientError::Core)?;
+        signed.verify(root_vk).map_err(ClientError::Core)?;
+        let p = &signed.payload;
+        if &p.account != account {
+            return Err(ClientError::Verification);
+        }
+        self.gate
+            .check_and_accept(kinds::PROFILE, account, p.version, hash)
+            .map_err(ClientError::Core)?;
+        Ok(Some((p.version, p.display_name.clone(), p.bio.clone())))
+    }
+
+    /// 端末リストを取得し、§17 の巻き戻しゲートにかける。
+    pub fn fetch_device_list_gated<S: Read + Write>(
+        &mut self,
+        client: &mut NodeClient<S>,
+        account: &AccountId,
+        root_vk: &kamelio_core::hybrid::HybridVerifyingKey,
+    ) -> ClientResult<Option<kamelio_core::objects::DeviceList>> {
+        use kamelio_core::objects::DeviceList;
+        let res = client
+            .get_object(kinds::DEVICE_LIST, &account[..])
+            .map_err(|_| ClientError::Network)?;
+        let Some((_ver, bytes)) = res else {
+            return Ok(None);
+        };
+        let hash = kamelio_crypto::hash::sha256(&bytes);
+        let signed: SignedObject<DeviceList> =
+            SignedObject::decode_envelope(&bytes).map_err(ClientError::Core)?;
+        signed.verify(root_vk).map_err(ClientError::Core)?;
+        if signed.payload.account != *account {
+            return Err(ClientError::Verification);
+        }
+        let version = signed.payload.version;
+        self.gate
+            .check_and_accept(kinds::DEVICE_LIST, &account[..], version, hash)
+            .map_err(ClientError::Core)?;
+        Ok(Some(signed.payload))
+    }
+
+    /// プレキーバンドルを取得し、§17 の巻き戻しゲートにかける。
+    ///
+    /// バンドルの版は epoch。キーは account ‖ device で端末別に管理される。
+    pub fn fetch_bundle_gated<S: Read + Write>(
+        &mut self,
+        client: &mut NodeClient<S>,
+        account: &AccountId,
+        device: &[u8; 16],
+        device_vk: &kamelio_core::hybrid::HybridVerifyingKey,
+        now: u64,
+    ) -> ClientResult<Option<kamelio_core::prekey::PrekeyBundle>> {
+        let mut key = Vec::with_capacity(64);
+        key.extend_from_slice(&account[..]);
+        key.extend_from_slice(&device[..]);
+        let res = client
+            .get_object(kinds::BUNDLE, &key)
+            .map_err(|_| ClientError::Network)?;
+        let Some((_ver, bytes)) = res else {
+            return Ok(None);
+        };
+        let hash = kamelio_crypto::hash::sha256(&bytes);
+        let bundle = kamelio_core::prekey::PrekeyBundle::decode(&bytes).map_err(ClientError::Core)?;
+        bundle.verify(device_vk, now).map_err(ClientError::Core)?;
+        let epoch = bundle.epoch;
+        self.gate
+            .check_and_accept(kinds::BUNDLE, &key, epoch, hash)
+            .map_err(ClientError::Core)?;
+        Ok(Some(bundle))
+    }
+
+    /// 巻き戻しゲートの参照(永続化用)。
+    pub fn version_gate(&self) -> &VersionGate {
+        &self.gate
+    }
+
+    /// 巻き戻しゲートの可変参照(永続化用)。
+    pub fn version_gate_mut(&mut self) -> &mut VersionGate {
+        &mut self.gate
+    }
+
     /// タイムライン収集+検証(§19.3): フォロー中アカウントの投稿を
     /// 署名・連鎖検証まで行う統合メソッド。
     ///
@@ -340,8 +524,9 @@ impl Client {
             let Some(root_vk) = root_vks.get(&account) else {
                 continue;
             };
-            // 端末リストを取得(投稿検証の前提)。
-            let Ok(Some(list)) = Self::fetch_device_list(client, &account, root_vk) else {
+            // 端末リストを取得(投稿検証の前提)。巻き戻しは拒否し、
+            // そのアカウントの収集をあきらめる(§17)。
+            let Ok(Some(list)) = self.fetch_device_list_gated(client, &account, root_vk) else {
                 continue;
             };
             // 端末ごとの検証鍵をマップ化。

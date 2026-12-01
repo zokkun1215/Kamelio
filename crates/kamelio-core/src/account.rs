@@ -119,7 +119,7 @@ impl Account {
             account: self.account_id(),
             version: 1,
             created_at: now,
-            expires_at: now + ttl_secs,
+            expires_at: now.saturating_add(ttl_secs),
             next_root_commitment: *self.root.next_root_commitment(),
             devices: vec![DeviceListEntry {
                 device_id: pk.device_id(),

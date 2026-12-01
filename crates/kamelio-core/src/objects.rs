@@ -84,13 +84,18 @@ impl<P: SignedPayload> SignedObject<P> {
     /// 署名の検証は別途 `verify` を呼ぶこと(検証鍵が必要なため)。
     pub fn decode_envelope(bytes: &[u8]) -> CoreResult<Self> {
         let v = kamelio_cbor::decode(bytes)?;
+        if v.as_map().map(|m| m.len()) != Some(5) {
+            return Err(CoreError::MalformedObject("envelope fields"));
+        }
         if v.get_uint("v") != Some(ENVELOPE_VERSION) {
             return Err(CoreError::MalformedObject("envelope version"));
         }
         let suite = v
             .get_uint("suite")
             .ok_or(CoreError::MalformedObject("envelope suite"))?;
-        if CryptoSuite::from_id(suite as u16) != Some(CryptoSuite::V1) {
+        // u16 への暗黙切詰で別 ID が V1 に化けないよう、範囲外は拒否する。
+        let suite = u16::try_from(suite).map_err(|_| CoreError::SuiteMismatch)?;
+        if CryptoSuite::from_id(suite) != Some(CryptoSuite::V1) {
             return Err(CoreError::SuiteMismatch);
         }
         let signer_bytes = v
@@ -201,6 +206,9 @@ impl SignedPayload for DeviceList {
     }
 
     fn decode_body(v: &Value) -> CoreResult<Self> {
+        if v.as_map().map(|m| m.len()) != Some(6) {
+            return Err(CoreError::MalformedObject("device list fields"));
+        }
         let need = |k: &str| v.get(k).ok_or(CoreError::MalformedObject("device list field"));
         let account_bytes = need("account")?
             .as_bytes()
@@ -223,6 +231,9 @@ impl SignedPayload for DeviceList {
             .ok_or(CoreError::MalformedObject("device list devices"))?
             .iter()
             .map(|d| {
+                if d.as_map().map(|m| m.len()) != Some(5) {
+                    return Err(CoreError::MalformedObject("entry fields"));
+                }
                 let id = d
                     .get_bytes("device_id")
                     .ok_or(CoreError::MalformedObject("entry device_id"))?;
@@ -231,6 +242,14 @@ impl SignedPayload for DeviceList {
                 }
                 let mut device_id = [0u8; 16];
                 device_id.copy_from_slice(id);
+                let vk_bytes = d
+                    .get_bytes("verify_key")
+                    .ok_or(CoreError::MalformedObject("entry verify_key"))?;
+                let parsed_vk = HybridVerifyingKey::from_bytes(vk_bytes)
+                    .map_err(|_| CoreError::MalformedObject("entry verify_key"))?;
+                if crate::keys::device_id_of(&parsed_vk) != device_id {
+                    return Err(CoreError::MalformedObject("entry device_id mismatch"));
+                }
                 let ikx = d
                     .get_bytes("ikx")
                     .ok_or(CoreError::MalformedObject("entry ikx"))?;
@@ -239,17 +258,17 @@ impl SignedPayload for DeviceList {
                 }
                 let mut ikx_public = [0u8; 32];
                 ikx_public.copy_from_slice(ikx);
+                let pq = d
+                    .get_bytes("pq")
+                    .ok_or(CoreError::MalformedObject("entry pq"))?;
+                if pq.len() != kamelio_crypto::mlkem::EK_LEN {
+                    return Err(CoreError::MalformedObject("entry pq len"));
+                }
                 Ok(DeviceListEntry {
                     device_id,
-                    verify_key: d
-                        .get_bytes("verify_key")
-                        .ok_or(CoreError::MalformedObject("entry verify_key"))?
-                        .to_vec(),
+                    verify_key: vk_bytes.to_vec(),
                     ikx_public,
-                    pq_encapsulation: d
-                        .get_bytes("pq")
-                        .ok_or(CoreError::MalformedObject("entry pq"))?
-                        .to_vec(),
+                    pq_encapsulation: pq.to_vec(),
                     added_epoch: d
                         .get_uint("added")
                         .ok_or(CoreError::MalformedObject("entry added"))?,
@@ -338,6 +357,9 @@ impl SignedPayload for PublicPost {
     }
 
     fn decode_body(v: &Value) -> CoreResult<Self> {
+        if v.as_map().map(|m| m.len()) != Some(10) {
+            return Err(CoreError::MalformedObject("post fields"));
+        }
         let b32 = |k: &str| -> CoreResult<[u8; 32]> {
             let x = v
                 .get_bytes(k)
@@ -438,6 +460,9 @@ impl SignedPayload for KeyRotation {
     }
 
     fn decode_body(v: &Value) -> CoreResult<Self> {
+        if v.as_map().map(|m| m.len()) != Some(6) {
+            return Err(CoreError::MalformedObject("rotation fields"));
+        }
         let need_bytes = |k: &str| -> CoreResult<Vec<u8>> {
             Ok(v.get_bytes(k)
                 .ok_or(CoreError::MalformedObject("rotation field"))?
@@ -541,6 +566,9 @@ impl SignedPayload for Profile {
 
     fn decode_body(v: &Value) -> CoreResult<Self> {
         let err = || CoreError::MalformedObject("profile field");
+        if v.as_map().map(|m| m.len()) != Some(7) {
+            return Err(err());
+        }
         let acc = v.get_bytes("account").ok_or_else(err)?;
         if acc.len() != 32 {
             return Err(err());
@@ -553,6 +581,9 @@ impl SignedPayload for Profile {
             .ok_or_else(err)?
             .iter()
             .map(|d| {
+                if d.as_map().map(|m| m.len()) != Some(3) {
+                    return Err(err());
+                }
                 let dev = d.get_bytes("device").ok_or_else(err)?;
                 if dev.len() != 16 {
                     return Err(err());
@@ -617,6 +648,9 @@ impl SignedPayload for MessageRevoke {
 
     fn decode_body(v: &Value) -> CoreResult<Self> {
         let err = || CoreError::MalformedObject("revoke field");
+        if v.as_map().map(|m| m.len()) != Some(4) {
+            return Err(err());
+        }
         let b32 = |k: &str| -> CoreResult<[u8; 32]> {
             let x = v.get_bytes(k).ok_or_else(err)?;
             if x.len() != 32 {
@@ -679,6 +713,9 @@ impl SignedPayload for DeviceLink {
 
     fn decode_body(v: &Value) -> CoreResult<Self> {
         let err = || CoreError::MalformedObject("device link field");
+        if v.as_map().map(|m| m.len()) != Some(6) {
+            return Err(err());
+        }
         let acc = v.get_bytes("account").ok_or_else(err)?;
         if acc.len() != 32 {
             return Err(err());
@@ -697,12 +734,21 @@ impl SignedPayload for DeviceLink {
         }
         let mut ikx_arr = [0u8; 32];
         ikx_arr.copy_from_slice(ikx);
+        let vk_bytes = v.get_bytes("verify_key").ok_or_else(err)?;
+        let parsed_vk = HybridVerifyingKey::from_bytes(vk_bytes).map_err(|_| err())?;
+        if crate::keys::device_id_of(&parsed_vk) != device_id {
+            return Err(err());
+        }
+        let pq = v.get_bytes("pq").ok_or_else(err)?;
+        if pq.len() != kamelio_crypto::mlkem::EK_LEN {
+            return Err(err());
+        }
         Ok(DeviceLink {
             account,
             new_device_id: device_id,
-            new_device_verify_key: v.get_bytes("verify_key").ok_or_else(err)?.to_vec(),
+            new_device_verify_key: vk_bytes.to_vec(),
             new_device_ikx: ikx_arr,
-            new_device_pq: v.get_bytes("pq").ok_or_else(err)?.to_vec(),
+            new_device_pq: pq.to_vec(),
             created_at: v.get_uint("created_at").ok_or_else(err)?,
         })
     }
@@ -761,6 +807,69 @@ mod tests {
             Err(_) => {}
             Ok(d) => assert!(d.verify(&root.verifying_key()).is_err()),
         }
+    }
+
+    #[test]
+    fn suite_id_truncation_rejected() {
+        // suite = 0x1_0000 + V1 は u16 切詰で V1 に化けていた(エンベロープの
+        // 可鍛性)。範囲外は SuiteMismatch で拒否する。
+        let root = HybridSigningKey::generate();
+        let obj = SignedObject::sign(sample_device_list(), &root).unwrap();
+        let bytes = obj.encode_envelope().unwrap();
+        let v = kamelio_cbor::decode(&bytes).unwrap();
+        let entries: Vec<(String, kamelio_cbor::Value)> = match v {
+            kamelio_cbor::Value::Map(e) => e
+                .into_iter()
+                .map(|(k, val)| {
+                    if k == "suite" {
+                        (k, kamelio_cbor::Value::Uint(0x1_0000 + SUITE_V1_ID as u64))
+                    } else {
+                        (k, val)
+                    }
+                })
+                .collect(),
+            _ => panic!("envelope is map"),
+        };
+        let evil = kamelio_cbor::encode(&kamelio_cbor::Value::map(entries)).unwrap();
+        assert!(matches!(
+            SignedObject::<DeviceList>::decode_envelope(&evil),
+            Err(CoreError::SuiteMismatch)
+        ));
+    }
+
+    #[test]
+    fn extra_keys_in_envelope_or_body_rejected() {
+        // 署名鍵なしで CBOR マップに未知キーを追記するワイヤ可鍛性攻撃を拒否。
+        let root = HybridSigningKey::generate();
+        let obj = SignedObject::sign(sample_device_list(), &root).unwrap();
+        let bytes = obj.encode_envelope().unwrap();
+        let v = kamelio_cbor::decode(&bytes).unwrap();
+        let entries = match v {
+            kamelio_cbor::Value::Map(e) => e,
+            _ => panic!("envelope is map"),
+        };
+        let mut env_extra = entries.clone();
+        env_extra.push(("z".into(), kamelio_cbor::Value::Uint(0)));
+        let evil_env = kamelio_cbor::encode(&kamelio_cbor::Value::map(env_extra)).unwrap();
+        assert!(SignedObject::<DeviceList>::decode_envelope(&evil_env).is_err());
+
+        let body_extra: Vec<_> = entries
+            .into_iter()
+            .map(|(k, val)| {
+                if k == "body" {
+                    let mut bm = match val {
+                        kamelio_cbor::Value::Map(m) => m,
+                        _ => panic!("body is map"),
+                    };
+                    bm.push(("z".into(), kamelio_cbor::Value::Uint(0)));
+                    (k, kamelio_cbor::Value::map(bm))
+                } else {
+                    (k, val)
+                }
+            })
+            .collect();
+        let evil_body = kamelio_cbor::encode(&kamelio_cbor::Value::map(body_extra)).unwrap();
+        assert!(SignedObject::<DeviceList>::decode_envelope(&evil_body).is_err());
     }
 
     #[test]

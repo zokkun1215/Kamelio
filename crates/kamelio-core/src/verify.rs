@@ -29,7 +29,7 @@ pub fn verification_code(
     nonce: &[u8],
 ) -> String {
     let mut ikm = Vec::with_capacity(64 + device_key_a.len() + device_key_b.len());
-    let (first, second) = if account_a < account_b {
+    let (first, second) = if (account_a, device_key_a) < (account_b, device_key_b) {
         ((account_a, device_key_a), (account_b, device_key_b))
     } else {
         ((account_b, device_key_b), (account_a, device_key_a))
@@ -106,6 +106,16 @@ mod tests {
         assert_ne!(
             verification_code(&a, b"ka", &b, b"kb", b"nonce-1"),
             verification_code(&a, b"ka", &b, b"kb", b"nonce-2")
+        );
+    }
+
+    #[test]
+    fn same_account_two_devices_symmetric() {
+        let a = [1u8; 32];
+        let nonce = [5u8; 16];
+        assert_eq!(
+            verification_code(&a, b"device-key-1", &a, b"device-key-2", &nonce),
+            verification_code(&a, b"device-key-2", &a, b"device-key-1", &nonce)
         );
     }
 }

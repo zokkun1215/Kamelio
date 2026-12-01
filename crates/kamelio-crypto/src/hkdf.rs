@@ -6,16 +6,17 @@
 use crate::{CryptoError, CryptoResult};
 use hkdf::Hkdf;
 use sha2::Sha256;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 /// HKDF の最大出力長(255 * 32 バイト)。
 pub const MAX_OKM_LEN: usize = 255 * 32;
 
 /// HKDF-Extract。salt は `None` なら全ゼロ(RFC 5869 準拠)。
-pub fn hkdf_extract(salt: Option<&[u8]>, ikm: &[u8]) -> [u8; 32] {
-    let (prk, _) = Hkdf::<Sha256>::extract(salt, ikm);
-    let mut out = [0u8; 32];
+pub fn hkdf_extract(salt: Option<&[u8]>, ikm: &[u8]) -> Zeroizing<[u8; 32]> {
+    let (mut prk, _) = Hkdf::<Sha256>::extract(salt, ikm);
+    let mut out = Zeroizing::new([0u8; 32]);
     out.copy_from_slice(&prk);
+    prk.zeroize();
     out
 }
 
@@ -33,7 +34,8 @@ pub fn hkdf(salt: Option<&[u8]>, ikm: &[u8], info: &[u8], okm: &mut [u8]) -> Cry
     if okm.len() > MAX_OKM_LEN {
         return Err(CryptoError::HkdfLength);
     }
-    let hk = Hkdf::<Sha256>::new(salt, ikm);
+    let (mut prk, hk) = Hkdf::<Sha256>::extract(salt, ikm);
+    prk.zeroize();
     hk.expand(info, okm).map_err(|_| CryptoError::HkdfLength)
 }
 
@@ -49,8 +51,9 @@ pub fn derive_key32(
 ) -> CryptoResult<Zeroizing<[u8; 32]>> {
     // info = len(domain) || domain || context として、ドメイン文字列と文脈の
     // 境界を明確にする(連結のあいまいさを防ぐ)。
+    let domain_len = u16::try_from(domain.len()).map_err(|_| CryptoError::InvalidLength)?;
     let mut info = Vec::with_capacity(2 + domain.len() + context.len());
-    info.extend_from_slice(&(domain.len() as u16).to_be_bytes());
+    info.extend_from_slice(&domain_len.to_be_bytes());
     info.extend_from_slice(domain.as_bytes());
     info.extend_from_slice(context);
 
@@ -80,10 +83,10 @@ mod tests {
             0x7b, 0xba, 0x63, 0x90, 0xb6, 0xc7, 0x3b, 0xb5, 0x0f, 0x9c, 0x31, 0x22, 0xec,
             0x84, 0x4a, 0xd7, 0xc2, 0xb3, 0xe5,
         ];
-        assert_eq!(prk, expected_prk);
+        assert_eq!(*prk, expected_prk);
 
         let mut okm = [0u8; 42];
-        hkdf_expand(&prk, &info, &mut okm).unwrap();
+        hkdf_expand(&*prk, &info, &mut okm).unwrap();
         let expected_okm: [u8; 42] = [
             0x3c, 0xb2, 0x5f, 0x25, 0xfa, 0xac, 0xd5, 0x7a, 0x90, 0x43, 0x4f, 0x64, 0xd0,
             0x36, 0x2f, 0x2a, 0x2d, 0x2d, 0x0a, 0x90, 0xcf, 0x1a, 0x5a, 0x4c, 0x5d, 0xb0,

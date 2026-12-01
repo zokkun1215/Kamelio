@@ -49,6 +49,74 @@ pub fn encode(value: &Value) -> Result<Vec<u8>, CborError> {
     Ok(out)
 }
 
+/// 秘密素材を含む値をエンコードする。
+///
+/// 出力長を事前に計算して一度だけ確保するため、`Vec` の再確保で
+/// 秘密のコピーが解放済みヒープに残ることがない。結果は破棄時に
+/// ゼロ化される。スナップショット・セッション状態のエクスポートに使う。
+pub fn encode_secret(value: &Value) -> Result<zeroize::Zeroizing<Vec<u8>>, CborError> {
+    let len = encoded_len(value, 0)?;
+    let mut out = zeroize::Zeroizing::new(Vec::with_capacity(len));
+    encode_value(value, &mut out, 0)?;
+    debug_assert_eq!(out.len(), len, "encoded_len must match encode_value");
+    Ok(out)
+}
+
+/// head(major type + 引数)の最短形式でのバイト長。
+fn head_len(n: u64) -> usize {
+    if n <= 23 {
+        1
+    } else if n <= 0xff {
+        2
+    } else if n <= 0xffff {
+        3
+    } else if n <= 0xffff_ffff {
+        5
+    } else {
+        9
+    }
+}
+
+/// エンコード後のバイト長を計算する(`encode_value` と同一規則)。
+fn encoded_len(value: &Value, depth: usize) -> Result<usize, CborError> {
+    if depth > DEFAULT_MAX_DEPTH {
+        return Err(CborError::DepthLimit);
+    }
+    let len = match value {
+        Value::Uint(n) => head_len(*n),
+        Value::Nint(n) => {
+            if *n >= 0 {
+                return Err(CborError::IntegerOverflow);
+            }
+            head_len((-1i128 - *n as i128) as u64)
+        }
+        Value::Bytes(b) => head_len(b.len() as u64) + b.len(),
+        Value::Text(t) => head_len(t.len() as u64) + t.len(),
+        Value::Array(items) => {
+            let mut total = head_len(items.len() as u64);
+            for item in items {
+                total = total
+                    .checked_add(encoded_len(item, depth + 1)?)
+                    .ok_or(CborError::SizeLimit)?;
+            }
+            total
+        }
+        Value::Map(entries) => {
+            let mut total = head_len(entries.len() as u64);
+            for (k, v) in entries {
+                let vlen = encoded_len(v, depth + 1)?;
+                total = total
+                    .checked_add(head_len(k.len() as u64) + k.len())
+                    .and_then(|t| t.checked_add(vlen))
+                    .ok_or(CborError::SizeLimit)?;
+            }
+            total
+        }
+        Value::Bool(_) | Value::Null => 1,
+    };
+    Ok(len)
+}
+
 fn encode_value(value: &Value, out: &mut Vec<u8>, depth: usize) -> Result<(), CborError> {
     if depth > DEFAULT_MAX_DEPTH {
         return Err(CborError::DepthLimit);
@@ -264,7 +332,7 @@ impl<'a> Decoder<'a> {
             4 => {
                 let (_, len) = self.read_head()?;
                 let len = usize::try_from(len).map_err(|_| CborError::SizeLimit)?;
-                if len > self.input.len() {
+                if len > self.input.len() - self.pos {
                     // 要素数は残りバイト数を超えられない(各要素最低 1 バイト)。
                     return Err(CborError::SizeLimit);
                 }
@@ -277,7 +345,8 @@ impl<'a> Decoder<'a> {
             5 => {
                 let (_, len) = self.read_head()?;
                 let len = usize::try_from(len).map_err(|_| CborError::SizeLimit)?;
-                if len > self.input.len() / 2 {
+                if len > (self.input.len() - self.pos) / 2 {
+                    // 各エントリはキー・値で最低 2 バイト。
                     return Err(CborError::SizeLimit);
                 }
                 let mut entries = Vec::with_capacity(len.min(512));
@@ -309,7 +378,8 @@ impl<'a> Decoder<'a> {
                 }
                 Ok(Value::Map(entries))
             }
-            6 => Err(CborError::UnsupportedType),
+            // major 6(タグ)はプロファイル外。major は 3 ビットなので 0..=7 のみ。
+            // 未信頼入力経路にパニック分岐を残さないため、網羅は Err で閉じる。
             7 => {
                 self.pos += 1;
                 match ib {
@@ -320,7 +390,7 @@ impl<'a> Decoder<'a> {
                     _ => Err(CborError::UnsupportedType),
                 }
             }
-            _ => unreachable!(),
+            _ => Err(CborError::UnsupportedType),
         }
     }
 }
@@ -483,10 +553,7 @@ mod tests {
     #[test]
     fn depth_limit_enforced() {
         // 深くネストした配列。
-        let mut bytes = Vec::new();
-        for _ in 0..200 {
-            bytes.push(0x81); // array(1)
-        }
+        let mut bytes = vec![0x81; 200]; // array(1) x 200
         bytes.push(0x00);
         assert_eq!(decode(&bytes), Err(CborError::DepthLimit));
     }
@@ -495,6 +562,52 @@ mod tests {
     fn size_limit_enforced() {
         let big = vec![0u8; 5 * 1024 * 1024];
         assert_eq!(decode(&big), Err(CborError::SizeLimit));
+    }
+
+    #[test]
+    fn encode_secret_matches_encode() {
+        let v = Value::map(vec![
+            ("k", Value::bytes(vec![7u8; 300])),
+            ("n", Value::Nint(-70000)),
+            ("u", Value::Uint(u64::MAX)),
+            ("t", Value::text("x".repeat(70000))),
+            (
+                "a",
+                Value::Array(vec![Value::Null, Value::Bool(true), Value::map(vec![("z", Value::Uint(24))])]),
+            ),
+        ]);
+        let plain = encode(&v).unwrap();
+        let secret = encode_secret(&v).unwrap();
+        assert_eq!(&plain[..], &secret[..]);
+        // 事前確保どおりで再確保が起きていない(容量 == 長さ)。
+        assert_eq!(secret.capacity(), secret.len());
+    }
+
+    #[test]
+    fn value_zeroize_clears_tree() {
+        use zeroize::Zeroize;
+        let mut v = Value::map(vec![
+            ("secret", Value::bytes(vec![0xAA; 32])),
+            ("nested", Value::Array(vec![Value::bytes(vec![0xBB; 16])])),
+        ]);
+        v.zeroize();
+        assert_eq!(v, Value::Map(vec![]));
+    }
+
+    #[test]
+    fn oversized_declared_counts_rejected() {
+        // 配列 2^32 要素を宣言するが中身がない: 事前確保前に拒否される。
+        assert_eq!(
+            decode(&[0x9a, 0xff, 0xff, 0xff, 0xff]),
+            Err(CborError::SizeLimit)
+        );
+        // マップ 2^32 エントリ宣言。
+        assert_eq!(
+            decode(&[0xba, 0xff, 0xff, 0xff, 0xff]),
+            Err(CborError::SizeLimit)
+        );
+        // バイト列 2^63 長の宣言(usize 範囲内でも残りバイト不足で EOF)。
+        assert!(decode(&[0x5b, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]).is_err());
     }
 
     #[test]

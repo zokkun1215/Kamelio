@@ -7,7 +7,7 @@
 
 use crate::{CryptoError, CryptoResult};
 use ml_dsa::{MlDsa65, Seed, Signature, SigningKey, VerifyingKey};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 /// ML-DSA-65 検証鍵のエンコード長(バイト)。
 pub const VK_LEN: usize = 1952;
@@ -24,21 +24,27 @@ pub struct MlDsaSigningKey(SigningKey<MlDsa65>);
 impl MlDsaSigningKey {
     /// CSPRNG から新規生成する。
     pub fn generate() -> Self {
-        let seed_bytes: [u8; SEED_LEN] = crate::rng::random_bytes();
-        let seed = Seed::try_from(&seed_bytes[..]).expect("seed length fixed").clone();
-        MlDsaSigningKey(SigningKey::from_seed(&seed))
+        let seed_bytes = Zeroizing::new(crate::rng::random_bytes::<SEED_LEN>());
+        let mut seed = Seed::try_from(&seed_bytes[..]).expect("seed length fixed");
+        let sk = SigningKey::from_seed(&seed);
+        seed.zeroize();
+        MlDsaSigningKey(sk)
     }
 
     /// 32 バイトのシードから復元する。
     pub fn from_seed_bytes(seed: &[u8; SEED_LEN]) -> Self {
-        let seed_arr = Seed::try_from(&seed[..]).expect("seed length fixed").clone();
-        MlDsaSigningKey(SigningKey::from_seed(&seed_arr))
+        let mut seed_arr = Seed::try_from(&seed[..]).expect("seed length fixed");
+        let sk = SigningKey::from_seed(&seed_arr);
+        seed_arr.zeroize();
+        MlDsaSigningKey(sk)
     }
 
     /// シードとしてエクスポートする(ゼロ化つき)。
     pub fn to_seed_bytes(&self) -> Zeroizing<[u8; SEED_LEN]> {
+        let mut seed = self.0.to_seed();
         let mut out = Zeroizing::new([0u8; SEED_LEN]);
-        out.copy_from_slice(self.0.to_seed().as_slice());
+        out.copy_from_slice(seed.as_slice());
+        seed.zeroize();
         out
     }
 

@@ -10,7 +10,7 @@ use kamelio_core::hybrid::HybridVerifyingKey;
 use kamelio_core::keys::DeviceId;
 use kamelio_core::objects::{DeviceList, PublicPost, SignedObject};
 use kamelio_crypto::hash::sha256;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 
 /// 投稿のハッシュ。署名エンベロープの SHA-256。
 pub fn post_hash(envelope: &[u8]) -> [u8; 32] {
@@ -41,7 +41,7 @@ impl FeedPublisher {
         visibility: &str,
         created_at: u64,
     ) -> PublicPost {
-        let post = PublicPost {
+        PublicPost {
             post_id: kamelio_crypto::rng::random_bytes(),
             author_id: author,
             device_id: self.device_id,
@@ -52,8 +52,7 @@ impl FeedPublisher {
             content,
             attachment_refs: vec![],
             revision: 1,
-        };
-        post
+        }
     }
 
     /// 署名済み投稿を確定し、連鎖状態を進める。
@@ -97,13 +96,33 @@ pub enum PostVerdict {
 struct DeviceStream {
     next_seq: u64,
     last_hash: [u8; 32],
-    seen: Vec<[u8; 32]>,
+    last_committed_hash: Option<[u8; 32]>,
+    seen: HashSet<[u8; 32]>,
+    seen_order: VecDeque<[u8; 32]>,
     /// 連鎖未接続の保留投稿。(seq, previous_hash, post_hash)
     pending: Vec<(u64, [u8; 32], [u8; 32])>,
 }
 
 /// 保留バッファの上限(端末あたり)。DoS 対策。
 const MAX_PENDING_PER_DEVICE: usize = 256;
+/// 既読投稿ハッシュの保持上限(端末あたり)。O(1) 判定 + 有界メモリ。
+const MAX_SEEN_PER_DEVICE: usize = 4096;
+
+impl DeviceStream {
+    fn record_seen(&mut self, h: [u8; 32]) {
+        self.last_committed_hash = Some(h);
+        if self.seen.insert(h) {
+            while self.seen.len() > MAX_SEEN_PER_DEVICE {
+                if let Some(old) = self.seen_order.pop_front() {
+                    self.seen.remove(&old);
+                } else {
+                    break;
+                }
+            }
+            self.seen_order.push_back(h);
+        }
+    }
+}
 
 /// 投稿検証器。投稿者 1 人分の状態を持つ。
 ///
@@ -137,18 +156,32 @@ impl FeedVerifier {
         device_key: &HybridVerifyingKey,
         now: u64,
     ) -> PostVerdict {
-        // 1. 端末署名の検証(§19.3)。
-        if obj.verify(device_key).is_err() {
-            return PostVerdict::Invalid("bad signature");
-        }
-        // 2. 端末リストによる有効性(§17/§19.3)。
+        // 1. 端末リストによるアカウント・端末鍵・有効期限の検証(§17/§19.3)。
         match &self.device_list {
             None => return PostVerdict::Invalid("no device list"),
             Some(list) => {
+                if obj.payload.author_id != list.account {
+                    return PostVerdict::Invalid("author mismatch");
+                }
                 if list.device_valid(&obj.payload.device_id, now).is_err() {
                     return PostVerdict::Invalid("device revoked or unknown");
                 }
+                if kamelio_core::keys::device_id_of(device_key) != obj.payload.device_id {
+                    return PostVerdict::Invalid("device key mismatch");
+                }
+                let vk_bytes = device_key.to_bytes();
+                let key_in_list = list
+                    .devices
+                    .iter()
+                    .any(|d| d.device_id == obj.payload.device_id && d.verify_key == vk_bytes);
+                if !key_in_list {
+                    return PostVerdict::Invalid("device key mismatch");
+                }
             }
+        }
+        // 2. 端末署名の検証(§19.3)。
+        if obj.verify(device_key).is_err() {
+            return PostVerdict::Invalid("bad signature");
         }
         // 3. 端末ストリームの連番とハッシュ連鎖(§19.2)。
         let post = &obj.payload;
@@ -168,6 +201,11 @@ impl FeedVerifier {
             // 連鎖確定済みの過去 seq。別内容なら巻き戻し・再送攻撃(§19.3)。
             return PostVerdict::Invalid("sequence rollback");
         }
+        if post.device_sequence == stream.next_seq && post.previous_hash != stream.last_hash {
+            // 期待連番に対してハッシュ連鎖が切れている(分岐・破損)。
+            // pending に入れると後続の正規投稿まで詰まるため即拒否する。
+            return PostVerdict::Invalid("broken hash chain");
+        }
         // 保留に追加し、連鎖が繋がる分だけ確定する。
         if stream.pending.len() >= MAX_PENDING_PER_DEVICE {
             return PostVerdict::Invalid("pending capacity");
@@ -179,35 +217,35 @@ impl FeedVerifier {
             .pending
             .sort_by_key(|(seq, _, _)| *seq);
 
-        let gap = post.device_sequence.saturating_sub(stream.next_seq);
         let mut connected = false;
         loop {
             let pos = stream
                 .pending
                 .iter()
-                .position(|(seq, _, _)| *seq == stream.next_seq);
+                .position(|(seq, prev, _)| *seq == stream.next_seq && *prev == stream.last_hash);
             let Some(idx) = pos else { break };
-            let (_, prev, h) = stream.pending[idx];
-            if prev != stream.last_hash {
-                // 連鎖が繋がらない。これ以降は確定できない。
-                // (欠落が埋まれば再評価されるので pending には残す)
-                break;
-            }
-            stream.pending.remove(idx);
+            let (_, _, h) = stream.pending.remove(idx);
             stream.last_hash = h;
-            stream.seen.push(h);
-            stream.next_seq += 1;
+            stream.record_seen(h);
+            stream.next_seq = stream.next_seq.saturating_add(1);
+            // 確定済み連番より前の残骸・分岐候補を破棄する。
+            stream.pending.retain(|(seq, _, _)| *seq >= stream.next_seq);
             if h == hash {
                 connected = true;
             }
         }
-        if connected {
-            PostVerdict::Valid
-        } else if post.device_sequence == stream.next_seq - 1 && stream.seen.last() == Some(&hash) {
+        // 重複投稿の再評価: 直近の確定分と一致する場合も Valid とみなす。
+        // next_seq == 0 のときのアンダーフローを避けるため checked_sub を使う。
+        let already_committed = stream
+            .next_seq
+            .checked_sub(1)
+            .is_some_and(|prev| {
+                post.device_sequence == prev && stream.last_committed_hash == Some(hash)
+            });
+        if connected || already_committed {
             PostVerdict::Valid
         } else {
             // まだ連鎖に接続していない(欠落待ち)。
-            let _ = gap;
             PostVerdict::Buffered {
                 gap: post.device_sequence.saturating_sub(stream.next_seq),
             }
@@ -391,8 +429,9 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs();
-        let mut alice = Client::new(Account::create(now).unwrap().account, 4, 4);
-        let entropy = [7u8; 32];
+        let created = Account::create(now).unwrap();
+        let entropy = created.recovery_phrase.to_entropy().unwrap();
+        let mut alice = Client::new(created.account, 4, 4);
 
         // 2 件投稿し、独立検証器で順に検証する。
         let mut verifier = FeedVerifier::new();
@@ -430,4 +469,72 @@ mod tests {
         assert_eq!(p3.payload.previous_hash, post_hash(&e2));
         assert_eq!(p3.payload.device_sequence, 2);
     }
+
+    #[test]
+    fn mid_chain_first_post_does_not_panic() {
+        // フォロー開始時に連鎖の途中(seq > 0)から投稿を受け取るケース。
+        // next_seq == 0 の状態で seq - 1 の評価がアンダーフローしないこと
+        // (debug ビルドでのパニック / release での誤判定の回帰テスト)。
+        let (dk, list, mut pubber) = setup_author();
+        let mut verifier = FeedVerifier::new();
+        verifier.update_device_list(list);
+        // seq 0, 1 を先に消費しておく(著者側の連鎖を進める)。
+        let _p0 = sign_post(&dk, &mut pubber, "post 0", 1000);
+        let p1 = sign_post(&dk, &mut pubber, "post 1", 1001);
+        // 検証器は seq 1 の投稿から受け取る(seq 0 未受信)。
+        let verdict = verifier.verify(&p1, &dk.verifying_key(), 2000);
+        // パニックせず、連鎖未接続として保留される。
+        assert!(
+            matches!(verdict, PostVerdict::Buffered { .. }),
+            "mid-chain post should be buffered: {verdict:?}"
+        );
+    }
+
+    #[test]
+    fn forged_author_or_mismatched_device_key_rejected() {
+        let (dk, list, mut pubber) = setup_author();
+        let other = DeviceKeys::generate(1000);
+        let mut verifier = FeedVerifier::new();
+        verifier.update_device_list(list);
+
+        // 1. 他アカウント名義の投稿を正規端末鍵で署名しても author_id 不一致で拒否。
+        let mut bad_author = pubber.build_post([2u8; 32], "spoof".into(), "public", 1000);
+        bad_author.device_id = dk.device_id();
+        let obj1 = SignedObject::sign(bad_author, dk.signing_key()).unwrap();
+        assert_eq!(
+            verifier.verify(&obj1, &dk.verifying_key(), 2000),
+            PostVerdict::Invalid("author mismatch")
+        );
+
+        // 2. 別端末鍵で正規 device_id を偽装して署名しても鍵不一致で拒否。
+        let spoof_dev = pubber.build_post([1u8; 32], "spoof-dev".into(), "public", 1000);
+        let obj2 = SignedObject::sign(spoof_dev, other.signing_key()).unwrap();
+        assert_eq!(
+            verifier.verify(&obj2, &other.verifying_key(), 2000),
+            PostVerdict::Invalid("device key mismatch")
+        );
+    }
+
+    #[test]
+    fn forked_post_does_not_deadlock_stream() {
+        let (dk, list, mut pubber) = setup_author();
+        let mut verifier = FeedVerifier::new();
+        verifier.update_device_list(list);
+        let p0 = sign_post(&dk, &mut pubber, "p0", 1000);
+        assert_eq!(verifier.verify(&p0, &dk.verifying_key(), 2000), PostVerdict::Valid);
+
+        // seq=1 だが previous_hash が壊れた分岐投稿は pending に入れず即拒否。
+        let mut fork = pubber.build_post([1u8; 32], "fork".into(), "public", 1001);
+        fork.previous_hash = [0x99; 32];
+        let fork_obj = SignedObject::sign(fork, dk.signing_key()).unwrap();
+        assert_eq!(
+            verifier.verify(&fork_obj, &dk.verifying_key(), 2000),
+            PostVerdict::Invalid("broken hash chain")
+        );
+
+        // 後続の正規 seq=1 はデッドロックせず受理される。
+        let p1 = sign_post(&dk, &mut pubber, "p1", 1002);
+        assert_eq!(verifier.verify(&p1, &dk.verifying_key(), 2000), PostVerdict::Valid);
+    }
+
 }

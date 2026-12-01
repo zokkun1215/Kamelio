@@ -9,7 +9,7 @@
 //! - 期限切れの除去
 
 use crate::node::DeliveryError;
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 /// オブジェクトの最大サイズ(256 KiB)。
 ///
@@ -18,8 +18,25 @@ use std::collections::HashMap;
 pub const MAX_OBJECT_LEN: usize = 256 * 1024;
 /// ストア全体のオブジェクト数上限。
 pub const MAX_OBJECTS: usize = 65536;
+/// ストア全体の保管バイト上限(オブジェクト本体 + キー)。
+/// 個数上限だけでは 65536 × 256 KiB = 16 GiB まで積めてしまうため、
+/// 無認証 put によるメモリ枯渇を防ぐ全体上限を設ける。
+pub const MAX_TOTAL_OBJECT_BYTES: usize = 256 * 1024 * 1024;
+/// オブジェクトキーの最大長。正規のキーは最長 56 バイト(投稿キー)。
+/// キーは本体上限の対象外なので、別途制限しないと巨大キーで枯渇させられる。
+pub const MAX_OBJECT_KEY_LEN: usize = 128;
 /// 列挙の最大返却数。
 pub const MAX_LIST_RESULTS: usize = 512;
+
+/// 保管期限の最大 TTL(秒)。90 日。
+///
+/// ノードローカルのポリシー上限(ワイヤプロトコルの変更ではない)。
+/// put は無認証なので、攻撃者は他人のキーに巨大な版番号のゴミを
+/// 保管できてしまう(version-floor DoS)。ただしノードは期限切れと
+/// ともに版の床を忘れるため、TTL を有限に制限すれば攻撃の持続時間も
+/// 同じ期間に限定される。上限がなければ攻撃者は遠未来の期限で
+/// ほぼ永続的に締め出せた。
+pub const MAX_OBJECT_TTL_SECS: u64 = 90 * 24 * 3600;
 
 /// 保管されたオブジェクト。
 #[derive(Clone, Debug)]
@@ -31,8 +48,16 @@ pub struct StoredObject {
 
 /// 版管理つき公開オブジェクトストア。
 pub struct ObjectStore {
-    /// (kind, key) → オブジェクト。
-    objects: HashMap<(u64, Vec<u8>), StoredObject>,
+    /// (kind, key) → オブジェクト(プレフィックス列挙を O(log N + K) で行うため BTreeMap)。
+    objects: BTreeMap<(u64, Vec<u8>), StoredObject>,
+    /// 保管中のオブジェクト本体 + キーの合計バイト。
+    total_bytes: usize,
+    /// 直近の期限切れ一括掃除の時刻(満杯時の連打による全走査 DoS を防ぐため 1 秒に 1 回)。
+    last_sweep: Option<u64>,
+}
+
+fn entry_cost(key: &[u8], object: &[u8]) -> usize {
+    key.len() + object.len()
 }
 
 impl Default for ObjectStore {
@@ -44,8 +69,42 @@ impl Default for ObjectStore {
 impl ObjectStore {
     pub fn new() -> Self {
         ObjectStore {
-            objects: HashMap::new(),
+            objects: BTreeMap::new(),
+            total_bytes: 0,
+            last_sweep: None,
         }
+    }
+
+    /// 期限切れを掃除し、全体バイト数を更新する(1 秒に 1 回に制限)。
+    fn sweep_expired(&mut self, now: u64) {
+        if self.last_sweep == Some(now) {
+            return;
+        }
+        self.last_sweep = Some(now);
+        let mut freed = 0usize;
+        self.objects.retain(|(_, key), o| {
+            if o.expires_at > now {
+                true
+            } else {
+                freed += entry_cost(key, &o.object);
+                false
+            }
+        });
+        self.total_bytes = self.total_bytes.saturating_sub(freed);
+    }
+
+    /// 1 件を除去し、全体バイト数を更新する。
+    fn remove_entry(&mut self, k: &(u64, Vec<u8>)) {
+        if let Some(o) = self.objects.remove(k) {
+            self.total_bytes = self
+                .total_bytes
+                .saturating_sub(entry_cost(&k.1, &o.object));
+        }
+    }
+
+    /// 保管中の合計バイト(診断・テスト用)。
+    pub fn total_bytes(&self) -> usize {
+        self.total_bytes
     }
 
     /// オブジェクトを保管する。
@@ -61,31 +120,67 @@ impl ObjectStore {
         expires_at: u64,
         now: u64,
     ) -> Result<(), DeliveryError> {
-        if object.len() > MAX_OBJECT_LEN {
+        if object.len() > MAX_OBJECT_LEN || key.len() > MAX_OBJECT_KEY_LEN {
             return Err(DeliveryError::CapacityExceeded);
         }
         if expires_at <= now {
             // 既に期限切れのものは保管しない。
-            return Err(DeliveryError::CapacityExceeded);
+            return Err(DeliveryError::ObjectExpired);
+        }
+        if expires_at - now > MAX_OBJECT_TTL_SECS {
+            // 過大な期限は version-floor DoS の持続時間を伸ばすだけなので拒否。
+            return Err(DeliveryError::ObjectExpired);
         }
         let k = (kind, key.to_vec());
+        // 期限切れの既存エントリは版の床として扱わない(先に除去する)。
+        // 除去しないと、get/list/容量掃除がそのキーに触れるまで、
+        // 期限切れの巨大版番号が正当な更新を締め出し続ける(TTL 緩和の無効化)。
+        if matches!(self.objects.get(&k), Some(o) if o.expires_at <= now) {
+            self.remove_entry(&k);
+        }
         if let Some(existing) = self.objects.get(&k) {
             if version <= existing.version {
                 // 巻き戻し・同版の差し替えは拒否。
                 return Err(DeliveryError::VersionRollback);
             }
         }
-        if !self.objects.contains_key(&k) && self.objects.len() >= MAX_OBJECTS {
-            return Err(DeliveryError::CapacityExceeded);
+        let new_cost = entry_cost(key, &object);
+        let old_cost = self
+            .objects
+            .get(&k)
+            .map(|o| entry_cost(key, &o.object))
+            .unwrap_or(0);
+        let over_count = !self.objects.contains_key(&k) && self.objects.len() >= MAX_OBJECTS;
+        let over_bytes =
+            self.total_bytes.saturating_sub(old_cost).saturating_add(new_cost) > MAX_TOTAL_OBJECT_BYTES;
+        if over_count || over_bytes {
+            // 容量いっぱいのときは期限切れを掃除してから再判定する。
+            // 掃除しないと、期限切れの残骸が新規保管を締め出す。
+            self.sweep_expired(now);
+            let old_cost = self
+                .objects
+                .get(&k)
+                .map(|o| entry_cost(key, &o.object))
+                .unwrap_or(0);
+            if (!self.objects.contains_key(&k) && self.objects.len() >= MAX_OBJECTS)
+                || self.total_bytes.saturating_sub(old_cost).saturating_add(new_cost) > MAX_TOTAL_OBJECT_BYTES
+            {
+                return Err(DeliveryError::CapacityExceeded);
+            }
         }
-        self.objects.insert(
+        if let Some(old) = self.objects.insert(
             k,
             StoredObject {
                 version,
                 object,
                 expires_at,
             },
-        );
+        ) {
+            self.total_bytes = self
+                .total_bytes
+                .saturating_sub(entry_cost(key, &old.object));
+        }
+        self.total_bytes += new_cost;
         Ok(())
     }
 
@@ -94,36 +189,45 @@ impl ObjectStore {
         let k = (kind, key.to_vec());
         let expired = matches!(self.objects.get(&k), Some(o) if o.expires_at <= now);
         if expired {
-            self.objects.remove(&k);
+            self.remove_entry(&k);
             return None;
         }
         self.objects.get(&k).map(|o| (o.version, o.object.clone()))
     }
 
     /// プレフィックスでキーを列挙する。(key, version) を昇順で返す。
+    /// BTreeMap の範囲走査により O(log N + MAX_LIST_RESULTS) で動作し、
+    /// グローバルロック下での全走査・全件ソートを避ける。
+    /// 走査中に期限切れ残骸をスキップした場合は 1 秒スロットル付き掃除を起動し、
+    /// 期限切れの蓄積で次回以降が O(N) 劣化するのを防ぐ。
     pub fn list(&mut self, kind: u64, prefix: &[u8], now: u64) -> Vec<(Vec<u8>, u64)> {
-        // 期限切れを掃除しつつ集める。
-        let expired: Vec<(u64, Vec<u8>)> = self
-            .objects
-            .iter()
-            .filter(|(_, o)| o.expires_at <= now)
-            .map(|(k, _)| k.clone())
-            .collect();
-        for k in expired {
-            self.objects.remove(&k);
+        let start = (kind, prefix.to_vec());
+        let mut out = Vec::new();
+        let mut saw_expired = false;
+        for ((k, key), o) in self.objects.range(start..) {
+            if *k != kind || !key.starts_with(prefix) {
+                break;
+            }
+            if o.expires_at <= now {
+                saw_expired = true;
+                continue;
+            }
+            out.push((key.clone(), o.version));
+            if out.len() >= MAX_LIST_RESULTS {
+                break;
+            }
         }
-        let mut out: Vec<(Vec<u8>, u64)> = self
-            .objects
-            .iter()
-            .filter(|((k, key), _)| *k == kind && key.starts_with(prefix))
-            .map(|((_, key), o)| (key.clone(), o.version))
-            .collect();
-        out.sort();
-        out.truncate(MAX_LIST_RESULTS);
+        if saw_expired {
+            self.sweep_expired(now);
+        }
         out
     }
 
     /// ストア内のオブジェクト数(テスト用)。
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     pub fn len(&self) -> usize {
         self.objects.len()
     }
@@ -132,6 +236,87 @@ impl ObjectStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+
+    #[test]
+    fn total_bytes_quota_enforced() {
+        let mut store = ObjectStore::new();
+        let per = MAX_OBJECT_LEN;
+        let fit = MAX_TOTAL_OBJECT_BYTES / (per + 8);
+        for i in 0..fit as u64 {
+            store
+                .put(1, &i.to_be_bytes(), 1, vec![0u8; per], 2000, 1000)
+                .unwrap();
+        }
+        assert!(matches!(
+            store.put(1, b"overflow", 1, vec![0u8; per], 2000, 1000),
+            Err(DeliveryError::CapacityExceeded)
+        ));
+        // 期限切れの掃除で容量が戻る。
+        assert!(store
+            .put(1, b"overflow", 1, vec![0u8; per], 5000, 3000)
+            .is_ok());
+        assert_eq!(store.total_bytes(), 8 + per);
+    }
+
+    #[test]
+    fn version_update_accounts_bytes() {
+        let mut store = ObjectStore::new();
+        store.put(1, b"k", 1, vec![0u8; 100], 2000, 1000).unwrap();
+        store.put(1, b"k", 2, vec![0u8; 10], 2000, 1000).unwrap();
+        assert_eq!(store.total_bytes(), 1 + 10);
+        assert!(store.get(1, b"k", 2000).is_none());
+        assert_eq!(store.total_bytes(), 0);
+    }
+
+    #[test]
+    fn list_sweeps_expired_entries() {
+        let mut store = ObjectStore::new();
+        for i in 0..32u32 {
+            store
+                .put(1, &i.to_be_bytes(), 1, vec![0u8; 4], 1005, 1000)
+                .unwrap();
+        }
+        assert_eq!(store.len(), 32);
+        // 期限切れ後に list を呼ぶと空を返しつつ期限切れ残骸を掃除する。
+        let res = store.list(1, &[], 1010);
+        assert!(res.is_empty());
+        assert_eq!(store.len(), 0);
+        assert_eq!(store.total_bytes(), 0);
+    }
+
+    #[test]
+    fn expired_floor_does_not_block_put() {
+        // 攻撃者が巨大版番号で敷いた床は、期限切れ後に put しただけで解除される。
+        let mut store = ObjectStore::new();
+        store.put(1, b"victim", u64::MAX, b"junk".to_vec(), 2000, 1000).unwrap();
+        assert!(store.put(1, b"victim", 1, b"real".to_vec(), 9000, 3000).is_ok());
+        assert_eq!(store.get(1, b"victim", 3000).unwrap(), (1, b"real".to_vec()));
+        assert_eq!(store.total_bytes(), 6 + 4);
+    }
+
+    #[test]
+    fn oversized_key_rejected() {
+        let mut store = ObjectStore::new();
+        assert!(matches!(
+            store.put(1, &[0u8; MAX_OBJECT_KEY_LEN + 1], 1, b"v".to_vec(), 2000, 1000),
+            Err(DeliveryError::CapacityExceeded)
+        ));
+    }
+
+    #[test]
+    fn excessive_ttl_rejected() {
+        let mut store = ObjectStore::new();
+        // 90 日を超える期限は拒否(version-floor DoS の時間制限)。
+        assert!(matches!(
+            store.put(1, b"k", 1, b"v".to_vec(), 1000 + MAX_OBJECT_TTL_SECS + 1, 1000),
+            Err(DeliveryError::ObjectExpired)
+        ));
+        // 上限以内は受理される。
+        assert!(store
+            .put(1, b"k", 1, b"v".to_vec(), 1000 + MAX_OBJECT_TTL_SECS, 1000)
+            .is_ok());
+    }
 
     #[test]
     fn put_get_roundtrip() {
@@ -181,5 +366,42 @@ mod tests {
         let mut store = ObjectStore::new();
         let big = vec![0u8; MAX_OBJECT_LEN + 1];
         assert!(store.put(1, b"k", 1, big, 2000, 1000).is_err());
+    }
+
+    #[test]
+    fn expired_put_returns_object_expired() {
+        let mut store = ObjectStore::new();
+        // 既に期限切れのオブジェクトは ObjectExpired で拒否する。
+        // 容量超過(CapacityExceeded)とは別の失敗なので区別できること。
+        let err = store.put(1, b"k", 1, b"x".to_vec(), 1000, 1000);
+        assert!(
+            matches!(err, Err(DeliveryError::ObjectExpired)),
+            "expired put must be ObjectExpired, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn capacity_sweeps_expired_before_rejecting() {
+        let mut store = ObjectStore::new();
+        // 期限切れになるオブジェクトでストアを満杯にする。
+        for i in 0..MAX_OBJECTS {
+            let key = i.to_be_bytes().to_vec();
+            store.put(1, &key, 1, b"x".to_vec(), 2000, 1000).unwrap();
+        }
+        // 時刻を進めてすべて期限切れにする。
+        // 容量一杯でも期限切れが掃除され、新規保管は成功するはず。
+        store.put(1, b"new", 1, b"x".to_vec(), 9999, 3000).unwrap();
+    }
+
+    #[test]
+    fn capacity_rejects_when_nothing_expired() {
+        let mut store = ObjectStore::new();
+        for i in 0..MAX_OBJECTS {
+            let key = i.to_be_bytes().to_vec();
+            store.put(1, &key, 1, b"x".to_vec(), 9999, 1000).unwrap();
+        }
+        // すべて有効期限内なら掃除できず容量超過。
+        let err = store.put(1, b"new", 1, b"x".to_vec(), 9999, 1000);
+        assert!(matches!(err, Err(DeliveryError::CapacityExceeded)));
     }
 }

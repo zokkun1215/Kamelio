@@ -8,3 +8,4 @@ description = "kamelio delivery: mailbox envelopes and mailbox node logic"
 kamelio-cbor = { path = "../kamelio-cbor" }
 kamelio-crypto = { path = "../kamelio-crypto" }
 kamelio-core = { path = "../kamelio-core" }
+zeroize = "1.9.2"

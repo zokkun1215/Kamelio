@@ -29,25 +29,28 @@ pub struct MlKemDecapsulationKey(DecapsulationKey<MlKem1024>);
 impl MlKemDecapsulationKey {
     /// CSPRNG から新規生成する。
     pub fn generate() -> Self {
-        let seed_bytes: [u8; DK_SEED_LEN] = crate::rng::random_bytes();
-        let seed = Seed::try_from(&seed_bytes[..]).expect("seed length is fixed").clone();
-        let dk = DecapsulationKey::from_seed(seed.clone());
-        let mut seed = seed;
+        let mut seed_bytes: [u8; DK_SEED_LEN] = crate::rng::random_bytes();
+        let mut seed = Seed::try_from(&seed_bytes[..]).expect("seed length is fixed");
+        seed_bytes.zeroize();
+        let dk = DecapsulationKey::from_seed(seed);
         seed.zeroize();
         MlKemDecapsulationKey(dk)
     }
 
     /// 64 バイトのシードから復元する(§13.5 のプレキー保管用)。
     pub fn from_seed_bytes(seed: &[u8; DK_SEED_LEN]) -> Self {
-        let seed_arr = Seed::try_from(&seed[..]).expect("seed length is fixed").clone();
-        MlKemDecapsulationKey(DecapsulationKey::from_seed(seed_arr))
+        let mut seed_arr = Seed::try_from(&seed[..]).expect("seed length is fixed");
+        let dk = DecapsulationKey::from_seed(seed_arr);
+        seed_arr.zeroize();
+        MlKemDecapsulationKey(dk)
     }
 
     /// シードとしてエクスポートする。ゼロ化つきで返す。
     pub fn to_seed_bytes(&self) -> CryptoResult<Zeroizing<[u8; DK_SEED_LEN]>> {
-        let seed = self.0.to_seed().ok_or(CryptoError::InvalidKemKey)?;
+        let mut seed = self.0.to_seed().ok_or(CryptoError::InvalidKemKey)?;
         let mut out = Zeroizing::new([0u8; DK_SEED_LEN]);
         out.copy_from_slice(seed.as_slice());
+        seed.zeroize();
         Ok(out)
     }
 
@@ -60,12 +63,13 @@ impl MlKemDecapsulationKey {
     ///
     /// 不正な入力でも失敗しない(暗黙拒否)。認証は上位で行うこと。
     pub fn decapsulate(&self, ciphertext: &[u8]) -> CryptoResult<Zeroizing<[u8; SS_LEN]>> {
-        let shared = self
+        let mut shared = self
             .0
             .decapsulate_slice(ciphertext)
             .map_err(|_| CryptoError::InvalidLength)?;
         let mut out = Zeroizing::new([0u8; SS_LEN]);
         out.copy_from_slice(shared.as_slice());
+        shared.zeroize();
         Ok(out)
     }
 }
@@ -91,9 +95,10 @@ impl MlKemEncapsulationKey {
 
     /// カプセル化する。`(カプセル暗号文, 共有秘密)` を返す。
     pub fn encapsulate(&self) -> (Vec<u8>, Zeroizing<[u8; SS_LEN]>) {
-        let (ct, shared) = self.0.encapsulate_with_rng(&mut crate::rng::csprng());
+        let (ct, mut shared) = self.0.encapsulate_with_rng(&mut crate::rng::csprng());
         let mut ss = Zeroizing::new([0u8; SS_LEN]);
         ss.copy_from_slice(shared.as_slice());
+        shared.zeroize();
         (ct.as_slice().to_vec(), ss)
     }
 }

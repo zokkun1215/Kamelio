@@ -31,7 +31,7 @@ impl NodeAddr {
             let end = rest.find(']').ok_or(AddrError::Malformed)?;
             let host = &rest[..end];
             let port_str = rest[end + 1..].strip_prefix(':').ok_or(AddrError::Malformed)?;
-            let port: u16 = port_str.parse().map_err(|_| AddrError::Malformed)?;
+            let port = parse_port(port_str)?;
             if host.parse::<std::net::Ipv6Addr>().is_err() {
                 return Err(AddrError::Malformed);
             }
@@ -41,7 +41,7 @@ impl NodeAddr {
             });
         }
         let (host, port_str) = s.rsplit_once(':').ok_or(AddrError::Malformed)?;
-        let port: u16 = port_str.parse().map_err(|_| AddrError::Malformed)?;
+        let port = parse_port(port_str)?;
         if host.is_empty() {
             return Err(AddrError::Malformed);
         }
@@ -82,6 +82,18 @@ impl NodeAddr {
             NodeAddr::Onion { port, .. } | NodeAddr::Clearnet { port, .. } => *port,
         }
     }
+}
+
+/// ポート番号を厳格にパースする(0 および `+` 等の非数字を拒否)。
+fn parse_port(port_str: &str) -> Result<u16, AddrError> {
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(AddrError::Malformed);
+    }
+    let port: u16 = port_str.parse().map_err(|_| AddrError::Malformed)?;
+    if port == 0 {
+        return Err(AddrError::Malformed);
+    }
+    Ok(port)
 }
 
 /// v3 onion アドレスの本体(56 文字)を検証する。

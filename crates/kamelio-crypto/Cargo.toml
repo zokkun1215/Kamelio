@@ -5,18 +5,18 @@ edition.workspace = true
 description = "Cryptographic primitives for kamelio (Camellia-256/GCM, HKDF, X25519, Ed25519, ML-KEM, ML-DSA)"
 
 [dependencies]
-aes-gcm = "0.11.1"
-argon2 = "0.6.0"
-camellia = "0.2.1"
-cipher = "0.5.2"
-ed25519-dalek = "3.0.0"
+aes-gcm = { version = "0.11.1", features = ["zeroize"] }
+argon2 = { version = "0.6.0", features = ["zeroize"] }
+camellia = { version = "0.2.1", features = ["zeroize"] }
+cipher = { version = "0.5.2", features = ["zeroize"] }
+ed25519-dalek = { version = "3.0.0", features = ["zeroize"] }
 getrandom = "0.4.3"
 hkdf = "0.13.0"
-hmac = "0.13.0"
-ml-dsa = "0.1.1"
-ml-kem = "0.3.3"
+hmac = { version = "0.13.0", features = ["zeroize"] }
+ml-dsa = { version = "0.1.1", features = ["zeroize"] }
+ml-kem = { version = "0.3.3", features = ["zeroize"] }
 rand_core = "0.10.1"
-sha2 = "0.11.0"
+sha2 = { version = "0.11.0", features = ["zeroize"] }
 subtle = "2.6.1"
-x25519-dalek = { version = "3.0.0", features = ["static_secrets", "reusable_secrets"] }
+x25519-dalek = { version = "3.0.0", features = ["static_secrets", "reusable_secrets", "zeroize"] }
 zeroize = "1.9.2"
