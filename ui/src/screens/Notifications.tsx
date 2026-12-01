@@ -5,6 +5,7 @@ import { Icon, type IconName } from "../components/Icon";
 import { notifications } from "../mock/data";
 import type { Notification } from "../types";
 import { ago, fullDateTime } from "../format";
+import { inTauri } from "../backend";
 
 const KIND_META: Record<Notification["kind"], { icon: IconName; color: string }> = {
   follow: { icon: "profile", color: "var(--blue)" },
@@ -37,16 +38,18 @@ function describe(n: Notification): React.ReactNode {
 }
 
 export function NotificationsScreen() {
+  // 実機ではモックを表示しない(実在しない通知を本物に見せない)。
+  const shownNotifications = inTauri() ? [] : notifications;
   return (
     <div>
       <ScreenHeader title="通知" />
-      {notifications.length === 0 && (
+      {shownNotifications.length === 0 && (
         <div className="empty-state">
           <strong>通知はまだありません</strong>
           フォローやいいね、相互検証の完了などがここに表示されます。
         </div>
       )}
-      {notifications.map((n) => {
+      {shownNotifications.map((n) => {
         const meta = KIND_META[n.kind] ?? FALLBACK_META;
         return (
           <div

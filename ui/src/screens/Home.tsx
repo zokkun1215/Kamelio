@@ -7,6 +7,8 @@ import { me } from "../mock/data";
 import { useUiStore } from "../store";
 import { useNavigate } from "react-router-dom";
 import { useViewportWidth } from "../components/AppLayout";
+import { fetchTimeline, type PostInfo } from "../backend";
+import { fullDateTime, messageTime } from "../format";
 
 // kamelio には中央のおすすめアルゴリズムがないため、タイムラインは
 // フォロー中のアカウントの署名済み投稿だけを時系列で表示する。
@@ -15,6 +17,26 @@ export function HomeScreen() {
   const posts = useUiStore((s) => s.posts);
   const navigate = useNavigate();
   const mobile = useViewportWidth() < 688;
+
+  // 実タイムライン(Tauri 実行時)。自分と連絡先の検証済み投稿。
+  const [realPosts, setRealPosts] = React.useState<PostInfo[]>([]);
+  React.useEffect(() => {
+    let alive = true;
+    const load = () => {
+      fetchTimeline()
+        .then((t) => {
+          if (alive) setRealPosts(t);
+        })
+        .catch(() => {});
+    };
+    load();
+    // 公開投稿はポーリングで追随する(30 秒間隔)。
+    const t = setInterval(load, 30000);
+    return () => {
+      alive = false;
+      clearInterval(t);
+    };
+  }, [posts.length]);
 
   return (
     <div>
@@ -61,7 +83,24 @@ export function HomeScreen() {
           アカウントをフォローすると、ここに投稿が表示されます。
         </div>
       ) : (
-        posts.map((post) => <PostCard key={post.id} post={post} />)
+        <>
+        {realPosts.map((p) => (
+          <article key={p.id} style={{ padding: "12px 16px", borderBottom: "1px solid var(--border)", display: "flex", gap: 12 }}>
+            <Avatar name={p.author_name} seed={p.author} size={44} />
+            <div style={{ flex: 1, minWidth: 0 }}>
+              <div style={{ display: "flex", gap: 8, alignItems: "baseline" }}>
+                <span style={{ fontWeight: 700, fontSize: 15 }}>{p.author_name}</span>
+                <span style={{ color: "var(--text-secondary)", fontSize: 12 }} title={fullDateTime(p.at * 1000)}>
+                  {messageTime(p.at * 1000)}
+                </span>
+                <Icon name="lock" size={12} />
+              </div>
+              <div style={{ fontSize: 15, lineHeight: "20px", whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{p.body}</div>
+            </div>
+          </article>
+        ))}
+        {posts.map((post) => <PostCard key={post.id} post={post} />)}
+        </>
       )}
 
       {/* E2EE であることの注記(UX の信頼構築) */}

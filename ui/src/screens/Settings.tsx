@@ -3,7 +3,7 @@ import { ScreenHeader } from "../components/ScreenHeader";
 import { Icon, type IconName } from "../components/Icon";
 import { Button } from "../components/Button";
 import { useUiStore } from "../store";
-import { getNodes, lockApp, publishIdentity, setNodes } from "../backend";
+import { getCommMode, getNodes, lockApp, publishIdentity, setCommMode, setNodes } from "../backend";
 import { friendlyError } from "../format";
 
 // kamelio 固有の設定: 通信モード(§5)・相互検証(§14)・端末リンク(§18)
@@ -13,12 +13,12 @@ const TOR_MODES: { id: TorMode; label: string; desc: string }[] = [
   {
     id: "standard",
     label: "スタンダード",
-    desc: "ノードに直接接続します。内容は暗号化されますが、IP アドレスなどの通信相手の情報はネットワークから見えます。",
+    desc: "ノードに直接接続します。.onion のノードには Tor で接続します。内容は常にエンドツーエンドで暗号化されます。",
   },
   {
     id: "relay",
     label: "リレー(推奨)",
-    desc: "Tor を経由してノードに接続し、IP アドレスなどをネットワークから隠します。",
+    desc: "端末同士の直接通信を無効化し、すべてノード経由にします。.onion のノードには Tor で接続します。",
   },
   {
     id: "onion",
@@ -78,9 +78,30 @@ export function SettingsScreen() {
   const [displayName, setDisplayName] = React.useState("");
   const [publishBusy, setPublishBusy] = React.useState(false);
 
+  const [commMode, setCommModeState] = React.useState<TorMode>("standard");
+
   React.useEffect(() => {
     getNodes().then(setNodesState).catch(() => {});
+    getCommMode().then((m) => {
+      if (m === "standard" || m === "relay" || m === "onion" || m === "strict") {
+        setCommModeState(m);
+      }
+    }).catch(() => {});
   }, []);
+
+  const changeMode = async (m: TorMode) => {
+    const prev = commMode;
+    setCommModeState(m);
+    try {
+      await setCommMode(m);
+      if (m === "onion" || m === "strict") {
+        showToast("Tor への切り替え後は、初回接続に数十秒かかることがあります");
+      }
+    } catch (e) {
+      setCommModeState(prev);
+      showToast(friendlyError(e));
+    }
+  };
 
   const saveNodes = async (next: string[]) => {
     setNodeBusy(true);
@@ -207,21 +228,17 @@ export function SettingsScreen() {
       </Section>
 
       <Section icon="shield" title="通信モード">
-        <p style={{ ...muted, color: "var(--text-primary)" }}>
-          この版ではまだ通信機能が接続されていないため、モードを選ぶことはできません(準備中)。
-        </p>
-        <div role="radiogroup" aria-label="通信モード" aria-disabled="true" style={{ opacity: 0.5 }}>
+        <div role="radiogroup" aria-label="通信モード">
           {TOR_MODES.map((m) => (
             <label
               key={m.id}
-              style={{ display: "flex", gap: 12, padding: "10px 0", cursor: "not-allowed", alignItems: "flex-start" }}
+              style={{ display: "flex", gap: 12, padding: "10px 0", cursor: "pointer", alignItems: "flex-start" }}
             >
               <input
                 type="radio"
                 name="tormode"
-                checked={false}
-                disabled
-                readOnly
+                checked={commMode === m.id}
+                onChange={() => void changeMode(m.id)}
                 style={{ marginTop: 3, accentColor: "var(--blue)", flexShrink: 0 }}
               />
               <div>

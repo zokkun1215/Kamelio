@@ -4,6 +4,8 @@ import { Button } from "./Button";
 import { Icon } from "./Icon";
 import { me } from "../mock/data";
 import { useUiStore } from "../store";
+import { friendlyError } from "../format";
+import { inTauri, publishPost } from "../backend";
 
 const MAX_CHARS = 280;
 
@@ -47,8 +49,25 @@ export function ComposeModal() {
     setComposeOpen(false);
   }, [text, confirmDiscard, setComposeOpen]);
 
-  const submit = () => {
-    if (!canPost) return;
+  const [posting, setPosting] = React.useState(false);
+  const submit = async () => {
+    if (!canPost || posting) return;
+    if (inTauri()) {
+      // 実配線: チェーンへの署名・Vault 永続化・ノード配布まで行う。
+      // 失敗時は下書きを残したままエラーを伝える。
+      setPosting(true);
+      try {
+        await publishPost(text.trim());
+        addPost(text.trim());
+        setComposeOpen(false);
+        showToast("投稿しました");
+      } catch (e) {
+        showToast(friendlyError(e));
+      } finally {
+        setPosting(false);
+      }
+      return;
+    }
     addPost(text.trim());
     setComposeOpen(false);
     showToast("投稿しました");
@@ -202,7 +221,7 @@ export function ComposeModal() {
               {remaining < 0 ? `${-remaining} 文字オーバー` : `残り ${remaining} 文字`}
             </span>
           )}
-          <Button disabled={!canPost} onClick={submit}>
+          <Button disabled={!canPost} onClick={() => void submit()}>
             投稿する
           </Button>
         </div>

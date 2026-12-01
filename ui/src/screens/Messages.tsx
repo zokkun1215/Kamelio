@@ -6,7 +6,7 @@ import { Icon } from "../components/Icon";
 import { conversations } from "../mock/data";
 import { useUiStore } from "../store";
 import { friendlyError, fullDateTime, messageTime } from "../format";
-import { addContact, listConversations, type ConversationSummary } from "../backend";
+import { addContact, inTauri, listConversations, type ConversationSummary } from "../backend";
 import { Button } from "../components/Button";
 
 const ACCOUNT_HEX = /^[0-9a-f]{64}$/;
@@ -48,7 +48,9 @@ export function MessagesScreen() {
 
   // 最新メッセージは送信済みのローカル分も反映する。未読数は、
   // 最後に会話を開いた時刻より後に相手から届いた分だけ表示する。
-  const rows = conversations
+  // 実機ではモックの会話を表示しない。
+  const shownConvs = inTauri() ? [] : conversations;
+  const rows = shownConvs
     .map((c) => {
       const own = dms.filter((m) => m.conversationId === c.id);
       const last = own[own.length - 1];

@@ -34,6 +34,8 @@ struct AppState {
     /// Vault 書き出しの直列化。export から rename までを保持し、古いスナップショット
     /// が後から rename されて新しい状態を上書きする(ラチェット巻き戻し)のを防ぐ。
     persist_lock: Mutex<()>,
+    /// 内蔵 Tor(arti)ランタイム。必要になってから遅延ブートストラップする。
+    tor: Mutex<Option<kamelio_tor::tor::TorRuntime>>,
     /// 単一インスタンスの保証。Vault と同じディレクトリのロックファイルに対する
     /// OS の排他ロック(プロセス終了で自動解放)。取れなかった(別インスタンスが
     /// 起動中)場合は None で、Vault に触れるコマンドはすべて拒否する。
@@ -518,6 +520,7 @@ fn main() {
                 password: Mutex::new(None),
                 pending: Mutex::new(None),
                 persist_lock: Mutex::new(()),
+                tor: Mutex::new(None),
                 app_data: Mutex::new(engine::AppData::new()),
                 instance_lock: Mutex::new(instance_lock),
                 vault_path: dir.join("kamelio-vault.bin"),
@@ -543,6 +546,10 @@ fn main() {
             engine::poll_messages,
             engine::get_conversation,
             engine::list_conversations,
+            engine::publish_post_cmd,
+            engine::fetch_timeline,
+            engine::get_comm_mode,
+            engine::set_comm_mode,
         ])
         .run(tauri::generate_context!())
         .expect("error while running kamelio");

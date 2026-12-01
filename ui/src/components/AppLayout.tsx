@@ -5,6 +5,7 @@ import { RightSidebar } from "./RightSidebar";
 import { ComposeModal } from "./ComposeModal";
 import { Icon } from "./Icon";
 import { useUiStore } from "../store";
+import { pollMessages } from "../backend";
 
 // DESIGN.md §5/§8: 3カラムレイアウトとレスポンシブ分岐
 // Desktop XL(>=1400): 全表示 / Desktop(1005-1399): 縮小ナビ + 右カラム
@@ -33,6 +34,29 @@ export function AppLayout() {
   const composeOpen = useUiStore((s) => s.composeOpen);
   const setComposeOpen = useUiStore((s) => s.setComposeOpen);
   const toast = useUiStore((s) => s.toast);
+  const showToast = useUiStore((s) => s.showToast);
+
+  // DM のバックグラウンド受信。画面に関係なく 15 秒間隔で巡回し、
+  // 新着があれば通知する(会話画面ではさらに高速なポーリングが走る)。
+  React.useEffect(() => {
+    let alive = true;
+    const poll = async () => {
+      try {
+        const r = await pollMessages();
+        if (alive && r.received > 0) {
+          showToast(`新しいメッセージが ${r.received} 件届きました`);
+        }
+      } catch {
+        // ノード未設定・オフライン等は静かに無視。
+      }
+    };
+    void poll();
+    const t = setInterval(() => void poll(), 15000);
+    return () => {
+      alive = false;
+      clearInterval(t);
+    };
+  }, [showToast]);
 
   return (
     <div style={{ display: "flex", justifyContent: "center", minHeight: "100vh" }}>

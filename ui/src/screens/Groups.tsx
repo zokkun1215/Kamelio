@@ -5,10 +5,13 @@ import { Icon } from "../components/Icon";
 import { Button } from "../components/Button";
 import { groups } from "../mock/data";
 import { useUiStore } from "../store";
+import { inTauri } from "../backend";
 import { messageTime } from "../format";
 
 export function GroupsScreen() {
   const showToast = useUiStore((s) => s.showToast);
+  // 実機ではモックを表示しない(実在しないグループ/通知を本物に見せない)。
+  const shownGroups = inTauri() ? [] : groups;
   return (
     <div>
       <ScreenHeader title="グループ">
@@ -35,13 +38,13 @@ export function GroupsScreen() {
         <Icon name="shield" size={13} />
         グループのメッセージはエンドツーエンドで暗号化され、ノードからはグループの存在も見えません
       </div>
-      {groups.length === 0 && (
+      {shownGroups.length === 0 && (
         <div className="empty-state">
           <strong>参加中のグループはありません</strong>
           招待されたグループはここに表示されます(最大 32 人)。
         </div>
       )}
-      {groups.map((g) => (
+      {shownGroups.map((g) => (
         <button
           key={g.id}
           onClick={() => showToast("グループの会話画面はまだ準備中です")}

@@ -10,7 +10,7 @@ export interface Status {
   unlocked: boolean;
 }
 
-const inTauri = (): boolean =>
+export const inTauri = (): boolean =>
   typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
 export async function getStatus(): Promise<Status> {
@@ -173,4 +173,39 @@ export async function listConversations(): Promise<ConversationSummary[]> {
     return invoke<ConversationSummary[]>("list_conversations");
   }
   return [];
+}
+// --- 公開投稿 ---
+
+export async function publishPost(content: string): Promise<void> {
+  if (inTauri()) {
+    await invoke("publish_post_cmd", { content });
+  }
+}
+
+export interface PostInfo {
+  id: string;
+  author: string;
+  author_name: string;
+  body: string;
+  at: number;
+  from_me: boolean;
+}
+
+export async function fetchTimeline(): Promise<PostInfo[]> {
+  if (inTauri()) {
+    return invoke<PostInfo[]>("fetch_timeline");
+  }
+  return [];
+}
+export async function getCommMode(): Promise<string> {
+  if (inTauri()) {
+    return invoke<string>('get_comm_mode');
+  }
+  return 'standard';
+}
+
+export async function setCommMode(mode: string): Promise<void> {
+  if (inTauri()) {
+    await invoke('set_comm_mode', { mode });
+  }
 }

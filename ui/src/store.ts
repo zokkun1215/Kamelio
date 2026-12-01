@@ -1,6 +1,12 @@
 import { create } from "zustand";
 import type { DirectMessage, Post } from "./types";
 import { directMessages as mockDms, me, posts as mockPosts } from "./mock/data";
+import { inTauri } from "./backend";
+
+// 実機(Tauri)ではモックデータを一切シードしない。モックはブラウザ開発用で、
+// 実在しない投稿やメッセージが本物に見えると利用者を危険にさらす。
+const seedPosts = inTauri() ? [] : mockPosts;
+const seedDms = inTauri() ? [] : mockDms;
 
 // UI 全体の状態。スキャフォールド段階ではモック駆動。
 // onboarded/unlocked は起動時に Tauri コマンドの実状態と同期する。
@@ -52,7 +58,7 @@ export const useUiStore = create<UiState>((set) => ({
   setOnboarded: (v) => set({ onboarded: v }),
   setUnlocked: (v) => set({ unlocked: v }),
 
-  posts: mockPosts,
+  posts: seedPosts,
   addPost: (body) =>
     set((s) => ({
       posts: [
@@ -84,7 +90,7 @@ export const useUiStore = create<UiState>((set) => ({
   toggleFollow: (accountId) =>
     set((s) => ({ following: { ...s.following, [accountId]: !s.following[accountId] } })),
 
-  dms: mockDms,
+  dms: seedDms,
   sendDm: (conversationId, body) =>
     set((s) => ({
       dms: [
@@ -115,9 +121,9 @@ export const useUiStore = create<UiState>((set) => ({
   resetSession: () =>
     set({
       composeOpen: false,
-      posts: mockPosts,
+      posts: seedPosts,
       following: {},
-      dms: mockDms,
+      dms: seedDms,
       dmReadAt: {},
       toast: null,
     }),

@@ -15,7 +15,10 @@ use kamelio_core::keys::AccountId;
 use kamelio_core::mailbox::{self, MailboxOp};
 use kamelio_core::objects::Destination;
 use kamelio_net::protocol::mailbox_id_for;
-use kamelio_net::NodeClient;
+use kamelio_net::{BoxedNodeClient, NodeClient};
+use kamelio_tor::addr::NodeAddr;
+use kamelio_tor::mode::CommMode;
+use kamelio_tor::policy::{CommPolicy, Decision};
 use serde::Serialize;
 
 use crate::{now, persist_vault, AppState};
@@ -54,6 +57,8 @@ pub struct AppData {
     pub nodes: Vec<String>,
     pub contacts: Vec<Contact>,
     pub messages: Vec<StoredMessage>,
+    /// 通信モード(§5)。既定は standard。
+    pub comm_mode: CommMode,
 }
 
 impl AppData {
@@ -62,12 +67,16 @@ impl AppData {
             nodes: Vec::new(),
             contacts: Vec::new(),
             messages: Vec::new(),
+            comm_mode: CommMode::Standard,
         }
     }
 }
 
 /// メッセージ履歴の上限(全体)。古いものから落とす。
 const MAX_MESSAGES: usize = 2000;
+
+/// fetch_post_objects の返り値型(キー, バージョン, オブジェクト)。
+type PostObjects = Vec<(Vec<u8>, u64, Vec<u8>)>;
 const MAX_CONTACTS: usize = 200;
 const MAX_NODES: usize = 8;
 
@@ -151,10 +160,17 @@ pub fn app_data_to_cbor(d: &AppData) -> Vec<u8> {
     // 自分で構築した値のエンコードは失敗しえないが、パニックは避けて
     // 空バイト列にする(その場合アプリデータが空に戻るだけで、
     // クライアントの暗号状態には影響しない)。
+    let mode_text = match d.comm_mode {
+        CommMode::Standard => "standard",
+        CommMode::Relay => "relay",
+        CommMode::Onion => "onion",
+        CommMode::Strict => "strict",
+    };
     kamelio_cbor::encode(&Value::map(vec![
         ("nodes", nodes),
         ("contacts", contacts),
         ("messages", messages),
+        ("mode", Value::text(mode_text)),
     ]))
     .unwrap_or_default()
 }
@@ -169,6 +185,12 @@ pub fn app_data_from_cbor(bytes: &[u8]) -> AppData {
     };
     out.nodes = ad_texts(&v, "nodes");
     out.nodes.truncate(MAX_NODES);
+    out.comm_mode = match v.get_text("mode") {
+        Some("relay") => CommMode::Relay,
+        Some("onion") => CommMode::Onion,
+        Some("strict") => CommMode::Strict,
+        _ => CommMode::Standard,
+    };
     if let Some(Value::Array(items)) = v.get("contacts") {
         for c in items.iter().take(MAX_CONTACTS) {
             let account = c.get("account").and_then(|x| x.as_text()).unwrap_or("");
@@ -265,16 +287,50 @@ pub fn unwrap_envelope(payload: &[u8]) -> Result<(Vec<u8>, AppData), String> {
 // ノード接続ヘルパー
 // ---------------------------------------------------------------------------
 
-fn connect_node(addr: &str) -> Result<NodeClient<std::net::TcpStream>, String> {
-    NodeClient::connect(addr).map_err(|_| "node unreachable".into())
+/// ポリシー判定(§5/§6.2)を経てノードに接続する。
+///
+/// - clearnet アドレス: モードが許せば直接接続
+/// - .onion アドレス、または Onion/Strict モード: 内蔵 arti 経由。
+///   Tor ランタイムのブートストラップは初回だけ数十秒かかるため、
+///   AppState に保持して使い回す。Tor 接続に失敗しても clearnet に
+///   フォールバックしない(§5.3 のフェイルクローズ)。
+fn connect_node(state: &AppState, addr: &str) -> Result<BoxedNodeClient, String> {
+    let parsed = NodeAddr::parse(addr).map_err(|_| "invalid node address".to_string())?;
+    let mode = state
+        .app_data
+        .lock()
+        .map(|d| d.comm_mode)
+        .unwrap_or(CommMode::Standard);
+    let policy = CommPolicy::new(mode);
+    match policy.decide(&parsed) {
+        Decision::AllowClearnet => NodeClient::connect(addr)
+            .map_err(|_| "node unreachable".to_string())
+            .map(|c| c.boxed()),
+        Decision::AllowTor => {
+            // ランタイムを遅延ブートストラップする。二重起動は mutex で防ぐ。
+            let mut guard = state.tor.lock().map_err(|_| "lock poisoned")?;
+            if guard.is_none() {
+                let rt = kamelio_tor::tor::TorRuntime::bootstrap()
+                    .map_err(|_| "tor bootstrap failed".to_string())?;
+                *guard = Some(rt);
+            }
+            let stream = guard
+                .as_ref()
+                .ok_or("tor unavailable")?
+                .connect(&parsed)
+                .map_err(|_| "tor connect failed".to_string())?;
+            Ok(NodeClient::over_stream(stream).boxed())
+        }
+        Decision::Deny(_) => Err("この通信モードでは接続できません".into()),
+    }
 }
 
 /// 自分のメールボックスをノードに登録する(冪等)。
-fn register_mailbox(client: &Client, addr: &str) -> Result<Vec<u8>, String> {
+fn register_mailbox(state: &AppState, client: &Client, addr: &str) -> Result<Vec<u8>, String> {
     let master = client.account().device().mailbox_master();
     let node_id = addr.as_bytes();
     let mbox = mailbox_id_for(master, node_id).to_vec();
-    let mut conn = connect_node(addr)?;
+    let mut conn = connect_node(state, addr)?;
     let read = *mailbox::derive_capability(master, node_id, &mbox, MailboxOp::Read)
         .map_err(|_| "capability".to_string())?;
     let ack = *mailbox::derive_capability(master, node_id, &mbox, MailboxOp::Ack)
@@ -322,6 +378,37 @@ fn with_app_data<R>(
 // ---------------------------------------------------------------------------
 
 #[tauri::command]
+pub fn get_comm_mode(state: tauri::State<AppState>) -> String {
+    let mode = state
+        .app_data
+        .lock()
+        .map(|d| d.comm_mode)
+        .unwrap_or(CommMode::Standard);
+    match mode {
+        CommMode::Standard => "standard",
+        CommMode::Relay => "relay",
+        CommMode::Onion => "onion",
+        CommMode::Strict => "strict",
+    }
+    .to_string()
+}
+
+/// 通信モードを変更する(§5)。Onion/Strict では clearnet 接続をやめ、
+/// Tor 以外へのフォールバックは行わない。
+#[tauri::command(async)]
+pub fn set_comm_mode(mode: String, state: tauri::State<AppState>) -> Result<(), String> {
+    let parsed = match mode.as_str() {
+        "standard" => CommMode::Standard,
+        "relay" => CommMode::Relay,
+        "onion" => CommMode::Onion,
+        "strict" => CommMode::Strict,
+        _ => return Err("unknown mode".into()),
+    };
+    with_app_data(&state, |d| d.comm_mode = parsed)?;
+    persist_vault(&state)
+}
+
+#[tauri::command]
 pub fn get_nodes(state: tauri::State<AppState>) -> Vec<String> {
     state
         .app_data
@@ -346,7 +433,7 @@ pub fn set_nodes(nodes: Vec<String>, state: tauri::State<AppState>) -> Result<()
         let c = state.client.lock().map_err(|_| "lock poisoned")?;
         let client = c.as_ref().ok_or("locked")?;
         for addr in &nodes {
-            if let Err(e) = register_mailbox(client, addr) {
+            if let Err(e) = register_mailbox(&state, client, addr) {
                 if first_err.is_none() {
                     first_err = Some(format!("{addr}: {e}"));
                 }
@@ -393,13 +480,13 @@ pub fn publish_identity(
     let mut first_err: Option<String> = None;
     for addr in &nodes {
         let r = (|| -> Result<(), String> {
-            let mut conn = connect_node(addr)?;
+            let mut conn = connect_node(&state, addr)?;
             with_client(&state, |c| {
                 c.publish_root_key(&mut conn, now, expires)
                     .map_err(|_| "root key publish failed".to_string())?;
                 c.publish_device_list(&mut conn, 1, now, 14 * 86400, expires)
                     .map_err(|_| "device list publish failed".to_string())?;
-                let destinations = own_destinations(c, std::slice::from_ref(addr));
+                let destinations = own_destinations(c, &nodes);
                 c.publish_profile_with_destinations(
                     &mut conn,
                     display_name.trim(),
@@ -448,7 +535,7 @@ pub fn add_contact(account_hex: String, state: tauri::State<AppState>) -> Result
     let mut last_err = String::new();
     for addr in &nodes {
         let r = (|| -> Result<Option<(String, Vec<ContactDevice>)>, String> {
-            let mut conn = connect_node(addr)?;
+            let mut conn = connect_node(&state, addr)?;
             with_client(&state, |c| {
                 let Some((list, _root_vk)) = c
                     .fetch_device_list_by_account(&mut conn, &account)
@@ -572,7 +659,7 @@ pub fn send_dm(
     let mut discovery_err = String::new();
     'outer: for addr in &nodes {
         let r = (|| -> Result<(), String> {
-            let mut conn = connect_node(addr)?;
+            let mut conn = connect_node(&state, addr)?;
             let discovered = with_client(&state, |c| {
                 let mut out: Vec<(PeerDevice, Vec<Destination>)> = Vec::new();
                 let list = match c
@@ -675,7 +762,7 @@ pub fn send_dm(
     for (dests, blob) in &prepared {
         for dest in dests {
             let addr = String::from_utf8_lossy(&dest.node_id).to_string();
-            if let Ok(mut conn) = connect_node(&addr) {
+            if let Ok(mut conn) = connect_node(&state, &addr) {
                 if conn.deposit(&dest.mailbox_id, blob, expires).is_ok() {
                     delivered += 1;
                 }
@@ -724,7 +811,7 @@ pub fn poll_messages(state: tauri::State<AppState>) -> Result<PollResult, String
             let r = (|| -> Result<Fetched, String> {
                 let node_id = addr.as_bytes();
                 let mbox = mailbox_id_for(master, node_id).to_vec();
-                let mut conn = connect_node(addr)?;
+                let mut conn = connect_node(&state, addr)?;
                 let read_cap = mailbox::derive_capability(master, node_id, &mbox, MailboxOp::Read)
                     .map_err(|_| "capability".to_string())?;
                 let (ch, exp) = conn.challenge().map_err(|_| "challenge failed".to_string())?;
@@ -835,7 +922,7 @@ pub fn poll_messages(state: tauri::State<AppState>) -> Result<PollResult, String
             let node_id = f.addr.as_bytes();
             let ack_cap = mailbox::derive_capability(master, node_id, &f.mbox, MailboxOp::Ack)
                 .map_err(|_| "capability".to_string())?;
-            let mut conn = connect_node(&f.addr)?;
+            let mut conn = connect_node(&state, &f.addr)?;
             let (ch, exp) = conn.challenge().map_err(|_| "challenge failed".to_string())?;
             let proof = mailbox::prove(&ack_cap, &f.mbox, &mailbox::ProofRequest::Ack(&f.ids), &ch, exp);
             conn.ack(&f.mbox, &f.ids, &proof, &ch, exp)
@@ -920,4 +1007,270 @@ pub fn list_conversations(state: tauri::State<AppState>) -> Vec<ConversationSumm
             out
         })
         .unwrap_or_default()
+}
+
+// ---------------------------------------------------------------------------
+// 公開投稿
+// ---------------------------------------------------------------------------
+
+/// 公開投稿を発行する。永続化規律: チェーン更新 → Vault 永続化 → 配布。
+/// (投稿は前ハッシュつきの連鎖なので、配布後に巻き戻ると連鎖が分岐する)
+#[tauri::command(async)]
+pub fn publish_post_cmd(content: String, state: tauri::State<AppState>) -> Result<(), String> {
+    let body = content.trim();
+    if body.is_empty() {
+        return Err("empty post".into());
+    }
+    if body.len() > 4096 {
+        return Err("post too long".into());
+    }
+    let nodes = state.app_data.lock().map_err(|_| "lock poisoned")?.nodes.clone();
+    if nodes.is_empty() {
+        return Err("no nodes configured".into());
+    }
+
+    let now = now();
+    let mut seq = 0u64;
+    let post_bytes = with_client(&state, |c| {
+        let bytes = c
+            .publish_post(body, "public", now)
+            .map_err(|_| "post build failed".to_string())?;
+        seq = c.feed_sequence().0;
+        Ok(bytes)
+    })?;
+    // 連鎖状態を先に永続化する。失敗したら配布しない。
+    persist_vault(&state)?;
+
+    let account = with_client(&state, |c| Ok(c.account().account_id()))?;
+    let device = with_client(&state, |c| Ok(c.account().device().device_id()))?;
+    let expires = now + 30 * 86400;
+    let mut distributed = 0usize;
+    for addr in &nodes {
+        if let Ok(mut conn) = connect_node(&state, addr) {
+            if Client::distribute_post(&mut conn, &account, &device, seq, &post_bytes, expires).is_ok() {
+                distributed += 1;
+            }
+        }
+    }
+    if distributed == 0 {
+        return Err("投稿は保存しましたが、どのノードにも配布できませんでした".into());
+    }
+    Ok(())
+}
+
+#[derive(Serialize)]
+pub struct PostInfo {
+    pub id: String,
+    pub author: String,
+    pub author_name: String,
+    pub body: String,
+    pub at: u64,
+    pub from_me: bool,
+}
+
+/// タイムラインを取得する: 自分と連絡先の公開投稿をノードから集め、
+/// FeedVerifier で連鎖・署名・端末有効性を検証したものだけを返す。
+#[tauri::command(async)]
+pub fn fetch_timeline(state: tauri::State<AppState>) -> Result<Vec<PostInfo>, String> {
+    use kamelio_client::feed::{FeedVerifier, PostVerdict};
+    use kamelio_core::objects::{PublicPost, SignedObject};
+
+    let (nodes, mut authors) = {
+        let d = state.app_data.lock().map_err(|_| "lock poisoned")?;
+        let mut a: Vec<(String, String)> = d
+            .contacts
+            .iter()
+            .map(|c| (c.account_hex.clone(), c.display_name.clone()))
+            .collect();
+        a.sort();
+        a.dedup();
+        (d.nodes.clone(), a)
+    };
+    // 自分もタイムラインに載せる。
+    let self_hex = with_client(&state, |c| Ok(hex_encode(&c.account().account_id())))?;
+    if !authors.iter().any(|(h, _)| *h == self_hex) {
+        authors.push((self_hex.clone(), "あなた".to_string()));
+    }
+    if nodes.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let now = now();
+    let mut out: Vec<PostInfo> = Vec::new();
+    let mut seen_ids = std::collections::HashSet::new();
+    for (author_hex, name) in &authors {
+        let Some(account) = hex_to_account(author_hex) else {
+            continue;
+        };
+        // 各ノードから取得して重複を潰す。検証は最初に見つかったノードで行う。
+        for addr in &nodes {
+            let fetched = (|| -> Result<PostObjects, String> {
+                let mut conn = connect_node(&state, addr)?;
+                Client::fetch_post_objects(&mut conn, &account)
+                    .map_err(|_| "fetch failed".to_string())
+            })();
+            let Ok(objs) = fetched else { continue };
+            if objs.is_empty() {
+                continue;
+            }
+            // 検証には端末リストと端末鍵が必要(アカウント ID から発見)。
+            let verified_entries = (|| -> Option<Vec<(Vec<u8>, kamelio_core::objects::DeviceList)>> {
+                let mut conn = connect_node(&state, addr).ok()?;
+                let res: Result<Vec<(Vec<u8>, kamelio_core::objects::DeviceList)>, String> =
+                    with_client(&state, |c| {
+                        let found = c
+                            .fetch_device_list_by_account(&mut conn, &account)
+                            .map_err(|_| "discovery failed".to_string())?;
+                        let Some((list, _root)) = found else {
+                            return Err("no device list".to_string());
+                        };
+                        Ok(list
+                            .devices
+                            .iter()
+                            .map(|d| (d.verify_key.clone(), list.clone()))
+                            .collect())
+                    });
+                res.ok()
+            })();
+            let Some(entries) = verified_entries else { continue };
+            for (_key, _ver, obj_bytes) in &objs {
+                let Ok(obj) = SignedObject::<PublicPost>::decode_envelope(obj_bytes) else {
+                    continue;
+                };
+                let pid = hex_encode(&obj.payload.post_id);
+                if !seen_ids.insert(pid.clone()) {
+                    continue;
+                }
+                // 投稿の署名端末に対応する端末鍵で検証する。
+                let mut valid = false;
+                for (vk_bytes, list) in &entries {
+                    let Ok(vk) = HybridVerifyingKey::from_bytes(vk_bytes) else {
+                        continue;
+                    };
+                    let mut verifier = FeedVerifier::new();
+                    verifier.update_device_list(list.clone());
+                    if matches!(verifier.verify(&obj, &vk, now), PostVerdict::Valid) {
+                        valid = true;
+                        break;
+                    }
+                }
+                if valid {
+                    out.push(PostInfo {
+                        id: pid,
+                        author: author_hex.clone(),
+                        author_name: if *author_hex == self_hex {
+                            "あなた".to_string()
+                        } else {
+                            name.clone()
+                        },
+                        body: obj.payload.content.clone(),
+                        at: obj.payload.created_at,
+                        from_me: *author_hex == self_hex,
+                    });
+                }
+            }
+            // 1 つのノードで取得できたら他のノードは見ない(簡易)。
+            break;
+        }
+    }
+    out.sort_by_key(|p| std::cmp::Reverse(p.at));
+    out.truncate(200);
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_app_data() -> AppData {
+        let mut d = AppData::new();
+        d.nodes = vec!["127.0.0.1:9393".to_string(), "example.onion:9393".to_string()];
+        d.contacts.push(Contact {
+            account_hex: hex_encode(&[7u8; 32]),
+            display_name: "テスト相手".to_string(),
+            devices: vec![ContactDevice {
+                device_id_hex: hex_encode(&[1u8; 16]),
+                vk_hex: hex_encode(&[2u8; 64]),
+            }],
+        });
+        d.messages.push(StoredMessage {
+            id: "abcd".to_string(),
+            peer_hex: hex_encode(&[7u8; 32]),
+            from_me: true,
+            body: "こんにちは".to_string(),
+            at: 12345,
+        });
+        d
+    }
+
+    #[test]
+    fn app_data_roundtrip() {
+        let d = sample_app_data();
+        let bytes = app_data_to_cbor(&d);
+        let back = app_data_from_cbor(&bytes);
+        assert_eq!(back.nodes, d.nodes);
+        assert_eq!(back.contacts.len(), 1);
+        assert_eq!(back.contacts[0].display_name, "テスト相手");
+        assert_eq!(back.contacts[0].devices.len(), 1);
+        assert_eq!(back.messages.len(), 1);
+        assert_eq!(back.messages[0].body, "こんにちは");
+        assert!(back.messages[0].from_me);
+    }
+
+    #[test]
+    fn envelope_roundtrip() {
+        let d = sample_app_data();
+        let client = b"fake-client-snapshot";
+        let app = app_data_to_cbor(&d);
+        let env = wrap_envelope(client, &app);
+        let (c, a) = unwrap_envelope(&env).unwrap();
+        assert_eq!(c, client);
+        assert_eq!(a.nodes, d.nodes);
+        assert_eq!(a.messages.len(), 1);
+    }
+
+    #[test]
+    fn legacy_envelope_is_bare_snapshot() {
+        // 旧形式: クライアントスナップショット(CBOR マップ)が直接入っている。
+        // 先頭がマップのペイロードはクライアントとして返し、アプリデータは空。
+        use kamelio_cbor::Value;
+        let legacy = kamelio_cbor::encode(&Value::map(vec![("entropy", Value::bytes(vec![1u8; 32]))])).unwrap();
+        let (c, a) = unwrap_envelope(&legacy).unwrap();
+        assert_eq!(c, legacy);
+        assert!(a.nodes.is_empty());
+        assert!(a.contacts.is_empty());
+    }
+
+    #[test]
+    fn comm_mode_roundtrip() {
+        let mut d = AppData::new();
+        d.comm_mode = CommMode::Strict;
+        let bytes = app_data_to_cbor(&d);
+        let back = app_data_from_cbor(&bytes);
+        assert_eq!(back.comm_mode, CommMode::Strict);
+        // モード情報がない古いデータは standard に落ちる。
+        let d2 = AppData::new();
+        let bytes2 = app_data_to_cbor(&d2);
+        let back2 = app_data_from_cbor(&bytes2);
+        assert_eq!(back2.comm_mode, CommMode::Standard);
+    }
+
+    #[test]
+    fn hex_validation() {
+        assert!(hex_to_account(&hex_encode(&[0u8; 32])).is_some());
+        assert!(hex_to_account("zzzz").is_none());
+        assert!(hex_to_account("abcd").is_none()); // 32 バイトでない
+        assert!(hex_decode("abc").is_none()); // 奇数長
+    }
+
+    #[test]
+    fn corrupt_app_data_does_not_panic() {
+        // 壊れたバイト列・型違いの値でもパニックせず空に落ちる。
+        let _ = app_data_from_cbor(&[0xff, 0x00, 0x01]);
+        let _ = app_data_from_cbor(&[]);
+        use kamelio_cbor::Value;
+        let wrong_type = kamelio_cbor::encode(&Value::Uint(42)).unwrap();
+        let out = app_data_from_cbor(&wrong_type);
+        assert!(out.nodes.is_empty());
+    }
 }

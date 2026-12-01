@@ -20,6 +20,7 @@ kamelio-cbor = { path = "../../crates/kamelio-cbor" }
 kamelio-crypto = { path = "../../crates/kamelio-crypto" }
 kamelio-client = { path = "../../crates/kamelio-client" }
 kamelio-net = { path = "../../crates/kamelio-net" }
+kamelio-tor = { path = "../../crates/kamelio-tor", features = ["arti"] }
 zeroize = { version = "1", features = ["derive", "serde"] }
 
 [target.'cfg(windows)'.dependencies]

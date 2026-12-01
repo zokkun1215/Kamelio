@@ -6,7 +6,8 @@ import { Button } from "../components/Button";
 import { PostCard } from "../components/PostCard";
 import { me } from "../mock/data";
 import { useUiStore } from "../store";
-import { getAccountId } from "../backend";
+import { fetchTimeline, getAccountId, type PostInfo } from "../backend";
+import { fullDateTime, messageTime } from "../format";
 
 type Tab = "posts" | "likes";
 
@@ -35,6 +36,20 @@ export function ProfileScreen() {
   const myPosts = allPosts.filter((p) => p.author.accountId === me.accountId);
   const liked = allPosts.filter((p) => p.liked);
   const list = tab === "posts" ? myPosts : liked;
+
+  // 実投稿(Tauri 実行時)。自分の検証済み投稿だけ。
+  const [realPosts, setRealPosts] = React.useState<PostInfo[]>([]);
+  React.useEffect(() => {
+    let alive = true;
+    fetchTimeline()
+      .then((t) => {
+        if (alive) setRealPosts(t.filter((x) => x.from_me));
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, []);
 
   const copyId = async () => {
     if (!accountId) return;
@@ -190,7 +205,21 @@ export function ProfileScreen() {
           )}
         </div>
       ) : (
-        list.map((post) => <PostCard key={post.id} post={post} />)
+        <>{tab === "posts" && realPosts.map((p) => (
+          <article key={p.id} style={{ padding: "12px 16px", borderBottom: "1px solid var(--border)", display: "flex", gap: 12 }}>
+            <Avatar name={me.displayName} seed={me.accountId} size={44} />
+            <div style={{ flex: 1, minWidth: 0 }}>
+              <div style={{ display: "flex", gap: 8, alignItems: "baseline" }}>
+                <span style={{ fontWeight: 700, fontSize: 15 }}>{me.displayName}</span>
+                <span style={{ color: "var(--text-secondary)", fontSize: 12 }} title={fullDateTime(p.at * 1000)}>
+                  {messageTime(p.at * 1000)}
+                </span>
+              </div>
+              <div style={{ fontSize: 15, lineHeight: "20px", whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{p.body}</div>
+            </div>
+          </article>
+        ))}
+        {list.map((post) => <PostCard key={post.id} post={post} />)}</>
       )}
     </div>
   );
