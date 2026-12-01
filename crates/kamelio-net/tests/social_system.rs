@@ -377,3 +377,89 @@ fn discovery_by_account_id_only() {
     alice.publish_root_key(&mut conn, now, now + 3 * 86_400).unwrap();
     assert!(conn.get_object(kinds::ROOT_KEY, &aid).unwrap().is_some());
 }
+
+/// 配送先つきプロフィールを使った DM 往復(ホストエンジンと同じ経路)。
+///
+/// 1. Alice が配送先(ノード+メールボックス)入りのプロフィールを公開
+/// 2. Bob がアカウント ID だけで発見(ルート鍵→端末リスト→プロフィール)
+/// 3. Bob が公開配送先へ預け入れ、Alice が取得して復号できること
+#[test]
+fn dm_over_published_destinations() {
+    use kamelio_core::objects::Destination;
+
+    let addr = start_server();
+    let now = now_secs();
+
+    let alice_account = Account::create(now).unwrap();
+    let bob_account = Account::create(now).unwrap();
+    let mut alice = Client::new(alice_account.account, 10, 10);
+    let mut bob = Client::new(bob_account.account, 10, 10);
+
+    // Alice: メールボックス登録 → 配送先つきプロフィール + ルート鍵 + 端末リスト + バンドルを公開。
+    let alice_mbox = setup_mailbox(&alice, &addr);
+    let alice_aid = alice.account().account_id();
+    let alice_dev = alice.account().device().device_id();
+    {
+        let mut conn = NodeClient::connect(&addr).unwrap();
+        alice.publish_root_key(&mut conn, now, now + 86400).unwrap();
+        alice
+            .publish_device_list(&mut conn, 1, now, 14 * 86400, now + 86400)
+            .unwrap();
+        let dests = vec![Destination {
+            node_id: addr.as_bytes().to_vec(),
+            mailbox_id: alice_mbox.clone(),
+            device_id: alice_dev,
+        }];
+        alice
+            .publish_profile_with_destinations(&mut conn, "Alice", "dm test", dests, 1, now, now + 86400)
+            .unwrap();
+        alice.publish_bundle(&mut conn, 1, now, now + 86400).unwrap();
+    }
+
+    // Bob: アカウント ID だけで発見して暗号化、公開配送先へ預け入れ。
+    let blob = {
+        let mut conn = NodeClient::connect(&addr).unwrap();
+        let (list, root_vk) = bob
+            .fetch_device_list_by_account(&mut conn, &alice_aid)
+            .unwrap()
+            .expect("device list");
+        let profile = Client::fetch_profile_full(&mut conn, &alice_aid, &root_vk)
+            .unwrap()
+            .expect("profile");
+
+        // 配送先がラウンドトリップしていること。
+        assert_eq!(profile.destinations.len(), 1);
+        assert_eq!(profile.destinations[0].mailbox_id, alice_mbox);
+        assert_eq!(profile.destinations[0].device_id, alice_dev);
+
+        let entry = &list.devices[0];
+        let vk = kamelio_core::hybrid::HybridVerifyingKey::from_bytes(&entry.verify_key).unwrap();
+        let bundle = Client::fetch_bundle(&mut conn, &alice_aid, &entry.device_id, &vk, now)
+            .unwrap()
+            .expect("bundle");
+        let peer = PeerDevice {
+            account: alice_aid,
+            device_id: entry.device_id,
+            ikx_public: kamelio_crypto::x25519::X25519PublicKey::from_bytes(entry.ikx_public),
+            bundle,
+        };
+        let blob = bob.send_text(&peer, "配送先経由のメッセージ", now).unwrap();
+
+        // 公開配送先すべてへ預け入れ(ホストと同じ)。
+        for d in &profile.destinations {
+            let node_addr = String::from_utf8_lossy(&d.node_id).to_string();
+            let mut dep = NodeClient::connect(&node_addr).unwrap();
+            dep.deposit(&d.mailbox_id, &blob, now + 86400).unwrap();
+        }
+        blob
+    };
+
+    // Alice: 取得して復号。本文が一致すること。
+    let blobs = fetch_and_ack(&alice, &addr, &alice_mbox);
+    assert_eq!(blobs.len(), 1);
+    assert_eq!(blobs[0], blob);
+    let events = alice.receive(&blobs[0], now).unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].message.content.body, "配送先経由のメッセージ");
+    assert!(!events[0].message.duplicate);
+}

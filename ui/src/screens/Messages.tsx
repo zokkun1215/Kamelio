@@ -5,20 +5,67 @@ import { Avatar } from "../components/Avatar";
 import { Icon } from "../components/Icon";
 import { conversations } from "../mock/data";
 import { useUiStore } from "../store";
-import { fullDateTime, messageTime } from "../format";
+import { friendlyError, fullDateTime, messageTime } from "../format";
+import { addContact, listConversations, type ConversationSummary } from "../backend";
+import { Button } from "../components/Button";
+
+const ACCOUNT_HEX = /^[0-9a-f]{64}$/;
 
 export function MessagesScreen() {
   const navigate = useNavigate();
   const dms = useUiStore((s) => s.dms);
+  const readAt = useUiStore((s) => s.dmReadAt);
+  const showToast = useUiStore((s) => s.showToast);
 
-  // 最新メッセージは送信済みのローカル分も反映する。
+  // 実連絡先ベースの会話(Tauri 実行時)。
+  const [realConvs, setRealConvs] = React.useState<ConversationSummary[]>([]);
+  const [adding, setAdding] = React.useState(false);
+  const [accountInput, setAccountInput] = React.useState("");
+  const [busy, setBusy] = React.useState(false);
+
+  const reload = React.useCallback(() => {
+    listConversations().then(setRealConvs).catch(() => {});
+  }, []);
+
+  React.useEffect(reload, [reload]);
+
+  const add = async () => {
+    const v = accountInput.trim().toLowerCase();
+    if (!ACCOUNT_HEX.test(v) || busy) return;
+    setBusy(true);
+    try {
+      await addContact(v);
+      showToast("連絡先を追加しました");
+      setAccountInput("");
+      setAdding(false);
+      reload();
+    } catch (e) {
+      showToast(friendlyError(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  // 最新メッセージは送信済みのローカル分も反映する。未読数は、
+  // 最後に会話を開いた時刻より後に相手から届いた分だけ表示する。
   const rows = conversations
     .map((c) => {
       const own = dms.filter((m) => m.conversationId === c.id);
       const last = own[own.length - 1];
-      return last && last.sentAt >= c.lastMessageAt
-        ? { ...c, lastMessage: (last.fromMe ? "あなた: " : "") + last.body, lastMessageAt: last.sentAt }
-        : c;
+      const merged =
+        last && last.sentAt >= c.lastMessageAt
+          ? { ...c, lastMessage: (last.fromMe ? "あなた: " : "") + last.body, lastMessageAt: last.sentAt }
+          : c;
+      const lastFromPeerAfterRead =
+        !last?.fromMe && merged.lastMessageAt > (readAt[c.id] ?? 0);
+      // 開いたことがない会話はモックの未読数をそのまま使う。
+      const unreadCount =
+        readAt[c.id] === undefined
+          ? merged.unreadCount
+          : lastFromPeerAfterRead
+            ? merged.unreadCount
+            : 0;
+      return { ...merged, unreadCount };
     })
     .sort((a, b) => b.lastMessageAt - a.lastMessageAt);
 
@@ -39,10 +86,57 @@ export function MessagesScreen() {
         <Icon name="lock" size={13} />
         メッセージはすべてエンドツーエンドで暗号化されています
       </div>
-      {rows.length === 0 && (
+      <div style={{ padding: "8px 16px", borderBottom: "1px solid var(--border)" }}>
+        {adding ? (
+          <div style={{ display: "flex", gap: 8 }}>
+            <input
+              className="text-input"
+              aria-label="相手のアカウント ID"
+              placeholder="相手のアカウント ID(64 桁の 16 進数)"
+              value={accountInput}
+              onChange={(e) => setAccountInput(e.target.value)}
+              style={{ flex: 1, minWidth: 0, fontFamily: "ui-monospace, Consolas, monospace", fontSize: 13 }}
+            />
+            <Button variant="secondary" disabled={busy || !ACCOUNT_HEX.test(accountInput.trim())} onClick={() => void add()}>
+              {busy ? "検証中…" : "追加"}
+            </Button>
+            <Button variant="secondary" onClick={() => setAdding(false)}>
+              キャンセル
+            </Button>
+          </div>
+        ) : (
+          <Button variant="secondary" onClick={() => setAdding(true)}>
+            アカウント ID で連絡先を追加
+          </Button>
+        )}
+      </div>
+      {realConvs.map((c) => (
+        <button
+          key={c.peer}
+          type="button"
+          className="list-row"
+          onClick={() => navigate(`/messages/${c.peer}`)}
+        >
+          <Avatar name={c.name} size={44} />
+          <div style={{ flex: 1, minWidth: 0, textAlign: "left" }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: 8 }}>
+              <span style={{ fontWeight: 700, fontSize: 15 }}>{c.name}</span>
+              {c.last_at > 0 && (
+                <span style={{ color: "var(--text-secondary)", fontSize: 12, flexShrink: 0 }} title={fullDateTime(c.last_at)}>
+                  {messageTime(c.last_at)}
+                </span>
+              )}
+            </div>
+            <div style={{ color: "var(--text-secondary)", fontSize: 14, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+              {c.last_body || "まだメッセージはありません"}
+            </div>
+          </div>
+        </button>
+      ))}
+      {realConvs.length === 0 && rows.length === 0 && (
         <div className="empty-state">
           <strong>メッセージはまだありません</strong>
-          相手のプロフィールから、エンドツーエンド暗号化されたメッセージを送れます。
+          アカウント ID で連絡先を追加すると、エンドツーエンド暗号化されたメッセージを送れます。
         </div>
       )}
       {rows.map((c) => (

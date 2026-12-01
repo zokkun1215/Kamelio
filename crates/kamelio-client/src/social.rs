@@ -161,6 +161,33 @@ impl Client {
         now: u64,
         expires_at: u64,
     ) -> ClientResult<()> {
+        self.publish_profile_with_destinations(
+            client,
+            display_name,
+            bio,
+            Vec::new(),
+            version,
+            now,
+            expires_at,
+        )
+    }
+
+    /// 配送先つきでプロフィールを公開する(§7.2)。
+    ///
+    /// 配送先は自分のメールボックスを公開するもので、送信者はここに
+    /// 暗号文を預け入れる。ノード ID とメールボックス ID は呼び出し側が
+    /// 自分の mailbox master から導出して渡す。
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_profile_with_destinations<S: Read + Write>(
+        &self,
+        client: &mut NodeClient<S>,
+        display_name: &str,
+        bio: &str,
+        destinations: Vec<kamelio_core::objects::Destination>,
+        version: u64,
+        now: u64,
+        expires_at: u64,
+    ) -> ClientResult<()> {
         let profile = Profile {
             account: self.account().account_id(),
             version,
@@ -168,7 +195,7 @@ impl Client {
             display_name: display_name.to_string(),
             bio: bio.to_string(),
             avatar_ref: None,
-            destinations: Vec::new(), // 配送先はコンタクトカード経由(§7.2)
+            destinations,
         };
         let signed = SignedObject::sign(profile, self.account().root().signing_key())
             .map_err(ClientError::Core)?;
@@ -208,6 +235,29 @@ impl Client {
             return Err(ClientError::Verification);
         }
         Ok(Some((p.version, p.display_name.clone(), p.bio.clone())))
+    }
+
+    /// 他アカウントのプロフィールを配送先込みで取得して署名検証する。
+    /// 戻り値は検証済みの Profile ペイロード全体。
+    pub fn fetch_profile_full<S: Read + Write>(
+        client: &mut NodeClient<S>,
+        account: &AccountId,
+        root_vk: &kamelio_core::hybrid::HybridVerifyingKey,
+    ) -> ClientResult<Option<Profile>> {
+        let res = client
+            .get_object(kinds::PROFILE, account)
+            .map_err(|_| ClientError::Network)?;
+        let Some((_ver, bytes)) = res else {
+            return Ok(None);
+        };
+        let signed: SignedObject<Profile> =
+            SignedObject::decode_envelope(&bytes).map_err(ClientError::Core)?;
+        signed.verify(root_vk).map_err(ClientError::Core)?;
+        let p = signed.payload;
+        if &p.account != account {
+            return Err(ClientError::Verification);
+        }
+        Ok(Some(p))
     }
 
     /// 自分のプレキーバンドルをノードに公開する(§7.2)。

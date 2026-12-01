@@ -3,7 +3,8 @@ import { ScreenHeader } from "../components/ScreenHeader";
 import { Icon, type IconName } from "../components/Icon";
 import { Button } from "../components/Button";
 import { useUiStore } from "../store";
-import { lockApp } from "../backend";
+import { getNodes, lockApp, publishIdentity, setNodes } from "../backend";
+import { friendlyError } from "../format";
 
 // kamelio 固有の設定: 通信モード(§5)・相互検証(§14)・端末リンク(§18)
 type TorMode = "standard" | "relay" | "onion" | "strict";
@@ -70,6 +71,52 @@ export function SettingsScreen() {
   const resetSession = useUiStore((s) => s.resetSession);
   const showToast = useUiStore((s) => s.showToast);
 
+  // ノード設定(実配線)。host:port または .onion アドレス。
+  const [nodes, setNodesState] = React.useState<string[]>([]);
+  const [nodeInput, setNodeInput] = React.useState("");
+  const [nodeBusy, setNodeBusy] = React.useState(false);
+  const [displayName, setDisplayName] = React.useState("");
+  const [publishBusy, setPublishBusy] = React.useState(false);
+
+  React.useEffect(() => {
+    getNodes().then(setNodesState).catch(() => {});
+  }, []);
+
+  const saveNodes = async (next: string[]) => {
+    setNodeBusy(true);
+    try {
+      await setNodes(next);
+      setNodesState(next);
+      showToast("ノードを保存しました");
+    } catch (e) {
+      // 一部失敗でも保存はされている。内容を表示する。
+      showToast(friendlyError(e));
+      setNodesState(next);
+    } finally {
+      setNodeBusy(false);
+    }
+  };
+
+  const addNode = () => {
+    const v = nodeInput.trim();
+    if (!v || nodes.includes(v) || nodes.length >= 8) return;
+    setNodeInput("");
+    void saveNodes([...nodes, v]);
+  };
+
+  const publish = async () => {
+    if (!displayName.trim() || publishBusy) return;
+    setPublishBusy(true);
+    try {
+      await publishIdentity(displayName.trim(), "");
+      showToast("ノードに公開しました。アカウント ID を相手に伝えられます");
+    } catch (e) {
+      showToast(friendlyError(e));
+    } finally {
+      setPublishBusy(false);
+    }
+  };
+
   const lockNow = async () => {
     try {
       await lockApp();
@@ -84,6 +131,80 @@ export function SettingsScreen() {
   return (
     <div>
       <ScreenHeader title="設定" />
+
+      <Section icon="devices" title="ノード">
+        <p style={muted}>
+          メッセージの預け入れ・受け取りに使うノードです(host:port または .onion)。
+          2〜3 か所に分散すると、1 か所が落ちても届きます。
+        </p>
+        {nodes.map((n) => (
+          <div
+            key={n}
+            style={{
+              display: "flex",
+              justifyContent: "space-between",
+              alignItems: "center",
+              backgroundColor: "var(--surface)",
+              borderRadius: 12,
+              padding: "8px 12px",
+              marginBottom: 8,
+              fontSize: 14,
+              fontFamily: "ui-monospace, Consolas, monospace",
+            }}
+          >
+            <span style={{ overflowWrap: "anywhere" }}>{n}</span>
+            <button
+              type="button"
+              aria-label={`${n} を削除`}
+              onClick={() => void saveNodes(nodes.filter((x) => x !== n))}
+              style={{ background: "none", border: "none", color: "var(--red)", cursor: "pointer", fontSize: 13, flexShrink: 0 }}
+            >
+              削除
+            </button>
+          </div>
+        ))}
+        <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
+          <input
+            className="text-input"
+            aria-label="ノードのアドレス"
+            placeholder="例: node1.example.com:9000"
+            value={nodeInput}
+            onChange={(e) => setNodeInput(e.target.value)}
+            onKeyDown={(e) => e.key === "Enter" && addNode()}
+            style={{ flex: 1, minWidth: 0 }}
+          />
+          <Button variant="secondary" disabled={nodeBusy || !nodeInput.trim()} onClick={addNode}>
+            追加
+          </Button>
+        </div>
+      </Section>
+
+      <Section icon="profile" title="公開プロフィール">
+        <p style={muted}>
+          表示名を公開すると、あなたのアカウント ID を知る相手が、ノード経由であなたを
+          見つけてメッセージを送れるようになります。配送先(メールボックス)も公開されます。
+        </p>
+        <div style={{ display: "flex", gap: 8 }}>
+          <input
+            className="text-input"
+            aria-label="表示名"
+            placeholder="表示名"
+            value={displayName}
+            onChange={(e) => setDisplayName(e.target.value)}
+            style={{ flex: 1, minWidth: 0 }}
+          />
+          <Button
+            variant="secondary"
+            disabled={publishBusy || !displayName.trim() || nodes.length === 0}
+            onClick={publish}
+          >
+            {publishBusy ? "公開中…" : "公開する"}
+          </Button>
+        </div>
+        {nodes.length === 0 && (
+          <p style={{ ...muted, marginTop: 8 }}>先にノードを追加してください</p>
+        )}
+      </Section>
 
       <Section icon="shield" title="通信モード">
         <p style={{ ...muted, color: "var(--text-primary)" }}>

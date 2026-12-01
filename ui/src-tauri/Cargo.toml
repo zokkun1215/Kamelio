@@ -17,6 +17,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 kamelio-core = { path = "../../crates/kamelio-core" }
 kamelio-cbor = { path = "../../crates/kamelio-cbor" }
+kamelio-crypto = { path = "../../crates/kamelio-crypto" }
 kamelio-client = { path = "../../crates/kamelio-client" }
 kamelio-net = { path = "../../crates/kamelio-net" }
 zeroize = { version = "1", features = ["derive", "serde"] }

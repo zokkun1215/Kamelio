@@ -4,16 +4,199 @@ import { ScreenHeader } from "../components/ScreenHeader";
 import { Icon } from "../components/Icon";
 import { conversations } from "../mock/data";
 import { useUiStore } from "../store";
-import { fullDateTime, messageTime } from "../format";
+import { friendlyError, fullDateTime, messageTime } from "../format";
+import { getConversation, pollMessages, sendDm as backendSendDm, type MessageInfo } from "../backend";
+
+const ACCOUNT_HEX = /^[0-9a-f]{64}$/;
+
+/** 実連絡先との会話画面(Tauri 実行時の実配線)。 */
+function RealConversation({ account }: { account: string }) {
+  const [msgs, setMsgs] = React.useState<MessageInfo[]>([]);
+  const [draft, setDraft] = React.useState("");
+  const [sending, setSending] = React.useState(false);
+  const [sendErr, setSendErr] = React.useState<string | null>(null);
+  const bottomRef = React.useRef<HTMLDivElement>(null);
+  const showToast = useUiStore((s) => s.showToast);
+
+  const reload = React.useCallback(() => {
+    getConversation(account).then(setMsgs).catch(() => {});
+  }, [account]);
+
+  // 初回 + 定期ポーリングで新着を受け取る。
+  React.useEffect(() => {
+    let alive = true;
+    const poll = async () => {
+      try {
+        const r = await pollMessages();
+        if (alive && r.received > 0) reload();
+      } catch {
+        // ノード未設定・オフライン等は静かに無視(表示は取得分だけ)。
+      }
+    };
+    reload();
+    void poll();
+    const t = setInterval(() => void poll(), 15000);
+    return () => {
+      alive = false;
+      clearInterval(t);
+    };
+  }, [reload]);
+
+  React.useEffect(() => {
+    bottomRef.current?.scrollIntoView({ block: "end" });
+  }, [msgs.length]);
+
+  const canSend = draft.trim().length > 0 && !sending;
+  const send = async () => {
+    if (!canSend) return;
+    setSending(true);
+    setSendErr(null);
+    const body = draft.trim();
+    try {
+      await backendSendDm(account, body);
+      setDraft("");
+      reload();
+    } catch (e) {
+      setSendErr(friendlyError(e));
+    } finally {
+      setSending(false);
+    }
+  };
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", height: "100%", minHeight: "100vh" }}>
+      <ScreenHeader
+        title="暗号化された会話"
+        subtitle="未検証 ・ アカウント ID の出所を確認してください"
+        showBack
+      />
+      <div style={{ flex: 1, overflowY: "auto", padding: "12px 16px" }}>
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            gap: 6,
+            color: "var(--text-secondary)",
+            fontSize: 12,
+            margin: "8px 0 16px",
+          }}
+        >
+          <Icon name="lock" size={12} />
+          この会話はエンドツーエンドで暗号化されています
+        </div>
+        {msgs.length === 0 && (
+          <div className="empty-state">
+            <strong>まだメッセージはありません</strong>
+            最初のメッセージを送ると、相手の全端末へ暗号化して届きます。
+          </div>
+        )}
+        {msgs.map((m) => (
+          <div
+            key={m.id}
+            style={{ display: "flex", justifyContent: m.from_me ? "flex-end" : "flex-start", marginBottom: 8 }}
+          >
+            <div
+              style={{
+                maxWidth: "75%",
+                padding: "10px 14px",
+                borderRadius: m.from_me ? "20px 20px 4px 20px" : "20px 20px 20px 4px",
+                backgroundColor: m.from_me ? "var(--blue)" : "var(--surface)",
+                color: m.from_me ? "#fff" : "var(--text-primary)",
+                fontSize: 15,
+                lineHeight: "20px",
+                whiteSpace: "pre-wrap",
+                overflowWrap: "anywhere",
+              }}
+            >
+              {m.body}
+              <time
+                title={fullDateTime(m.at * 1000)}
+                style={{ display: "block", fontSize: 11, opacity: 0.75, marginTop: 2, textAlign: "right" }}
+              >
+                {messageTime(m.at * 1000)}
+              </time>
+            </div>
+          </div>
+        ))}
+        <div ref={bottomRef} />
+      </div>
+      {sendErr && (
+        <div
+          role="alert"
+          style={{ padding: "6px 16px", color: "var(--red)", fontSize: 13 }}
+          onClick={() => {
+            showToast(sendErr);
+            setSendErr(null);
+          }}
+        >
+          {sendErr}
+        </div>
+      )}
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          void send();
+        }}
+        style={{
+          display: "flex",
+          gap: 8,
+          padding: "8px 16px calc(8px + var(--sab, 0px))",
+          borderTop: "1px solid var(--border)",
+        }}
+      >
+        <input
+          aria-label="メッセージ"
+          value={draft}
+          onChange={(e) => setDraft(e.target.value)}
+          placeholder="メッセージを入力"
+          style={{
+            flex: 1,
+            minWidth: 0,
+            backgroundColor: "var(--search-bg)",
+            border: "1px solid transparent",
+            borderRadius: "var(--radius-pill)",
+            padding: "10px 16px",
+            color: "var(--text-primary)",
+            fontSize: 15,
+            outline: "none",
+            fontFamily: "inherit",
+          }}
+        />
+        <button
+          type="submit"
+          aria-label="送信"
+          disabled={!canSend}
+          className="fab"
+          style={{ width: 40, height: 40, position: "static" }}
+        >
+          <Icon name="send" size={18} color="#fff" />
+        </button>
+      </form>
+    </div>
+  );
+}
 
 export function ConversationScreen() {
   const { id } = useParams();
+
+  // アカウント ID 形式なら実連絡先の会話。
+  if (id && ACCOUNT_HEX.test(id)) {
+    return <RealConversation account={id} />;
+  }
+
   const conv = conversations.find((c) => c.id === id);
   const allDms = useUiStore((s) => s.dms);
   const sendDm = useUiStore((s) => s.sendDm);
   const msgs = allDms.filter((m) => m.conversationId === id);
+  const markRead = useUiStore((s) => s.markConversationRead);
   const [draft, setDraft] = React.useState("");
   const bottomRef = React.useRef<HTMLDivElement>(null);
+
+  // 会話を開いた(または新着を読んだ)時点を既読として記録する。
+  React.useEffect(() => {
+    if (id) markRead(id);
+  }, [id, msgs.length, markRead]);
 
   React.useEffect(() => {
     bottomRef.current?.scrollIntoView({ block: "end" });

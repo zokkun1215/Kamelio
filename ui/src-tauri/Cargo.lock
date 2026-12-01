@@ -1912,6 +1912,7 @@ dependencies = [
  "kamelio-cbor",
  "kamelio-client",
  "kamelio-core",
+ "kamelio-crypto",
  "kamelio-net",
  "serde",
  "serde_json",

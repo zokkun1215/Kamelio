@@ -62,7 +62,10 @@ export function RightSidebar() {
           padding: "12px 16px",
         }}
       >
-        <h2 style={{ fontSize: 20, fontWeight: 800, margin: "4px 0 12px" }}>おすすめユーザー</h2>
+        <h2 style={{ fontSize: 20, fontWeight: 800, margin: "4px 0 4px" }}>アカウントを見つける</h2>
+        <p style={{ color: "var(--text-secondary)", fontSize: 13, margin: "0 0 8px", lineHeight: "18px" }}>
+          ノードに公開されているアカウントです。おすすめのアルゴリズムはありません。
+        </p>
         {users.map((u) => {
           const on = !!following[u.accountId];
           return (

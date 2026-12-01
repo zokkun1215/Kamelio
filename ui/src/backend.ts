@@ -88,3 +88,89 @@ export async function getAccountId(mockId: string): Promise<string | null> {
   }
   return mockId;
 }
+// --- メッセージング(実配線) ---
+
+export async function getNodes(): Promise<string[]> {
+  if (inTauri()) {
+    return invoke<string[]>("get_nodes");
+  }
+  return [];
+}
+
+export async function setNodes(nodes: string[]): Promise<void> {
+  if (inTauri()) {
+    await invoke("set_nodes", { nodes });
+  }
+}
+
+export async function publishIdentity(displayName: string, bio: string): Promise<void> {
+  if (inTauri()) {
+    await invoke("publish_identity", { displayName, bio });
+  }
+}
+
+export async function addContact(accountHex: string): Promise<void> {
+  if (inTauri()) {
+    await invoke("add_contact", { accountHex });
+  }
+}
+
+export interface ContactInfo {
+  account: string;
+  name: string;
+  devices: number;
+}
+
+export async function listContacts(): Promise<ContactInfo[]> {
+  if (inTauri()) {
+    return invoke<ContactInfo[]>("list_contacts");
+  }
+  return [];
+}
+
+export async function sendDm(accountHex: string, body: string): Promise<void> {
+  if (inTauri()) {
+    await invoke("send_dm", { accountHex, body });
+  }
+}
+
+export interface PollResult {
+  received: number;
+  errors: number;
+}
+
+export async function pollMessages(): Promise<PollResult> {
+  if (inTauri()) {
+    return invoke<PollResult>("poll_messages");
+  }
+  return { received: 0, errors: 0 };
+}
+
+export interface MessageInfo {
+  id: string;
+  peer: string;
+  from_me: boolean;
+  body: string;
+  at: number;
+}
+
+export async function getConversation(accountHex: string): Promise<MessageInfo[]> {
+  if (inTauri()) {
+    return invoke<MessageInfo[]>("get_conversation", { accountHex });
+  }
+  return [];
+}
+
+export interface ConversationSummary {
+  peer: string;
+  name: string;
+  last_body: string;
+  last_at: number;
+}
+
+export async function listConversations(): Promise<ConversationSummary[]> {
+  if (inTauri()) {
+    return invoke<ConversationSummary[]>("list_conversations");
+  }
+  return [];
+}

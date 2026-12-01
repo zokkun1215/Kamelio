@@ -6,6 +6,8 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod engine;
+
 use kamelio_client::Client;
 use kamelio_core::account::{Account, NewAccount};
 use kamelio_core::recovery::RecoveryPhrase;
@@ -26,6 +28,9 @@ struct AppState {
     password: Mutex<Option<Zeroizing<String>>>,
     /// オンボーディング途中の新規アカウント(パスワード確定前)。
     pending: Mutex<Option<NewAccount>>,
+    /// アプリデータ(ノード設定・連絡先・メッセージ履歴)。
+    /// Vault 内にクライアント状態と一緒に暗号化して保存する。
+    app_data: Mutex<engine::AppData>,
     /// Vault 書き出しの直列化。export から rename までを保持し、古いスナップショット
     /// が後から rename されて新しい状態を上書きする(ラチェット巻き戻し)のを防ぐ。
     persist_lock: Mutex<()>,
@@ -78,7 +83,7 @@ struct Status {
     unlocked: bool,
 }
 
-fn now() -> u64 {
+pub(crate) fn now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -88,8 +93,7 @@ fn now() -> u64 {
 /// 現在のクライアント状態を Vault に書き出す(§24.4)。
 /// 永続化規律: ネットワーク送信は必ずこの成功後に行うこと。
 /// 書き出しは `persist_lock` で直列化され、後に export した状態が必ず後に書かれる。
-#[allow(dead_code)] // 送受信コマンドの配線で使う(現状は作成・復元のみ)
-fn persist_vault(state: &AppState) -> Result<(), String> {
+pub(crate) fn persist_vault(state: &AppState) -> Result<(), String> {
     ensure_single_instance(state)?;
     let _guard = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
     // スナップショットの取得だけを client ロック下で行い、重いシール(Argon2id)と
@@ -107,7 +111,13 @@ fn persist_vault(state: &AppState) -> Result<(), String> {
             _ => return Err("locked".into()),
         }
     };
-    let data = Vault::seal(password.as_bytes(), &snapshot).map_err(|_| "seal failed")?;
+    let app_bytes = state
+        .app_data
+        .lock()
+        .map(|d| engine::app_data_to_cbor(&d))
+        .unwrap_or_default();
+    let envelope = engine::wrap_envelope(&snapshot, &app_bytes);
+    let data = Vault::seal(password.as_bytes(), &envelope).map_err(|_| "seal failed")?;
     write_atomic(&state.vault_path, &data)
 }
 
@@ -120,7 +130,8 @@ fn seal_and_write(
     path: &std::path::Path,
 ) -> Result<(), String> {
     let snapshot = client.export_state(entropy).map_err(|_| "export failed")?;
-    let data = Vault::seal(password.as_bytes(), &snapshot).map_err(|_| "seal failed")?;
+    let envelope = engine::wrap_envelope(&snapshot, &engine::app_data_to_cbor(&engine::AppData::new()));
+    let data = Vault::seal(password.as_bytes(), &envelope).map_err(|_| "seal failed")?;
     write_atomic(path, &data)
 }
 
@@ -402,12 +413,14 @@ fn unlock(password: String, state: tauri::State<AppState>) -> Result<bool, Strin
     ensure_single_instance(&state)?;
     let _guard = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
     let data = std::fs::read(&state.vault_path).map_err(|_| "vault not found")?;
-    let snapshot = Vault::open(password.as_bytes(), &data).map_err(|_| "wrong password")?;
+    let payload = Vault::open(password.as_bytes(), &data).map_err(|_| "wrong password")?;
+    let (snapshot, app_data) = engine::unwrap_envelope(&payload)?;
     let entropy = extract_entropy(&snapshot)?;
     let (client, _next_root) = Client::import_state(&snapshot).map_err(|_| "bad snapshot")?;
     *state.client.lock().map_err(|_| "lock poisoned")? = Some(client);
     *state.entropy.lock().map_err(|_| "lock poisoned")? = Some(entropy);
     *state.password.lock().map_err(|_| "lock poisoned")? = Some(password);
+    *state.app_data.lock().map_err(|_| "lock poisoned")? = app_data;
     Ok(true)
 }
 
@@ -452,6 +465,9 @@ fn lock_app(state: tauri::State<AppState>) {
     }
     if let Ok(mut p) = state.pending.lock() {
         *p = None;
+    }
+    if let Ok(mut d) = state.app_data.lock() {
+        *d = engine::AppData::new();
     }
 }
 
@@ -502,6 +518,7 @@ fn main() {
                 password: Mutex::new(None),
                 pending: Mutex::new(None),
                 persist_lock: Mutex::new(()),
+                app_data: Mutex::new(engine::AppData::new()),
                 instance_lock: Mutex::new(instance_lock),
                 vault_path: dir.join("kamelio-vault.bin"),
             });
@@ -517,6 +534,15 @@ fn main() {
             abandon_onboarding,
             get_account_id,
             reset_device,
+            engine::get_nodes,
+            engine::set_nodes,
+            engine::publish_identity,
+            engine::add_contact,
+            engine::list_contacts,
+            engine::send_dm,
+            engine::poll_messages,
+            engine::get_conversation,
+            engine::list_conversations,
         ])
         .run(tauri::generate_context!())
         .expect("error while running kamelio");

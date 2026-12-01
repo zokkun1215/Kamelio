@@ -24,6 +24,10 @@ interface UiState {
   dms: DirectMessage[];
   sendDm: (conversationId: string, body: string) => void;
 
+  /** 会話を最後に開いた時刻(秒)。これより前の未読は表示しない。 */
+  dmReadAt: Record<string, number>;
+  markConversationRead: (conversationId: string) => void;
+
   toast: string | null;
   showToast: (message: string) => void;
 
@@ -95,6 +99,12 @@ export const useUiStore = create<UiState>((set) => ({
       ],
     })),
 
+  dmReadAt: {},
+  markConversationRead: (conversationId) =>
+    set((s) => ({
+      dmReadAt: { ...s.dmReadAt, [conversationId]: Math.floor(Date.now() / 1000) },
+    })),
+
   toast: null,
   showToast: (message) => {
     if (toastTimer) clearTimeout(toastTimer);
@@ -108,6 +118,7 @@ export const useUiStore = create<UiState>((set) => ({
       posts: mockPosts,
       following: {},
       dms: mockDms,
+      dmReadAt: {},
       toast: null,
     }),
 }));
