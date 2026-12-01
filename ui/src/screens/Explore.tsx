@@ -1,16 +1,36 @@
 import React from "react";
+import { useSearchParams } from "react-router-dom";
 import { ScreenHeader } from "../components/ScreenHeader";
 import { Icon } from "../components/Icon";
 import { PostCard } from "../components/PostCard";
-import { posts } from "../mock/data";
+import { useUiStore } from "../store";
 
 export function ExploreScreen() {
-  const [query, setQuery] = React.useState("");
+  const [params, setParams] = useSearchParams();
+  const query = params.get("q") ?? "";
+  const posts = useUiStore((s) => s.posts);
+
+  const q = query.trim().toLowerCase();
+  // 表示用の短縮形(@a1b2…8f90)を貼り付けても探せるよう、先頭と末尾で照合する。
+  const idQuery = q.replace(/^@/, "");
+  const [idHead, idTail] = idQuery.includes("…") ? idQuery.split("…") : [idQuery, ""];
+  const matchesId = (id: string) =>
+    idHead.length > 0 && id.startsWith(idHead) && (idTail === "" || id.endsWith(idTail));
+  const results = q
+    ? posts.filter(
+        (p) =>
+          p.body.toLowerCase().includes(q) ||
+          p.author.displayName.toLowerCase().includes(q) ||
+          matchesId(p.author.accountId.toLowerCase()),
+      )
+    : posts;
+
   return (
     <div>
       <ScreenHeader title="検索" />
       <div style={{ padding: "12px 16px", borderBottom: "1px solid var(--border)" }}>
         <div
+          role="search"
           style={{
             backgroundColor: "var(--search-bg)",
             borderRadius: "var(--radius-pill)",
@@ -23,9 +43,10 @@ export function ExploreScreen() {
         >
           <Icon name="search" size={18} />
           <input
+            aria-label="アカウント ID・名前・投稿を検索"
             value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder="アカウント ID・投稿を検索"
+            onChange={(e) => setParams(e.target.value ? { q: e.target.value } : {}, { replace: true })}
+            placeholder="アカウント ID・名前・投稿を検索"
             style={{
               background: "none",
               border: "none",
@@ -33,17 +54,22 @@ export function ExploreScreen() {
               color: "var(--text-primary)",
               fontSize: 15,
               width: "100%",
+              minWidth: 0,
             }}
           />
         </div>
-        <div style={{ color: "var(--text-secondary)", fontSize: 13, marginTop: 8 }}>
-          kamelio では中央の検索インデックスは存在しません。フォロー先の連鎖と
-          ノードに分散した公開オブジェクトから検索します。
-        </div>
+        <p style={{ color: "var(--text-secondary)", fontSize: 13, margin: "8px 4px 0", lineHeight: "18px" }}>
+          kamelio には中央の検索サーバーがありません。フォロー中のアカウントと、ノードに公開された投稿の中から検索します。
+        </p>
       </div>
-      {posts.map((post) => (
-        <PostCard key={post.id} post={post} />
-      ))}
+      {results.length === 0 ? (
+        <div className="empty-state">
+          <strong>「{query}」に一致する投稿はありません</strong>
+          別のキーワードか、アカウント ID の先頭部分で検索してみてください。
+        </div>
+      ) : (
+        results.map((post) => <PostCard key={post.id} post={post} />)
+      )}
     </div>
   );
 }

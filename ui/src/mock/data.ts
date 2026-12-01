@@ -12,7 +12,7 @@ import type {
 export const me: User = {
   accountId: "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
   displayName: "自分のアカウント",
-  handle: "a1b2…f890",
+  handle: "a1b2…8f90",
   bio: "kamelio を試している。E2EE で守られた分散 SNS。",
   followingCount: 42,
   followerCount: 128,
@@ -23,7 +23,7 @@ export const users: User[] = [
   {
     accountId: "b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f9001",
     displayName: "佐藤 葵",
-    handle: "b2c3…0001",
+    handle: "b2c3…9001",
     bio: "分散技術とプライバシー。写真を撮ります。",
     followingCount: 210,
     followerCount: 1800,
@@ -53,7 +53,7 @@ export const posts: Post[] = [
   {
     id: "p1",
     author: users[0],
-    body: "kamelio のノードを自宅のラズパイに立ててみた。メールボックス方式だから offline でもちゃんと届く。Tor 経由だとメタデータも守られるのが良い。",
+    body: "kamelio のノードを自宅のラズパイに立ててみた。メールボックス方式だから、相手がオフラインでもちゃんと届く。Tor 経由だとメタデータも守られるのが良い。",
     createdAt: Math.floor(Date.now() / 1000) - 7200,
     replyCount: 4,
     repostCount: 12,
@@ -62,7 +62,7 @@ export const posts: Post[] = [
   {
     id: "p2",
     author: users[1],
-    body: "ML-KEM-1024 + X25519 のハイブリッド鍵合意、実装が思ったより素直に行った。考慮点は transcript へのバインドくらい。",
+    body: "ML-KEM-1024 + X25519 のハイブリッド鍵合意、実装は思ったより素直だった。注意点はトランスクリプトへの束縛くらい。",
     createdAt: Math.floor(Date.now() / 1000) - 18000,
     replyCount: 2,
     repostCount: 8,
@@ -71,7 +71,7 @@ export const posts: Post[] = [
   {
     id: "p3",
     author: users[2],
-    body: "検証コードを読み合わせて友達と相互認証した!SAS 6 桁、ちゃんと一致したときの安心感がすごい。",
+    body: "友達と検証コードを読み合わせて相互検証した。60 桁がぴったり一致したときの安心感がすごい。",
     createdAt: Math.floor(Date.now() / 1000) - 86400,
     replyCount: 1,
     repostCount: 3,

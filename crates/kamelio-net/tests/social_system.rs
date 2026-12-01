@@ -317,3 +317,63 @@ fn client_version_gate_detects_rollback_after_node_forgets() {
         );
     }
 }
+
+#[test]
+fn discovery_by_account_id_only() {
+    // 初回コンタクト: Bob が知っているのは Alice のアカウント ID(32 バイト)だけ。
+    // ルート検証鍵は専用の種別で公開され、key_id 照合で真正性が確かめられる。
+    let addr = start_server();
+    let now = now_secs();
+    let alice = Client::new(Account::create(now).unwrap().account, 2, 2);
+    let mut bob = Client::new(Account::create(now).unwrap().account, 2, 2);
+    let mut conn = NodeClient::connect(&addr).unwrap();
+    alice
+        .publish_profile(&mut conn, "アリス", "こんにちは", 1, now, now + 86_400)
+        .unwrap();
+    alice
+        .publish_device_list(&mut conn, 1, now, 14 * 86_400, now + 86_400)
+        .unwrap();
+    alice.publish_root_key(&mut conn, now, now + 86_400).unwrap();
+    let aid = alice.account().account_id();
+
+    let (ver, name, _bio, rvk) = bob.fetch_profile_by_account(&mut conn, &aid).unwrap().unwrap();
+    assert_eq!((ver, name.as_str()), (1, "アリス"));
+    assert_eq!(rvk.key_id(), aid);
+    let (list, rvk2) = bob.fetch_device_list_by_account(&mut conn, &aid).unwrap().unwrap();
+    assert_eq!(rvk2.key_id(), aid);
+    assert_eq!(list.devices.len(), 1);
+    // 既存のエンベロープ形式は変わらない(鍵指定の従来 API でも検証できる)。
+    assert!(Client::fetch_device_list(&mut conn, &aid, &rvk).unwrap().is_some());
+
+    // 攻撃 1: Mallory が他人(Alice・未公開の被害者)のルート鍵の枠に自分の鍵や
+    // ごみを置こうとしても、ノードが自己証明(key = SHA-256(鍵))を検査して拒否する。
+    let mallory = Account::create(now).unwrap().account;
+    let vid = Account::create(now).unwrap().account.account_id();
+    let mvk = mallory.root().verifying_key().to_bytes();
+    assert!(conn.put_object(kinds::ROOT_KEY, &vid, u64::MAX, &mvk, now + 3600).is_err());
+    assert!(conn.put_object(kinds::ROOT_KEY, &aid, u64::MAX, &mvk, now + 3600).is_err());
+    // Alice の発見は影響を受けない。
+    assert!(bob.fetch_device_list_by_account(&mut conn, &aid).unwrap().is_some());
+
+    // 攻撃 2: 被害者の端末リスト枠に Mallory の鍵で署名した偽物を置いても、
+    // 被害者のルート鍵が無いので発見は「見つからない」で終わる(偽物は受理しない)。
+    let mut forged = mallory.initial_device_list(now, 14 * 86_400);
+    forged.account = vid;
+    let signed = SignedObject::sign(forged, mallory.root().signing_key()).unwrap();
+    conn.put_object(kinds::DEVICE_LIST, &vid, 1, &signed.encode_envelope().unwrap(), now + 3600)
+        .unwrap();
+    let mut carol = Client::new(Account::create(now).unwrap().account, 1, 1);
+    assert!(carol.fetch_device_list_by_account(&mut conn, &vid).unwrap().is_none());
+
+    // 再公開は冪等(同一秒・何度呼んでも失敗しない)で、期限を延長する。
+    alice.publish_root_key(&mut conn, now, now + 86_400).unwrap();
+    alice.publish_root_key(&mut conn, now, now + 2 * 86_400).unwrap();
+
+    // 攻撃 3: Mallory が Alice の正しい鍵を最大の版・短い期限で置き直しても、
+    // Alice の再公開は版で締め出されずに成功する(期限が短くならないこと・
+    // 延長されることは kamelio-delivery の put_immutable のテストで時刻を注入して検証)。
+    let avk = alice.account().root().verifying_key().to_bytes();
+    conn.put_object(kinds::ROOT_KEY, &aid, u64::MAX, &avk, now + 5).unwrap();
+    alice.publish_root_key(&mut conn, now, now + 3 * 86_400).unwrap();
+    assert!(conn.get_object(kinds::ROOT_KEY, &aid).unwrap().is_some());
+}

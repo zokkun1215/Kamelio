@@ -1,0 +1,83 @@
+// 表示用の整形ユーティリティ(日本語 UI)。
+
+/** 経過時間の短い表記(X と同じく「2時間」「3日」。1 週間以上は日付)。 */
+export function reltime(epochSecs: number): string {
+  const diff = Math.max(0, Math.floor(Date.now() / 1000) - epochSecs);
+  if (diff < 60) return "たった今";
+  if (diff < 3600) return `${Math.floor(diff / 60)}分`;
+  if (diff < 86400) return `${Math.floor(diff / 3600)}時間`;
+  if (diff < 7 * 86400) return `${Math.floor(diff / 86400)}日`;
+  return shortDate(epochSecs);
+}
+
+/** 文中で使う経過時間(「2時間前」「3日前」。1 週間以上は日付)。 */
+export function ago(epochSecs: number): string {
+  const diff = Math.max(0, Math.floor(Date.now() / 1000) - epochSecs);
+  // 1 分未満(「たった今」)と 1 週間以上(日付表記)には「前」を付けない。
+  return diff >= 60 && diff < 7 * 86400 ? `${reltime(epochSecs)}前` : reltime(epochSecs);
+}
+
+/** 今日なら「14:05」、今年なら「11月30日」、それ以前は「2025年11月30日」。 */
+export function messageTime(epochSecs: number): string {
+  const d = new Date(epochSecs * 1000);
+  const now = new Date();
+  if (d.toDateString() === now.toDateString()) {
+    return d.toLocaleTimeString("ja-JP", { hour: "2-digit", minute: "2-digit" });
+  }
+  return shortDate(epochSecs);
+}
+
+export function shortDate(epochSecs: number): string {
+  const d = new Date(epochSecs * 1000);
+  const now = new Date();
+  if (d.getFullYear() === now.getFullYear()) {
+    return `${d.getMonth() + 1}月${d.getDate()}日`;
+  }
+  return `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日`;
+}
+
+export function fullDateTime(epochSecs: number): string {
+  return new Date(epochSecs * 1000).toLocaleString("ja-JP", {
+    year: "numeric",
+    month: "long",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+/**
+ * Tauri ホストのエラー文字列(英語の内部コード)を利用者向けの日本語にする。
+ * 未知のものは汎用文言にし、内部の詳細はそのまま見せない。
+ */
+export function friendlyError(e: unknown): string {
+  const raw = String(e ?? "").replace(/^Error:\s*/, "");
+  const map: Record<string, string> = {
+    "wrong password": "パスワードが違います",
+    "vault not found": "この端末にアカウントのデータが見つかりません",
+    "bad snapshot": "保存データを読み込めませんでした。データが破損している可能性があります",
+    "invalid recovery phrase":
+      "リカバリーフレーズが正しくありません。単語のつづりと順番を確認してください",
+    "bad phrase": "リカバリーフレーズが正しくありません",
+    "password too short": "パスワードは 8 文字以上にしてください",
+    "account creation failed": "アカウントを作成できませんでした。もう一度お試しください",
+    "restore failed": "アカウントを復元できませんでした",
+    "no pending account": "作成中のアカウントが見つかりません。最初からやり直してください",
+    "write failed": "データを保存できませんでした。空き容量を確認してください",
+    "rename failed": "データを保存できませんでした",
+    "seal failed": "データを暗号化して保存できませんでした",
+    locked: "ロック中です。パスワードを入力してロックを解除してください",
+    "account exists": "この端末には既にアカウントがあります。ロックを解除して使ってください",
+    "reset failed": "データを消去できませんでした。アプリを再起動してもう一度お試しください",
+    "already running": "kamelio は既に別のウィンドウで起動しています。そちらを使ってください",
+    "lock unavailable": "データの保存場所を使用できません。アプリを再起動してください",
+    unlocked: "ロックを解除している間は消去できません。いったんロックしてからやり直してください",
+    "bad snapshot cbor": "保存データを読み込めませんでした。データが破損している可能性があります",
+    "no entropy": "保存データを読み込めませんでした。データが破損している可能性があります",
+    "bad entropy len": "保存データを読み込めませんでした。データが破損している可能性があります",
+    "export failed": "データを保存できませんでした。もう一度お試しください",
+    "dir sync failed": "データを保存できませんでした。空き容量とディスクの状態を確認してください",
+    "lock poisoned": "内部エラーが発生しました。アプリを再起動してください",
+  };
+  return map[raw] ?? "問題が発生しました。もう一度お試しください";
+}

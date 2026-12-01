@@ -7,11 +7,13 @@ export function ScreenHeader({
   title,
   subtitle,
   showBack,
+  leading,
   children,
 }: {
   title: string;
   subtitle?: string;
   showBack?: boolean;
+  leading?: React.ReactNode;
   children?: React.ReactNode;
 }) {
   const navigate = useNavigate();
@@ -49,10 +51,15 @@ export function ScreenHeader({
           <Icon name="back" size={20} />
         </button>
       )}
-      <div style={{ flex: 1 }}>
-        <div style={{ fontSize: 20, fontWeight: 700, lineHeight: "24px" }}>{title}</div>
+      {leading}
+      <div style={{ flex: 1, minWidth: 0 }}>
+        <h1 className="truncate" style={{ fontSize: 20, fontWeight: 700, lineHeight: "24px", margin: 0 }}>
+          {title}
+        </h1>
         {subtitle && (
-          <div style={{ fontSize: 13, color: "var(--text-secondary)" }}>{subtitle}</div>
+          <div className="truncate" style={{ fontSize: 13, color: "var(--text-secondary)" }}>
+            {subtitle}
+          </div>
         )}
       </div>
       {children}

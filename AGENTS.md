@@ -44,6 +44,12 @@ cargo audit                               # 依存変更時(install: cargo insta
 - KIKA は v2(sender_vk をトランスクリプトに束縛、v1 初期メッセージは拒否)。
   メールボックス証明は v2(要求パラメータを束縛)。いずれも v1 とは非互換
   (docs/spec/session.md, docs/spec/mailbox.md)
+- 初回コンタクトの発見: ルート検証鍵を専用種別 `objkind::ROOT_KEY` で公開
+  (`publish_root_key`)。アカウント ID(= key_id(root_vk))だけで
+  `fetch_profile_by_account` / `fetch_device_list_by_account` が key_id 照合で
+  検証を閉じる。ノードは ROOT_KEY の put を自己証明(正しい形の検証鍵かつ key = SHA-256)で
+  検査し、同一内容の再公開は版に関係なく期限を延ばす(`put_immutable`)。既存エンベロープ形式は不変(旧クライアント互換)。アカウント ID は
+  信頼できる経路(QR・カード)で得ること。ルート鍵ローテーション後のアカウントは対象外
 - プレキー補充: `PrekeySecrets::replenish`(next_id は永続化済み)と
   `Client::ensure_prekey_stock` を使う。補充後は publish 前に永続化すること
 - cargo audit の既知 3 件(rsa/crypto-bigint/libsqlite3-sys)はすべて

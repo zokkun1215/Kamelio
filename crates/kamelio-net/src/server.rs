@@ -92,6 +92,17 @@ impl Drop for ConnGuard {
     }
 }
 
+/// ルート鍵オブジェクトの自己証明検査: オブジェクトはハイブリッド検証鍵として
+/// 復号できる固定長(1984 バイト)で、キー(32 バイト)はその key_id(SHA-256)と
+/// 一致すること。ML-DSA 部は任意のバイト列でも復号できるため、約 2 KB の任意データを
+/// 自分のハッシュの下に置くことは防げない(他の無認証 put と同等で、件数・総量の
+/// 上限と期限で有界)。ここで防ぐのは他人の枠の占有と、大きなデータの保管である。
+fn root_key_object_valid(key: &[u8], object: &[u8]) -> bool {
+    key.len() == 32
+        && kamelio_core::hybrid::HybridVerifyingKey::from_bytes(object).is_ok()
+        && kamelio_core::hybrid::key_id_of_bytes(object)[..] == key[..]
+}
+
 fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -249,6 +260,34 @@ impl NodeServer {
                     Err(e) => Response::Error(format!("{e:?}")),
                 }
             }
+            Request::PutObject {
+                kind,
+                key,
+                version,
+                object,
+                expires_at,
+            } if *kind == crate::protocol::objkind::ROOT_KEY
+                && !root_key_object_valid(key, object) =>
+            {
+                // ルート鍵は自己証明(key = SHA-256(鍵))。一致しないものは保管しない
+                // (put は無認証なので、検証しないと誰でも他人の枠を占有できる)。
+                let _ = (version, expires_at);
+                Response::Error("InvalidObject".into())
+            }
+            Request::PutObject {
+                kind,
+                key,
+                version,
+                object,
+                expires_at,
+            } if *kind == crate::protocol::objkind::ROOT_KEY => match node
+                .objects
+                .put_immutable(*kind, key, *version, object.clone(), *expires_at, t)
+            {
+                // 内容は鍵から一意に決まるので、同じ内容の再公開は版に関係なく期限を延ばす。
+                Ok(()) => Response::Ok,
+                Err(e) => Response::Error(format!("{e:?}")),
+            },
             Request::PutObject {
                 kind,
                 key,
@@ -451,6 +490,41 @@ mod tests {
         let mut src2: &[u8] = &[7u8; 10];
         let ok = read_frame_body(&mut src2, 10, Instant::now() + FRAME_DEADLINE).unwrap();
         assert_eq!(ok, vec![7u8; 10]);
+    }
+
+    #[test]
+    fn root_key_puts_must_be_self_certifying() {
+        let node = Arc::new(Mutex::new(MailboxNode::new()));
+        let vk = kamelio_core::hybrid::HybridSigningKey::generate()
+            .verifying_key()
+            .to_bytes();
+        let id = kamelio_crypto::hash::sha256(&vk).to_vec();
+        let put = |key: Vec<u8>, object: Vec<u8>, version: u64| Request::PutObject {
+            kind: crate::protocol::objkind::ROOT_KEY,
+            key,
+            version,
+            object,
+            expires_at: now() + 3600,
+        };
+        // 他人のアカウント ID の枠に、一致しない内容(ごみ・攻撃者の鍵)は置けない。
+        let r = NodeServer::handle(&node, &put(id.clone(), vec![0u8; 1984], u64::MAX));
+        assert!(matches!(r, Response::Error(_)));
+        // 自分のハッシュの下でも、検証鍵の長さでない(大きな)任意データは置けない。
+        let blob = vec![9u8; 100_000];
+        let blob_id = kamelio_crypto::hash::sha256(&blob).to_vec();
+        assert!(matches!(NodeServer::handle(&node, &put(blob_id, blob, 1)), Response::Error(_)));
+        // 正しい鍵は置ける。同じ内容の再公開は版に関係なく受理され、期限だけが延びる。
+        assert!(matches!(NodeServer::handle(&node, &put(id.clone(), vk.clone(), u64::MAX)), Response::Ok));
+        assert!(matches!(NodeServer::handle(&node, &put(id.clone(), vk.clone(), 1)), Response::Ok));
+        // 他種別には影響しない。
+        let other = Request::PutObject {
+            kind: crate::protocol::objkind::PROFILE,
+            key: id,
+            version: 1,
+            object: vec![1, 2, 3],
+            expires_at: now() + 3600,
+        };
+        assert!(matches!(NodeServer::handle(&node, &other), Response::Ok));
     }
 
     #[test]

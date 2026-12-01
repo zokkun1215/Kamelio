@@ -156,12 +156,16 @@ impl PrekeySecrets {
             ("spk", Value::bytes(self.spk.to_bytes().to_vec())),
             ("pqspk_seed", Value::bytes(pqspk_seed.to_vec())),
             ("next_id", Value::Uint(self.next_id as u64)),
+            ("id_scheme", Value::Uint(PREKEY_ID_SCHEME)),
             ("opks", Value::Array(std::mem::take(&mut *opk_arr))),
             ("pqopks", Value::Array(std::mem::take(&mut *pqopk_arr))),
         ])))
     }
 
     /// シリアライズから復元する。
+    ///
+    /// next_id を持たない古いスナップショットでは、残っている ID の最大値から
+    /// [`LEGACY_NEXT_ID_JUMP`] 先で採番を再開する。
     pub fn from_secret_cbor(v: &kamelio_cbor::Value) -> CoreResult<Self> {
         let err = || CoreError::MalformedObject("prekey secrets");
         let b32 = |key: &str| -> CoreResult<Zeroizing<[u8; 32]>> {
@@ -210,23 +214,28 @@ impl PrekeySecrets {
         }
         let spk = b32("spk")?;
         // next_id は後方互換で任意。古いスナップショットには存在しない。
-        // なければ既存 ID の最大+1で再構成する。両方空なら連続性は
-        // 失われるが、公開済みバンドルとの衝突を避けるため大きめの
-        // オフセットから再開する(初期採番は 10 からの連番のため)。
-        let next_id = match v.get_uint("next_id") {
-            Some(n) => u32::try_from(n).map_err(|_| err())?,
-            None => {
+        // 消費済み(手元に残っていない)ID は残りの最大値より大きいことがあり
+        // (PQOPK は OPK の後に採番される)、それを再利用すると古いバンドルで
+        // カプセル化した相手と鍵が食い違う。残りの最大値ではなく、過去に
+        // 採番し得た範囲を確実に超える位置(十分大きな飛び先)から再開する。
+        // 以前の版は next_id 欠落時に「残りの最大値 + 1」で再構成して保存していた
+        // ため、id_scheme 印の無いスナップショットの next_id も信用しない。
+        let stored = match v.get_uint("next_id") {
+            Some(n) => Some(u32::try_from(n).map_err(|_| err())?),
+            None => None,
+        };
+        let next_id = match (stored, v.get_uint("id_scheme")) {
+            (Some(n), Some(PREKEY_ID_SCHEME)) => n,
+            (stored, _) => {
                 let max_id = opks
                     .iter()
                     .map(|(id, _)| *id)
-                    .max()
-                    .into_iter()
                     .chain(pqopks.iter().map(|(id, _)| *id))
-                    .max();
-                match max_id {
-                    Some(m) => m.checked_add(1).ok_or_else(err)?,
-                    None => 1024,
-                }
+                    .chain(stored)
+                    .max()
+                    .unwrap_or(0);
+                // 上限付近でも Vault 自体は開けるよう飽和させる(枯渇は replenish が報告する)。
+                max_id.saturating_add(LEGACY_NEXT_ID_JUMP)
             }
         };
         Ok(PrekeySecrets {
@@ -238,6 +247,14 @@ impl PrekeySecrets {
         })
     }
 }
+
+/// next_id の無い古いスナップショットから復元するときの採番の飛び幅。
+/// 消費済みで手元に残っていない ID(過去に公開済み)と重ならないよう、
+/// 1 端末が生涯に発行し得るプレキー数より十分大きく取る。
+pub const LEGACY_NEXT_ID_JUMP: u32 = 1 << 20;
+
+/// 採番方式の印。この値が保存されたスナップショットの next_id だけを信用する。
+const PREKEY_ID_SCHEME: u64 = 2;
 
 /// 公開プレキー束(§16.1)。配布・検証されるのはこちら。
 ///
@@ -613,6 +630,50 @@ mod tests {
         // 十分なら追加なし(false)
         assert!(!secrets.replenish(2, 1).unwrap());
         assert_eq!(secrets.remaining(), (3, 2));
+    }
+
+    #[test]
+    fn legacy_snapshot_without_next_id_never_reuses_consumed_ids() {
+        // OPK 10..=14、PQOPK 15..=19。PQOPK をすべて消費し、OPK 14 だけ残る。
+        let mut secrets = PrekeySecrets::generate(5, 5, 10);
+        let consumed: Vec<u32> = secrets
+            .opks
+            .iter()
+            .map(|(i, _)| *i)
+            .filter(|i| *i != 14)
+            .chain(secrets.pqopks.iter().map(|(i, _)| *i))
+            .collect();
+        for id in &consumed {
+            secrets.take_opk(*id);
+            secrets.take_pqopk(*id);
+        }
+        assert_eq!(secrets.remaining(), (1, 0));
+        // next_id を持たない旧形式、および旧版が誤って再構成した next_id(15)を
+        // 保存した形式(id_scheme 印なし)の両方を模す。
+        let mut cbor = secrets.to_secret_cbor().unwrap();
+        let mut cbor_bad = secrets.to_secret_cbor().unwrap();
+        if let kamelio_cbor::Value::Map(entries) = &mut *cbor {
+            entries.retain(|(k, _)| k != "next_id" && k != "id_scheme");
+        }
+        if let kamelio_cbor::Value::Map(entries) = &mut *cbor_bad {
+            entries.retain(|(k, _)| k != "id_scheme");
+            for (k, val) in entries.iter_mut() {
+                if k == "next_id" {
+                    *val = kamelio_cbor::Value::Uint(15);
+                }
+            }
+        }
+        let mut restored_bad = PrekeySecrets::from_secret_cbor(&cbor_bad).unwrap();
+        assert!(restored_bad.replenish(5, 5).unwrap());
+        assert!(restored_bad.pqopks.iter().all(|(id, _)| *id > 19));
+        let mut restored = PrekeySecrets::from_secret_cbor(&cbor).unwrap();
+        assert!(restored.replenish(5, 5).unwrap());
+        for (id, _) in restored.opks.iter().filter(|(i, _)| *i != 14) {
+            assert!(*id > 19, "opk id {id} may collide with a published one");
+        }
+        for (id, _) in &restored.pqopks {
+            assert!(*id > 19, "pqopk id {id} may collide with a published one");
+        }
     }
 
     #[test]

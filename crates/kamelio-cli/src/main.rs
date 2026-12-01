@@ -86,6 +86,66 @@ fn load_client(path: &str, password: &str) -> (Client, zeroize::Zeroizing<[u8; 3
     (client, entropy)
 }
 
+/// rename を永続化まで行う(電源断で古い Vault が復活し、ラチェットが巻き戻って
+/// メッセージ鍵・ノンスが再利用されるのを防ぐ)。
+///
+/// Windows: 同一ボリューム内の MoveFileExW は単なる名前変更で、
+/// MOVEFILE_WRITE_THROUGH だけでは名前変更のメタデータの書き出しは保証されない。
+/// そこで移動後に、置き換え先のファイルと親ディレクトリ(FILE_FLAG_BACKUP_SEMANTICS で
+/// 開く)の両方に FlushFileBuffers をかける。NTFS ではメタデータの変更はジャーナルに
+/// 順に記録され、フラッシュでジャーナルがそこまで書き出されるので、名前変更も
+/// 確定する。どちらかのフラッシュに失敗したらエラーを返す(呼び出し側は送信しない)。
+/// Unix では呼び出し側で親ディレクトリを fsync する。
+#[cfg(windows)]
+fn rename_durable(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
+    let wide = |p: &std::path::Path| -> Vec<u16> {
+        p.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
+    };
+    let (f, t) = (wide(from), wide(to));
+    // SAFETY: f と t は NUL 終端した UTF-16 列で、呼び出しの間生存している。
+    let ok = unsafe {
+        MoveFileExW(
+            f.as_ptr(),
+            t.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // 置き換え先(新しい内容)と、その名前を持つディレクトリをフラッシュする。
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(to)?
+        .sync_all()?;
+    let parent = match to.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => std::path::Path::new("."),
+    };
+    flush_dir_windows(parent)
+}
+
+/// ディレクトリのハンドルを開いて FlushFileBuffers をかける(Windows)。
+#[cfg(windows)]
+fn flush_dir_windows(dir: &std::path::Path) -> std::io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(dir)?
+        .sync_all()
+}
+
+#[cfg(not(windows))]
+fn rename_durable(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    std::fs::rename(from, to)
+}
+
 /// Vault を原子的に置き換える(§15.7 の永続化規律)。
 ///
 /// 直接上書きすると書き込み途中のクラッシュで Vault が破損し、鍵素材を
@@ -118,7 +178,7 @@ fn write_atomic(path: &str, data: &[u8]) -> std::io::Result<()> {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
-    if let Err(e) = std::fs::rename(&tmp, target) {
+    if let Err(e) = rename_durable(&tmp, target) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
@@ -426,6 +486,11 @@ fn main() {
                 .publish_profile(&mut conn, name, bio, version, now(), now() + 30 * 86400)
                 .unwrap_or_else(|e| die(&format!("profile publish failed: {e:?}")));
             println!("profile published: name={name} version={version}");
+            // アカウント ID だけで見つけてもらえるよう、ルート鍵も公開(期限を延長)する。
+            // プロフィールの公開とは独立した付加的な手順なので、失敗は警告に留める。
+            if let Err(e) = client.publish_root_key(&mut conn, now(), now() + 30 * 86400) {
+                eprintln!("warning: root key publish failed ({e:?}); discovery by account id may not work");
+            }
         }
         "read-profile" => {
             require_args(&args, 5, "read-profile <node> <account-hex> <rootvk-hex>");
@@ -464,6 +529,10 @@ fn main() {
             Client::distribute_post(&mut conn, &aid, &dev, seq, &bytes, now() + 30 * 86400)
                 .unwrap_or_else(|e| die(&format!("post distribute failed: {e:?}")));
             println!("post published (seq {seq}) and distributed to node");
+            // 発見用のルート鍵の期限も延ばす(付加的な手順なので失敗は警告に留める)。
+            if let Err(e) = client.publish_root_key(&mut conn, now(), now() + 30 * 86400) {
+                eprintln!("warning: root key publish failed ({e:?}); discovery by account id may not work");
+            }
         }
         "read-posts" => {
             require_args(&args, 5, "read-posts <node> <account-hex> <rootvk-hex>");

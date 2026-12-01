@@ -2,15 +2,50 @@ import React from "react";
 import { Button } from "../components/Button";
 import { Icon } from "../components/Icon";
 import { useUiStore } from "../store";
-import { createAccount, finalizeAccount, restoreAccount } from "../backend";
+import { abandonOnboarding, createAccount, finalizeAccount, restoreAccount } from "../backend";
+import { friendlyError } from "../format";
 
-// オンボーディング(§13.6/§24): アカウント作成 → リカバリーフレーズ → Vault 設定
-// スキャフォールドではステップ遷移と UI のみ。実配線で Rust コアと接続。
+// オンボーディング(§13.6/§24): アカウント作成 → リカバリーフレーズ → 確認 → パスワード
 type Step = "welcome" | "phrase" | "verify" | "password" | "restore";
+
+const WORD_COUNT = 24;
+const MIN_PASSWORD = 8;
+
+function BackButton({ onClick }: { onClick: () => void }) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      aria-label="戻る"
+      className="nav-item"
+      style={{
+        background: "none",
+        border: "none",
+        color: "var(--text-primary)",
+        cursor: "pointer",
+        padding: 8,
+        marginLeft: -8,
+        marginBottom: 8,
+        display: "flex",
+      }}
+    >
+      <Icon name="back" size={20} />
+    </button>
+  );
+}
+
+const heading: React.CSSProperties = { fontSize: 23, fontWeight: 800, margin: "0 0 8px" };
+const lead: React.CSSProperties = {
+  color: "var(--text-secondary)",
+  fontSize: 15,
+  lineHeight: "22px",
+  margin: "0 0 16px",
+};
 
 export function OnboardingScreen() {
   const [step, setStep] = React.useState<Step>("welcome");
   const setOnboarded = useUiStore((s) => s.setOnboarded);
+  const setUnlocked = useUiStore((s) => s.setUnlocked);
   const [password, setPassword] = React.useState("");
   const [confirm, setConfirm] = React.useState("");
   const [written, setWritten] = React.useState(false);
@@ -22,7 +57,24 @@ export function OnboardingScreen() {
   const [busy, setBusy] = React.useState(false);
 
   const words = React.useMemo(() => phrase.split(/\s+/).filter(Boolean), [phrase]);
+  const restoreWords = restoreInput.trim().split(/\s+/).filter(Boolean);
   const verifyPositions = [3, 11, 20];
+
+  const go = (s: Step) => {
+    setError("");
+    if (s === "welcome") {
+      // 最初の画面に戻るときは、フレーズ・パスワードなどの秘密を画面状態から消す。
+      setPhrase("");
+      setVerifyInput({});
+      setRestoreInput("");
+      setPassword("");
+      setConfirm("");
+      setWritten(false);
+      // ホスト側に残っている作成途中のアカウントも破棄する。
+      void abandonOnboarding().catch(() => {});
+    }
+    setStep(s);
+  };
 
   // アカウント作成: Rust コアで鍵を生成し、実際のフレーズを受け取る。
   // フレーズは state に一時保持するのみで、永続化・送信はしない。
@@ -32,10 +84,12 @@ export function OnboardingScreen() {
     try {
       const p = await createAccount();
       setPhrase(p);
+      setVerifyInput({});
+      setWritten(false);
       setMode("create");
       setStep("phrase");
     } catch (e) {
-      setError(String(e));
+      setError(friendlyError(e));
     } finally {
       setBusy(false);
     }
@@ -44,24 +98,29 @@ export function OnboardingScreen() {
   const verifyOk = verifyPositions.every(
     (pos) => (verifyInput[pos] ?? "").trim().toLowerCase() === (words[pos - 1] ?? "").toLowerCase(),
   );
+  const verifyTouched = verifyPositions.every((pos) => (verifyInput[pos] ?? "").trim().length > 0);
+  const passwordOk = password.length >= MIN_PASSWORD && password === confirm;
 
   const finish = async () => {
+    if (!passwordOk || busy) return;
     setBusy(true);
     setError("");
     try {
       if (mode === "create") {
         await finalizeAccount(password);
       } else {
-        await restoreAccount(restoreInput.trim(), password);
+        await restoreAccount(restoreWords.join(" ").toLowerCase(), password);
       }
       // 秘密情報を state から除去してから遷移。
       setPhrase("");
       setRestoreInput("");
       setPassword("");
       setConfirm("");
+      // 作成・復元の直後はホスト側の鍵が読み込み済み(ロック解除状態)。
+      setUnlocked(true);
       setOnboarded(true);
     } catch (e) {
-      setError(String(e));
+      setError(friendlyError(e));
     } finally {
       setBusy(false);
     }
@@ -85,199 +144,215 @@ export function OnboardingScreen() {
               <Icon name="logo" size={64} />
             </div>
             <h1 style={{ fontSize: 31, fontWeight: 800, margin: "24px 0 8px" }}>kamelio</h1>
-            <p style={{ color: "var(--text-secondary)", fontSize: 15, lineHeight: "22px" }}>
-              分散型のエンドツーエンド暗号化 SNS。
+            <p style={{ ...lead, textAlign: "center" }}>
+              分散型でエンドツーエンド暗号化された SNS。
               <br />
-              アカウントの管理権はあなただけにあります。
+              アカウントを管理できるのは、あなただけです。
             </p>
             <div style={{ display: "flex", flexDirection: "column", gap: 12, marginTop: 32 }}>
               <Button variant="large" disabled={busy} onClick={beginCreate}>
-                新しいアカウントを作成
+                {busy ? "鍵を生成しています…" : "新しいアカウントを作成"}
               </Button>
               <Button
                 variant="secondary"
+                style={{ height: 44 }}
                 onClick={() => {
                   setMode("restore");
-                  setStep("restore");
+                  go("restore");
                 }}
               >
                 リカバリーフレーズで復元
               </Button>
-              {error && <div style={{ color: "var(--red)", fontSize: 13 }}>{error}</div>}
+              {error && (
+                <div role="alert" style={{ color: "var(--red)", fontSize: 13 }}>
+                  {error}
+                </div>
+              )}
             </div>
           </div>
         )}
 
         {step === "phrase" && (
           <div>
-            <h2 style={{ fontSize: 23, fontWeight: 800 }}>リカバリーフレーズ</h2>
-            <p style={{ color: "var(--text-secondary)", fontSize: 15 }}>
-              この 24 個の単語がアカウントの唯一の復元手段です。
-              <strong style={{ color: "var(--text-primary)" }}>
-                紙に書いて安全な場所に保管してください。
-              </strong>
-              スクリーンショットやクラウド保存はしないでください。
+            <BackButton onClick={() => go("welcome")} />
+            <h2 style={heading}>リカバリーフレーズを控える</h2>
+            <p style={lead}>
+              この {WORD_COUNT} 語が、アカウントを復元する唯一の手段です。
+              <strong style={{ color: "var(--text-primary)" }}>紙に書き写し、安全な場所に保管してください。</strong>
+              スクリーンショットやクラウドへの保存は避けてください。
             </p>
-            <div
+            <ol
               style={{
                 backgroundColor: "var(--surface)",
                 borderRadius: "var(--radius-card)",
                 padding: 16,
                 display: "grid",
-                gridTemplateColumns: "1fr 1fr 1fr",
+                gridTemplateColumns: "repeat(3, minmax(0, 1fr))",
                 gap: "8px 12px",
-                fontSize: 13,
-                fontFamily: "monospace",
-                margin: "16px 0",
+                fontSize: 14,
+                fontFamily: "ui-monospace, Consolas, monospace",
+                margin: "0 0 16px",
+                listStyle: "none",
               }}
             >
               {words.map((w, i) => (
-                <div key={i}>
-                  <span style={{ color: "var(--text-secondary)" }}>{i + 1}. </span>
+                <li key={i} style={{ whiteSpace: "nowrap" }}>
+                  <span style={{ color: "var(--text-secondary)", display: "inline-block", minWidth: "2.2em" }}>
+                    {i + 1}.
+                  </span>
                   {w}
-                </div>
+                </li>
               ))}
-            </div>
-            <label style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 15, marginBottom: 16 }}>
+            </ol>
+            <label style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 15, marginBottom: 16, cursor: "pointer" }}>
               <input
                 type="checkbox"
                 checked={written}
                 onChange={(e) => setWritten(e.target.checked)}
-                style={{ accentColor: "var(--blue)" }}
+                style={{ accentColor: "var(--blue)", width: 18, height: 18 }}
               />
-              安全な場所に書き留めました
+              {WORD_COUNT} 語すべてを書き留めました
             </label>
-            <Button variant="large" disabled={!written} onClick={() => setStep("verify")}>
+            <Button variant="large" disabled={!written} onClick={() => go("verify")}>
               次へ
             </Button>
           </div>
         )}
 
         {step === "verify" && (
-          <div>
-            <h2 style={{ fontSize: 23, fontWeight: 800 }}>確認</h2>
-            <p style={{ color: "var(--text-secondary)", fontSize: 15 }}>
-              書き留めたフレーズから、指定された位置の単語を入力してください。
-            </p>
-            {verifyPositions.map((pos) => (
-              <div key={pos} style={{ marginBottom: 12 }}>
-                <div style={{ color: "var(--text-secondary)", fontSize: 13, marginBottom: 4 }}>
-                  {pos} 番目の単語
-                </div>
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (verifyOk) go("password");
+            }}
+          >
+            <BackButton onClick={() => go("phrase")} />
+            <h2 style={heading}>書き留めた内容の確認</h2>
+            <p style={lead}>書き留めたフレーズを見ながら、指定された番号の単語を入力してください。</p>
+            {verifyPositions.map((pos, i) => (
+              <label key={pos} style={{ display: "block", marginBottom: 12 }}>
+                <div style={{ color: "var(--text-secondary)", fontSize: 13, marginBottom: 4 }}>{pos} 番目の単語</div>
                 <input
+                  className="text-input"
                   value={verifyInput[pos] ?? ""}
-                  onChange={(e) =>
-                    setVerifyInput((v) => ({ ...v, [pos]: e.target.value }))
-                  }
+                  onChange={(e) => setVerifyInput((v) => ({ ...v, [pos]: e.target.value }))}
                   autoComplete="off"
-                  style={{
-                    width: "100%",
-                    backgroundColor: "transparent",
-                    border: "1px solid var(--input-border)",
-                    borderRadius: "var(--radius-input)",
-                    padding: 12,
-                    fontSize: 17,
-                    color: "var(--text-primary)",
-                    outline: "none",
-                    fontFamily: "inherit",
-                  }}
+                  autoCapitalize="none"
+                  spellCheck={false}
+                  autoFocus={i === 0}
                 />
-              </div>
+              </label>
             ))}
-            <Button variant="large" disabled={!verifyOk} onClick={() => setStep("password")}>
+            <Button variant="large" type="submit" disabled={!verifyOk}>
               確認して次へ
             </Button>
-            {!verifyOk && Object.keys(verifyInput).length > 0 && (
-              <div style={{ color: "var(--text-secondary)", fontSize: 13, marginTop: 8 }}>
-                書き留めた単語と一致しません
+            {!verifyOk && verifyTouched && (
+              <div role="alert" style={{ color: "var(--red)", fontSize: 13, marginTop: 8 }}>
+                書き留めた単語と一致しません。つづりを確認してください
               </div>
             )}
-          </div>
+          </form>
         )}
 
         {step === "password" && (
-          <div>
-            <h2 style={{ fontSize: 23, fontWeight: 800 }}>Vault のパスワード</h2>
-            <p style={{ color: "var(--text-secondary)", fontSize: 15 }}>
-              この端末上で鍵を守るパスワードを設定します(Argon2id で暗号化されます)。
-              リカバリーフレーズとは別のものです。
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              finish();
+            }}
+          >
+            <BackButton onClick={() => go(mode === "create" ? "verify" : "restore")} />
+            <h2 style={heading}>パスワードの設定</h2>
+            <p style={lead}>
+              {"この端末に保存する鍵を守るパスワードです。アプリを開くたびに入力します。" +
+                "リカバリーフレーズとは別のものを設定してください。"}
             </p>
-            {[
-              ["パスワード", password, setPassword],
-              ["パスワード(確認)", confirm, setConfirm],
-            ].map(([label, value, setter]) => (
-              <div key={label as string} style={{ marginBottom: 12 }}>
-                <div style={{ color: "var(--text-secondary)", fontSize: 13, marginBottom: 4 }}>
-                  {label as string}
-                </div>
-                <input
-                  type="password"
-                  value={value as string}
-                  onChange={(e) => (setter as React.Dispatch<string>)(e.target.value)}
-                  style={{
-                    width: "100%",
-                    backgroundColor: "transparent",
-                    border: "1px solid var(--input-border)",
-                    borderRadius: "var(--radius-input)",
-                    padding: 12,
-                    fontSize: 17,
-                    color: "var(--text-primary)",
-                    outline: "none",
-                    fontFamily: "inherit",
-                  }}
-                />
+            <label style={{ display: "block", marginBottom: 12 }}>
+              <div style={{ color: "var(--text-secondary)", fontSize: 13, marginBottom: 4 }}>
+                パスワード({MIN_PASSWORD} 文字以上)
               </div>
-            ))}
-            <Button
-              variant="large"
-              disabled={busy || password.length < 8 || password !== confirm}
-              onClick={finish}
-            >
-              {mode === "create" ? "アカウントを作成" : "復元して開始"}
+              <input
+                className="text-input"
+                type="password"
+                autoComplete="new-password"
+                autoFocus
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+              />
+            </label>
+            <label style={{ display: "block", marginBottom: 12 }}>
+              <div style={{ color: "var(--text-secondary)", fontSize: 13, marginBottom: 4 }}>
+                パスワード(確認のためもう一度)
+              </div>
+              <input
+                className="text-input"
+                type="password"
+                autoComplete="new-password"
+                value={confirm}
+                onChange={(e) => setConfirm(e.target.value)}
+              />
+            </label>
+            <div style={{ minHeight: 20, fontSize: 13, color: "var(--red)", marginBottom: 8 }} aria-live="polite">
+              {password.length > 0 && password.length < MIN_PASSWORD
+                ? `あと ${MIN_PASSWORD - password.length} 文字必要です`
+                : confirm.length > 0 && password !== confirm
+                  ? "パスワードが一致しません"
+                  : ""}
+            </div>
+            <Button variant="large" type="submit" disabled={busy || !passwordOk}>
+              {busy ? "保存しています…" : mode === "create" ? "アカウントを作成" : "復元して始める"}
             </Button>
-            {error && <div style={{ color: "var(--red)", fontSize: 13, marginTop: 8 }}>{error}</div>}
-            {password.length > 0 && password.length < 8 && (
-              <div style={{ color: "var(--red)", fontSize: 13, marginTop: 8 }}>
-                8 文字以上にしてください
+            {error && (
+              <div role="alert" style={{ color: "var(--red)", fontSize: 13, marginTop: 8 }}>
+                {error}
               </div>
             )}
-          </div>
+          </form>
         )}
 
         {step === "restore" && (
-          <div>
-            <h2 style={{ fontSize: 23, fontWeight: 800 }}>アカウントの復元</h2>
-            <p style={{ color: "var(--text-secondary)", fontSize: 15 }}>
-              24 個の単語をスペース区切りで入力してください。
-            </p>
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (restoreWords.length === WORD_COUNT) go("password");
+            }}
+          >
+            <BackButton onClick={() => go("welcome")} />
+            <h2 style={heading}>アカウントの復元</h2>
+            <p style={lead}>控えておいた {WORD_COUNT} 語のリカバリーフレーズを、スペースで区切って入力してください。</p>
             <textarea
               rows={4}
-              placeholder="単語をスペース区切りで入力"
+              aria-label="リカバリーフレーズ"
+              placeholder="例: apple banana cherry …"
               value={restoreInput}
               onChange={(e) => setRestoreInput(e.target.value)}
               autoComplete="off"
-              style={{
-                width: "100%",
-                backgroundColor: "transparent",
-                border: "1px solid var(--input-border)",
-                borderRadius: "var(--radius-input)",
-                padding: 12,
-                fontSize: 15,
-                color: "var(--text-primary)",
-                outline: "none",
-                fontFamily: "monospace",
-                resize: "none",
-                marginBottom: 16,
-              }}
+              autoCapitalize="none"
+              spellCheck={false}
+              autoFocus
+              className="text-input"
+              style={{ fontSize: 15, fontFamily: "ui-monospace, Consolas, monospace", resize: "none" }}
             />
-            <Button
-              variant="large"
-              disabled={restoreInput.trim().split(/\s+/).filter(Boolean).length < 12}
-              onClick={() => setStep("password")}
+            <div
+              aria-live="polite"
+              style={{
+                fontSize: 13,
+                margin: "6px 0 16px",
+                color:
+                  restoreWords.length > WORD_COUNT
+                    ? "var(--red)"
+                    : restoreWords.length === WORD_COUNT
+                      ? "var(--green)"
+                      : "var(--text-secondary)",
+              }}
             >
-              復元
+              {restoreWords.length} / {WORD_COUNT} 語
+              {restoreWords.length > WORD_COUNT && "(多すぎます)"}
+            </div>
+            <Button variant="large" type="submit" disabled={restoreWords.length !== WORD_COUNT}>
+              次へ
             </Button>
-          </div>
+          </form>
         )}
       </div>
     </div>

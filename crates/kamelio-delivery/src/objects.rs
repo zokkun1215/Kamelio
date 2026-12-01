@@ -107,6 +107,36 @@ impl ObjectStore {
         self.total_bytes
     }
 
+    /// 内容がキーから一意に決まる(自己証明の)オブジェクトを保管する。
+    ///
+    /// 既に同じ内容が保管されていれば、版に関係なく期限だけを延ばす
+    /// (`max(既存, 新)`)。内容が変わり得ないので版の単調性は意味を持たず、
+    /// 第三者が最大の版・短い期限で置き直しても、正当な所有者の延長を
+    /// 締め出せないようにする。内容が異なる・未保管なら通常の [`Self::put`] と同じ。
+    /// 内容とキーの対応の検査は呼び出し側の責任。
+    pub fn put_immutable(
+        &mut self,
+        kind: u64,
+        key: &[u8],
+        version: u64,
+        object: Vec<u8>,
+        expires_at: u64,
+        now: u64,
+    ) -> Result<(), DeliveryError> {
+        if expires_at <= now || expires_at - now > MAX_OBJECT_TTL_SECS {
+            return Err(DeliveryError::ObjectExpired);
+        }
+        let k = (kind, key.to_vec());
+        if let Some(existing) = self.objects.get_mut(&k) {
+            if existing.expires_at > now && existing.object == object {
+                existing.expires_at = existing.expires_at.max(expires_at);
+                existing.version = existing.version.max(version);
+                return Ok(());
+            }
+        }
+        self.put(kind, key, version, object, expires_at, now)
+    }
+
     /// オブジェクトを保管する。
     ///
     /// 既存オブジェクトの version 以上の version は拒否する
@@ -403,5 +433,21 @@ mod tests {
         // すべて有効期限内なら掃除できず容量超過。
         let err = store.put(1, b"new", 1, b"x".to_vec(), 9999, 1000);
         assert!(matches!(err, Err(DeliveryError::CapacityExceeded)));
+    }
+
+    #[test]
+    fn put_immutable_extends_expiry_regardless_of_version() {
+        let mut store = ObjectStore::new();
+        store.put_immutable(5, b"k", u64::MAX, b"v".to_vec(), 1010, 1000).unwrap();
+        // 同じ内容: 低い版でも受理し、期限は長い方を保つ。
+        store.put_immutable(5, b"k", 1, b"v".to_vec(), 5000, 1000).unwrap();
+        store.put_immutable(5, b"k", 1, b"v".to_vec(), 1020, 1000).unwrap();
+        assert!(store.get(5, b"k", 4999).is_some());
+        // 異なる内容は通常の版規則に従う。
+        assert!(store.put_immutable(5, b"k", 2, b"w".to_vec(), 2000, 1000).is_err());
+        // 期限の上限は同じく適用する。
+        assert!(store
+            .put_immutable(5, b"k", 1, b"v".to_vec(), 1000 + MAX_OBJECT_TTL_SECS + 1, 1000)
+            .is_err());
     }
 }

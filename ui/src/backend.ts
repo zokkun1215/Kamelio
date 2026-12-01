@@ -20,13 +20,25 @@ export async function getStatus(): Promise<Status> {
   return { onboarded: true, unlocked: true };
 }
 
+/// パスワードを忘れたときのやり直し。ロック中に限り、この端末の保存データを消去する。
+export async function resetDevice(): Promise<void> {
+  if (inTauri()) {
+    await invoke("reset_device");
+  }
+}
+
 /// 新規アカウント作成。返り値はリカバリーフレーズ(表示専用・保持しない)。
 export async function createAccount(): Promise<string> {
   if (inTauri()) {
     return invoke<string>("create_account");
   }
-  // モックのフレーズ(ブラウザ開発用)
-  return "mock recovery phrase for browser development only".repeat(2);
+  // モックのフレーズ(ブラウザ開発用。実在の BIP-39 語で 24 語)
+  return [
+    "abandon", "ability", "able", "about", "above", "absent",
+    "absorb", "abstract", "absurd", "abuse", "access", "accident",
+    "account", "accuse", "achieve", "acid", "acoustic", "acquire",
+    "across", "act", "action", "actor", "actress", "actual",
+  ].join(" ");
 }
 
 /// パスワード確定で Vault をシールして永続化。
@@ -56,4 +68,23 @@ export async function lockApp(): Promise<void> {
   if (inTauri()) {
     await invoke("lock_app");
   }
+}
+
+/// オンボーディングの中断。作成途中のアカウント(鍵・フレーズ)をホスト側で破棄する。
+export async function abandonOnboarding(): Promise<void> {
+  if (inTauri()) {
+    await invoke("abandon_onboarding");
+  }
+}
+
+/// 自分のアカウント ID(16 進 64 文字)。ロック中などで取得できなければ null。
+export async function getAccountId(mockId: string): Promise<string | null> {
+  if (inTauri()) {
+    try {
+      return await invoke<string>("get_account_id");
+    } catch {
+      return null;
+    }
+  }
+  return mockId;
 }

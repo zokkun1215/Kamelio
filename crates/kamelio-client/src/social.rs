@@ -406,6 +406,89 @@ impl Client {
         Ok(Some(signed.payload))
     }
 
+    /// 自分のルート検証鍵をノードに公開する(初回コンタクトの発見用)。
+    ///
+    /// 他者はアカウント ID だけからこの鍵を取得し、`key_id` の照合で真正性を
+    /// 確かめたうえで、プロフィール・端末リストの署名を検証できる
+    /// (`fetch_*_by_account`)。呼ぶたびに期限を延長する(冪等)。ノードの保管期限
+    /// (最長 90 日)が切れる前に、端末リストの公開などと合わせて定期的に呼び直すこと。
+    pub fn publish_root_key<S: Read + Write>(
+        &self,
+        client: &mut NodeClient<S>,
+        now: u64,
+        expires_at: u64,
+    ) -> ClientResult<()> {
+        let vk = self.account().root().verifying_key().to_bytes();
+        let account = self.account().account_id();
+        // ノードは自己証明(key = SHA-256(鍵))しない内容を拒否し、同じ内容の
+        // 再公開は版に関係なく期限を延ばす。第三者が最大の版・短い期限で同じ鍵を
+        // 置いても、この呼び出しで期限は延長される。失敗はそのまま報告する。
+        client
+            .put_object(kinds::ROOT_KEY, &account, now, &vk, expires_at)
+            .map_err(|_| ClientError::Network)
+    }
+
+    /// アカウント ID だけから、そのアカウントのルート検証鍵を取得する。
+    ///
+    /// アカウント ID は `key_id(ルート検証鍵)`(SHA-256)なので、取得した鍵の
+    /// `key_id` が一致すれば真正である(ノード・第三者が差し替えると一致しない)。
+    /// アカウント ID 自体は信頼できる経路(QR・コンタクトカード・既知の連絡先)で
+    /// 得ること。より強い確認には検証コード(§14)の目視照合を併用する。
+    /// 注: ルート鍵をローテーションしたアカウントは初期鍵と一致しないため対象外。
+    pub fn fetch_root_key<S: Read + Write>(
+        client: &mut NodeClient<S>,
+        account: &AccountId,
+    ) -> ClientResult<Option<kamelio_core::hybrid::HybridVerifyingKey>> {
+        let res = client
+            .get_object(kinds::ROOT_KEY, account)
+            .map_err(|_| ClientError::Network)?;
+        let Some((_ver, bytes)) = res else {
+            return Ok(None);
+        };
+        // 自己証明しない内容(検査をしない旧ノードに第三者が置いたごみ等)は、
+        // このアカウントの鍵ではないので「見つからない」と同じに扱う(偽物は受理しない)。
+        match kamelio_core::hybrid::HybridVerifyingKey::from_bytes(&bytes) {
+            Ok(vk) if vk.key_id() == *account => Ok(Some(vk)),
+            _ => Ok(None),
+        }
+    }
+
+    /// アカウント ID だけからプロフィールを取得・検証する(巻き戻しゲートつき)。
+    /// 戻り値は (version, display_name, bio, ルート検証鍵)。
+    #[allow(clippy::type_complexity)]
+    pub fn fetch_profile_by_account<S: Read + Write>(
+        &mut self,
+        client: &mut NodeClient<S>,
+        account: &AccountId,
+    ) -> ClientResult<Option<(u64, String, String, kamelio_core::hybrid::HybridVerifyingKey)>> {
+        let Some(root_vk) = Self::fetch_root_key(client, account)? else {
+            return Ok(None);
+        };
+        Ok(self
+            .fetch_profile_gated(client, account, &root_vk)?
+            .map(|(v, name, bio)| (v, name, bio, root_vk)))
+    }
+
+    /// アカウント ID だけから端末リストを取得・検証する(巻き戻しゲートつき)。
+    /// 戻り値は (端末リスト, ルート検証鍵)。
+    pub fn fetch_device_list_by_account<S: Read + Write>(
+        &mut self,
+        client: &mut NodeClient<S>,
+        account: &AccountId,
+    ) -> ClientResult<
+        Option<(
+            kamelio_core::objects::DeviceList,
+            kamelio_core::hybrid::HybridVerifyingKey,
+        )>,
+    > {
+        let Some(root_vk) = Self::fetch_root_key(client, account)? else {
+            return Ok(None);
+        };
+        Ok(self
+            .fetch_device_list_gated(client, account, &root_vk)?
+            .map(|list| (list, root_vk)))
+    }
+
     /// プロフィールを取得し、§17 の巻き戻しゲートにかける。
     ///
     /// 署名検証に加えて、(kind, key) ごとの受理済み版と照合する。
@@ -423,10 +506,10 @@ impl Client {
         let Some((_ver, bytes)) = res else {
             return Ok(None);
         };
-        let hash = kamelio_crypto::hash::sha256(&bytes);
         let signed: SignedObject<Profile> =
             SignedObject::decode_envelope(&bytes).map_err(ClientError::Core)?;
         signed.verify(root_vk).map_err(ClientError::Core)?;
+        let hash = kamelio_crypto::hash::sha256(&bytes);
         let p = &signed.payload;
         if &p.account != account {
             return Err(ClientError::Verification);
@@ -451,10 +534,10 @@ impl Client {
         let Some((_ver, bytes)) = res else {
             return Ok(None);
         };
-        let hash = kamelio_crypto::hash::sha256(&bytes);
         let signed: SignedObject<DeviceList> =
             SignedObject::decode_envelope(&bytes).map_err(ClientError::Core)?;
         signed.verify(root_vk).map_err(ClientError::Core)?;
+        let hash = kamelio_crypto::hash::sha256(&bytes);
         if signed.payload.account != *account {
             return Err(ClientError::Verification);
         }
@@ -565,3 +648,4 @@ impl Client {
         out
     }
 }
+

@@ -26,7 +26,50 @@ struct AppState {
     password: Mutex<Option<Zeroizing<String>>>,
     /// オンボーディング途中の新規アカウント(パスワード確定前)。
     pending: Mutex<Option<NewAccount>>,
+    /// Vault 書き出しの直列化。export から rename までを保持し、古いスナップショット
+    /// が後から rename されて新しい状態を上書きする(ラチェット巻き戻し)のを防ぐ。
+    persist_lock: Mutex<()>,
+    /// 単一インスタンスの保証。Vault と同じディレクトリのロックファイルに対する
+    /// OS の排他ロック(プロセス終了で自動解放)。取れなかった(別インスタンスが
+    /// 起動中)場合は None で、Vault に触れるコマンドはすべて拒否する。
+    /// 2 つのプロセスが同じ Vault を読み書きすると、後から保存した側が他方の
+    /// 新しいラチェット状態を上書きし、メッセージ鍵・ノンスが再利用される。
+    instance_lock: Mutex<Option<std::fs::File>>,
     vault_path: PathBuf,
+}
+
+/// Vault を専有していることを確認する。まだ専有していなければ(起動時に別
+/// インスタンスがいた・I/O エラーだった)ここで取り直す。別インスタンスが使用中なら
+/// "already running"、それ以外の失敗は "lock unavailable" で拒否する。
+fn ensure_single_instance(state: &AppState) -> Result<(), String> {
+    let mut held = state.instance_lock.lock().map_err(|_| "lock poisoned")?;
+    if held.is_some() {
+        return Ok(());
+    }
+    let dir = match state.vault_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    let f = acquire_instance_lock(&dir)?;
+    // 専有できたときだけ、前回の書き込み途中の一時ファイルを掃除する。
+    remove_stale_temp_files(&dir, std::time::Duration::from_secs(600));
+    *held = Some(f);
+    Ok(())
+}
+
+/// データディレクトリのロックファイルを排他ロックする。
+fn acquire_instance_lock(dir: &std::path::Path) -> Result<std::fs::File, String> {
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("kamelio.lock"))
+        .map_err(|_| "lock unavailable")?;
+    match f.try_lock() {
+        Ok(()) => Ok(f),
+        Err(std::fs::TryLockError::WouldBlock) => Err("already running".into()),
+        Err(std::fs::TryLockError::Error(_)) => Err("lock unavailable".into()),
+    }
 }
 
 #[derive(Serialize)]
@@ -42,35 +85,173 @@ fn now() -> u64 {
         .unwrap_or(0)
 }
 
-/// Vault を原子的に書き出す(§24.4: 一時ファイル+rename)。
+/// 現在のクライアント状態を Vault に書き出す(§24.4)。
 /// 永続化規律: ネットワーク送信は必ずこの成功後に行うこと。
+/// 書き出しは `persist_lock` で直列化され、後に export した状態が必ず後に書かれる。
+#[allow(dead_code)] // 送受信コマンドの配線で使う(現状は作成・復元のみ)
 fn persist_vault(state: &AppState) -> Result<(), String> {
-    let snapshot = {
+    ensure_single_instance(state)?;
+    let _guard = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
+    // スナップショットの取得だけを client ロック下で行い、重いシール(Argon2id)と
+    // 書き出しの間は client ロックを手放す(他のコマンドを待たせない)。
+    // 書き出し順は persist_lock が保証する。
+    let (snapshot, password) = {
         let c = state.client.lock().map_err(|_| "lock poisoned")?;
         let e = state.entropy.lock().map_err(|_| "lock poisoned")?;
-        match (c.as_ref(), e.as_ref()) {
-            (Some(client), Some(entropy)) => {
-                client.export_state(entropy).map_err(|_| "export failed")?
-            }
+        let p = state.password.lock().map_err(|_| "lock poisoned")?;
+        match (c.as_ref(), e.as_ref(), p.as_ref()) {
+            (Some(client), Some(entropy), Some(password)) => (
+                client.export_state(entropy).map_err(|_| "export failed")?,
+                password.clone(),
+            ),
             _ => return Err("locked".into()),
         }
     };
-    let password = state
-        .password
-        .lock()
-        .map_err(|_| "lock poisoned")?
-        .clone()
-        .ok_or("no password")?;
     let data = Vault::seal(password.as_bytes(), &snapshot).map_err(|_| "seal failed")?;
-    let tmp = state.vault_path.with_extension("tmp");
-    std::fs::write(&tmp, &data).map_err(|_| "write failed")?;
-    std::fs::rename(&tmp, &state.vault_path).map_err(|_| "rename failed")?;
+    write_atomic(&state.vault_path, &data)
+}
+
+/// クライアント状態を export → シール → 原子的に書き出す。
+/// 呼び出し側は `persist_lock` を保持していること。
+fn seal_and_write(
+    client: &Client,
+    entropy: &[u8; 32],
+    password: &str,
+    path: &std::path::Path,
+) -> Result<(), String> {
+    let snapshot = client.export_state(entropy).map_err(|_| "export failed")?;
+    let data = Vault::seal(password.as_bytes(), &snapshot).map_err(|_| "seal failed")?;
+    write_atomic(path, &data)
+}
+
+/// Vault を原子的かつ永続的に置き換える(CLI の参照実装と同じ手順)。
+///
+/// - 一意な一時ファイルを新規作成のみで開く(同時実行で別の書き込みと混ざらない)
+/// - Unix では 0600 で作成する(置き換えで他ユーザーに読める権限へ広がらない)
+/// - 内容を fsync してから rename し、Unix では親ディレクトリも fsync する
+///   (電源断で「rename は残ったが中身は未書き込み」になるのを防ぐ。中身が
+///   失われるとラチェット位置が巻き戻り、鍵・ノンスの再利用につながる)
+fn write_atomic(target: &std::path::Path, data: &[u8]) -> Result<(), String> {
+    use std::io::Write as _;
+    // 一意性はプロセス ID とナノ秒時刻で確保し、衝突時は create_new で失敗させる。
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let suffix = format!("{}-{nanos}", std::process::id());
+    let mut name = target.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+    name.push(format!(".{suffix}.tmp"));
+    let tmp = target.with_file_name(name);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let written = (|| -> std::io::Result<()> {
+        let mut f = opts.open(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err("write failed".into());
+    }
+    if rename_durable(&tmp, target).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err("rename failed".into());
+    }
+    #[cfg(unix)]
+    {
+        let parent = match target.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => std::path::Path::new("."),
+        };
+        // ここで失敗しても新しい内容は既に置き換わっている(耐久性だけが未確定)。
+        // 呼び出し側が区別できるよう、専用のエラーにする。
+        std::fs::File::open(parent)
+            .and_then(|d| d.sync_all())
+            .map_err(|_| DIR_SYNC_FAILED)?;
+    }
     Ok(())
+}
+
+/// rename は成功したが、親ディレクトリの fsync(rename の永続化)に失敗した。
+const DIR_SYNC_FAILED: &str = "dir sync failed";
+
+/// rename を永続化まで行う(電源断で古い Vault が復活し、ラチェットが巻き戻って
+/// メッセージ鍵・ノンスが再利用されるのを防ぐ)。
+///
+/// Windows: 同一ボリューム内の MoveFileExW は単なる名前変更で、
+/// MOVEFILE_WRITE_THROUGH だけでは名前変更のメタデータの書き出しは保証されない。
+/// そこで移動後に、置き換え先のファイルと親ディレクトリ(FILE_FLAG_BACKUP_SEMANTICS で
+/// 開く)の両方に FlushFileBuffers をかける。NTFS ではメタデータの変更はジャーナルに
+/// 順に記録され、フラッシュでジャーナルがそこまで書き出されるので、名前変更も
+/// 確定する。どちらかのフラッシュに失敗したらエラーを返す(呼び出し側は送信しない)。
+/// Unix では呼び出し側で親ディレクトリを fsync する。
+#[cfg(windows)]
+fn rename_durable(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
+    let wide = |p: &std::path::Path| -> Vec<u16> {
+        p.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
+    };
+    let (f, t) = (wide(from), wide(to));
+    // SAFETY: f と t は NUL 終端した UTF-16 列で、呼び出しの間生存している。
+    let ok = unsafe {
+        MoveFileExW(
+            f.as_ptr(),
+            t.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // 置き換え先(新しい内容)と、その名前を持つディレクトリをフラッシュする。
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(to)?
+        .sync_all()?;
+    let parent = match to.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => std::path::Path::new("."),
+    };
+    flush_dir_windows(parent)
+}
+
+/// ディレクトリのハンドルを開いて FlushFileBuffers をかける(Windows)。
+#[cfg(windows)]
+fn flush_dir_windows(dir: &std::path::Path) -> std::io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(dir)?
+        .sync_all()
+}
+
+#[cfg(not(windows))]
+fn rename_durable(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    std::fs::rename(from, to)
 }
 
 /// スナップショット内の entropy を取り出す(export に再利用)。
 fn extract_entropy(snapshot: &[u8]) -> Result<Zeroizing<[u8; 32]>, String> {
-    let v = kamelio_cbor::decode(snapshot).map_err(|_| "bad snapshot cbor")?;
+    // スナップショットは Vault 上限(16 MiB)まで大きくなりうるので、CBOR の
+    // 既定上限(4 MiB)ではなくスナップショット上限で読む。値ツリーはゼロ化する。
+    let v = Zeroizing::new(
+        kamelio_cbor::decode_with_limits(
+            snapshot,
+            kamelio_client::snapshot::MAX_SNAPSHOT_LEN,
+            kamelio_cbor::DEFAULT_MAX_DEPTH,
+        )
+        .map_err(|_| "bad snapshot cbor")?,
+    );
     let b = v.get_bytes("entropy").ok_or("no entropy")?;
     if b.len() != 32 {
         return Err("bad entropy len".into());
@@ -83,24 +264,87 @@ fn extract_entropy(snapshot: &[u8]) -> Result<Zeroizing<[u8; 32]>, String> {
 // --- Tauri コマンド ---
 
 #[tauri::command]
-fn get_status(state: tauri::State<AppState>) -> Status {
+fn get_status(state: tauri::State<AppState>) -> Result<Status, String> {
+    ensure_single_instance(&state)?;
     let unlocked = state.client.lock().map(|c| c.is_some()).unwrap_or(false);
-    Status {
+    Ok(Status {
         onboarded: state.vault_path.exists(),
         unlocked,
-    }
+    })
 }
 
-#[tauri::command]
-fn create_account(state: tauri::State<AppState>) -> Result<String, String> {
+// 重い処理(鍵生成・Argon2id)や persist_lock の待ちを伴うコマンドは async 指定で
+// メインスレッド外で実行する(同期コマンドはメインスレッドで動き、その間ウィンドウが
+// 固まる)。Vault の書き出し・削除・読み込みと状態の確定は persist_lock の内側で行う。
+// create_account / restore_account / get_status の存在確認はロック外の早期判定に
+// すぎず、上書き防止の正本は install_new_account 内(ロック下)の再確認である。
+
+#[tauri::command(async)]
+fn create_account(state: tauri::State<AppState>) -> Result<Zeroizing<String>, String> {
+    ensure_single_instance(&state)?;
+    if state.vault_path.exists() {
+        return Err("account exists".into());
+    }
     let new = Account::create(now()).map_err(|_| "account creation failed")?;
-    let phrase = new.recovery_phrase.as_str().to_string();
+    // 表示用に UI へ渡す 1 回限りのコピー。直列化の後に破棄されるときゼロ化される。
+    // ホスト側の正本は NewAccount 内でゼロ化つきで保持される。IPC の直列化バッファと
+    // WebView 側の文字列はゼロ化できない(表示のために避けられない露出として受容)。
+    let phrase = Zeroizing::new(new.recovery_phrase.as_str().to_owned());
     *state.pending.lock().map_err(|_| "lock poisoned")? = Some(new);
     Ok(phrase)
 }
 
+/// オンボーディングを中断したとき、作成途中のアカウント(ルート鍵・フレーズ)を破棄する。
 #[tauri::command]
+fn abandon_onboarding(state: tauri::State<AppState>) {
+    if let Ok(mut p) = state.pending.lock() {
+        *p = None;
+    }
+}
+
+/// 自分のアカウント ID(16 進)。ロック中はエラー。
+#[tauri::command]
+fn get_account_id(state: tauri::State<AppState>) -> Result<String, String> {
+    let c = state.client.lock().map_err(|_| "lock poisoned")?;
+    let client = c.as_ref().ok_or("locked")?;
+    Ok(client
+        .account()
+        .account_id()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
+}
+
+/// 新しいクライアント状態を先に Vault へ書き、成功したときだけメモリ上の状態として
+/// 確定する。既存の Vault は上書きしない(ラチェット・プレキー状態の消失を防ぐ)。
+fn install_new_account(
+    state: &AppState,
+    client: Client,
+    entropy: Zeroizing<[u8; 32]>,
+    password: Zeroizing<String>,
+) -> Result<(), String> {
+    ensure_single_instance(state)?;
+    let _guard = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
+    if state.vault_path.exists() {
+        return Err("account exists".into());
+    }
+    match seal_and_write(&client, &entropy, &password, &state.vault_path) {
+        Ok(()) => {}
+        // 新しい Vault は既に置かれている。ここで失敗扱いにすると、ディスク上には
+        // アカウントがあるのに画面は先へ進めず、再試行も "account exists" になる。
+        // まだ何も送信していないので、耐久性の未確定で巻き戻りの危険は生じない。
+        Err(e) if e == DIR_SYNC_FAILED => {}
+        Err(e) => return Err(e),
+    }
+    *state.client.lock().map_err(|_| "lock poisoned")? = Some(client);
+    *state.entropy.lock().map_err(|_| "lock poisoned")? = Some(entropy);
+    *state.password.lock().map_err(|_| "lock poisoned")? = Some(password);
+    Ok(())
+}
+
+#[tauri::command(async)]
 fn finalize_account(password: String, state: tauri::State<AppState>) -> Result<(), String> {
+    let password = Zeroizing::new(password);
     if password.len() < 8 {
         return Err("password too short".into());
     }
@@ -110,52 +354,93 @@ fn finalize_account(password: String, state: tauri::State<AppState>) -> Result<(
         .map_err(|_| "lock poisoned")?
         .take()
         .ok_or("no pending account")?;
-    let entropy = pending
-        .recovery_phrase
-        .to_entropy()
-        .map_err(|_| "bad phrase")?;
-    let client = Client::new(pending.account, 5, 5);
-    *state.client.lock().map_err(|_| "lock poisoned")? = Some(client);
-    *state.entropy.lock().map_err(|_| "lock poisoned")? = Some(entropy);
-    *state.password.lock().map_err(|_| "lock poisoned")? = Some(Zeroizing::new(password));
-    persist_vault(&state)?;
+    let NewAccount {
+        account,
+        recovery_phrase,
+        ..
+    } = pending;
+    let entropy = recovery_phrase.to_entropy().map_err(|_| "bad phrase")?;
+    let client = Client::new(account, 5, 5);
+    if let Err(e) = install_new_account(&state, client, entropy, password) {
+        // 再試行できるよう、作成途中のアカウントをフレーズから戻す
+        // (まだ何も公開していないので同じ鍵で作り直して安全)。
+        if let Ok(again) = Account::restore(&recovery_phrase, now()) {
+            if let Ok(mut p) = state.pending.lock() {
+                *p = Some(again);
+            }
+        }
+        return Err(e);
+    }
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn restore_account(
     phrase: String,
     password: String,
     state: tauri::State<AppState>,
 ) -> Result<(), String> {
+    // フレーズはルート鍵と等価な秘密。受け取った直後からゼロ化対象にする。
+    let phrase = Zeroizing::new(phrase);
+    let password = Zeroizing::new(password);
     if password.len() < 8 {
         return Err("password too short".into());
+    }
+    if state.vault_path.exists() {
+        return Err("account exists".into());
     }
     let parsed = RecoveryPhrase::parse(&phrase);
     let entropy = parsed.to_entropy().map_err(|_| "invalid recovery phrase")?;
     let new = Account::restore(&parsed, now()).map_err(|_| "restore failed")?;
     let client = Client::new(new.account, 5, 5);
-    *state.client.lock().map_err(|_| "lock poisoned")? = Some(client);
-    *state.entropy.lock().map_err(|_| "lock poisoned")? = Some(entropy);
-    *state.password.lock().map_err(|_| "lock poisoned")? = Some(Zeroizing::new(password));
-    persist_vault(&state)?;
-    Ok(())
+    install_new_account(&state, client, entropy, password)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn unlock(password: String, state: tauri::State<AppState>) -> Result<bool, String> {
+    let password = Zeroizing::new(password);
+    ensure_single_instance(&state)?;
+    let _guard = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
     let data = std::fs::read(&state.vault_path).map_err(|_| "vault not found")?;
     let snapshot = Vault::open(password.as_bytes(), &data).map_err(|_| "wrong password")?;
     let entropy = extract_entropy(&snapshot)?;
     let (client, _next_root) = Client::import_state(&snapshot).map_err(|_| "bad snapshot")?;
     *state.client.lock().map_err(|_| "lock poisoned")? = Some(client);
     *state.entropy.lock().map_err(|_| "lock poisoned")? = Some(entropy);
-    *state.password.lock().map_err(|_| "lock poisoned")? = Some(Zeroizing::new(password));
+    *state.password.lock().map_err(|_| "lock poisoned")? = Some(password);
     Ok(true)
 }
 
-#[tauri::command]
+/// パスワードを忘れたときのやり直し: ロック中に限り、この端末の Vault を削除する。
+/// 削除後はリカバリーフレーズからの復元(または新規作成)に進む。端末にしか無い
+/// 会話の状態は失われるため、UI 側で明示的な確認を取ってから呼ぶこと。
+#[tauri::command(async)]
+fn reset_device(state: tauri::State<AppState>) -> Result<(), String> {
+    ensure_single_instance(&state)?;
+    let _guard = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
+    if state.client.lock().map_err(|_| "lock poisoned")?.is_some() {
+        return Err("unlocked".into());
+    }
+    match std::fs::remove_file(&state.vault_path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err("reset failed".into()),
+    }
+    if let Some(dir) = state.vault_path.parent() {
+        remove_stale_temp_files(dir, std::time::Duration::ZERO);
+    }
+    if let Ok(mut p) = state.pending.lock() {
+        *p = None;
+    }
+    Ok(())
+}
+
+/// ロック。実行中の unlock・アカウント確定(persist_lock を保持して状態を書く)の
+/// 完了を待ってから消すので、消した後に鍵・パスワードが書き戻されることはない。
+/// 待つ可能性があるため、メインスレッド外で実行する。
+#[tauri::command(async)]
 fn lock_app(state: tauri::State<AppState>) {
+    let _guard = state.persist_lock.lock();
     if let Ok(mut c) = state.client.lock() {
         *c = None;
     }
@@ -164,6 +449,37 @@ fn lock_app(state: tauri::State<AppState>) {
     }
     if let Ok(mut p) = state.password.lock() {
         *p = None;
+    }
+    if let Ok(mut p) = state.pending.lock() {
+        *p = None;
+    }
+}
+
+/// 書き込み途中のクラッシュで残った一時ファイル(古い暗号化スナップショット)を消す。
+/// 残しておくと、手作業で戻された場合にラチェットが巻き戻る。
+fn remove_stale_temp_files(dir: &std::path::Path, min_age: std::time::Duration) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        // 旧版は "kamelio-vault.tmp" 固定名で書いていた。これも同じく古いスナップショット。
+        let is_temp = (name.starts_with("kamelio-vault.bin.") && name.ends_with(".tmp"))
+            || name == "kamelio-vault.tmp";
+        if !is_temp {
+            continue;
+        }
+        // 別インスタンスが書き込み中の可能性があるので、十分古いものだけ消す。
+        let old_enough = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age >= min_age);
+        if old_enough {
+            let _ = std::fs::remove_file(entry.path());
+        }
     }
 }
 
@@ -175,11 +491,18 @@ fn main() {
                 .app_data_dir()
                 .unwrap_or_else(|_| std::path::PathBuf::from("."));
             std::fs::create_dir_all(&dir).ok();
+            // 専有と一時ファイルの掃除は ensure_single_instance がまとめて行う。
+            let instance_lock = acquire_instance_lock(&dir).ok();
+            if instance_lock.is_some() {
+                remove_stale_temp_files(&dir, std::time::Duration::from_secs(600));
+            }
             app.manage(AppState {
                 client: Mutex::new(None),
                 entropy: Mutex::new(None),
                 password: Mutex::new(None),
                 pending: Mutex::new(None),
+                persist_lock: Mutex::new(()),
+                instance_lock: Mutex::new(instance_lock),
                 vault_path: dir.join("kamelio-vault.bin"),
             });
             Ok(())
@@ -191,6 +514,9 @@ fn main() {
             restore_account,
             unlock,
             lock_app,
+            abandon_onboarding,
+            get_account_id,
+            reset_device,
         ])
         .run(tauri::generate_context!())
         .expect("error while running kamelio");

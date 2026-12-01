@@ -2077,6 +2077,7 @@ dependencies = [
  "kamelio-net",
  "kamelio-session",
  "kamelio-tor",
+ "windows-sys 0.61.2",
  "zeroize",
 ]
 

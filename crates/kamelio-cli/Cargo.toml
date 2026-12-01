@@ -17,3 +17,6 @@ kamelio-client = { path = "../kamelio-client" }
 kamelio-net = { path = "../kamelio-net" }
 kamelio-tor = { path = "../kamelio-tor", features = ["arti"] }
 zeroize = "1.9.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }

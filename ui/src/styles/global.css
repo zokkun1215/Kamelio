@@ -127,3 +127,112 @@ button {
     transform: scale(1);
   }
 }
+
+/* 共通ユーティリティ */
+.truncate {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* キーボード操作時のフォーカスを見えるようにする(マウス操作時は出さない) */
+:focus-visible {
+  outline: 2px solid var(--blue);
+  outline-offset: 2px;
+}
+input:focus-visible,
+textarea:focus-visible {
+  outline: none;
+  border-color: var(--blue) !important;
+}
+
+.nav-item {
+  transition: background-color 0.2s;
+}
+.nav-item:hover {
+  background-color: rgba(231, 233, 234, 0.1);
+}
+
+.fab {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  border-radius: var(--radius-pill);
+  background-color: var(--blue);
+  color: #fff;
+  cursor: pointer;
+  box-shadow: 0 0 12px rgba(29, 155, 240, 0.25);
+  transition: background-color 0.2s;
+}
+.fab:hover {
+  background-color: var(--blue-hover);
+}
+
+.account-chip {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px;
+  margin-bottom: 12px;
+  border: none;
+  border-radius: var(--radius-pill);
+  background: none;
+  color: var(--text-primary);
+  cursor: pointer;
+  width: 100%;
+  min-width: 0;
+  transition: background-color 0.2s;
+}
+.account-chip:hover {
+  background-color: rgba(231, 233, 234, 0.1);
+}
+
+.row-hover {
+  transition: background-color 0.2s;
+}
+.row-hover:hover {
+  background-color: rgba(255, 255, 255, 0.03);
+}
+
+.toast {
+  position: fixed;
+  left: 50%;
+  transform: translateX(-50%);
+  background-color: var(--blue);
+  color: #fff;
+  padding: 12px 20px;
+  border-radius: 4px;
+  font-size: 15px;
+  z-index: 600;
+  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.5);
+  max-width: calc(100vw - 32px);
+}
+
+.empty-state {
+  padding: 40px 32px;
+  text-align: center;
+  color: var(--text-secondary);
+  font-size: 15px;
+  line-height: 22px;
+}
+.empty-state strong {
+  display: block;
+  color: var(--text-primary);
+  font-size: 23px;
+  font-weight: 800;
+  line-height: 28px;
+  margin-bottom: 8px;
+}
+
+.text-input {
+  width: 100%;
+  background-color: transparent;
+  border: 1px solid var(--input-border);
+  border-radius: var(--radius-input);
+  padding: 12px;
+  font-size: 17px;
+  color: var(--text-primary);
+  outline: none;
+  font-family: inherit;
+}
