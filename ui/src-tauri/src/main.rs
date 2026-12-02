@@ -42,7 +42,125 @@ struct AppState {
     /// 2 つのプロセスが同じ Vault を読み書きすると、後から保存した側が他方の
     /// 新しいラチェット状態を上書きし、メッセージ鍵・ノンスが再利用される。
     instance_lock: Mutex<Option<std::fs::File>>,
-    vault_path: PathBuf,
+    /// アクティブなアカウントの Vault パス。切り替えで変わる。
+    vault_path: Mutex<PathBuf>,
+    /// Vault を置くディレクトリ(不変)。インスタンスロック・シード・
+    /// アカウントレジストリはここを使う。
+    vault_dir: PathBuf,
+}
+
+/// アクティブな Vault のパスを返す。
+fn active_vault_path(state: &AppState) -> PathBuf {
+    state
+        .vault_path
+        .lock()
+        .map(|p| p.clone())
+        .unwrap_or_else(|_| state.vault_dir.join("kamelio-vault.bin"))
+}
+
+// --- アカウントレジストリ(複数アカウントの管理) ---
+//
+// Vault ディレクトリの accounts.json に、追加済みアカウントの Vault ファイル名と
+// アカウント ID を記録する。秘密ではない(ファイル名と公開 ID)ので平文でよい。
+// account はパスワードなしでは Vault から分からないため、未作成時は空で、
+// アンロック成功時に埋める。
+
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
+struct AccountEntry {
+    file: String,
+    #[serde(default)]
+    account: String,
+}
+
+fn registry_path(dir: &std::path::Path) -> PathBuf {
+    dir.join("accounts.json")
+}
+
+/// レジストリを読む。無ければディレクトリ内の kamelio-vault*.bin を走査して
+/// 足場を作る(レガシーの単一 Vault 運用からの移行)。
+fn read_registry(dir: &std::path::Path) -> Vec<AccountEntry> {
+    if let Ok(body) = std::fs::read_to_string(registry_path(dir)) {
+        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&body) {
+            if let Some(arr) = parsed.get("accounts").and_then(|a| a.as_array()) {
+                let out: Vec<AccountEntry> = arr
+                    .iter()
+                    .filter_map(|e| {
+                        let file = e.get("file")?.as_str()?.to_string();
+                        // パストラバーサル防止: ファイル名のみ許可。
+                        if file.contains('/') || file.contains('\\') || file.contains("..") {
+                            return None;
+                        }
+                        Some(AccountEntry {
+                            file,
+                            account: e
+                                .get("account")
+                                .and_then(|a| a.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                        })
+                    })
+                    .collect();
+                if !out.is_empty() {
+                    return out;
+                }
+            }
+        }
+    }
+    // フォールバック: ディレクトリ走査。
+    let mut out = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.starts_with("kamelio-vault") && name.ends_with(".bin") {
+                out.push(AccountEntry {
+                    file: name,
+                    account: String::new(),
+                });
+            }
+        }
+    }
+    out.sort_by(|a, b| a.file.cmp(&b.file));
+    out
+}
+
+fn write_registry(dir: &std::path::Path, entries: &[AccountEntry]) {
+    let arr: Vec<serde_json::Value> = entries
+        .iter()
+        .map(|e| serde_json::json!({"file": e.file, "account": e.account}))
+        .collect();
+    let body = serde_json::json!({"accounts": arr}).to_string();
+    // 秘密ではないので原子性は簡易でよい(壊れても走査で復旧できる)。
+    let _ = std::fs::write(registry_path(dir), body);
+}
+
+/// 最後にアクティブだった Vault のファイル名を記憶する。
+fn write_active_file(dir: &std::path::Path, file: &str) {
+    let _ = std::fs::write(dir.join("active-account"), file);
+}
+
+fn read_active_file(dir: &std::path::Path) -> Option<String> {
+    let f = std::fs::read_to_string(dir.join("active-account")).ok()?;
+    let f = f.trim().to_string();
+    if f.is_empty() || f.contains('/') || f.contains('\\') || f.contains("..") {
+        return None;
+    }
+    Some(f)
+}
+
+/// レジストリに登録する(既存なら account を埋める)。
+fn register_account(dir: &std::path::Path, file: &str, account: &str) {
+    let mut entries = read_registry(dir);
+    if let Some(e) = entries.iter_mut().find(|e| e.file == file) {
+        if !account.is_empty() {
+            e.account = account.to_string();
+        }
+    } else {
+        entries.push(AccountEntry {
+            file: file.to_string(),
+            account: account.to_string(),
+        });
+    }
+    write_registry(dir, &entries);
 }
 
 /// Vault を専有していることを確認する。まだ専有していなければ(起動時に別
@@ -53,10 +171,7 @@ fn ensure_single_instance(state: &AppState) -> Result<(), String> {
     if held.is_some() {
         return Ok(());
     }
-    let dir = match state.vault_path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
-        _ => PathBuf::from("."),
-    };
+    let dir = state.vault_dir.clone();
     let f = acquire_instance_lock(&dir)?;
     // 専有できたときだけ、前回の書き込み途中の一時ファイルを掃除する。
     remove_stale_temp_files(&dir, std::time::Duration::from_secs(600));
@@ -120,7 +235,7 @@ pub(crate) fn persist_vault(state: &AppState) -> Result<(), String> {
         .unwrap_or_default();
     let envelope = engine::wrap_envelope(&snapshot, &app_bytes);
     let data = Vault::seal(password.as_bytes(), &envelope).map_err(|_| "seal failed")?;
-    write_atomic(&state.vault_path, &data)
+    write_atomic(&active_vault_path(state), &data)
 }
 
 /// クライアント状態を export → シール → 原子的に書き出す。
@@ -281,7 +396,7 @@ fn get_status(state: tauri::State<AppState>) -> Result<Status, String> {
     ensure_single_instance(&state)?;
     let unlocked = state.client.lock().map(|c| c.is_some()).unwrap_or(false);
     Ok(Status {
-        onboarded: state.vault_path.exists(),
+        onboarded: !read_registry(&state.vault_dir).is_empty(),
         unlocked,
     })
 }
@@ -295,8 +410,15 @@ fn get_status(state: tauri::State<AppState>) -> Result<Status, String> {
 #[tauri::command(async)]
 fn create_account(state: tauri::State<AppState>) -> Result<Zeroizing<String>, String> {
     ensure_single_instance(&state)?;
-    if state.vault_path.exists() {
-        return Err("account exists".into());
+    // 複数アカウント対応: 既存 Vault があっても作成できる(別ファイルに書く)。
+    // 二重に作成途中にならないよう pending だけは拒否する。
+    if state
+        .pending
+        .lock()
+        .map_err(|_| "lock poisoned")?
+        .is_some()
+    {
+        return Err("creation in progress".into());
     }
     let new = Account::create(now()).map_err(|_| "account creation failed")?;
     // 表示用に UI へ渡す 1 回限りのコピー。直列化の後に破棄されるときゼロ化される。
@@ -375,10 +497,20 @@ fn install_new_account(
 ) -> Result<(), String> {
     ensure_single_instance(state)?;
     let _guard = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
-    if state.vault_path.exists() {
+    // Vault ファイル名はアカウント ID 由来。アカウントごとに一意なので
+    // 既存 Vault の上書きは構造的に起こらない。
+    let hex: String = client
+        .account()
+        .account_id()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let file = format!("kamelio-vault-{}.bin", &hex[..16]);
+    let path = state.vault_dir.join(&file);
+    if path.exists() {
         return Err("account exists".into());
     }
-    match seal_and_write(&client, &entropy, &password, &state.vault_path) {
+    match seal_and_write(&client, &entropy, &password, &path) {
         Ok(()) => {}
         // 新しい Vault は既に置かれている。ここで失敗扱いにすると、ディスク上には
         // アカウントがあるのに画面は先へ進めず、再試行も "account exists" になる。
@@ -386,6 +518,12 @@ fn install_new_account(
         Err(e) if e == DIR_SYNC_FAILED => {}
         Err(e) => return Err(e),
     }
+    register_account(&state.vault_dir, &file, &hex);
+    write_active_file(&state.vault_dir, &file);
+    // 作成したアカウントがアクティブになる(サブアカウント追加は切り替えを兼ねる)。
+    // それまでのアカウントの状態は永続化済みで、メモリ上の秘密は上書きでゼロ化される。
+    *state.app_data.lock().map_err(|_| "lock poisoned")? = engine::AppData::new();
+    *state.vault_path.lock().map_err(|_| "lock poisoned")? = path;
     *state.client.lock().map_err(|_| "lock poisoned")? = Some(client);
     *state.entropy.lock().map_err(|_| "lock poisoned")? = Some(entropy);
     *state.password.lock().map_err(|_| "lock poisoned")? = Some(password);
@@ -436,12 +574,22 @@ fn restore_account(
     if password.len() < 8 {
         return Err("password too short".into());
     }
-    if state.vault_path.exists() {
-        return Err("account exists".into());
-    }
     let parsed = RecoveryPhrase::parse(&phrase);
     let entropy = parsed.to_entropy().map_err(|_| "invalid recovery phrase")?;
     let new = Account::restore(&parsed, now()).map_err(|_| "restore failed")?;
+    // 同じアカウントの二重追加は拒否する(状態の分裂を防ぐ)。
+    let hex: String = new
+        .account
+        .account_id()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    if read_registry(&state.vault_dir)
+        .iter()
+        .any(|e| e.account == hex)
+    {
+        return Err("このアカウントは既に追加されています".into());
+    }
     let client = Client::new(new.account, 5, 5);
     install_new_account(&state, client, entropy, password)
 }
@@ -451,16 +599,102 @@ fn unlock(password: String, state: tauri::State<AppState>) -> Result<bool, Strin
     let password = Zeroizing::new(password);
     ensure_single_instance(&state)?;
     let _guard = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
-    let data = std::fs::read(&state.vault_path).map_err(|_| "vault not found")?;
+    let path = active_vault_path(&state);
+    let data = std::fs::read(&path).map_err(|_| "vault not found")?;
     let payload = Vault::open(password.as_bytes(), &data).map_err(|_| "wrong password")?;
     let (snapshot, app_data) = engine::unwrap_envelope(&payload)?;
     let entropy = extract_entropy(&snapshot)?;
     let (client, _next_root) = Client::import_state(&snapshot).map_err(|_| "bad snapshot")?;
+    // レジストリに account ID を登録(走査フォールバックで空になっている場合に埋まる)。
+    let hex: String = client
+        .account()
+        .account_id()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    if let Some(file) = path.file_name().and_then(|f| f.to_str()) {
+        register_account(&state.vault_dir, file, &hex);
+    }
     *state.client.lock().map_err(|_| "lock poisoned")? = Some(client);
     *state.entropy.lock().map_err(|_| "lock poisoned")? = Some(entropy);
     *state.password.lock().map_err(|_| "lock poisoned")? = Some(password);
     *state.app_data.lock().map_err(|_| "lock poisoned")? = app_data;
     Ok(true)
+}
+
+
+/// アカウント一覧(レジストリ由来)。ロック中でも参照できる。
+/// active は現在アクティブな Vault のファイル名。
+#[derive(serde::Serialize)]
+pub struct AccountInfo {
+    file: String,
+    account: String,
+    active: bool,
+}
+
+#[tauri::command]
+fn list_accounts(state: tauri::State<AppState>) -> Vec<AccountInfo> {
+    let active_file = active_vault_path(&state)
+        .file_name()
+        .and_then(|f| f.to_str())
+        .unwrap_or("")
+        .to_string();
+    read_registry(&state.vault_dir)
+        .into_iter()
+        .map(|e| AccountInfo {
+            active: e.file == active_file,
+            file: e.file,
+            account: e.account,
+        })
+        .collect()
+}
+
+/// アカウントの切り替え。対象 Vault をパスワードで開けることを確認してから
+/// 現在の状態を手放す(パスワードが違えば現在のセッションはそのまま)。
+/// 切り替え後は対象アカウントがアクティブになる。
+#[tauri::command(async)]
+fn switch_account(file: String, password: String, state: tauri::State<AppState>) -> Result<(), String> {
+    let password = Zeroizing::new(password);
+    ensure_single_instance(&state)?;
+    // 指定されたファイルはレジストリに登録済みのものだけ(パストラバーサル防止)。
+    let entries = read_registry(&state.vault_dir);
+    if !entries.iter().any(|e| e.file == file) {
+        return Err("unknown account".into());
+    }
+    let path = state.vault_dir.join(&file);
+    let current = active_vault_path(&state);
+    if path == current {
+        // 同じアカウント: ロック中なら普通にアンロック、開いていれば何もしない。
+        if state.client.lock().map_err(|_| "lock poisoned")?.is_some() {
+            return Ok(());
+        }
+        return unlock(password.to_string(), state).map(|_| ());
+    }
+
+    // 1. 先に対象を開いて検証する(ここで失敗する限り現状は変わらない)。
+    let data = std::fs::read(&path).map_err(|_| "vault not found")?;
+    let payload = Vault::open(password.as_bytes(), &data).map_err(|_| "wrong password")?;
+    let (snapshot, app_data) = engine::unwrap_envelope(&payload)?;
+    let entropy = extract_entropy(&snapshot)?;
+    let (client, _next_root) = Client::import_state(&snapshot).map_err(|_| "bad snapshot")?;
+
+    // 2. 状態を入れ替える。現在のアカウントは永続化済み(規律上つねに
+    //    最新が書かれている)なので、そのまま手放せる。
+    let _guard = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
+    let hex: String = client
+        .account()
+        .account_id()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    register_account(&state.vault_dir, &file, &hex);
+    write_active_file(&state.vault_dir, &file);
+    *state.vault_path.lock().map_err(|_| "lock poisoned")? = path;
+    *state.client.lock().map_err(|_| "lock poisoned")? = Some(client);
+    *state.entropy.lock().map_err(|_| "lock poisoned")? = Some(entropy);
+    *state.password.lock().map_err(|_| "lock poisoned")? = Some(password);
+    *state.app_data.lock().map_err(|_| "lock poisoned")? = app_data;
+    Ok(())
 }
 
 /// パスワードを忘れたときのやり直し: ロック中に限り、この端末の Vault を削除する。
@@ -473,14 +707,21 @@ fn reset_device(state: tauri::State<AppState>) -> Result<(), String> {
     if state.client.lock().map_err(|_| "lock poisoned")?.is_some() {
         return Err("unlocked".into());
     }
-    match std::fs::remove_file(&state.vault_path) {
+    let path = active_vault_path(&state);
+    match std::fs::remove_file(&path) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(_) => return Err("reset failed".into()),
     }
-    if let Some(dir) = state.vault_path.parent() {
-        remove_stale_temp_files(dir, std::time::Duration::ZERO);
+    // レジストリからも除去する。
+    if let Some(file) = path.file_name().and_then(|f| f.to_str()) {
+        let entries: Vec<AccountEntry> = read_registry(&state.vault_dir)
+            .into_iter()
+            .filter(|e| e.file != file)
+            .collect();
+        write_registry(&state.vault_dir, &entries);
     }
+    remove_stale_temp_files(&state.vault_dir, std::time::Duration::ZERO);
     if let Ok(mut p) = state.pending.lock() {
         *p = None;
     }
@@ -552,6 +793,16 @@ fn main() {
             if instance_lock.is_some() {
                 remove_stale_temp_files(&dir, std::time::Duration::from_secs(600));
             }
+            // アクティブな Vault の初期値: 前回のアクティブ → レジストリ先頭 → 既定名。
+            let initial_vault = {
+                let entries = read_registry(&dir);
+                let active = read_active_file(&dir)
+                    .filter(|f| entries.iter().any(|e| &e.file == f));
+                let chosen = active
+                    .or_else(|| entries.first().map(|e| e.file.clone()))
+                    .unwrap_or_else(|| "kamelio-vault.bin".to_string());
+                dir.join(chosen)
+            };
             app.manage(AppState {
                 client: Mutex::new(None),
                 entropy: Mutex::new(None),
@@ -561,7 +812,8 @@ fn main() {
                 tor: Mutex::new(None),
                 app_data: Mutex::new(engine::AppData::new()),
                 instance_lock: Mutex::new(instance_lock),
-                vault_path: dir.join("kamelio-vault.bin"),
+                vault_path: Mutex::new(initial_vault),
+                vault_dir: dir.clone(),
             });
             Ok(())
         })
@@ -569,6 +821,8 @@ fn main() {
             get_status,
             create_account,
             finalize_account,
+            list_accounts,
+            switch_account,
             restore_account,
             unlock,
             lock_app,

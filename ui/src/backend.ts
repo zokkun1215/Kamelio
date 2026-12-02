@@ -225,3 +225,19 @@ export async function exportRecoveryPhrase(path: string): Promise<void> {
     await invoke("export_recovery_phrase", { path });
   }
 }
+export interface AccountInfo {
+  file: string;
+  account: string;
+  active: boolean;
+}
+
+export async function listAccounts(): Promise<AccountInfo[]> {
+  if (!inTauri()) return [];
+  return invoke<AccountInfo[]>("list_accounts");
+}
+
+export async function switchAccount(file: string, password: string): Promise<void> {
+  if (inTauri()) {
+    await invoke("switch_account", { file, password });
+  }
+}

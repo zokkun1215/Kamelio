@@ -3,7 +3,7 @@ import { ScreenHeader } from "../components/ScreenHeader";
 import { Icon, type IconName } from "../components/Icon";
 import { Button } from "../components/Button";
 import { useUiStore } from "../store";
-import { getCommMode, getDiscoveredNodes, getNodes, lockApp, publishIdentity, setCommMode, setNodes } from "../backend";
+import { getAccountId, getCommMode, getDiscoveredNodes, getNodes, listAccounts, lockApp, publishIdentity, setCommMode, setNodes, switchAccount, type AccountInfo } from "../backend";
 import { friendlyError } from "../format";
 
 // kamelio 固有の設定: 通信モード(§5)・相互検証(§14)・端末リンク(§18)
@@ -75,6 +75,11 @@ export function SettingsScreen() {
   const [nodes, setNodesState] = React.useState<string[]>([]);
   // ピア交換で自動発見されたノード(読み取り専用)。
   const [discovered, setDiscovered] = React.useState<string[]>([]);
+  // アカウント切り替え。
+  const [accounts, setAccounts] = React.useState<AccountInfo[]>([]);
+  const [switchTarget, setSwitchTarget] = React.useState<string | null>(null);
+  const [switchPassword, setSwitchPassword] = React.useState("");
+  const [switchBusy, setSwitchBusy] = React.useState(false);
   const [nodeInput, setNodeInput] = React.useState("");
   const [nodeBusy, setNodeBusy] = React.useState(false);
   const [displayName, setDisplayName] = React.useState("");
@@ -85,6 +90,7 @@ export function SettingsScreen() {
   React.useEffect(() => {
     getNodes().then(setNodesState).catch(() => {});
     getDiscoveredNodes().then(setDiscovered).catch(() => {});
+    listAccounts().then(setAccounts).catch(() => {});
     getCommMode().then((m) => {
       if (m === "standard" || m === "relay" || m === "onion" || m === "strict") {
         setCommModeState(m);
@@ -146,6 +152,21 @@ export function SettingsScreen() {
     }
   };
 
+  // アカウントの切り替え。成功するとアクティブな Vault が入れ替わるので、
+  // すべての画面状態を正しく読み直すため再読み込みする。
+  const doSwitch = async () => {
+    if (!switchTarget || !switchPassword || switchBusy) return;
+    setSwitchBusy(true);
+    try {
+      await switchAccount(switchTarget, switchPassword);
+      window.location.reload();
+    } catch {
+      showToast("切り替えられませんでした。パスワードを確認してください");
+      setSwitchBusy(false);
+      setSwitchPassword("");
+    }
+  };
+
   const lockNow = async () => {
     try {
       await lockApp();
@@ -160,6 +181,67 @@ export function SettingsScreen() {
   return (
     <div>
       <ScreenHeader title="設定" />
+
+      <Section icon="profile" title="アカウント">
+        <p style={muted}>
+          この端末に追加されているアカウントです。切り替えにはパスワードが必要です。
+        </p>
+        {accounts.map((a) => (
+          <div
+            key={a.file}
+            style={{
+              backgroundColor: "var(--surface)",
+              borderRadius: 12,
+              padding: "8px 12px",
+              marginBottom: 8,
+              fontSize: 14,
+            }}
+          >
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+              <span style={{ fontFamily: "ui-monospace, Consolas, monospace", overflowWrap: "anywhere" }}>
+                {a.active ? "● " : ""}
+                {a.account ? `${a.account.slice(0, 12)}…` : "(パスワード確認前)"}
+              </span>
+              {!a.active && (
+                <button
+                  type="button"
+                  aria-label="このアカウントに切り替え"
+                  onClick={() => {
+                    setSwitchTarget(switchTarget === a.file ? null : a.file);
+                    setSwitchPassword("");
+                  }}
+                  style={{ background: "none", border: "none", color: "var(--blue)", cursor: "pointer", fontSize: 13, flexShrink: 0 }}
+                >
+                  切り替え
+                </button>
+              )}
+            </div>
+            {switchTarget === a.file && (
+              <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
+                <input
+                  className="text-input"
+                  type="password"
+                  aria-label="アカウントのパスワード"
+                  placeholder="パスワード"
+                  value={switchPassword}
+                  onChange={(e) => setSwitchPassword(e.target.value)}
+                  onKeyDown={(e) => e.key === "Enter" && void doSwitch()}
+                  style={{ flex: 1, minWidth: 0 }}
+                />
+                <Button variant="secondary" disabled={switchBusy || !switchPassword} onClick={() => void doSwitch()}>
+                  {switchBusy ? "確認中…" : "開く"}
+                </Button>
+              </div>
+            )}
+          </div>
+        ))}
+        <Button
+          variant="secondary"
+          onClick={() => useUiStore.getState().setAddingAccount(true)}
+        >
+          サブアカウントを追加
+        </Button>
+      </Section>
 
       <Section icon="devices" title="ノード">
         <p style={muted}>

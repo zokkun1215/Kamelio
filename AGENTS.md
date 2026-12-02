@@ -71,6 +71,12 @@ Tauri v2 + React + TypeScript。`ui/` で `npm run dev`(ブラウザ開発はモ
 永続化規律を内包し、秘密情報はフロントの状態に残さない設計。デザインは
 DESIGN.md(X 準拠のダークモードトークン)に従う。
 
+複数アカウント: 切り替え方式(同時並行なし)。Vault は
+`kamelio-vault-<hex16>.bin` でアカウントごとに分離、accounts.json が
+レジストリ、active-account が最後のアクティブを記憶。切り替えは対象を
+開けてから現行を手放す(パスワード誤りで現行を失わない)。作成/復元は
+そのアカウントへの切り替えを兼ねる。追加後の再エクスポートは不可。
+
 ノード自動発見(PEX)は BitTorrent 方式: プロトコルに
 `AnnounceNodes`/`ListNodes` があり、ノードは有界テーブル(2048 件、
 古い順に追い出し)を持ち、`--seed`/`--advertise`/`--gossip-interval` で

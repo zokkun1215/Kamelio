@@ -46,6 +46,9 @@ export function OnboardingScreen() {
   const [step, setStep] = React.useState<Step>("welcome");
   const setOnboarded = useUiStore((s) => s.setOnboarded);
   const setUnlocked = useUiStore((s) => s.setUnlocked);
+  const addingAccount = useUiStore((s) => s.addingAccount);
+  const setAddingAccount = useUiStore((s) => s.setAddingAccount);
+  const resetSession = useUiStore((s) => s.resetSession);
   const [password, setPassword] = React.useState("");
   const [confirm, setConfirm] = React.useState("");
   const [written, setWritten] = React.useState(false);
@@ -152,8 +155,12 @@ ${phrase}
       setPassword("");
       setConfirm("");
       // 作成・復元の直後はホスト側の鍵が読み込み済み(ロック解除状態)。
+      // サブアカウント追加では新しいアカウントに切り替わっているので、
+      // 前のアカウントの画面状態を破棄する。
+      resetSession();
       setUnlocked(true);
       setOnboarded(true);
+      setAddingAccount(false);
     } catch (e) {
       setError(friendlyError(e));
     } finally {
@@ -198,6 +205,18 @@ ${phrase}
               >
                 リカバリーフレーズで復元
               </Button>
+              {addingAccount && (
+                <Button
+                  variant="secondary"
+                  style={{ height: 44 }}
+                  onClick={() => {
+                    void abandonOnboarding().catch(() => {});
+                    setAddingAccount(false);
+                  }}
+                >
+                  キャンセル
+                </Button>
+              )}
               {error && (
                 <div role="alert" style={{ color: "var(--red)", fontSize: 13 }}>
                   {error}

@@ -74,6 +74,11 @@ export default function App() {
     );
   }
 
+  const addingAccount = useUiStore((s) => s.addingAccount);
+  if (addingAccount) {
+    return <OnboardingScreen />;
+  }
+
   if (!onboarded) {
     return (
       <Routes>

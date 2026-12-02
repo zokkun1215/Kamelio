@@ -17,8 +17,11 @@ interface UiState {
   setComposeOpen: (open: boolean) => void;
   onboarded: boolean;
   unlocked: boolean;
+  // サブアカウント追加のためオンボーディングを表示中かどうか。
+  addingAccount: boolean;
   setOnboarded: (v: boolean) => void;
   setUnlocked: (v: boolean) => void;
+  setAddingAccount: (v: boolean) => void;
 
   posts: Post[];
   addPost: (body: string) => void;
@@ -55,8 +58,10 @@ export const useUiStore = create<UiState>((set) => ({
   // ブラウザ開発ではメイン画面から確認できるよう true 開始。
   onboarded: true,
   unlocked: true,
+  addingAccount: false,
   setOnboarded: (v) => set({ onboarded: v }),
   setUnlocked: (v) => set({ unlocked: v }),
+  setAddingAccount: (v) => set({ addingAccount: v }),
 
   posts: seedPosts,
   addPost: (body) =>

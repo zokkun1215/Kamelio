@@ -112,8 +112,16 @@ fn valid_node_addr(addr: &str) -> bool {
 /// 予備として多めに保持する)。
 const MAX_EFFECTIVE: usize = 16;
 fn effective_nodes(d: &AppData) -> Vec<String> {
+    // 優先順位: 手動設定 → 公式シード → 自動発見。
+    // 手動は利用者の明示的な選択なので最優先。公式は運用の保守する
+    // 既知良好なノード、発見は到達確認済みだが無印のピア。
     let mut out: Vec<String> = Vec::new();
-    for a in d.nodes.iter().chain(d.discovered_nodes.iter()) {
+    for a in d
+        .nodes
+        .iter()
+        .chain(builtin_seeds().iter())
+        .chain(d.discovered_nodes.iter())
+    {
         if !out.contains(a) {
             out.push(a.clone());
         }
@@ -530,6 +538,25 @@ pub fn set_nodes(nodes: Vec<String>, state: tauri::State<AppState>) -> Result<()
     }
 }
 
+/// 公式標準ノード。バイナリに焼き込まれるシードで、利用者が何も設定しなくても
+/// ネットワークに参加できるようにする。真正性はバイナリ(インストーラ)の
+/// 真正性に紐づく — 利用者が自分で足す seeds.txt より強い根拠になる。
+///
+/// 運用者のサーバーが決まったらここにアドレスを追加する。
+/// 形式は host:port または xxxx.onion:port。
+const BUILTIN_SEEDS: &[&str] = &[
+    // 例: "node1.kamelio.example:9393",
+];
+
+/// 公式シードのアドレス一覧(有効な形式のものだけ)。
+fn builtin_seeds() -> Vec<String> {
+    BUILTIN_SEEDS
+        .iter()
+        .filter(|a| valid_node_addr(a))
+        .map(|s| s.to_string())
+        .collect()
+}
+
 /// 発見の試行間隔(秒)。ポーリングごとに時刻を見て、この間隔を超えたら走る。
 const DISCOVERY_INTERVAL: u64 = 600;
 /// 1 回の発見でプローブする未知アドレスの上限(ポーリングを長く塞がない)。
@@ -543,10 +570,7 @@ static LAST_DISCOVERY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 /// 1 行 1 アドレス、空行と '#' で始まる行は無視。手動設定ノードと同じく、
 /// 発見の最初の足がかりになる(BitTorrent のルータノード相当)。
 fn read_seed_file(state: &AppState) -> Vec<String> {
-    let path = match state.vault_path.parent() {
-        Some(dir) => dir.join("seeds.txt"),
-        None => return Vec::new(),
-    };
+    let path = state.vault_dir.join("seeds.txt");
     let Ok(body) = std::fs::read_to_string(path) else {
         return Vec::new();
     };
@@ -591,7 +615,10 @@ fn discover_nodes_maybe(state: &AppState) {
         }
     }
     // 2. シードも候補に加える(初期状態ではこれが唯一の手がかり)。
+    //    公式シードはプローブなしで既知扱いだが、PEX で他ノードへ
+    //    伝播させるために候補には含める。
     candidates.extend(read_seed_file(state));
+    candidates.extend(builtin_seeds());
 
     // 3. 未知の候補をプローブする。接続して list_nodes を話せたものだけ採用。
     let mut live: Vec<String> = Vec::new();
