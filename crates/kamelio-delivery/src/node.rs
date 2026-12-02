@@ -77,6 +77,8 @@ pub enum DeliveryError {
     VersionRollback,
     /// 既に期限切れのオブジェクトを保管しようとした。
     ObjectExpired,
+    /// 永続化に失敗した(変更は取り消した、または同期を確認できない)。
+    PersistFailed,
 }
 
 impl std::fmt::Display for DeliveryError {
@@ -212,6 +214,13 @@ pub struct MailboxNode {
     /// 認証なしで誰でも告知できるため、内容は可用性レベルの
     /// ベストエフォート。件数は有界で、溢れたら最も古いものから追い出す。
     peers: std::collections::HashMap<String, u64>,
+
+    /// 永続化ジャーナル(`journal::open_node` で開いた場合のみ)。
+    journal: Option<crate::journal::Journal>,
+    /// 直前の操作の同期待ちの札(登録のみ)。`take_sync_ticket` で受け取る。
+    sync_ticket: Option<crate::journal::SyncTicket>,
+    /// ピア表に入れないアドレス(小文字)。
+    excluded_peers: std::collections::HashSet<String>,
 }
 
 impl Default for MailboxNode {
@@ -224,6 +233,105 @@ impl Default for MailboxNode {
 pub const MAX_PEERS: usize = 2048;
 /// 1 回の告知で受け付けるアドレスの上限。
 pub const MAX_ANNOUNCE_BATCH: usize = 64;
+
+/// 自動発見(ピア交換)で受け取ったアドレスに接続してよいか。
+///
+/// 第三者が教えたアドレスで、利用者やノードの手元のネットワーク(ループバック・
+/// プライベート・リンクローカル)に接続させられないよう、IP リテラルと
+/// `localhost` を拒否する。手動設定・シードには使わない(利用者の明示的な選択)。
+/// 名前解決の結果がプライベートになる名前までは防げない(DNS 側の問題)。
+pub fn routable_discovered_addr(addr: &str) -> bool {
+    if !valid_node_addr(addr) {
+        return false;
+    }
+    let host = match addr.rsplit_once(':') {
+        Some((h, _)) => h.trim_start_matches('[').trim_end_matches(']'),
+        None => return false,
+    };
+    // 末尾のドット(完全修飾名)は名前としては同じ。外してから判定する。
+    let host = host.strip_suffix('.').unwrap_or(host);
+    let lower = host.to_ascii_lowercase();
+    if lower == "localhost" || lower.ends_with(".localhost") || lower.ends_with(".local") {
+        return false;
+    }
+    // 手元のネットワークで解決されがちな名前: ドットの無い単一ラベル(検索ドメイン・
+    // LLMNR で LAN の機器に解決される)と、内部用の慣習的な接尾辞。
+    let is_ip_literal = host.parse::<std::net::IpAddr>().is_ok();
+    if !is_ip_literal && !lower.contains('.') {
+        return false;
+    }
+    const LOCAL_SUFFIXES: [&str; 6] =
+        [".internal", ".lan", ".home.arpa", ".localdomain", ".intranet", ".home"];
+    if LOCAL_SUFFIXES.iter().any(|s| lower.ends_with(s)) {
+        return false;
+    }
+    // OS の名前解決は "127.1"・"2130706433"・"0x7f.1" のような省略形の IPv4 も
+    // 受け付ける。数字・16 進・ドットだけでできた名前は、標準形の IP として
+    // 検査できない限り拒否する。
+    // 各部分が 10 進(8 進を含む)の数字列か "0x" で始まる 16 進なら、数値の
+    // アドレスとして解釈されうる("cafe.be" のような普通の名前は対象外)。
+    let numeric_like = !lower.is_empty()
+        && lower.split('.').all(|p| {
+            !p.is_empty()
+                && (p.chars().all(|c| c.is_ascii_digit())
+                    || p.strip_prefix("0x")
+                        .is_some_and(|h| h.chars().all(|c| c.is_ascii_hexdigit())))
+        });
+    if numeric_like && lower.parse::<std::net::Ipv4Addr>().is_err() {
+        return false;
+    }
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(ip)) => {
+            !(ip.is_loopback()
+                || ip.is_private()
+                || ip.is_link_local()
+                || ip.is_unspecified()
+                || ip.is_broadcast()
+                || ip.is_multicast()
+                || ip.is_documentation()
+                || ip.octets()[0] == 100 && (ip.octets()[1] & 0xc0) == 64) // CGNAT 100.64/10
+        }
+        Ok(std::net::IpAddr::V6(ip)) => {
+            let seg0 = ip.segments()[0];
+            !(ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+                || (seg0 & 0xfe00) == 0xfc00 // ULA fc00::/7
+                || (seg0 & 0xffc0) == 0xfe80 // link-local fe80::/10
+                || ip.to_ipv4_mapped().is_some_and(|v4| {
+                    v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified()
+                }))
+        }
+        Err(_) => true, // ホスト名・.onion
+    }
+}
+
+/// 名前解決の結果がすべて外部から到達可能な IP か確かめ、接続に使う解決済みの
+/// アドレス(`ip:port`)を返す。手元の DNS で解決して直接接続する経路(CLI ノードの
+/// clearnet ゴシップ)用。解決済みの IP にそのまま接続すれば、検査の後で名前の
+/// 指す先を変える(DNS リバインディング)攻撃も効かない。
+pub fn resolve_routable(addr: &str) -> Option<std::net::SocketAddr> {
+    use std::net::ToSocketAddrs;
+    if !routable_discovered_addr(addr) {
+        return None;
+    }
+    let resolved: Vec<std::net::SocketAddr> = addr.to_socket_addrs().ok()?.collect();
+    if resolved.is_empty() {
+        return None;
+    }
+    let all_ok = resolved.iter().all(|sa| {
+        let lit = match sa.ip() {
+            std::net::IpAddr::V4(ip) => format!("{ip}:{}", sa.port()),
+            std::net::IpAddr::V6(ip) => format!("[{ip}]:{}", sa.port()),
+        };
+        routable_discovered_addr(&lit)
+    });
+    if all_ok {
+        resolved.into_iter().next()
+    } else {
+        None
+    }
+}
 
 /// ノードアドレスの形式検査。host:port(IPv6 は [::1]:port)または
 /// name.onion:port を想定し、空白・制御文字を含まず、最後の ':' の後が
@@ -257,6 +365,9 @@ impl MailboxNode {
             last_consumed_sweep: None,
             objects: crate::objects::ObjectStore::new(),
             peers: HashMap::new(),
+            journal: None,
+            sync_ticket: None,
+            excluded_peers: std::collections::HashSet::new(),
         }
     }
 
@@ -267,7 +378,7 @@ impl MailboxNode {
     /// 上書きは乗っ取りにあたるため、旧 delete ケイパビリティでの証明
     /// (チャレンジ応答、MailboxOp::Delete として計算)を要求する。
     /// 証明のチャレンジは成否にかかわらず消費する。
-    pub fn register(
+    fn register_mem(
         &mut self,
         mailbox_id: &[u8],
         caps: Caps,
@@ -276,6 +387,16 @@ impl MailboxNode {
     ) -> DeliveryResult<()> {
         if mailbox_id.is_empty() || mailbox_id.len() > MAX_MAILBOX_ID_LEN {
             return Err(DeliveryError::CapacityExceeded);
+        }
+        // 同じケイパビリティでの再登録は冪等に成功とする(鍵を知る本人にしかできない。
+        // 応答が届かなかった・同期の確認が取れなかった登録をクライアントがやり直せるように)。
+        if let Some(m) = self.mailboxes.get(mailbox_id) {
+            if ct_eq(&m.caps.read, &caps.read)
+                & ct_eq(&m.caps.ack, &caps.ack)
+                & ct_eq(&m.caps.delete, &caps.delete)
+            {
+                return Ok(());
+            }
         }
         if self.mailboxes.contains_key(mailbox_id) {
             // 上書き: 旧 delete 鍵の証明が必須。
@@ -325,9 +446,16 @@ impl MailboxNode {
     /// 使用済み記録で強制する。ワイヤ上は従来どおり 32 バイトの不透明値。
     /// ピアアドレスの告知を取り込む。形式を検査し、時刻を更新する。
     /// 上限を超える場合は最終確認の古いものから追い出す。
+    /// ピア表に入れない・一覧で返さないアドレスを登録する(自分の .onion アドレス
+    /// など。clearnet の ListNodes で返すと、接続先 IP とアドレスが結びつく)。
+    pub fn exclude_peer(&mut self, addr: &str) {
+        self.peers.remove(addr);
+        self.excluded_peers.insert(addr.to_ascii_lowercase());
+    }
+
     pub fn announce_peers<I: IntoIterator<Item = String>>(&mut self, addrs: I, now: u64) {
         for a in addrs.into_iter().take(MAX_ANNOUNCE_BATCH) {
-            if !valid_node_addr(&a) {
+            if !valid_node_addr(&a) || self.excluded_peers.contains(&a.to_ascii_lowercase()) {
                 continue;
             }
             self.peers.insert(a, now);
@@ -387,7 +515,7 @@ impl MailboxNode {
 
     /// 全メールボックスの期限切れエンベロープ・使用済みチャレンジを掃除する。
     /// 1 秒に 1 回に制限する。
-    fn purge_all_expired(&mut self, now: u64) {
+    pub(crate) fn purge_all_expired(&mut self, now: u64) {
         if self.last_sweep == Some(now) {
             return;
         }
@@ -418,7 +546,7 @@ impl MailboxNode {
 
     /// 暗号文を預ける。送信側は認証なしで預けられる
     /// (スパム対策のレート制限はネットワーク層の責務)。
-    pub fn deposit(
+    fn deposit_mem(
         &mut self,
         mailbox_id: &[u8],
         blob: Vec<u8>,
@@ -530,7 +658,7 @@ impl MailboxNode {
     /// 受領確認(Ack)。確認済みのエンベロープを削除する。
     /// 「受信端末で復号と認証が成功した」(§7.3)あとに送る想定だが、
     /// ノードはその真偽を検証できない。E2EE 受領確認は別途セッション層で。
-    pub fn ack(
+    fn ack_mem(
         &mut self,
         mailbox_id: &[u8],
         envelope_ids: &[[u8; 32]],
@@ -547,7 +675,7 @@ impl MailboxNode {
     }
 
     /// 削除要求(Delete)。撤回(§22.1)や自動削除(§22.2)に使う。
-    pub fn delete(
+    fn delete_mem(
         &mut self,
         mailbox_id: &[u8],
         envelope_ids: &[[u8; 32]],
@@ -635,6 +763,350 @@ impl MailboxNode {
     }
 }
 
+/// 永続化(ジャーナル)つきの公開操作。状態の変更はまずメモリに適用し、
+/// 成功したものだけをジャーナルに追記する。ジャーナルの書き込み失敗は
+/// 操作自体を失敗させない(永続化はノードの可用性のための付加機能)。
+impl MailboxNode {
+    /// メールボックスを登録する(上書きの条件は `register_mem` を参照)。
+    pub fn register(
+        &mut self,
+        mailbox_id: &[u8],
+        caps: Caps,
+        overwrite_proof: Option<(&[u8; 32], u64, &[u8; HMAC_LEN])>,
+        now: u64,
+    ) -> DeliveryResult<()> {
+        let journaled = self.journal.is_some().then(|| caps.clone());
+        // 永続化に失敗したら取り消せるよう、上書き前のケイパビリティを控える。
+        let previous = self
+            .journal
+            .is_some()
+            .then(|| self.mailboxes.get(mailbox_id).map(|m| m.caps.clone()));
+        self.register_mem(mailbox_id, caps, overwrite_proof, now)?;
+        if let (Some(j), Some(caps)) = (self.journal.as_mut(), journaled.as_ref()) {
+            // 登録は同期を確かめてから応答する(失うと公開 ID が再起動後に未登録に戻り、
+            // 第三者が先に登録して乗っ取れる)。ただし同期はノードのロック下で行わず、
+            // 札を渡して、呼び出し側(サーバ)がロックを手放してから待つ。
+            match j.append(&crate::journal::Record::Mailbox { id: mailbox_id, caps }) {
+                Ok(()) => self.sync_ticket = Some(j.ticket()),
+                Err(_) => {
+                    // 記録できない登録は受け付けない(メモリ上の変更も取り消す)。
+                    match previous.flatten() {
+                        Some(old) => {
+                            if let Some(m) = self.mailboxes.get_mut(mailbox_id) {
+                                m.caps = old;
+                            }
+                        }
+                        None => {
+                            if let Some(m) = self.mailboxes.remove(mailbox_id) {
+                                self.total_bytes = self.total_bytes.saturating_sub(m.bytes);
+                                self.total_consumed =
+                                    self.total_consumed.saturating_sub(m.consumed.len());
+                            }
+                        }
+                    }
+                    self.maybe_compact();
+                    return Err(DeliveryError::PersistFailed);
+                }
+            }
+        }
+        self.maybe_compact();
+        Ok(())
+    }
+
+    /// 暗号文を預ける(`deposit_mem` を参照)。保管後の状態(期限の延長を含む)を記録する。
+    pub fn deposit(
+        &mut self,
+        mailbox_id: &[u8],
+        blob: Vec<u8>,
+        now: u64,
+        expires_at: u64,
+    ) -> DeliveryResult<[u8; 32]> {
+        // 同一内容の再預け入れ(期限の延長だけ)なら、本体ではなく期限だけを記録する。
+        let before = self.journal.is_some().then(|| {
+            let id = sha256(&blob);
+            self.mailboxes
+                .get(mailbox_id)
+                .and_then(|m| m.envelopes.iter().find(|e| e.id == id))
+                .map(|e| (e.deposited_at, e.expires_at))
+        });
+        let id = self.deposit_mem(mailbox_id, blob, now, expires_at)?;
+        if let (Some(j), Some(m)) = (self.journal.as_mut(), self.mailboxes.get(mailbox_id)) {
+            if let Some(e) = m.envelopes.iter().find(|e| e.id == id) {
+                // 期限切れだったものの再預け入れ(復活)は本体ごと記録する(再生で
+                // 先に期限切れとして捨てられていても復元できるように)。
+                let before = before.flatten().filter(|(_, exp)| *exp > now);
+                let _ = match before {
+                    Some(prev) if prev == (e.deposited_at, e.expires_at) => Ok(()),
+                    Some(_) => j.append(&crate::journal::Record::EnvelopeMeta {
+                        mailbox: mailbox_id,
+                        id: &e.id,
+                        deposited_at: e.deposited_at,
+                        expires_at: e.expires_at,
+                    }),
+                    None => j.append(&crate::journal::Record::Envelope {
+                        mailbox: mailbox_id,
+                        blob: &e.blob,
+                        deposited_at: e.deposited_at,
+                        expires_at: e.expires_at,
+                    }),
+                };
+            }
+        }
+        self.maybe_compact();
+        Ok(id)
+    }
+
+    /// 受領確認(Ack)。
+    pub fn ack(
+        &mut self,
+        mailbox_id: &[u8],
+        envelope_ids: &[[u8; 32]],
+        challenge: &[u8; 32],
+        expiry: u64,
+        proof: &[u8; HMAC_LEN],
+        now: u64,
+    ) -> DeliveryResult<usize> {
+        let n = self.ack_mem(mailbox_id, envelope_ids, challenge, expiry, proof, now)?;
+        self.journal_remove(mailbox_id, envelope_ids, n);
+        Ok(n)
+    }
+
+    /// 削除要求(Delete)。
+    pub fn delete(
+        &mut self,
+        mailbox_id: &[u8],
+        envelope_ids: &[[u8; 32]],
+        challenge: &[u8; 32],
+        expiry: u64,
+        proof: &[u8; HMAC_LEN],
+        now: u64,
+    ) -> DeliveryResult<usize> {
+        let n = self.delete_mem(mailbox_id, envelope_ids, challenge, expiry, proof, now)?;
+        self.journal_remove(mailbox_id, envelope_ids, n);
+        Ok(n)
+    }
+
+    /// 公開オブジェクトを保管する。`immutable` なら同一内容の再公開を期限の延長として
+    /// 受理する(`ObjectStore::put_immutable`)。保管後の状態を記録する。
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_object(
+        &mut self,
+        kind: u64,
+        key: &[u8],
+        version: u64,
+        object: Vec<u8>,
+        expires_at: u64,
+        now: u64,
+        immutable: bool,
+    ) -> DeliveryResult<()> {
+        // 同一内容の再公開(版・期限だけの更新)なら、本体ではなくそれだけを記録する。
+        let before = self.journal.is_some().then(|| {
+            self.objects
+                .stored(kind, key)
+                .filter(|o| o.object == object && o.expires_at > now)
+                .map(|o| (o.version, o.expires_at))
+        });
+        if immutable {
+            self.objects.put_immutable(kind, key, version, object, expires_at, now)?;
+        } else {
+            self.objects.put(kind, key, version, object, expires_at, now)?;
+        }
+        if let (Some(j), Some(o)) = (self.journal.as_mut(), self.objects.stored(kind, key)) {
+            let _ = match before.flatten() {
+                Some(prev) if prev == (o.version, o.expires_at) => Ok(()),
+                Some(_) => j.append(&crate::journal::Record::ObjectMeta {
+                    kind,
+                    key,
+                    version: o.version,
+                    expires_at: o.expires_at,
+                }),
+                None => j.append(&crate::journal::Record::Object {
+                    kind,
+                    key,
+                    version: o.version,
+                    object: &o.object,
+                    expires_at: o.expires_at,
+                    at: now,
+                }),
+            };
+        }
+        self.maybe_compact();
+        Ok(())
+    }
+
+    fn journal_remove(&mut self, mailbox_id: &[u8], ids: &[[u8; 32]], removed: usize) {
+        if removed == 0 {
+            return;
+        }
+        if let Some(j) = self.journal.as_mut() {
+            let _ = j.append(&crate::journal::Record::Remove { mailbox: mailbox_id, ids });
+        }
+        self.maybe_compact();
+    }
+
+    /// ジャーナルが生きているデータに比べて大きくなりすぎたら書き直す。
+    fn maybe_compact(&mut self) {
+        let live = self.total_bytes.saturating_add(self.objects.total_bytes());
+        if !self.journal.as_ref().is_some_and(|j| j.needs_compaction(live)) {
+            return;
+        }
+        if let Some(mut j) = self.journal.take() {
+            let _ = j.compact(self);
+            self.journal = Some(j);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn force_compact_for_test(&mut self) -> std::io::Result<()> {
+        let mut j = self.journal.take().ok_or_else(|| std::io::Error::other("no journal"))?;
+        let r = j.compact(self);
+        self.journal = Some(j);
+        r
+    }
+
+    /// 期限切れを即座に掃除する(1 秒に 1 回の制限を無視する。起動時の再生後に使う)。
+    pub(crate) fn purge_expired_now(&mut self, now: u64) {
+        self.last_sweep = None;
+        self.purge_all_expired(now);
+    }
+
+    /// 直前の操作がディスクへの同期を待つべきなら、その札を返す(登録の後)。
+    /// 呼び出し側はノードのロックを手放してから `SyncTicket::wait` すること。
+    pub fn take_sync_ticket(&mut self) -> Option<crate::journal::SyncTicket> {
+        self.sync_ticket.take()
+    }
+
+    pub(crate) fn attach_journal(&mut self, j: crate::journal::Journal) {
+        self.journal = Some(j);
+    }
+
+    /// 現在の生きている状態を、ジャーナルのレコード列として書き出す(圧縮用)。
+    pub(crate) fn for_each_live_record(
+        &self,
+        mut f: impl FnMut(&crate::journal::Record<'_>) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        use crate::journal::Record;
+        for (id, m) in &self.mailboxes {
+            f(&Record::Mailbox { id, caps: &m.caps })?;
+            for e in &m.envelopes {
+                f(&Record::Envelope {
+                    mailbox: id,
+                    blob: &e.blob,
+                    deposited_at: e.deposited_at,
+                    expires_at: e.expires_at,
+                })?;
+            }
+        }
+        for ((kind, key), o) in self.objects.iter() {
+            // 圧縮時点の生存状態は上限内なので、再生時に捨てる必要はない(at = 0)。
+            f(&Record::Object {
+                kind: *kind,
+                key,
+                version: o.version,
+                object: &o.object,
+                expires_at: o.expires_at,
+                at: 0,
+            })?;
+        }
+        Ok(())
+    }
+
+    // --- ジャーナルの再生(起動時)。上限・形式はここでも検査する ---
+
+    pub(crate) fn restore_mailbox(&mut self, id: &[u8], caps: Caps) {
+        if id.is_empty() || id.len() > MAX_MAILBOX_ID_LEN {
+            return;
+        }
+        if let Some(m) = self.mailboxes.get_mut(id) {
+            m.caps = caps;
+        } else if self.mailboxes.len() < MAX_MAILBOXES {
+            self.mailboxes.insert(
+                id.to_vec(),
+                Mailbox {
+                    caps,
+                    envelopes: Vec::new(),
+                    bytes: 0,
+                    consumed: HashMap::new(),
+                },
+            );
+        }
+    }
+
+    pub(crate) fn restore_envelope(
+        &mut self,
+        mailbox_id: &[u8],
+        blob: Vec<u8>,
+        deposited_at: u64,
+        expires_at: u64,
+        now: u64,
+    ) {
+        if blob.len() > MAX_BLOB_LEN {
+            return;
+        }
+        let Some(m) = self.mailboxes.get_mut(mailbox_id) else {
+            return;
+        };
+        let env = Envelope::new(blob, deposited_at, expires_at);
+        if let Some(existing) = m.envelopes.iter_mut().find(|e| e.id == env.id) {
+            existing.deposited_at = deposited_at;
+            existing.expires_at = expires_at;
+            return;
+        }
+        let cost = env.cost();
+        // 実行時の受け入れを再現する: 上限に当たったら、このレコードが書かれた時点
+        // (deposited_at)で期限切れだったものを捨てて再判定する。実行時も預け入れの
+        // 時点で同じものを捨てていたので、再生中の状態は実行時と同じく上限内に収まり、
+        // 期限切れのごみレコードが生きているレコードを押し出すことはない。
+        // (再生の時点ではなく記録の時点で判断するので、後で期限が延びたものは
+        // 捨てない — 延長は期限切れ前にしか起きず、期限切れ後の再預け入れは本体ごと
+        // 記録される。)
+        let _ = now;
+        let at = deposited_at;
+        if m.envelopes.len() >= MAX_ENVELOPES_PER_MAILBOX
+            || m.bytes.saturating_add(cost) > MAX_MAILBOX_BYTES
+        {
+            let freed = m.purge_expired(at);
+            self.total_bytes = self.total_bytes.saturating_sub(freed);
+        }
+        if self.total_bytes.saturating_add(cost) > MAX_TOTAL_ENVELOPE_BYTES {
+            self.purge_expired_now(at);
+        }
+        let Some(m) = self.mailboxes.get_mut(mailbox_id) else {
+            return;
+        };
+        if m.envelopes.len() >= MAX_ENVELOPES_PER_MAILBOX
+            || m.bytes.saturating_add(cost) > MAX_MAILBOX_BYTES
+            || self.total_bytes.saturating_add(cost) > MAX_TOTAL_ENVELOPE_BYTES
+        {
+            return;
+        }
+        m.bytes += cost;
+        self.total_bytes += cost;
+        m.envelopes.push(env);
+    }
+
+    pub(crate) fn restore_envelope_meta(
+        &mut self,
+        mailbox_id: &[u8],
+        id: &[u8; 32],
+        deposited_at: u64,
+        expires_at: u64,
+    ) {
+        if let Some(e) = self
+            .mailboxes
+            .get_mut(mailbox_id)
+            .and_then(|m| m.envelopes.iter_mut().find(|e| &e.id == id))
+        {
+            e.deposited_at = deposited_at;
+            e.expires_at = expires_at;
+        }
+    }
+
+    pub(crate) fn restore_remove(&mut self, mailbox_id: &[u8], ids: &[[u8; 32]]) {
+        let _ = self.remove_envelopes(mailbox_id, ids);
+    }
+}
+
 /// チャレンジの MAC(先頭 16 バイト)。
 fn challenge_tag(key: &[u8; 32], nonce: &[u8], expiry: u64) -> [u8; 16] {
     let mut msg = Vec::with_capacity(32 + nonce.len());
@@ -662,6 +1134,63 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn discovered_addresses_cannot_point_into_local_networks() {
+        for bad in [
+            "127.0.0.1:9393",
+            "10.0.0.5:80",
+            "192.168.1.1:80",
+            "172.16.0.1:9393",
+            "169.254.1.1:9393",
+            "0.0.0.0:9393",
+            "100.64.0.1:9393",
+            "[::1]:9393",
+            "[fe80::1]:9393",
+            "[fd00::1]:9393",
+            "[::ffff:127.0.0.1]:9393",
+            "localhost:9393",
+            "localhost.:9393",
+            "printer.local:631",
+            "127.1:22",
+            "2130706433:80",
+            "0x7f.1:80",
+            "10.1:80",
+            "router:80",
+            "nas.lan:445",
+            "db.internal:5432",
+            "box.home.arpa:80",
+            "localhost.localdomain:6379",
+            "ip6-localhost:9393",
+        ] {
+            assert!(!routable_discovered_addr(bad), "{bad}");
+        }
+        for ok in [
+            "8.8.8.8:9393",
+            "node.example.com:9393",
+            "abcdefghijklmnopqrstuvwxyz234567abcdefghijklmnopqrstuvw.onion:9393",
+            "[2001:4860::1]:9393",
+            "cafe.be:9393",
+            "deadbeef.example:9393",
+        ] {
+            assert!(routable_discovered_addr(ok), "{ok}");
+        }
+    }
+
+    #[test]
+    fn identical_reregistration_is_idempotent_and_excluded_peers_stay_out() {
+        let mut node = MailboxNode::new();
+        let caps = || Caps { read: [1; 32], ack: [2; 32], delete: [3; 32] };
+        node.register(b"m", caps(), None, 1000).unwrap();
+        // 同じ鍵なら証明なしで成功(やり直し)。違う鍵なら上書きの証明が要る。
+        node.register(b"m", caps(), None, 1001).unwrap();
+        let other = Caps { read: [9; 32], ack: [2; 32], delete: [3; 32] };
+        assert!(node.register(b"m", other, None, 1002).is_err());
+        // 除外したアドレスは、他から告知されてもピア表に入らない。
+        node.exclude_peer("abc.onion:9393");
+        node.announce_peers(vec!["ABC.onion:9393".to_string(), "x.example:1".to_string()], 5);
+        assert!(!node.list_peers().iter().any(|a| a.eq_ignore_ascii_case("abc.onion:9393")));
+    }
+
     #[test]
     fn peer_table_bounds_and_validation() {
         let mut node = MailboxNode::new();
@@ -1058,14 +1587,14 @@ mod tests {
         let proof = mailbox::prove(&delete_cap, &mbox, &overwrite_req(&evil), &ch, exp);
         node.register(&mbox, evil.clone(), Some((&ch, exp, &proof)), 1000)
             .unwrap();
-        // 同じチャレンジの再利用は拒否(リプレイ防止)。
-        let delete_cap2 =
-            mailbox::derive_capability(&master, b"node-1", &mbox, MailboxOp::Delete).unwrap();
-        let _ = delete_cap2;
-        // evil caps で上書きされたので、旧 delete 鍵は evil のもの。
-        // いずれにせよチャレンジは消費済みで拒否される。
+        // 全く同じ登録の再送は、状態を変えない冪等な成功(ケイパビリティが同一)。
+        assert!(node.register(&mbox, evil.clone(), Some((&ch, exp, &proof)), 1000).is_ok());
+        // 同じチャレンジで別の鍵に差し替えようとするのは拒否(リプレイ防止)。
+        // 現在の delete 鍵(evil のもの)で正しく作った証明でも、チャレンジは消費済み。
+        let evil2 = Caps { read: [8; 32], ack: [8; 32], delete: [8; 32] };
+        let proof2 = mailbox::prove(&evil.delete, &mbox, &overwrite_req(&evil2), &ch, exp);
         assert!(matches!(
-            node.register(&mbox, evil, Some((&ch, exp, &proof)), 1000),
+            node.register(&mbox, evil2, Some((&ch, exp, &proof2)), 1000),
             Err(DeliveryError::ChallengeInvalid)
         ));
     }

@@ -79,5 +79,20 @@ export function friendlyError(e: unknown): string {
     "dir sync failed": "データを保存できませんでした。空き容量とディスクの状態を確認してください",
     "lock poisoned": "内部エラーが発生しました。アプリを再起動してください",
   };
-  return map[raw] ?? "問題が発生しました。もう一度お試しください";
+  if (map[raw]) return map[raw];
+  // ネットワーク系のエラーはノードのアドレスなどが前に付くことがあるので、部分一致で探す。
+  const partial: [string, string][] = [
+    [
+      "peer device list expired",
+      "相手の端末情報の有効期限が切れています。相手がアプリを開いて情報が更新されるまで、送信・追加できません",
+    ],
+    ["peer not found", "相手が見つかりません。アカウント ID を確認してください"],
+    ["no nodes configured", "接続先のノードがありません。設定でノードを追加してください"],
+    ["display name required", "表示名を入力してください"],
+    ["profile too long", "表示名または自己紹介が長すぎます"],
+  ];
+  for (const [key, text] of partial) {
+    if (raw.includes(key)) return text;
+  }
+  return "問題が発生しました。もう一度お試しください";
 }

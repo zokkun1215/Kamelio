@@ -498,7 +498,7 @@ fn main() {
                 .flatten()
                 .map(|l| l.version + 1)
                 .unwrap_or(1);
-            if let Err(e) = client.publish_device_list(&mut conn, dl_version, now(), 14 * 86400, now() + 30 * 86400) {
+            if let Err(e) = client.publish_device_list(&mut conn, dl_version, now(), 30 * 86400, now() + 30 * 86400) {
                 eprintln!("warning: device list publish failed ({e:?}); posts may not verify");
             }
         }

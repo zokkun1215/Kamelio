@@ -102,14 +102,77 @@ export async function getDiscoveredNodes(): Promise<string[]> {
   return invoke<string[]>("get_discovered_nodes");
 }
 
+export interface HostingStatus {
+  phase: "idle" | "bootstrapping" | "launching" | "running" | "failed";
+  progress: number;
+  error: string | null;
+  persistent: boolean;
+}
+
 export interface NodeHostingInfo {
   enabled: boolean;
   onion_addr: string | null;
+  status: HostingStatus;
+}
+
+export const IDLE_HOSTING: NodeHostingInfo = {
+  enabled: false,
+  onion_addr: null,
+  status: { phase: "idle", progress: 0, error: null, persistent: true },
+};
+
+export interface GroupInfo {
+  id: string;
+  members: number;
+  is_creator: boolean;
+}
+
+export interface GroupMessageInfo {
+  id: string;
+  sender: string;
+  body: string;
+  at: number;
+}
+
+export async function createGroup(): Promise<string> {
+  if (!inTauri()) return "mock-group";
+  return invoke<string>("create_group");
+}
+
+export async function listGroups(): Promise<GroupInfo[]> {
+  if (!inTauri()) return [];
+  return invoke<GroupInfo[]>("list_groups");
+}
+
+export async function inviteToGroup(groupHex: string, accountHex: string): Promise<void> {
+  if (!inTauri()) return;
+  return invoke<void>("invite_to_group", { groupHex, accountHex });
+}
+
+export async function sendGroupMessage(groupHex: string, body: string): Promise<void> {
+  if (!inTauri()) return;
+  return invoke<void>("send_group_message", { groupHex, body });
+}
+
+export async function getGroupMessages(groupHex: string): Promise<GroupMessageInfo[]> {
+  if (!inTauri()) return [];
+  return invoke<GroupMessageInfo[]>("get_group_messages", { groupHex });
 }
 
 export async function getNodeHosting(): Promise<NodeHostingInfo> {
-  if (!inTauri()) return { enabled: false, onion_addr: null };
+  if (!inTauri()) return IDLE_HOSTING;
   return invoke<NodeHostingInfo>("get_node_hosting");
+}
+
+export interface PublishStatus {
+  needs_manual_publish: boolean;
+  last_publish: number;
+}
+
+/// 公開情報の状態(期限切れで手動の再公開が必要か)。
+export async function getPublishStatus(): Promise<PublishStatus> {
+  if (!inTauri()) return { needs_manual_publish: false, last_publish: 0 };
+  return invoke<PublishStatus>("get_publish_status");
 }
 
 export async function setNodeHosting(enabled: boolean): Promise<void> {

@@ -44,6 +44,20 @@ struct AppState {
     instance_lock: Mutex<Option<std::fs::File>>,
     /// ノードホスティング(オニオンサービス)のアドレス。起動済みなら Some。
     hosting_onion: Mutex<Option<String>>,
+    /// ノードホスティングの起動状況(UI 表示用)。
+    hosting_status: Mutex<engine::HostingStatus>,
+    /// アカウント状態(client / app_data)を差し替えるたびに増える世代番号。
+    /// 差し替えは persist_lock の下で、client を書き換える前に増やす。長い処理
+    /// (識別情報の公開など)は開始時の値と照合し、途中で別アカウントに
+    /// 切り替わっていたら中断する(別アカウントの鍵で署名・保存しない)。
+    session_gen: std::sync::atomic::AtomicU64,
+    /// 識別情報の公開を直列化する(手動と自動再公開の競合で古い内容が勝たないように)。
+    publish_lock: Mutex<()>,
+    /// 起動中のオニオンサービス(停止用ハンドル)。
+    hosting_service: Mutex<Option<kamelio_tor::tor::OnionService>>,
+    /// ホスティング用のノード本体。停止・再開をまたいで使い回す(同じジャーナルを
+    /// 二重に開かないため。保管内容は Vault と同じディレクトリに永続化される)。
+    hosting_server: Mutex<Option<std::sync::Arc<kamelio_net::server::NodeServer>>>,
     /// アクティブなアカウントの Vault パス。切り替えで変わる。
     vault_path: Mutex<PathBuf>,
     /// Vault を置くディレクトリ(不変)。インスタンスロック・シード・
@@ -215,6 +229,19 @@ pub(crate) fn now() -> u64 {
 pub(crate) fn persist_vault(state: &AppState) -> Result<(), String> {
     ensure_single_instance(state)?;
     let _guard = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
+    persist_vault_locked(state)
+}
+
+/// アカウント状態の差し替えを記録する(persist_lock を保持したまま、client を
+/// 書き換える前に呼ぶこと)。
+pub(crate) fn bump_session(state: &AppState) {
+    state
+        .session_gen
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// `persist_vault` の本体。呼び出し側が persist_lock を保持していること。
+pub(crate) fn persist_vault_locked(state: &AppState) -> Result<(), String> {
     // スナップショットの取得だけを client ロック下で行い、重いシール(Argon2id)と
     // 書き出しの間は client ロックを手放す(他のコマンドを待たせない)。
     // 書き出し順は persist_lock が保証する。
@@ -524,6 +551,7 @@ fn install_new_account(
     write_active_file(&state.vault_dir, &file);
     // 作成したアカウントがアクティブになる(サブアカウント追加は切り替えを兼ねる)。
     // それまでのアカウントの状態は永続化済みで、メモリ上の秘密は上書きでゼロ化される。
+    bump_session(state);
     *state.app_data.lock().map_err(|_| "lock poisoned")? = engine::AppData::new();
     *state.vault_path.lock().map_err(|_| "lock poisoned")? = path;
     *state.client.lock().map_err(|_| "lock poisoned")? = Some(client);
@@ -617,6 +645,7 @@ fn unlock(password: String, state: tauri::State<AppState>) -> Result<bool, Strin
     if let Some(file) = path.file_name().and_then(|f| f.to_str()) {
         register_account(&state.vault_dir, file, &hex);
     }
+    bump_session(&state);
     *state.client.lock().map_err(|_| "lock poisoned")? = Some(client);
     *state.entropy.lock().map_err(|_| "lock poisoned")? = Some(entropy);
     *state.password.lock().map_err(|_| "lock poisoned")? = Some(password);
@@ -692,6 +721,7 @@ fn switch_account(file: String, password: String, state: tauri::State<AppState>)
     register_account(&state.vault_dir, &file, &hex);
     write_active_file(&state.vault_dir, &file);
     *state.vault_path.lock().map_err(|_| "lock poisoned")? = path;
+    bump_session(&state);
     *state.client.lock().map_err(|_| "lock poisoned")? = Some(client);
     *state.entropy.lock().map_err(|_| "lock poisoned")? = Some(entropy);
     *state.password.lock().map_err(|_| "lock poisoned")? = Some(password);
@@ -736,6 +766,7 @@ fn reset_device(state: tauri::State<AppState>) -> Result<(), String> {
 #[tauri::command(async)]
 fn lock_app(state: tauri::State<AppState>) {
     let _guard = state.persist_lock.lock();
+    bump_session(&state);
     if let Ok(mut c) = state.client.lock() {
         *c = None;
     }
@@ -763,8 +794,8 @@ fn remove_stale_temp_files(dir: &std::path::Path, min_age: std::time::Duration) 
         let name = entry.file_name();
         let name = name.to_string_lossy();
         // 旧版は "kamelio-vault.tmp" 固定名で書いていた。これも同じく古いスナップショット。
-        let is_temp = (name.starts_with("kamelio-vault.bin.") && name.ends_with(".tmp"))
-            || name == "kamelio-vault.tmp";
+        // アカウントごとの Vault(kamelio-vault-<hex>.bin)の一時ファイルも対象。
+        let is_temp = name.starts_with("kamelio-vault") && name.ends_with(".tmp");
         if !is_temp {
             continue;
         }
@@ -815,6 +846,11 @@ fn main() {
                 app_data: Mutex::new(engine::AppData::new()),
                 instance_lock: Mutex::new(instance_lock),
         hosting_onion: Mutex::new(None),
+                hosting_status: Mutex::new(engine::HostingStatus::default()),
+                session_gen: std::sync::atomic::AtomicU64::new(0),
+                publish_lock: Mutex::new(()),
+                hosting_service: Mutex::new(None),
+                hosting_server: Mutex::new(None),
                 vault_path: Mutex::new(initial_vault),
                 vault_dir: dir.clone(),
             });
@@ -837,6 +873,7 @@ fn main() {
             engine::get_discovered_nodes,
             engine::set_nodes,
             engine::publish_identity,
+            engine::get_publish_status,
             engine::add_contact,
             engine::list_contacts,
             engine::send_dm,
@@ -848,6 +885,11 @@ fn main() {
             engine::get_comm_mode,
             engine::set_comm_mode,
             engine::verification_code_cmd,
+            engine::create_group,
+            engine::list_groups,
+            engine::invite_to_group,
+            engine::send_group_message,
+            engine::get_group_messages,
             engine::set_node_hosting,
             engine::get_node_hosting,
         ])

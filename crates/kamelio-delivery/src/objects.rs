@@ -107,6 +107,72 @@ impl ObjectStore {
         self.total_bytes
     }
 
+    /// 保管中の 1 件(期限は見ない。ジャーナル記録用)。
+    pub(crate) fn stored(&self, kind: u64, key: &[u8]) -> Option<&StoredObject> {
+        self.objects.get(&(kind, key.to_vec()))
+    }
+
+    /// 全件の走査(ジャーナル圧縮用)。
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&(u64, Vec<u8>), &StoredObject)> {
+        self.objects.iter()
+    }
+
+    /// ジャーナルの再生で 1 件を置く(版の規則は適用しない — 記録は保管後の状態)。
+    /// 形式・容量の上限と期限は検査する。
+    /// `at` はこのレコードが書かれた時刻(実行時の put の時刻)。上限に当たったら、
+    /// その時点で期限切れだったものを捨てて再判定する(実行時の受け入れの再現。
+    /// node の `restore_envelope` と同じ方針)。
+    pub(crate) fn restore(
+        &mut self,
+        kind: u64,
+        key: &[u8],
+        version: u64,
+        object: Vec<u8>,
+        expires_at: u64,
+        at: u64,
+    ) {
+        if object.len() > MAX_OBJECT_LEN || key.len() > MAX_OBJECT_KEY_LEN {
+            return;
+        }
+        let k = (kind, key.to_vec());
+        let new_cost = entry_cost(key, &object);
+        let over = |s: &Self| {
+            let old = s.objects.get(&k).map(|o| entry_cost(key, &o.object)).unwrap_or(0);
+            (!s.objects.contains_key(&k) && s.objects.len() >= MAX_OBJECTS)
+                || s.total_bytes.saturating_sub(old).saturating_add(new_cost) > MAX_TOTAL_OBJECT_BYTES
+        };
+        if over(self) {
+            self.purge_expired_now(at);
+            if over(self) {
+                return;
+            }
+        }
+        let old_cost = self.objects.get(&k).map(|o| entry_cost(key, &o.object)).unwrap_or(0);
+        self.objects.insert(
+            k,
+            StoredObject {
+                version,
+                object,
+                expires_at,
+            },
+        );
+        self.total_bytes = self.total_bytes.saturating_sub(old_cost).saturating_add(new_cost);
+    }
+
+    /// ジャーナルの再生で既存の 1 件の版・期限だけを更新する。
+    pub(crate) fn restore_meta(&mut self, kind: u64, key: &[u8], version: u64, expires_at: u64) {
+        if let Some(o) = self.objects.get_mut(&(kind, key.to_vec())) {
+            o.version = version;
+            o.expires_at = expires_at;
+        }
+    }
+
+    /// 期限切れを即座に掃除する(起動時の再生後に使う)。
+    pub(crate) fn purge_expired_now(&mut self, now: u64) {
+        self.last_sweep = None;
+        self.sweep_expired(now);
+    }
+
     /// 内容がキーから一意に決まる(自己証明の)オブジェクトを保管する。
     ///
     /// 既に同じ内容が保管されていれば、版に関係なく期限だけを延ばす

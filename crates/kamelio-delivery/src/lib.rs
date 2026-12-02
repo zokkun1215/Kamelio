@@ -11,8 +11,12 @@
 //! - リレーからの保存応答だけを配達完了として扱わない(§7.3)。
 //!   このクレートはあくまで保管層であり、E2EE 受領確認はセッション層の責務
 
+pub mod journal;
 pub mod node;
 pub mod objects;
 
-pub use node::{Caps, DeliveryError, DeliveryResult, Envelope, MailboxNode};
+pub use node::{
+    resolve_routable, routable_discovered_addr, valid_node_addr, Caps, DeliveryError, DeliveryResult, Envelope,
+    MailboxNode,
+};
 pub use objects::ObjectStore;

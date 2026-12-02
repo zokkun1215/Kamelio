@@ -205,6 +205,21 @@ impl Client {
         Ok(())
     }
 
+    /// 参加中のグループ ID 一覧(ソート済み)。
+    pub fn group_ids(&self) -> Vec<[u8; 32]> {
+        let mut out: Vec<[u8; 32]> = self.groups.keys().copied().collect();
+        out.sort();
+        out
+    }
+
+    /// グループの作成者か(招待/除去の権限を持つ)。
+    pub fn is_group_creator(&self, group: &[u8; 32]) -> bool {
+        self.groups
+            .get(group)
+            .map(|g| g.creator == self.account().account_id())
+            .unwrap_or(false)
+    }
+
     /// グループのメンバー一覧。
     pub fn group_members(&self, group: &[u8; 32]) -> Vec<MemberEntry> {
         self.groups

@@ -5,6 +5,8 @@
 //!   --advertise host:port  ピアに告知する自分の公開アドレス
 //!   --gossip-interval sec  ゴシップ間隔(既定 300 秒)
 //!   --onion nickname       オニオンサービスとしても公開(NAT 内から到達可能)
+//!   --state path           保管内容をこのファイルに永続化する(再起動後も残る)。
+//!                          ケイパビリティを含むので、本人だけが読める場所に置くこと
 //!
 //! ノードは暗号文の保管と受け渡しだけを行い、平文・通信相手・
 //! アカウント情報を知らない(§1 の設計思想)。
@@ -38,10 +40,41 @@ const GOSSIP_FANOUT: usize = 8;
 
 /// ピアと 1 回ゴシップする。自分のアドレスと既知の一覧を告知し、
 /// 相手の一覧を持ち帰る。成否を返す。
-fn gossip_once(node: &Arc<Mutex<MailboxNode>>, peer: &str, advertise: Option<&str>) -> bool {
-    let mut client = match NodeClient::connect(peer) {
-        Ok(c) => c,
-        Err(_) => return false,
+/// ゴシップ用の接続手段。オニオンサービスとして公開しているときは Tor の
+/// 分離回路を使う(clearnet で自分の .onion アドレスを告知すると、接続元の
+/// IP とアドレスが結びつき、オニオンサービスの匿名性が崩れる)。
+type Connector = Box<dyn Fn(&str) -> Option<kamelio_net::BoxedNodeClient> + Send + Sync>;
+
+/// ゴシップ用の Tor 回路分離トークン(クライアント用途の回路と分ける)。
+#[cfg(feature = "onion")]
+const GOSSIP_ISOLATION: [u8; 32] = *b"kamelio-node-gossip-isolation!!!";
+
+fn tcp_connector(seeds: Vec<String>) -> Connector {
+    Box::new(move |peer: &str| {
+        // シード(運用者の明示的な指定)以外は、解決結果が外部から到達可能な IP の
+        // ときだけ、その解決済み IP に接続する(他ノードが教えた名前で手元の
+        // ネットワークに接続させない。検査後の名前の付け替えも効かない)。
+        let target = if seeds.iter().any(|s| s == peer) {
+            peer.to_string()
+        } else {
+            kamelio_delivery::resolve_routable(peer)?.to_string()
+        };
+        NodeClient::connect(&target).ok().map(|c| {
+            let s: Box<dyn kamelio_net::IoStream> = Box::new(c.into_stream());
+            NodeClient::over_stream(s)
+        })
+    })
+}
+
+fn gossip_once(
+    node: &Arc<Mutex<MailboxNode>>,
+    peer: &str,
+    advertise: Option<&str>,
+    connect: &Connector,
+) -> bool {
+    let mut client = match connect(peer) {
+        Some(c) => c,
+        None => return false,
     };
     // 告知セット: 自分自身 + 現在知っているピア(新しい順に絞る)。
     let mut announce: Vec<String> = Vec::new();
@@ -78,6 +111,12 @@ fn main() {
     let mut advertise: Option<String> = None;
     let mut onion_nick: Option<String> = None;
     let mut interval: u64 = 300;
+    let mut state_path: Option<std::path::PathBuf> = None;
+    // オニオン公開時は Tor 経由に差し替える(onion 機能なしのビルドでは差し替えない)。
+    #[cfg_attr(not(feature = "onion"), allow(unused_mut))]
+    let mut connector: Connector = tcp_connector(Vec::new());
+    #[cfg_attr(not(feature = "onion"), allow(unused_mut))]
+    let mut own_onion: Option<String> = None;
 
     let mut args = std::env::args().skip(1);
     let mut positional_taken = false;
@@ -94,6 +133,14 @@ fn main() {
                     onion_nick = Some(v);
                 }
             }
+            "--state" => match args.next() {
+                Some(v) => state_path = Some(std::path::PathBuf::from(v)),
+                None => {
+                    // 値がないまま起動すると、保存されていると誤解したままメモリだけで動く。
+                    eprintln!("kamelio-node: --state requires a file path");
+                    std::process::exit(2);
+                }
+            },
             "--gossip-interval" => {
                 if let Some(v) = args.next() {
                     if let Ok(n) = v.parse() {
@@ -111,7 +158,21 @@ fn main() {
 
     eprintln!("kamelio-node: listening on {listen}");
     eprintln!("kamelio-node: v1 TCP transport - use Tor in production (overview section 10)");
-    let server = Arc::new(NodeServer::new(MailboxNode::new()));
+    let mailbox_node = match &state_path {
+        Some(p) => match kamelio_delivery::journal::open_node(p, now()) {
+            Ok(n) => {
+                eprintln!("kamelio-node: state persisted to {}", p.display());
+                n
+            }
+            Err(e) => {
+                // 永続化先が使えないまま起動すると、利用者は保存されていると誤解する。
+                eprintln!("kamelio-node: cannot open state file {}: {e}", p.display());
+                std::process::exit(1);
+            }
+        },
+        None => MailboxNode::new(),
+    };
+    let server = Arc::new(NodeServer::new(mailbox_node));
     let node = server.node();
 
     // シードと自分自身をピアテーブルの初期値にする。
@@ -146,10 +207,38 @@ fn main() {
                         // advertise に指定がなければオニオンアドレスを公開アドレスにする。
                         let effective = advertise.clone().unwrap_or_else(|| onion_addr.clone());
                         advertise = Some(effective);
-                        let t = now();
+                        // 自分の .onion アドレスは自分のピア表に入れない。入れると clearnet の
+                        // 受付に来た誰にでも ListNodes で返り、ホストの IP と結びつく。
+                        // アドレスは Tor 経由のゴシップ(advertise)でだけ広める。
                         if let Ok(mut n) = node_for_handler.lock() {
-                            n.announce_peers(std::iter::once(onion_addr), t);
+                            n.exclude_peer(&onion_addr);
                         }
+                        if advertise.as_deref() != Some(onion_addr.as_str()) {
+                            // clearnet の告知アドレスと .onion を同じゴシップで流すと、両者が
+                            // 結びつく。明示的な --advertise がある場合は .onion を告知しない。
+                            eprintln!(
+                                "kamelio-node: note: --advertise is set, so the onion address is not announced via gossip; \
+                                 pass --advertise {onion_addr} to announce it instead"
+                            );
+                        }
+                        own_onion = Some(onion_addr);
+                        // 以後のゴシップはすべて Tor の分離回路で行う(ホストの IP を出さない)。
+                        let rt: &'static kamelio_tor::tor::TorRuntime = rt;
+                        connector = Box::new(move |peer: &str| {
+                            // ホスト名のピアは Tor の出口で解決する(手元の DNS を使わない)。
+                            let stream = match kamelio_tor::addr::NodeAddr::parse(peer) {
+                                Ok(addr) => rt.connect_isolated(&addr, &GOSSIP_ISOLATION).ok()?,
+                                Err(kamelio_tor::addr::AddrError::HostnameUnsupported) => {
+                                    let (host, port) = peer.rsplit_once(':')?;
+                                    let port: u16 = port.parse().ok()?;
+                                    rt.connect_hostname_isolated(host, port, &GOSSIP_ISOLATION)
+                                        .ok()?
+                                }
+                                Err(_) => return None,
+                            };
+                            let s: Box<dyn kamelio_net::IoStream> = Box::new(stream);
+                            Some(NodeClient::over_stream(s))
+                        });
                     }
                     Err(e) => eprintln!("kamelio-node: onion service failed: {e}"),
                 }
@@ -177,11 +266,15 @@ fn main() {
             };
             // 先頭(新しい順)から fanout 件。単純だが、成功で時刻が
             // 更新されるため自然にローテーションする。
+            // 自分自身は除く。シード以外で手元のネットワークを指すアドレスにも
+            // 接続しない(他ノードが教えたアドレスで内部ネットワークを探らせない)。
+            let peers: Vec<String> = peers
+                .into_iter()
+                .filter(|p| Some(p) != advertise.as_ref() && Some(p) != own_onion.as_ref())
+                .filter(|p| seeds.contains(p) || kamelio_delivery::routable_discovered_addr(p))
+                .collect();
             for peer in peers.into_iter().take(GOSSIP_FANOUT) {
-                if Some(&peer) == advertise.as_ref() {
-                    continue;
-                }
-                gossip_once(&node, &peer, advertise.as_deref());
+                gossip_once(&node, &peer, advertise.as_deref(), &connector);
             }
         });
     }

@@ -23,6 +23,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub const MAX_CONNECTIONS: usize = 256;
 /// 読み書き 1 回あたりのタイムアウト(アイドル接続の切断)。
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
+/// 登録の応答前に、ジャーナルの同期を待つ上限。
+const SYNC_WAIT: Duration = Duration::from_secs(5);
 /// 1 フレームの受信に許す総時間。
 const FRAME_DEADLINE: Duration = Duration::from_secs(60);
 /// 1 接続の最大寿命。
@@ -199,10 +201,26 @@ impl NodeServer {
 
     /// リクエスト 1 件を処理する(トランスポート非依存)。
     pub fn handle(node: &Arc<Mutex<MailboxNode>>, req: &Request) -> Response {
-        let mut node = match node.lock() {
-            Ok(n) => n,
-            Err(_) => return Response::Error("internal".into()),
+        let (resp, ticket) = {
+            let mut guard = match node.lock() {
+                Ok(n) => n,
+                Err(_) => return Response::Error("internal".into()),
+            };
+            let resp = Self::handle_locked(&mut guard, req);
+            (resp, guard.take_sync_ticket())
         };
+        // 永続化つきノードでの登録は、ディスクへの同期を確かめてから応答する
+        // (ロックを手放してから待つので、他のリクエストは止めない)。同期を確認
+        // できなければ成功とは答えない(クライアントは後で登録し直す)。
+        if let Some(t) = ticket {
+            if !t.wait(SYNC_WAIT) {
+                return Response::Error(format!("{:?}", kamelio_delivery::DeliveryError::PersistFailed));
+            }
+        }
+        resp
+    }
+
+    fn handle_locked(node: &mut MailboxNode, req: &Request) -> Response {
         let t = now();
         match req {
             Request::Challenge => {
@@ -292,11 +310,12 @@ impl NodeServer {
                 version,
                 object,
                 expires_at,
-            } if *kind == crate::protocol::objkind::ROOT_KEY => match node
-                .objects
-                .put_immutable(*kind, key, *version, object.clone(), *expires_at, t)
-            {
-                // 内容は鍵から一意に決まるので、同じ内容の再公開は版に関係なく期限を延ばす。
+            } if *kind == crate::protocol::objkind::ROOT_KEY
+                || *kind == crate::protocol::objkind::POST =>
+            match node.put_object(*kind, key, *version, object.clone(), *expires_at, t, true) {
+                // ルート鍵は内容が鍵から一意に決まり、投稿は不変(版は常に 1)。
+                // どちらも同じ内容の再公開は版に関係なく期限だけを延ばす(投稿者による
+                // 期限前の再公開を可能にする。第三者が同じ内容で延長しても害はない)。
                 Ok(()) => Response::Ok,
                 Err(e) => Response::Error(format!("{e:?}")),
             },
@@ -306,10 +325,7 @@ impl NodeServer {
                 version,
                 object,
                 expires_at,
-            } => match node
-                .objects
-                .put(*kind, key, *version, object.clone(), *expires_at, t)
-            {
+            } => match node.put_object(*kind, key, *version, object.clone(), *expires_at, t, false) {
                 Ok(()) => Response::Ok,
                 Err(e) => Response::Error(format!("{e:?}")),
             },
@@ -548,6 +564,24 @@ mod tests {
         let mut src2: &[u8] = &[7u8; 10];
         let ok = read_frame_body(&mut src2, 10, Instant::now() + FRAME_DEADLINE).unwrap();
         assert_eq!(ok, vec![7u8; 10]);
+    }
+
+    #[test]
+    fn identical_post_reput_extends_expiry() {
+        let node = Arc::new(Mutex::new(MailboxNode::new()));
+        let put = |object: Vec<u8>, expires_at: u64| Request::PutObject {
+            kind: crate::protocol::objkind::POST,
+            key: vec![1u8; 56],
+            version: 1,
+            object,
+            expires_at,
+        };
+        let t = now();
+        assert!(matches!(NodeServer::handle(&node, &put(b"post".to_vec(), t + 60)), Response::Ok));
+        // 同じ内容・同じ版の再公開は受理される(期限の延長)。
+        assert!(matches!(NodeServer::handle(&node, &put(b"post".to_vec(), t + 3600)), Response::Ok));
+        // 内容が違えば従来どおり同版の差し替えは拒否。
+        assert!(matches!(NodeServer::handle(&node, &put(b"evil".to_vec(), t + 3600)), Response::Error(_)));
     }
 
     #[test]

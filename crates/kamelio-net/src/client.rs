@@ -98,6 +98,11 @@ impl<S: Read + Write> NodeClient<S> {
         NodeClient { stream }
     }
 
+    /// 内側のストリームを取り出す(別の型のクライアントに包み直す用)。
+    pub fn into_stream(self) -> S {
+        self.stream
+    }
+
     /// ストリームを型消去して返す。
     pub fn boxed(self) -> BoxedNodeClient
     where

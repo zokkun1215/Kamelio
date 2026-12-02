@@ -354,8 +354,8 @@ impl Client {
         expires_at: u64,
     ) -> ClientResult<()> {
         let key = post_key(account, device, seq);
-        // 投稿は不変なので version は常に 1 でよい(同一キーへの再 put は
-        // 冪等性のため許容しないが、内容は同一のはず)。
+        // 投稿は不変なので version は常に 1。ノードは同じ内容の再 put を
+        // 期限の延長として受理する(put_immutable)ので、期限前の再公開にも使える。
         client
             .put_object(kinds::POST, &key, 1, object, expires_at)
             .map_err(|_| ClientError::Network)?;

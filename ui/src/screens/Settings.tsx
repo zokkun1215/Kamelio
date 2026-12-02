@@ -3,7 +3,7 @@ import { ScreenHeader } from "../components/ScreenHeader";
 import { Icon, type IconName } from "../components/Icon";
 import { Button } from "../components/Button";
 import { useUiStore } from "../store";
-import { getAccountId, getCommMode, getDiscoveredNodes, getNodeHosting, getNodes, listAccounts, lockApp, publishIdentity, setCommMode, setNodeHosting, setNodes, switchAccount, type AccountInfo, type NodeHostingInfo } from "../backend";
+import { getAccountId, getPublishStatus, getCommMode, getDiscoveredNodes, getNodeHosting, getNodes, listAccounts, lockApp, publishIdentity, setCommMode, setNodeHosting, setNodes, switchAccount, type AccountInfo, type NodeHostingInfo, IDLE_HOSTING } from "../backend";
 import { friendlyError } from "../format";
 
 // kamelio 固有の設定: 通信モード(§5)・相互検証(§14)・端末リンク(§18)
@@ -66,6 +66,29 @@ const muted: React.CSSProperties = {
   margin: "0 0 12px",
 };
 
+// ノード(オニオンサービス)の起動状況の表示文。
+function hostingStatusText(h: NodeHostingInfo): string {
+  if (h.onion_addr) {
+    return h.status.persistent
+      ? `公開中: ${h.onion_addr}`
+      : `公開中: ${h.onion_addr}(保存先を使えないため、預かった暗号文はアプリを閉じると消えます)`;
+  }
+  switch (h.status.phase) {
+    case "bootstrapping":
+      return h.status.progress > 0
+        ? `Tor に接続しています… ${h.status.progress}%`
+        : "Tor に接続しています…";
+    case "launching":
+      return "オニオンサービスを公開しています…(Tor 網に行き渡るまで数分かかることがあります)";
+    case "failed":
+      return h.status.error === "launch"
+        ? "ノードを公開できませんでした。10 分ごとに自動で再試行します"
+        : "Tor に接続できませんでした。ネットワークを確認してください。10 分ごとに自動で再試行します";
+    default:
+      return "まもなく起動します…";
+  }
+}
+
 export function SettingsScreen() {
   const setUnlocked = useUiStore((s) => s.setUnlocked);
   const resetSession = useUiStore((s) => s.resetSession);
@@ -88,7 +111,14 @@ export function SettingsScreen() {
   const [commMode, setCommModeState] = React.useState<TorMode>("standard");
 
   // ノードホスティング(オニオンサービスとしての公開)。
-  const [hosting, setHostingInfo] = React.useState<NodeHostingInfo>({ enabled: false, onion_addr: null });
+  const [hosting, setHostingInfo] = React.useState<NodeHostingInfo>(IDLE_HOSTING);
+  // 公開情報が期限切れで、自動では出し直せない(手動の再公開が必要)。
+  const [needsRepublish, setNeedsRepublish] = React.useState(false);
+  React.useEffect(() => {
+    getPublishStatus()
+      .then((s) => setNeedsRepublish(s.needs_manual_publish))
+      .catch(() => {});
+  }, []);
   const [hostingBusy, setHostingBusy] = React.useState(false);
 
   React.useEffect(() => {
@@ -108,6 +138,23 @@ export function SettingsScreen() {
     }, 15000);
     return () => clearInterval(t);
   }, []);
+
+  // ノードの起動中は進捗を見せるため、短い間隔で状態を取り直す。
+  // オンにした直後は起動スレッドがまだ状態を更新していない(idle のまま)ことがあるので、
+  // アドレスが出るまでは起動中として扱う。
+  const hostingStarting =
+    hosting.enabled &&
+    !hosting.onion_addr &&
+    (hosting.status.phase === "idle" ||
+      hosting.status.phase === "bootstrapping" ||
+      hosting.status.phase === "launching");
+  React.useEffect(() => {
+    if (!hostingStarting) return;
+    const t = setInterval(() => {
+      getNodeHosting().then(setHostingInfo).catch(() => {});
+    }, 1500);
+    return () => clearInterval(t);
+  }, [hostingStarting]);
 
   const changeMode = async (m: TorMode) => {
     const prev = commMode;
@@ -132,7 +179,7 @@ export function SettingsScreen() {
       if (next) {
         showToast("ノードを起動しています。Tor の準備に数十秒かかることがあります");
       } else {
-        showToast("次回の起動時からノードを停止します");
+        showToast("ノードを停止しました");
       }
     } catch (e) {
       showToast(friendlyError(e));
@@ -168,6 +215,7 @@ export function SettingsScreen() {
     setPublishBusy(true);
     try {
       await publishIdentity(displayName.trim(), "");
+      setNeedsRepublish(false);
       showToast("ノードに公開しました。アカウント ID を相手に伝えられます");
     } catch (e) {
       showToast(friendlyError(e));
@@ -374,7 +422,7 @@ export function SettingsScreen() {
             Tor オニオンサービスとして公開されるため、ポート開放は不要で、あなたの IP アドレスは
             公開されません。メッセージの保管と受け渡しを仲介するだけで、内容を読むことは
             できません(すべてエンドツーエンドで暗号化されています)。
-            停止は次回のアプリ起動時に反映されます。
+            オフにするとすぐに停止します。預かっている暗号文はこの端末に保存され、期限(最長 30 日)が来るまでは、再びオンにしたときに受け渡しを再開します。
           </p>
           {hosting.enabled && (
             <div
@@ -388,9 +436,7 @@ export function SettingsScreen() {
                 overflowWrap: "anywhere",
               }}
             >
-              {hosting.onion_addr
-                ? `公開中: ${hosting.onion_addr}`
-                : "起動中…(Tor の準備が整うとアドレスが表示されます)"}
+              {hostingStatusText(hosting)}
             </div>
           )}
         </div>
@@ -400,7 +446,14 @@ export function SettingsScreen() {
         <p style={muted}>
           表示名を公開すると、あなたのアカウント ID を知る相手が、ノード経由であなたを
           見つけてメッセージを送れるようになります。配送先(メールボックス)も公開されます。
+          公開した情報は、アプリを開いている間に自動で更新されます。
         </p>
+        {needsRepublish && (
+          <p role="alert" style={{ ...muted, color: "var(--red)" }}>
+            以前に公開した情報の有効期限が切れています。このままでは相手から見つけてもらえず、
+            メッセージも届きません。表示名を入力して、もう一度公開してください。
+          </p>
+        )}
         <div style={{ display: "flex", gap: 8 }}>
           <input
             className="text-input"
