@@ -5,7 +5,7 @@ import { Icon } from "../components/Icon";
 import { conversations } from "../mock/data";
 import { useUiStore } from "../store";
 import { friendlyError, fullDateTime, messageTime } from "../format";
-import { getConversation, pollMessages, sendDm as backendSendDm, type MessageInfo } from "../backend";
+import { getConversation, pollMessages, sendDm as backendSendDm, verificationCode, type MessageInfo } from "../backend";
 
 const ACCOUNT_HEX = /^[0-9a-f]{64}$/;
 
@@ -17,6 +17,19 @@ function RealConversation({ account }: { account: string }) {
   const [sendErr, setSendErr] = React.useState<string | null>(null);
   const bottomRef = React.useRef<HTMLDivElement>(null);
   const showToast = useUiStore((s) => s.showToast);
+
+  // 相互検証コード(§14)。相手と読み上げて照合する。
+  const [verifyOpen, setVerifyOpen] = React.useState(false);
+  const [codeGroups, setCodeGroups] = React.useState<string[] | null>(null);
+  const openVerify = async () => {
+    try {
+      const groups = await verificationCode(account);
+      setCodeGroups(groups);
+      setVerifyOpen(true);
+    } catch (e) {
+      showToast(friendlyError(e));
+    }
+  };
 
   const reload = React.useCallback(() => {
     getConversation(account).then(setMsgs).catch(() => {});
@@ -67,9 +80,62 @@ function RealConversation({ account }: { account: string }) {
     <div style={{ display: "flex", flexDirection: "column", height: "100%", minHeight: "100vh" }}>
       <ScreenHeader
         title="暗号化された会話"
-        subtitle="未検証 ・ アカウント ID の出所を確認してください"
+        subtitle="本人確認は「相互検証」で行えます"
         showBack
-      />
+      >
+        <button
+          type="button"
+          onClick={() => void openVerify()}
+          aria-label="相互検証コードを表示"
+          style={{ background: "none", border: "none", cursor: "pointer", color: "var(--blue)", display: "flex", alignItems: "center", gap: 4, fontSize: 13, fontWeight: 700 }}
+        >
+          <Icon name="key" size={16} />
+          相互検証
+        </button>
+      </ScreenHeader>
+      {verifyOpen && codeGroups && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="相互検証コード"
+          style={{ position: "fixed", inset: 0, zIndex: 50, display: "flex", alignItems: "center", justifyContent: "center", backgroundColor: "rgba(91,112,131,0.4)", padding: 16 }}
+          onClick={() => setVerifyOpen(false)}
+        >
+          <div
+            style={{ backgroundColor: "var(--black)", borderRadius: 16, padding: 20, maxWidth: 400, width: "100%", border: "1px solid var(--border)" }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h2 style={{ fontSize: 18, fontWeight: 800, margin: "0 0 8px" }}>相互検証コード</h2>
+            <p style={{ color: "var(--text-secondary)", fontSize: 13, lineHeight: "18px", margin: "0 0 12px" }}>
+              相手と会うか通話しながら読み上げて照合します。12 組すべてが相手の画面と一致すれば、
+              間に第三者がいないことが確認できます。一致しなければ連絡を止めてください。
+            </p>
+            <div
+              style={{
+                display: "grid",
+                gridTemplateColumns: "repeat(4, minmax(0, 1fr))",
+                gap: "8px 12px",
+                fontFamily: "ui-monospace, Consolas, monospace",
+                fontSize: 19,
+                fontWeight: 700,
+                letterSpacing: 1,
+                textAlign: "center",
+              }}
+            >
+              {codeGroups.map((g, i) => (
+                <span key={i}>{g}</span>
+              ))}
+            </div>
+            <button
+              type="button"
+              onClick={() => setVerifyOpen(false)}
+              style={{ marginTop: 16, width: "100%", padding: "10px 0", borderRadius: "var(--radius-pill)", border: "none", backgroundColor: "var(--blue)", color: "#fff", fontWeight: 700, fontSize: 15, cursor: "pointer" }}
+            >
+              閉じる
+            </button>
+          </div>
+        </div>
+      )}
       <div style={{ flex: 1, overflowY: "auto", padding: "12px 16px" }}>
         <div
           style={{

@@ -491,6 +491,16 @@ fn main() {
             if let Err(e) = client.publish_root_key(&mut conn, now(), now() + 30 * 86400) {
                 eprintln!("warning: root key publish failed ({e:?}); discovery by account id may not work");
             }
+            // 投稿の検証には端末リストが必要。ノードの現行版を観測して +1 で公開する
+            // (CLI は端末リストの版をローカル管理しない簡易方式。観測失敗時は 1)。
+            let dl_version = Client::fetch_device_list(&mut conn, &aid, &client.account().root().verifying_key())
+                .ok()
+                .flatten()
+                .map(|l| l.version + 1)
+                .unwrap_or(1);
+            if let Err(e) = client.publish_device_list(&mut conn, dl_version, now(), 14 * 86400, now() + 30 * 86400) {
+                eprintln!("warning: device list publish failed ({e:?}); posts may not verify");
+            }
         }
         "read-profile" => {
             require_args(&args, 5, "read-profile <node> <account-hex> <rootvk-hex>");

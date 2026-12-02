@@ -59,6 +59,14 @@ pub struct AppData {
     pub messages: Vec<StoredMessage>,
     /// 通信モード(§5)。既定は standard。
     pub comm_mode: CommMode,
+    /// 端末リストの公開版(単調増加)。ノードは同版の再公開を拒否するため、
+    /// 公開のたびに進める。ローカルで管理し、ノードの巻き戻しに騙されない。
+    pub device_list_version: u64,
+    /// プレキーバンドルの公開 epoch(同じく単調増加が必要)。
+    pub bundle_epoch: u64,
+    /// ピア交換で自動発見したノード(到達確認済みのものだけ)。
+    /// 手動設定 nodes とは別に保持し、UI で区別できるようにする。
+    pub discovered_nodes: Vec<String>,
 }
 
 impl AppData {
@@ -68,8 +76,50 @@ impl AppData {
             contacts: Vec::new(),
             messages: Vec::new(),
             comm_mode: CommMode::Standard,
+            device_list_version: 0,
+            bundle_epoch: 0,
+            discovered_nodes: Vec::new(),
         }
     }
+}
+
+/// 自動発見ノードの保持上限。
+const MAX_DISCOVERED: usize = 32;
+
+/// ノードアドレスの形式検査(kamelio-delivery::valid_node_addr と同じ規則)。
+/// 到達性は別途プローブで確認する。
+fn valid_node_addr(addr: &str) -> bool {
+    if addr.len() < 5 || addr.len() > 320 {
+        return false;
+    }
+    if addr.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    let (_, port) = match addr.rsplit_once(':') {
+        Some(x) => x,
+        None => return false,
+    };
+    if port.parse::<u16>().is_err() {
+        return false;
+    }
+    !addr.split(':').next().unwrap_or("").is_empty()
+}
+
+/// 手動 + 自動発見の実効ノード一覧(重複なし、上限つき)。
+///
+/// 巡回は逐次接続なので、アクティブに使う数は現実的な上限に絞る。
+/// 手動設定を優先し、発見分はその後ろに並ぶ(発見リスト自体は
+/// 予備として多めに保持する)。
+const MAX_EFFECTIVE: usize = 16;
+fn effective_nodes(d: &AppData) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for a in d.nodes.iter().chain(d.discovered_nodes.iter()) {
+        if !out.contains(a) {
+            out.push(a.clone());
+        }
+    }
+    out.truncate(MAX_EFFECTIVE);
+    out
 }
 
 /// メッセージ履歴の上限(全体)。古いものから落とす。
@@ -168,9 +218,20 @@ pub fn app_data_to_cbor(d: &AppData) -> Vec<u8> {
     };
     kamelio_cbor::encode(&Value::map(vec![
         ("nodes", nodes),
+        (
+            "dnodes",
+            Value::Array(
+                d.discovered_nodes
+                    .iter()
+                    .map(|n| Value::text(n.clone()))
+                    .collect(),
+            ),
+        ),
         ("contacts", contacts),
         ("messages", messages),
         ("mode", Value::text(mode_text)),
+        ("dlver", Value::Uint(d.device_list_version)),
+        ("bepoch", Value::Uint(d.bundle_epoch)),
     ]))
     .unwrap_or_default()
 }
@@ -185,6 +246,11 @@ pub fn app_data_from_cbor(bytes: &[u8]) -> AppData {
     };
     out.nodes = ad_texts(&v, "nodes");
     out.nodes.truncate(MAX_NODES);
+    out.discovered_nodes = ad_texts(&v, "dnodes");
+    out.discovered_nodes.retain(|a| valid_node_addr(a));
+    out.discovered_nodes.truncate(MAX_DISCOVERED);
+    out.device_list_version = v.get_uint("dlver").unwrap_or(0);
+    out.bundle_epoch = v.get_uint("bepoch").unwrap_or(0);
     out.comm_mode = match v.get_text("mode") {
         Some("relay") => CommMode::Relay,
         Some("onion") => CommMode::Onion,
@@ -343,11 +409,17 @@ fn register_mailbox(state: &AppState, client: &Client, addr: &str) -> Result<Vec
 }
 
 /// 自分の配送先リスト(プロフィール公開用)。
+/// 配送先として公開するノードの上限。送信者は全配送先へ並行して預け入れる
+/// ため、増やしすぎると送信コストが跳ねる。手動設定が先頭に来るので、
+/// 利用者の選んだノードが必ず優先される。
+const MAX_DESTINATIONS: usize = 4;
+
 fn own_destinations(client: &Client, nodes: &[String]) -> Vec<Destination> {
     let master = client.account().device().mailbox_master();
     let device_id = client.account().device().device_id();
     nodes
         .iter()
+        .take(MAX_DESTINATIONS)
         .map(|addr| Destination {
             node_id: addr.as_bytes().to_vec(),
             mailbox_id: mailbox_id_for(master, addr.as_bytes()).to_vec(),
@@ -416,6 +488,16 @@ pub fn get_nodes(state: tauri::State<AppState>) -> Vec<String> {
         .map(|d| d.nodes.clone())
         .unwrap_or_default()
 }
+/// 自動発見したノード一覧(読み取り専用。手動 nodes とは別管理)。
+#[tauri::command]
+pub fn get_discovered_nodes(state: tauri::State<AppState>) -> Vec<String> {
+    state
+        .app_data
+        .lock()
+        .map(|d| d.discovered_nodes.clone())
+        .unwrap_or_default()
+}
+
 
 /// ノードを設定し、各ノードにメールボックスを登録する。
 /// 接続できないノードがあっても登録できたものは残し、最初の失敗を報告する。
@@ -448,6 +530,105 @@ pub fn set_nodes(nodes: Vec<String>, state: tauri::State<AppState>) -> Result<()
     }
 }
 
+/// 発見の試行間隔(秒)。ポーリングごとに時刻を見て、この間隔を超えたら走る。
+const DISCOVERY_INTERVAL: u64 = 600;
+/// 1 回の発見でプローブする未知アドレスの上限(ポーリングを長く塞がない)。
+const DISCOVERY_PROBES: usize = 4;
+/// 告知・収集に使う既知ノードの上限。
+const DISCOVERY_FANOUT: usize = 8;
+
+static LAST_DISCOVERY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// seeds.txt(Vault と同じディレクトリ)からブートストラップシードを読む。
+/// 1 行 1 アドレス、空行と '#' で始まる行は無視。手動設定ノードと同じく、
+/// 発見の最初の足がかりになる(BitTorrent のルータノード相当)。
+fn read_seed_file(state: &AppState) -> Vec<String> {
+    let path = match state.vault_path.parent() {
+        Some(dir) => dir.join("seeds.txt"),
+        None => return Vec::new(),
+    };
+    let Ok(body) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    body.lines()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .filter(|l| valid_node_addr(l))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// ノード自動発見(PEX)。既知ノードに自分の一覧を告知しつつ相手の一覧を集め、
+/// 未知のアドレスは実際に接続してプロトコルを話せたものだけを採用する。
+/// 採用したものは Vault に永続化する。間隔内なら何もしない。
+///
+/// 設計上の注意: 内容はベストエフォート(可用性レベル)。悪意あるノードが
+/// 嘘のアドレスを教えることはできるが、オブジェクトの検証はすべて
+/// クライアント側の暗号検証で閉じるため、真正性には影響しない。
+fn discover_nodes_maybe(state: &AppState) {
+    let now = now();
+    let last = LAST_DISCOVERY.load(std::sync::atomic::Ordering::Relaxed);
+    if now.saturating_sub(last) < DISCOVERY_INTERVAL {
+        return;
+    }
+    // 同時走行を防ぐため先に時刻を進める(失敗しても次は間隔後)。
+    LAST_DISCOVERY.store(now, std::sync::atomic::Ordering::Relaxed);
+
+    let known = state
+        .app_data
+        .lock()
+        .map(|d| effective_nodes(&d))
+        .unwrap_or_default();
+    let mut candidates: Vec<String> = Vec::new();
+
+    // 1. 既知ノードに告知し、相手の一覧を集める。
+    for addr in known.iter().take(DISCOVERY_FANOUT) {
+        if let Ok(mut conn) = connect_node(state, addr) {
+            let _ = conn.announce_nodes(&known);
+            if let Ok(theirs) = conn.list_nodes() {
+                candidates.extend(theirs);
+            }
+        }
+    }
+    // 2. シードも候補に加える(初期状態ではこれが唯一の手がかり)。
+    candidates.extend(read_seed_file(state));
+
+    // 3. 未知の候補をプローブする。接続して list_nodes を話せたものだけ採用。
+    let mut live: Vec<String> = Vec::new();
+    let mut probed = 0usize;
+    for cand in candidates {
+        if probed >= DISCOVERY_PROBES {
+            break;
+        }
+        if !valid_node_addr(&cand) || known.contains(&cand) || live.contains(&cand) {
+            continue;
+        }
+        probed += 1;
+        if let Ok(mut conn) = connect_node(state, &cand) {
+            if conn.list_nodes().is_ok() {
+                live.push(cand);
+            }
+        }
+    }
+    if live.is_empty() {
+        return;
+    }
+    let changed = with_app_data(state, |d| {
+        let mut added = false;
+        for a in &live {
+            if !d.discovered_nodes.contains(a) && !d.nodes.contains(a) {
+                d.discovered_nodes.push(a.clone());
+                added = true;
+            }
+        }
+        d.discovered_nodes.truncate(MAX_DISCOVERED);
+        added
+    });
+    if let Ok(true) = changed {
+        let _ = persist_vault(state);
+    }
+}
+
 /// 自分の識別情報(ルート鍵・端末リスト・プロフィール・バンドル)を全ノードに公開する。
 ///
 /// プレキーを補充した場合は publish 前に永続化する(公開されたバンドルの
@@ -461,30 +642,67 @@ pub fn publish_identity(
     if display_name.trim().is_empty() {
         return Err("display name required".into());
     }
-    let nodes = state.app_data.lock().map_err(|_| "lock poisoned")?.nodes.clone();
+    let nodes = state
+        .app_data
+        .lock()
+        .map_err(|_| "lock poisoned")
+        .map(|d| effective_nodes(&d))?;
     if nodes.is_empty() {
         return Err("no nodes configured".into());
     }
 
-    // 1. プレキー補充(状態変更) → 先に永続化。
-    let replenished = with_client(&state, |c| {
-        c.ensure_prekey_stock(5, 5).map_err(|_| "prekey replenish failed".into())
-    })?;
-    if replenished {
-        persist_vault(&state)?;
+    // 1. 版の計算: 到達できる全ノードの現行版を観測して最大を取り、
+    //    ローカル記録と大きい方に +1(§17。ノード間の版の偏りでも単調性を保つ)。
+    let now = now();
+    let mut observed: Option<u64> = None;
+    let own_aid = with_client(&state, |c| Ok(c.account().account_id()))?;
+    let own_rvk = with_client(&state, |c| Ok(c.account().root().verifying_key()))?;
+    for addr in &nodes {
+        if let Ok(mut conn) = connect_node(&state, addr) {
+            if let Ok(Some((v, _, _))) = Client::fetch_profile(&mut conn, &own_aid, &own_rvk) {
+                observed = Some(match observed {
+                    Some(cur) => cur.max(v),
+                    None => v,
+                });
+            }
+        }
     }
 
-    let now = now();
+    // 2. 状態変更をまとめて行う: プレキー補充 + プロフィール版の前進 +
+    //    端末リスト版の前進。公開前に必ず永続化する(§15.7)。
+    //    永続化前に公開すると、クラッシュ後に同じ版で別内容を署名しかねない。
+    let profile_version = with_client(&state, |c| {
+        c.ensure_prekey_stock(5, 5)
+            .map_err(|_| "prekey replenish failed".to_string())?;
+        c.advance_profile_version(observed)
+            .map_err(|_| "profile version overflow".to_string())
+    })?;
+    let (dl_version, bundle_epoch) = with_app_data(&state, |d| {
+        d.device_list_version = d.device_list_version.saturating_add(1);
+        d.bundle_epoch = d.bundle_epoch.saturating_add(1);
+        (d.device_list_version, d.bundle_epoch)
+    })?;
+    persist_vault(&state)?;
+
     let expires = now + 30 * 86400;
     let mut published = 0usize;
     let mut first_err: Option<String> = None;
+    // 公開の前に、到達できる全ノードでメールボックス登録を保証する(冪等)。
+    {
+        let c = state.client.lock().map_err(|_| "lock poisoned")?;
+        if let Some(client) = c.as_ref() {
+            for addr in &nodes {
+                let _ = register_mailbox(&state, client, addr);
+            }
+        }
+    }
     for addr in &nodes {
         let r = (|| -> Result<(), String> {
             let mut conn = connect_node(&state, addr)?;
             with_client(&state, |c| {
                 c.publish_root_key(&mut conn, now, expires)
                     .map_err(|_| "root key publish failed".to_string())?;
-                c.publish_device_list(&mut conn, 1, now, 14 * 86400, expires)
+                c.publish_device_list(&mut conn, dl_version, now, 14 * 86400, expires)
                     .map_err(|_| "device list publish failed".to_string())?;
                 let destinations = own_destinations(c, &nodes);
                 c.publish_profile_with_destinations(
@@ -492,12 +710,12 @@ pub fn publish_identity(
                     display_name.trim(),
                     bio.trim(),
                     destinations,
-                    1,
+                    profile_version,
                     now,
                     expires,
                 )
                 .map_err(|_| "profile publish failed".to_string())?;
-                c.publish_bundle(&mut conn, 1, now, expires)
+                c.publish_bundle(&mut conn, bundle_epoch, now, expires)
                     .map_err(|_| "bundle publish failed".to_string())?;
                 Ok(())
             })?;
@@ -526,7 +744,11 @@ pub fn publish_identity(
 #[tauri::command(async)]
 pub fn add_contact(account_hex: String, state: tauri::State<AppState>) -> Result<(), String> {
     let account = hex_to_account(account_hex.trim()).ok_or("invalid account id")?;
-    let nodes = state.app_data.lock().map_err(|_| "lock poisoned")?.nodes.clone();
+    let nodes = state
+        .app_data
+        .lock()
+        .map_err(|_| "lock poisoned")
+        .map(|d| effective_nodes(&d))?;
     if nodes.is_empty() {
         return Err("no nodes configured".into());
     }
@@ -647,7 +869,11 @@ pub fn send_dm(
     if body.len() > 8192 {
         return Err("message too long".into());
     }
-    let nodes = state.app_data.lock().map_err(|_| "lock poisoned")?.nodes.clone();
+    let nodes = state
+        .app_data
+        .lock()
+        .map_err(|_| "lock poisoned")
+        .map(|d| effective_nodes(&d))?;
     if nodes.is_empty() {
         return Err("no nodes configured".into());
     }
@@ -787,7 +1013,14 @@ pub struct PollResult {
 /// ack は永続化の成功後にだけ送る(先に消すとクラッシュでメッセージが失われる)。
 #[tauri::command(async)]
 pub fn poll_messages(state: tauri::State<AppState>) -> Result<PollResult, String> {
-    let nodes = state.app_data.lock().map_err(|_| "lock poisoned")?.nodes.clone();
+    // ピア交換によるノード自動発見(間隔は内部で制限)。失敗しても
+    // ポーリング本体には影響させない。
+    discover_nodes_maybe(&state);
+    let nodes = state
+        .app_data
+        .lock()
+        .map_err(|_| "lock poisoned")
+        .map(|d| effective_nodes(&d))?;
     if nodes.is_empty() {
         return Ok(PollResult {
             received: 0,
@@ -1024,7 +1257,11 @@ pub fn publish_post_cmd(content: String, state: tauri::State<AppState>) -> Resul
     if body.len() > 4096 {
         return Err("post too long".into());
     }
-    let nodes = state.app_data.lock().map_err(|_| "lock poisoned")?.nodes.clone();
+    let nodes = state
+        .app_data
+        .lock()
+        .map_err(|_| "lock poisoned")
+        .map(|d| effective_nodes(&d))?;
     if nodes.is_empty() {
         return Err("no nodes configured".into());
     }
@@ -1084,7 +1321,7 @@ pub fn fetch_timeline(state: tauri::State<AppState>) -> Result<Vec<PostInfo>, St
             .collect();
         a.sort();
         a.dedup();
-        (d.nodes.clone(), a)
+        (effective_nodes(&d), a)
     };
     // 自分もタイムラインに載せる。
     let self_hex = with_client(&state, |c| Ok(hex_encode(&c.account().account_id())))?;
@@ -1176,6 +1413,46 @@ pub fn fetch_timeline(state: tauri::State<AppState>) -> Result<Vec<PostInfo>, St
     out.sort_by_key(|p| std::cmp::Reverse(p.at));
     out.truncate(200);
     Ok(out)
+}
+
+/// 相互検証コード(§14)を計算する。連絡先の最初の端末とのペアで導出する。
+///
+/// 相手と会うか通話しながら、12 組すべてが一致することを確認する。
+/// 一致すれば、その端末との間に中間者がいないことが確認できる。
+/// 複数端末がある相手は端末ごとにコードが異なる(現状は最初の端末)。
+#[tauri::command]
+pub fn verification_code_cmd(
+    account_hex: String,
+    state: tauri::State<AppState>,
+) -> Result<Vec<String>, String> {
+    let peer_account = hex_to_account(account_hex.trim()).ok_or("invalid account id")?;
+    // 連絡先の端末鍵を取得する。
+    let peer_vk_hex = {
+        let d = state.app_data.lock().map_err(|_| "lock poisoned")?;
+        d.contacts
+            .iter()
+            .find(|c| c.account_hex == account_hex.trim())
+            .and_then(|c| c.devices.first())
+            .map(|dev| dev.vk_hex.clone())
+            .ok_or("連絡先にありません。先に追加してください")?
+    };
+    let peer_vk = hex_decode(&peer_vk_hex).ok_or("bad contact key")?;
+    let (own_account, own_vk) = with_client(&state, |c| {
+        Ok((
+            c.account().account_id(),
+            c.account().device().verifying_key().to_bytes(),
+        ))
+    })?;
+    // コンタクト検証のナンスは固定。ナンスは端末リンク(§18)のセッション
+    // 束縛用で、鍵そのものが入力なので中間者はコードを一致させられない。
+    let code = kamelio_core::verify::verification_code(
+        &own_account,
+        &own_vk,
+        &peer_account,
+        &peer_vk,
+        b"kamelio-contact-verify-v1",
+    );
+    Ok(code.split(' ').map(str::to_string).collect())
 }
 
 #[cfg(test)]

@@ -366,4 +366,23 @@ impl<S: Read + Write> NodeClient<S> {
             _ => Err(NetError::BadResponse),
         }
     }
+
+    /// 既知のノードアドレスを告知する(ピア交換)。
+    pub fn announce_nodes(&mut self, addrs: &[String]) -> NetResult<()> {
+        match self.roundtrip(&crate::protocol::Request::AnnounceNodes {
+            addrs: addrs.to_vec(),
+        })? {
+            Response::Ok => Ok(()),
+            Response::Error(e) => Err(NetError::NodeError(e)),
+            _ => Err(NetError::BadResponse),
+        }
+    }
+
+    /// ノードが知っているピアアドレスの一覧を取得する。
+    pub fn list_nodes(&mut self) -> NetResult<Vec<String>> {
+        match self.roundtrip(&crate::protocol::Request::ListNodes)? {
+            Response::Nodes { addrs } => Ok(addrs),
+            _ => Err(NetError::BadResponse),
+        }
+    }
 }

@@ -97,6 +97,11 @@ export async function getNodes(): Promise<string[]> {
   return [];
 }
 
+export async function getDiscoveredNodes(): Promise<string[]> {
+  if (!inTauri()) return [];
+  return invoke<string[]>("get_discovered_nodes");
+}
+
 export async function setNodes(nodes: string[]): Promise<void> {
   if (inTauri()) {
     await invoke("set_nodes", { nodes });
@@ -207,5 +212,16 @@ export async function getCommMode(): Promise<string> {
 export async function setCommMode(mode: string): Promise<void> {
   if (inTauri()) {
     await invoke('set_comm_mode', { mode });
+  }
+}
+export async function verificationCode(accountHex: string): Promise<string[]> {
+  if (inTauri()) {
+    return invoke<string[]>("verification_code_cmd", { accountHex });
+  }
+  return [];
+}
+export async function exportRecoveryPhrase(path: string): Promise<void> {
+  if (inTauri()) {
+    await invoke("export_recovery_phrase", { path });
   }
 }

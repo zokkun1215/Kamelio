@@ -3,7 +3,7 @@ import { ScreenHeader } from "../components/ScreenHeader";
 import { Icon, type IconName } from "../components/Icon";
 import { Button } from "../components/Button";
 import { useUiStore } from "../store";
-import { getCommMode, getNodes, lockApp, publishIdentity, setCommMode, setNodes } from "../backend";
+import { getCommMode, getDiscoveredNodes, getNodes, lockApp, publishIdentity, setCommMode, setNodes } from "../backend";
 import { friendlyError } from "../format";
 
 // kamelio 固有の設定: 通信モード(§5)・相互検証(§14)・端末リンク(§18)
@@ -73,6 +73,8 @@ export function SettingsScreen() {
 
   // ノード設定(実配線)。host:port または .onion アドレス。
   const [nodes, setNodesState] = React.useState<string[]>([]);
+  // ピア交換で自動発見されたノード(読み取り専用)。
+  const [discovered, setDiscovered] = React.useState<string[]>([]);
   const [nodeInput, setNodeInput] = React.useState("");
   const [nodeBusy, setNodeBusy] = React.useState(false);
   const [displayName, setDisplayName] = React.useState("");
@@ -82,11 +84,17 @@ export function SettingsScreen() {
 
   React.useEffect(() => {
     getNodes().then(setNodesState).catch(() => {});
+    getDiscoveredNodes().then(setDiscovered).catch(() => {});
     getCommMode().then((m) => {
       if (m === "standard" || m === "relay" || m === "onion" || m === "strict") {
         setCommModeState(m);
       }
     }).catch(() => {});
+    // 発見はバックグラウンドで進むため、定期的に再取得する。
+    const t = setInterval(() => {
+      getDiscoveredNodes().then(setDiscovered).catch(() => {});
+    }, 15000);
+    return () => clearInterval(t);
   }, []);
 
   const changeMode = async (m: TorMode) => {
@@ -156,7 +164,7 @@ export function SettingsScreen() {
       <Section icon="devices" title="ノード">
         <p style={muted}>
           メッセージの預け入れ・受け取りに使うノードです(host:port または .onion)。
-          2〜3 か所に分散すると、1 か所が落ちても届きます。
+          接続できるノードが 1 つでもあれば、そこからピア交換で他のノードが自動的に見つかります。
         </p>
         {nodes.map((n) => (
           <div
@@ -198,6 +206,30 @@ export function SettingsScreen() {
             追加
           </Button>
         </div>
+        {discovered.length > 0 && (
+          <div style={{ marginTop: 16 }}>
+            <p style={{ ...muted, marginBottom: 8 }}>
+              自動発見されたノード({discovered.length} 件)— 到達を確認済みで、配布と受け取りに自動で使われます
+            </p>
+            {discovered.map((n) => (
+              <div
+                key={n}
+                style={{
+                  backgroundColor: "var(--surface)",
+                  borderRadius: 12,
+                  padding: "6px 12px",
+                  marginBottom: 6,
+                  fontSize: 13,
+                  fontFamily: "ui-monospace, Consolas, monospace",
+                  color: "var(--text-secondary)",
+                  overflowWrap: "anywhere",
+                }}
+              >
+                {n}
+              </div>
+            ))}
+          </div>
+        )}
       </Section>
 
       <Section icon="profile" title="公開プロフィール">

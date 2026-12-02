@@ -206,12 +206,43 @@ pub struct MailboxNode {
 
     /// 公開オブジェクトストア(§7.2/§19.1)。
     pub objects: crate::objects::ObjectStore,
+
+    /// ピア交換で知ったノードアドレスと最終確認時刻。
+    ///
+    /// 認証なしで誰でも告知できるため、内容は可用性レベルの
+    /// ベストエフォート。件数は有界で、溢れたら最も古いものから追い出す。
+    peers: std::collections::HashMap<String, u64>,
 }
 
 impl Default for MailboxNode {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// ピアテーブルの上限件数。
+pub const MAX_PEERS: usize = 2048;
+/// 1 回の告知で受け付けるアドレスの上限。
+pub const MAX_ANNOUNCE_BATCH: usize = 64;
+
+/// ノードアドレスの形式検査。host:port(IPv6 は [::1]:port)または
+/// name.onion:port を想定し、空白・制御文字を含まず、最後の ':' の後が
+/// ポート番号として解釈できることを確認する。到達性はここでは見ない。
+pub fn valid_node_addr(addr: &str) -> bool {
+    if addr.len() < 5 || addr.len() > 320 {
+        return false;
+    }
+    if addr.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    let (_, port) = match addr.rsplit_once(':') {
+        Some(x) => x,
+        None => return false,
+    };
+    if port.parse::<u16>().is_err() {
+        return false;
+    }
+    !addr.split(':').next().unwrap_or("").is_empty()
 }
 
 impl MailboxNode {
@@ -225,6 +256,7 @@ impl MailboxNode {
             last_sweep: None,
             last_consumed_sweep: None,
             objects: crate::objects::ObjectStore::new(),
+            peers: HashMap::new(),
         }
     }
 
@@ -291,6 +323,42 @@ impl MailboxNode {
     /// 何も保存しない。無認証の大量発行でもメモリは増えず、正規の未使用
     /// チャレンジが押し出されて失効することもない。使い捨ては検証時に
     /// 使用済み記録で強制する。ワイヤ上は従来どおり 32 バイトの不透明値。
+    /// ピアアドレスの告知を取り込む。形式を検査し、時刻を更新する。
+    /// 上限を超える場合は最終確認の古いものから追い出す。
+    pub fn announce_peers<I: IntoIterator<Item = String>>(&mut self, addrs: I, now: u64) {
+        for a in addrs.into_iter().take(MAX_ANNOUNCE_BATCH) {
+            if !valid_node_addr(&a) {
+                continue;
+            }
+            self.peers.insert(a, now);
+        }
+        // 上限を超えたら古い順に間引く。
+        while self.peers.len() > MAX_PEERS {
+            if let Some(oldest) = self
+                .peers
+                .iter()
+                .min_by_key(|(_, t)| *t)
+                .map(|(a, _)| a.clone())
+            {
+                self.peers.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// 既知のピアアドレス一覧(新しい順)。
+    pub fn list_peers(&self) -> Vec<String> {
+        let mut v: Vec<(&String, &u64)> = self.peers.iter().collect();
+        v.sort_by_key(|(_, t)| std::cmp::Reverse(*t));
+        v.into_iter().map(|(a, _)| a.clone()).collect()
+    }
+
+    /// ピアを 1 件除去する(ゴシップで到達不能だったものの掃除用)。
+    pub fn remove_peer(&mut self, addr: &str) {
+        self.peers.remove(addr);
+    }
+
     pub fn issue_challenge(&mut self, now: u64) -> ([u8; 32], u64) {
         let nonce: [u8; 16] = kamelio_crypto::rng::random_bytes();
         let expiry = now.saturating_add(CHALLENGE_TTL_SECS);
@@ -594,6 +662,47 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn peer_table_bounds_and_validation() {
+        let mut node = MailboxNode::new();
+        // 形式検査
+        assert!(valid_node_addr("node1.example.com:9000"));
+        assert!(valid_node_addr("[::1]:9393"));
+        assert!(valid_node_addr("x.onion:9393"));
+        assert!(!valid_node_addr("no-port"));
+        assert!(!valid_node_addr("has space:9000"));
+        assert!(!valid_node_addr("a:notaport"));
+        assert!(!valid_node_addr(":9393"));
+        assert!(!valid_node_addr(""));
+        // 取り込みと一覧
+        node.announce_peers(
+            vec!["a.example.com:1".to_string(), "b.example.com:2".to_string()],
+            100,
+        );
+        assert_eq!(node.list_peers().len(), 2);
+        // 不正なものは入らない
+        node.announce_peers(vec!["garbage".to_string()], 100);
+        assert_eq!(node.list_peers().len(), 2);
+        // 上限を超えると古いものから落ちる。
+        // (1 回の告知バッチは MAX_ANNOUNCE_BATCH に絞られるので分割して入れる)
+        let mut batch = 0usize;
+        let mut inserted = 0usize;
+        while inserted < MAX_PEERS + 10 {
+            let v: Vec<String> = (0..MAX_ANNOUNCE_BATCH)
+                .map(|i| format!("n{batch}x{i}.example.com:9000"))
+                .collect();
+            inserted += v.len();
+            batch += 1;
+            node.announce_peers(v, 200);
+        }
+        assert!(node.list_peers().len() <= MAX_PEERS);
+        // 古い時刻の a.example.com は追い出されているはず
+        assert!(!node.list_peers().contains(&"a.example.com:1".to_string()));
+        // 除去
+        node.remove_peer("b.example.com:2");
+        assert!(!node.list_peers().contains(&"b.example.com:2".to_string()));
+    }
+
     use super::*;
 
     fn setup() -> (MailboxNode, Vec<u8>, [u8; 32]) {

@@ -2,7 +2,7 @@ import React from "react";
 import { Button } from "../components/Button";
 import { Icon } from "../components/Icon";
 import { useUiStore } from "../store";
-import { abandonOnboarding, createAccount, finalizeAccount, restoreAccount } from "../backend";
+import { abandonOnboarding, createAccount, exportRecoveryPhrase, finalizeAccount, inTauri, restoreAccount } from "../backend";
 import { friendlyError } from "../format";
 
 // オンボーディング(§13.6/§24): アカウント作成 → リカバリーフレーズ → 確認 → パスワード
@@ -57,6 +57,40 @@ export function OnboardingScreen() {
   const [busy, setBusy] = React.useState(false);
 
   const words = React.useMemo(() => phrase.split(/\s+/).filter(Boolean), [phrase]);
+
+  // リカバリーフレーズの txt エクスポート(作成中のこの画面でのみ可能)。
+  // Tauri では保存ダイアログで場所を選び、ホストが pending の正本から書き出す。
+  // finalize 後はホスト側にフレーズが残らないため再エクスポートはできない。
+  const [exportState, setExportState] = React.useState<"idle" | "done" | "error">("idle");
+  const exportPhrase = async () => {
+    try {
+      if (inTauri()) {
+        const { save } = await import("@tauri-apps/plugin-dialog");
+        const path = await save({
+          defaultPath: "kamelio-recovery-phrase.txt",
+          filters: [{ name: "テキスト", extensions: ["txt"] }],
+        });
+        if (!path) return;
+        await exportRecoveryPhrase(path);
+      } else {
+        // ブラウザ開発のフォールバック: ダウンロード。
+        const blob = new Blob([`kamelio リカバリーフレーズ
+
+${phrase}
+`], {
+          type: "text/plain",
+        });
+        const a = document.createElement("a");
+        a.href = URL.createObjectURL(blob);
+        a.download = "kamelio-recovery-phrase.txt";
+        a.click();
+        URL.revokeObjectURL(a.href);
+      }
+      setExportState("done");
+    } catch {
+      setExportState("error");
+    }
+  };
   const restoreWords = restoreInput.trim().split(/\s+/).filter(Boolean);
   const verifyPositions = [3, 11, 20];
 
@@ -88,6 +122,7 @@ export function OnboardingScreen() {
       setWritten(false);
       setMode("create");
       setStep("phrase");
+
     } catch (e) {
       setError(friendlyError(e));
     } finally {
@@ -204,6 +239,19 @@ export function OnboardingScreen() {
                 </li>
               ))}
             </ol>
+            <div style={{ display: "flex", alignItems: "center", gap: 12, marginBottom: 16 }}>
+              <Button variant="secondary" onClick={() => void exportPhrase()}>
+                テキストファイルに保存
+              </Button>
+              {exportState === "done" && (
+                <span style={{ color: "var(--green)", fontSize: 13 }}>
+                  保存しました。安全な場所に移してください
+                </span>
+              )}
+              {exportState === "error" && (
+                <span style={{ color: "var(--red)", fontSize: 13 }}>保存できませんでした</span>
+              )}
+            </div>
             <label style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 15, marginBottom: 16, cursor: "pointer" }}>
               <input
                 type="checkbox"

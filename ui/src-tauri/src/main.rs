@@ -307,6 +307,43 @@ fn create_account(state: tauri::State<AppState>) -> Result<Zeroizing<String>, St
     Ok(phrase)
 }
 
+
+/// リカバリーフレーズをテキストファイルに書き出す。
+///
+/// フレーズはオンボーディング中の pending にだけ存在するため、このコマンドは
+/// アカウント作成の最初の画面でしか使えない(finalize 後は pending が破棄される)。
+/// 利用者があとからフレーズを再表示・再エクスポートする手段は意図的にない。
+#[tauri::command]
+fn export_recovery_phrase(path: String, state: tauri::State<AppState>) -> Result<(), String> {
+    ensure_single_instance(&state)?;
+    let guard = state.pending.lock().map_err(|_| "lock poisoned")?;
+    let pending = guard
+        .as_ref()
+        .ok_or("リカバリーフレーズのエクスポートはアカウント作成中だけです")?;
+    if path.trim().is_empty() {
+        return Err("保存先が選ばれていません".into());
+    }
+    // パストラバーサルの心配はない(利用者自身がダイアログで選んだ保存先)が、
+    // 既存ファイルの silent な上書きは避ける。
+    let out = std::path::Path::new(path.trim());
+    if out.exists() {
+        return Err("そのファイルは既に存在します。別の名前を選んでください".into());
+    }
+    let body = format!(
+        "kamelio リカバリーフレーズ
+         ========================
+         
+         このファイルはアカウントを復元する唯一の手段です。
+         安全な場所に保管し、他人と共有しないでください。
+         紙に書き写して保管することを推奨します。
+         
+         {}
+",
+        pending.recovery_phrase.as_str()
+    );
+    std::fs::write(out, body).map_err(|_| "ファイルを書き出せませんでした".into())
+}
+
 /// オンボーディングを中断したとき、作成途中のアカウント(ルート鍵・フレーズ)を破棄する。
 #[tauri::command]
 fn abandon_onboarding(state: tauri::State<AppState>) {
@@ -503,6 +540,7 @@ fn remove_stale_temp_files(dir: &std::path::Path, min_age: std::time::Duration) 
 
 fn main() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let dir = app
                 .path()
@@ -535,9 +573,11 @@ fn main() {
             unlock,
             lock_app,
             abandon_onboarding,
+            export_recovery_phrase,
             get_account_id,
             reset_device,
             engine::get_nodes,
+            engine::get_discovered_nodes,
             engine::set_nodes,
             engine::publish_identity,
             engine::add_contact,
@@ -550,6 +590,7 @@ fn main() {
             engine::fetch_timeline,
             engine::get_comm_mode,
             engine::set_comm_mode,
+            engine::verification_code_cmd,
         ])
         .run(tauri::generate_context!())
         .expect("error while running kamelio");

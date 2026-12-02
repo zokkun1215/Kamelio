@@ -308,6 +308,13 @@ impl NodeServer {
             Request::ListObjects { kind, prefix } => Response::Keys {
                 keys: node.objects.list(*kind, prefix, t),
             },
+            Request::AnnounceNodes { addrs } => {
+                node.announce_peers(addrs.iter().cloned(), t);
+                Response::Ok
+            }
+            Request::ListNodes => Response::Nodes {
+                addrs: node.list_peers(),
+            },
         }
     }
 }

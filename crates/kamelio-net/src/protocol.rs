@@ -121,6 +121,14 @@ pub enum Request {
     ///
     /// 公開投稿は公開情報なので列挙に認証は要らない。
     ListObjects { kind: u64, prefix: Vec<u8> },
+    /// ノードアドレスの告知(ピア交換、PEX)。
+    ///
+    /// 認証はしない — 誤情報の影響は可用性だけであり、オブジェクトの
+    /// 検証はすべてクライアント側の暗号検証で閉じる。テーブルは有界で、
+    /// 形式検査を通ったアドレスだけを保存する。
+    AnnounceNodes { addrs: Vec<String> },
+    /// 既知ノードアドレスの一覧要求。
+    ListNodes,
 }
 
 impl Drop for Request {
@@ -205,6 +213,11 @@ impl std::fmt::Debug for Request {
                 .field("kind", kind)
                 .field("prefix", prefix)
                 .finish(),
+            Request::AnnounceNodes { addrs } => f
+                .debug_struct("Request::AnnounceNodes")
+                .field("count", &addrs.len())
+                .finish(),
+            Request::ListNodes => f.write_str("Request::ListNodes"),
         }
     }
 }
@@ -241,6 +254,8 @@ pub enum Response {
     NotFound,
     /// 列挙結果。(key, version) のペア。キーは昇順。
     Keys { keys: Vec<(Vec<u8>, u64)> },
+    /// ノードアドレスの一覧。
+    Nodes { addrs: Vec<String> },
     Error(String),
 }
 
@@ -353,6 +368,14 @@ impl Request {
                 ("kind", Value::Uint(*kind)),
                 ("prefix", Value::bytes(prefix.clone())),
             ]),
+            Request::AnnounceNodes { addrs } => Value::map(vec![
+                ("op", Value::text("announce_nodes")),
+                (
+                    "addrs",
+                    Value::Array(addrs.iter().map(|a| Value::text(a.clone())).collect()),
+                ),
+            ]),
+            Request::ListNodes => Value::map(vec![("op", Value::text("list_nodes"))]),
         };
         let v = zeroize::Zeroizing::new(v);
         Ok(kamelio_cbor::encode_secret(&v)?)
@@ -443,6 +466,17 @@ impl Request {
                 kind: v.get_uint("kind").ok_or_else(err)?,
                 prefix: v.get_bytes("prefix").ok_or_else(err)?.to_vec(),
             }),
+            "announce_nodes" => {
+                let addrs = v
+                    .get("addrs")
+                    .and_then(|x| x.as_array())
+                    .ok_or_else(err)?
+                    .iter()
+                    .map(|a| a.as_text().map(str::to_owned).ok_or_else(err))
+                    .collect::<CoreResult<Vec<_>>>()?;
+                Ok(Request::AnnounceNodes { addrs })
+            }
+            "list_nodes" => Ok(Request::ListNodes),
             _ => Err(err()),
         }
     }
@@ -504,6 +538,13 @@ impl Response {
                             })
                             .collect(),
                     ),
+                ),
+            ]),
+            Response::Nodes { addrs } => Value::map(vec![
+                ("ok", Value::Uint(1)),
+                (
+                    "addrs",
+                    Value::Array(addrs.iter().map(|a| Value::text(a.clone())).collect()),
                 ),
             ]),
             Response::Error(e) => Value::map(vec![
@@ -571,6 +612,13 @@ impl Response {
             }
             return Ok(Response::Keys { keys: out });
         }
+        if let Some(addrs) = v.get("addrs").and_then(|x| x.as_array()) {
+            let mut out = Vec::new();
+            for a in addrs {
+                out.push(a.as_text().ok_or_else(err)?.to_owned());
+            }
+            return Ok(Response::Nodes { addrs: out });
+        }
         Ok(Response::Ok)
     }
 }
@@ -582,6 +630,35 @@ pub fn envelope_id(blob: &[u8]) -> [u8; 32] {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn node_exchange_roundtrip() {
+        // 告知リクエスト
+        let req = Request::AnnounceNodes {
+            addrs: vec!["node1.example.com:9000".to_string(), "abc.onion:9393".to_string()],
+        };
+        let enc = req.encode().unwrap();
+        let decoded = Request::decode(&enc).unwrap();
+        // Request は Drop を実装するのでムーブを避けて参照で照合する。
+        match &decoded {
+            Request::AnnounceNodes { addrs } => {
+                assert_eq!(addrs, &vec!["node1.example.com:9000".to_string(), "abc.onion:9393".to_string()])
+            }
+            _ => panic!("wrong variant"),
+        }
+        // 一覧要求
+        let enc = Request::ListNodes.encode().unwrap();
+        assert!(matches!(Request::decode(&enc).unwrap(), Request::ListNodes));
+        // 応答
+        let resp = Response::Nodes {
+            addrs: vec!["[::1]:9393".to_string()],
+        };
+        let enc = resp.encode().unwrap();
+        match Response::decode(&enc).unwrap() {
+            Response::Nodes { addrs } => assert_eq!(addrs, vec!["[::1]:9393"]),
+            _ => panic!("wrong variant"),
+        }
+    }
+
     use super::*;
 
     #[test]
