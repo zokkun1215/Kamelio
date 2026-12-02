@@ -21,4 +21,4 @@ pub mod protocol;
 pub mod server;
 
 pub use client::{BoxedNodeClient, IoStream, NodeClient};
-pub use server::NodeServer;
+pub use server::{IoTimeout, NoTimeout, NodeServer};

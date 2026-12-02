@@ -3,7 +3,7 @@ import { ScreenHeader } from "../components/ScreenHeader";
 import { Icon, type IconName } from "../components/Icon";
 import { Button } from "../components/Button";
 import { useUiStore } from "../store";
-import { getAccountId, getCommMode, getDiscoveredNodes, getNodes, listAccounts, lockApp, publishIdentity, setCommMode, setNodes, switchAccount, type AccountInfo } from "../backend";
+import { getAccountId, getCommMode, getDiscoveredNodes, getNodeHosting, getNodes, listAccounts, lockApp, publishIdentity, setCommMode, setNodeHosting, setNodes, switchAccount, type AccountInfo, type NodeHostingInfo } from "../backend";
 import { friendlyError } from "../format";
 
 // kamelio 固有の設定: 通信モード(§5)・相互検証(§14)・端末リンク(§18)
@@ -87,9 +87,14 @@ export function SettingsScreen() {
 
   const [commMode, setCommModeState] = React.useState<TorMode>("standard");
 
+  // ノードホスティング(オニオンサービスとしての公開)。
+  const [hosting, setHostingInfo] = React.useState<NodeHostingInfo>({ enabled: false, onion_addr: null });
+  const [hostingBusy, setHostingBusy] = React.useState(false);
+
   React.useEffect(() => {
     getNodes().then(setNodesState).catch(() => {});
     getDiscoveredNodes().then(setDiscovered).catch(() => {});
+    getNodeHosting().then(setHostingInfo).catch(() => {});
     listAccounts().then(setAccounts).catch(() => {});
     getCommMode().then((m) => {
       if (m === "standard" || m === "relay" || m === "onion" || m === "strict") {
@@ -99,6 +104,7 @@ export function SettingsScreen() {
     // 発見はバックグラウンドで進むため、定期的に再取得する。
     const t = setInterval(() => {
       getDiscoveredNodes().then(setDiscovered).catch(() => {});
+      getNodeHosting().then(setHostingInfo).catch(() => {});
     }, 15000);
     return () => clearInterval(t);
   }, []);
@@ -114,6 +120,24 @@ export function SettingsScreen() {
     } catch (e) {
       setCommModeState(prev);
       showToast(friendlyError(e));
+    }
+  };
+
+  const toggleHosting = async (next: boolean) => {
+    setHostingBusy(true);
+    try {
+      await setNodeHosting(next);
+      const info = await getNodeHosting();
+      setHostingInfo(info);
+      if (next) {
+        showToast("ノードを起動しています。Tor の準備に数十秒かかることがあります");
+      } else {
+        showToast("次回の起動時からノードを停止します");
+      }
+    } catch (e) {
+      showToast(friendlyError(e));
+    } finally {
+      setHostingBusy(false);
     }
   };
 
@@ -312,6 +336,64 @@ export function SettingsScreen() {
             ))}
           </div>
         )}
+        <div style={{ marginTop: 20, borderTop: "1px solid var(--border)", paddingTop: 16 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 8 }}>
+            <strong style={{ fontSize: 14 }}>このアプリをノードにする</strong>
+            <button
+              role="switch"
+              aria-checked={hosting.enabled}
+              aria-label="ノードホスティングの切り替え"
+              disabled={hostingBusy}
+              onClick={() => toggleHosting(!hosting.enabled)}
+              style={{
+                width: 40,
+                height: 22,
+                borderRadius: 11,
+                border: "none",
+                cursor: hostingBusy ? "wait" : "pointer",
+                backgroundColor: hosting.enabled ? "var(--accent)" : "var(--surface)",
+                position: "relative",
+                transition: "background-color 0.15s",
+              }}
+            >
+              <span
+                style={{
+                  position: "absolute",
+                  top: 3,
+                  left: hosting.enabled ? 21 : 3,
+                  width: 16,
+                  height: 16,
+                  borderRadius: 8,
+                  backgroundColor: "#fff",
+                  transition: "left 0.15s",
+                }}
+              />
+            </button>
+          </div>
+          <p style={muted}>
+            Tor オニオンサービスとして公開されるため、ポート開放は不要で、あなたの IP アドレスは
+            公開されません。メッセージの保管と受け渡しを仲介するだけで、内容を読むことは
+            できません(すべてエンドツーエンドで暗号化されています)。
+            停止は次回のアプリ起動時に反映されます。
+          </p>
+          {hosting.enabled && (
+            <div
+              style={{
+                backgroundColor: "var(--surface)",
+                borderRadius: 12,
+                padding: "8px 12px",
+                fontSize: 13,
+                fontFamily: "ui-monospace, Consolas, monospace",
+                color: "var(--text-secondary)",
+                overflowWrap: "anywhere",
+              }}
+            >
+              {hosting.onion_addr
+                ? `公開中: ${hosting.onion_addr}`
+                : "起動中…(Tor の準備が整うとアドレスが表示されます)"}
+            </div>
+          )}
+        </div>
       </Section>
 
       <Section icon="profile" title="公開プロフィール">

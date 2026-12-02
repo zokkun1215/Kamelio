@@ -11,3 +11,10 @@ path = "src/main.rs"
 [dependencies]
 kamelio-delivery = { path = "../kamelio-delivery" }
 kamelio-net = { path = "../kamelio-net" }
+# オニオンサービスとして公開する機能。依存ツリーが大きいため任意とする。
+kamelio-tor = { path = "../kamelio-tor", optional = true, features = ["arti"] }
+
+[features]
+# 既定でオニオンサービス対応つき(NAT 内からのノード化は主要経路)。
+default = ["onion"]
+onion = ["dep:kamelio-tor"]

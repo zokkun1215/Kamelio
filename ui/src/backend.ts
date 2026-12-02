@@ -102,6 +102,21 @@ export async function getDiscoveredNodes(): Promise<string[]> {
   return invoke<string[]>("get_discovered_nodes");
 }
 
+export interface NodeHostingInfo {
+  enabled: boolean;
+  onion_addr: string | null;
+}
+
+export async function getNodeHosting(): Promise<NodeHostingInfo> {
+  if (!inTauri()) return { enabled: false, onion_addr: null };
+  return invoke<NodeHostingInfo>("get_node_hosting");
+}
+
+export async function setNodeHosting(enabled: boolean): Promise<void> {
+  if (!inTauri()) return;
+  return invoke<void>("set_node_hosting", { enabled });
+}
+
 export async function setNodes(nodes: string[]): Promise<void> {
   if (inTauri()) {
     await invoke("set_nodes", { nodes });

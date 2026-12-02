@@ -4,6 +4,7 @@
 //!   --seed host:port       起動時に接続するシードノード(複数回指定可)
 //!   --advertise host:port  ピアに告知する自分の公開アドレス
 //!   --gossip-interval sec  ゴシップ間隔(既定 300 秒)
+//!   --onion nickname       オニオンサービスとしても公開(NAT 内から到達可能)
 //!
 //! ノードは暗号文の保管と受け渡しだけを行い、平文・通信相手・
 //! アカウント情報を知らない(§1 の設計思想)。
@@ -75,6 +76,7 @@ fn main() {
     let mut listen = "127.0.0.1:9393".to_string();
     let mut seeds: Vec<String> = Vec::new();
     let mut advertise: Option<String> = None;
+    let mut onion_nick: Option<String> = None;
     let mut interval: u64 = 300;
 
     let mut args = std::env::args().skip(1);
@@ -87,6 +89,11 @@ fn main() {
                 }
             }
             "--advertise" => advertise = args.next(),
+            "--onion" => {
+                if let Some(v) = args.next() {
+                    onion_nick = Some(v);
+                }
+            }
             "--gossip-interval" => {
                 if let Some(v) = args.next() {
                     if let Ok(n) = v.parse() {
@@ -104,7 +111,7 @@ fn main() {
 
     eprintln!("kamelio-node: listening on {listen}");
     eprintln!("kamelio-node: v1 TCP transport - use Tor in production (overview section 10)");
-    let server = NodeServer::new(MailboxNode::new());
+    let server = Arc::new(NodeServer::new(MailboxNode::new()));
     let node = server.node();
 
     // シードと自分自身をピアテーブルの初期値にする。
@@ -117,6 +124,42 @@ fn main() {
                 .chain(advertise.iter().cloned());
             n.announce_peers(initial, t);
         }
+    }
+
+    // オニオンサービスとしての公開(NAT 内からのノード化)。
+    // 得られた .onion アドレスはピアテーブルに入れて伝播させる。
+    #[cfg(feature = "onion")]
+    if let Some(nick) = onion_nick {
+        let node_for_handler = Arc::clone(&node);
+        let server2 = Arc::clone(&server);
+        match kamelio_tor::tor::TorRuntime::bootstrap() {
+            Ok(rt) => {
+                // アドレス確定後にピアテーブルへ登録する必要があるため、
+                // 起動はブロックして行う(初回は Tor のブートストラップで数十秒)。
+                let rt = Box::leak(Box::new(rt));
+                match rt.launch_onion_service(&nick, move |stream| {
+                    let _ = server2.handle_stream(kamelio_net::NoTimeout(stream));
+                }) {
+                    Ok(addr) => {
+                        let onion_addr = format!("{addr}:9393");
+                        eprintln!("kamelio-node: onion service at {onion_addr}");
+                        // advertise に指定がなければオニオンアドレスを公開アドレスにする。
+                        let effective = advertise.clone().unwrap_or_else(|| onion_addr.clone());
+                        advertise = Some(effective);
+                        let t = now();
+                        if let Ok(mut n) = node_for_handler.lock() {
+                            n.announce_peers(std::iter::once(onion_addr), t);
+                        }
+                    }
+                    Err(e) => eprintln!("kamelio-node: onion service failed: {e}"),
+                }
+            }
+            Err(e) => eprintln!("kamelio-node: tor bootstrap failed: {e}"),
+        }
+    }
+    #[cfg(not(feature = "onion"))]
+    if onion_nick.is_some() {
+        eprintln!("kamelio-node: built without onion support (feature 'onion')");
     }
 
     // ゴシップスレッド: 既知ピアに散発的に接続し、アドレスを交換する。

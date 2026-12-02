@@ -123,6 +123,18 @@ impl NodeServer {
     }
 
     /// 内部ノードへの参照(テスト・登録用)。
+    /// 任意の Read+Write ストリーム上で 1 接続を処理する(Tor オニオン
+    /// サービス等の TCP 以外のトランスポート用)。ブロッキングなので
+    /// 呼び出し側のスレッドで駆動すること。`set_timeout` はトランスポート
+    /// 固有のタイムアウト設定(内部で op タイムアウトを持つストリームは
+    /// no-op でよい)。
+    pub fn handle_stream<S: Read + Write + IoTimeout>(
+        &self,
+        stream: S,
+    ) -> std::io::Result<()> {
+        handle_conn(stream, Arc::clone(&self.node))
+    }
+
     pub fn node(&self) -> Arc<Mutex<MailboxNode>> {
         Arc::clone(&self.node)
     }
@@ -320,13 +332,52 @@ impl NodeServer {
 }
 
 /// 接続 1 本を処理する。フレームを読み、レスポンスを返すループ。
-fn handle_conn(mut stream: TcpStream, node: Arc<Mutex<MailboxNode>>) -> std::io::Result<()> {
+/// トランスポート固有のタイムアウト設定。TCP はソケットオプション、
+/// Tor のように内部で op ごとのタイムアウトを持つストリームは
+/// `NoTimeout` で包んで no-op にする。
+pub trait IoTimeout {
+    fn set_io_timeout(&self, d: Duration) -> std::io::Result<()>;
+}
+
+impl IoTimeout for TcpStream {
+    fn set_io_timeout(&self, d: Duration) -> std::io::Result<()> {
+        self.set_read_timeout(Some(d))?;
+        self.set_write_timeout(Some(d))
+    }
+}
+
+/// 内部タイムアウト持ちのストリームを包むラッパー(Read/Write は委譲、
+/// IoTimeout は no-op — op ごとのタイムアウトが本体に組み込み済みのため)。
+pub struct NoTimeout<S>(pub S);
+
+impl<S: Read> Read for NoTimeout<S> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
+impl<S: Write> Write for NoTimeout<S> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
+impl<S> IoTimeout for NoTimeout<S> {
+    fn set_io_timeout(&self, _d: Duration) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn handle_conn<S: Read + Write + IoTimeout>(
+    mut stream: S,
+    node: Arc<Mutex<MailboxNode>>,
+) -> std::io::Result<()> {
     // 低速読み書きによるスレッド占有(slow-loris 系の枯渇)を防ぐ。
-    // アイドル接続はタイムアウトで切断される。通常の要求/応答は
-    // ごく短時間で完了するため、正当な利用には影響しない。
     // タイムアウトを設定できない接続は安全側で閉じる(無期限ブロックを避ける)。
-    stream.set_read_timeout(Some(IO_TIMEOUT))?;
-    stream.set_write_timeout(Some(IO_TIMEOUT))?;
+    stream.set_io_timeout(IO_TIMEOUT)?;
     let opened = Instant::now();
     let conn_deadline = opened + MAX_CONN_LIFETIME;
     loop {
@@ -376,8 +427,8 @@ fn handle_conn(mut stream: TcpStream, node: Arc<Mutex<MailboxNode>>) -> std::io:
 
 /// TCP ストリームから総時間期限つきでフレーム本体を受信する。
 /// 各 read 前にソケットの read timeout を残り時間以下に縮める。
-fn read_frame_body_tcp(
-    stream: &mut TcpStream,
+fn read_frame_body_tcp<S: Read + Write + IoTimeout>(
+    stream: &mut S,
     len: usize,
     deadline: Instant,
 ) -> std::io::Result<zeroize::Zeroizing<Vec<u8>>> {
@@ -391,7 +442,7 @@ fn read_frame_body_tcp(
                 "frame deadline exceeded",
             ));
         }
-        stream.set_read_timeout(Some(remaining.min(IO_TIMEOUT)))?;
+        stream.set_io_timeout(remaining.min(IO_TIMEOUT))?;
         let want = (len - buf.len()).min(READ_CHUNK);
         let n = match stream.read(&mut chunk[..want]) {
             Ok(n) => n,
@@ -410,8 +461,8 @@ fn read_frame_body_tcp(
 }
 
 /// TCP ストリームへ総時間期限つきで全バイトを送信する(Slow-Read DoS 対策)。
-fn write_frame_all_tcp(
-    stream: &mut TcpStream,
+fn write_frame_all_tcp<S: Read + Write + IoTimeout>(
+    stream: &mut S,
     data: &[u8],
     deadline: Instant,
 ) -> std::io::Result<()> {
@@ -424,7 +475,7 @@ fn write_frame_all_tcp(
                 "write deadline exceeded",
             ));
         }
-        stream.set_write_timeout(Some(remaining.min(IO_TIMEOUT)))?;
+        stream.set_io_timeout(remaining.min(IO_TIMEOUT))?;
         match stream.write(&data[sent..]) {
             Ok(0) => {
                 return Err(std::io::Error::new(

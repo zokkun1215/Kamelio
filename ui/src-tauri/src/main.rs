@@ -42,6 +42,8 @@ struct AppState {
     /// 2 つのプロセスが同じ Vault を読み書きすると、後から保存した側が他方の
     /// 新しいラチェット状態を上書きし、メッセージ鍵・ノンスが再利用される。
     instance_lock: Mutex<Option<std::fs::File>>,
+    /// ノードホスティング(オニオンサービス)のアドレス。起動済みなら Some。
+    hosting_onion: Mutex<Option<String>>,
     /// アクティブなアカウントの Vault パス。切り替えで変わる。
     vault_path: Mutex<PathBuf>,
     /// Vault を置くディレクトリ(不変)。インスタンスロック・シード・
@@ -812,6 +814,7 @@ fn main() {
                 tor: Mutex::new(None),
                 app_data: Mutex::new(engine::AppData::new()),
                 instance_lock: Mutex::new(instance_lock),
+        hosting_onion: Mutex::new(None),
                 vault_path: Mutex::new(initial_vault),
                 vault_dir: dir.clone(),
             });
@@ -845,6 +848,8 @@ fn main() {
             engine::get_comm_mode,
             engine::set_comm_mode,
             engine::verification_code_cmd,
+            engine::set_node_hosting,
+            engine::get_node_hosting,
         ])
         .run(tauri::generate_context!())
         .expect("error while running kamelio");

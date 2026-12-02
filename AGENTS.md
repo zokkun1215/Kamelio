@@ -58,6 +58,39 @@ cargo audit                               # 依存変更時(install: cargo insta
 - グループ制御メッセージは `handle_group_control_for_session` を使うこと
   (ヒントの手動受け渡しは取り違えリスク)
 
+## オニオンサービスによるノード公開(2026-12 実装)
+
+- `kamelio-node --onion <nick>`(feature `onion`)で Tor オニオンサービスとして
+  公開。NAT 内・ポート開放なしで運用でき、概要書 §5/§10 の要件に適合
+- arti-client 0.48 の `launch_onion_service` を使用。**必要な feature は
+  `onion-service-service`(ホスト側)と `onion-service-client`(接続側)の両方**
+  — 後者がないとクライアントが .onion に接続できない(アプリ側も依存)
+- **RunningOnionService はドロップするとサービス停止する契約**(tor-hsservice の
+  #[must_use])。受付ループのタスク内で保持し続けること。ドロップ漏れは
+  「publish は成功するが接続時に Onion Service not found」という症状になる
+- accept は 2 段階: RendRequest::accept() → StreamRequest の stream →
+  StreamRequest::accept(Connected::new_empty()) → DataStream
+- サービス鍵は arti キーストア(プラットフォームのデータディレクトリ)に
+  ニックネーム単位で永続化され、再起動後もアドレスが維持される
+- ディスクリプタ浸透には数十秒〜数分かかりうる。検証は
+  `cargo run -p kamelio-tor --features arti --example onion_echo`
+  (実 Tor 網でのホスト→接続→エコー往復。リトライあり)
+- kamelio-net の `handle_conn` は `S: Read+Write+IoTimeout` にジェネリック化
+  済み。Tor ストリームは `NoTimeout` ラッパーで渡す(Tor 側が独自タイムアウトを持つ)
+
+### アプリ埋め込みノード(GUI ホスティング)
+
+設定の「このアプリをノードにする」で、GUI アプリ自体がオニオンサービス
+ノードになる(一般利用者の NAT 内ノード化)。設計判断:
+
+- ホスティングはアカウントではなくマシン/インストールの属性。サブアカウント間で共有
+- **告知は必ず Tor 分離回路で行う**(固定トークン `HOSTING_ISOLATION`)。
+  clearnet で告知するとホスト IP と onion アドレスが結びつき匿名性が崩れる
+- 起動は discover_nodes サイクル内で冪等に行い、受付は共有 TorRuntime 内の
+  タスクが自律駆動。v1 では実行中の停止機構を持たない — トグル off は
+  次回起動から反映(UI に明記済み)
+- ニックネームは固定 `kamelio-app-node`(arti キーストアに鍵が残りアドレスは安定)
+
 ## Windows/git-bash 注意
 
 - ヒアドキュメントはファイルを途中で切ることがある。パッチは write ツールで

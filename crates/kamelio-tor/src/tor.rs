@@ -124,6 +124,88 @@ impl TorRuntime {
         self.connect_via(client, addr)
     }
 
+
+    /// オニオンサービスを公開し、受信したストリームを `handler` に渡す(§10)。
+    ///
+    /// NAT の内側からでも公開できる(オニオンサービスは外向き接続だけで
+    /// 成立する)うえ、ホスト側の IP は Tor 網に隠れる。戻り値は
+    /// `xxxx.onion` のアドレス本体(ポートは含まない)。鍵は arti の
+    /// キーストアに永続化されるため、同じデータディレクトリで起動する
+    /// 限り再起動後もアドレスは変わらない。
+    ///
+    /// handler はブロッキングでよい — 各接続ごとに専用スレッドで呼ばれる。
+    pub fn launch_onion_service<F>(&self, nickname: &str, handler: F) -> TorResult<String>
+    where
+        F: Fn(TorStream) + Send + Sync + 'static,
+    {
+        use tor_hsservice::{HsNickname, OnionServiceConfig};
+
+        let nick = HsNickname::new(nickname.to_string())
+            .map_err(|_| TorError::Arti("bad nickname".into()))?;
+        let mut builder = OnionServiceConfig::builder();
+        builder.nickname(nick);
+        let config = builder
+            .build()
+            .map_err(|e| TorError::Arti(format!("onion config: {e}")))?;
+
+        let launched = self
+            .client
+            .launch_onion_service(config)
+            .map_err(|e| TorError::Arti(format!("launch onion service: {}", sanitized("launch", &e))))?;
+        let Some((service, rend_stream)) = launched else {
+            return Err(TorError::Arti("onion service disabled".into()));
+        };
+        let hsid = service
+            .onion_address()
+            .ok_or_else(|| TorError::Arti("no onion address".into()))?;
+        use safelog::DisplayRedacted as _;
+        let addr = hsid.display_unredacted().to_string();
+        let addr = if addr.ends_with(".onion") {
+            addr
+        } else {
+            format!("{addr}.onion")
+        };
+
+        // 受付ループ: rend 要求を accept して DataStream を得て、
+        // 同期ラッパーに包んで専用スレッドのハンドラへ渡す。
+        let handler = std::sync::Arc::new(handler);
+        let handle = self.runtime.handle().clone();
+        self.runtime.spawn(async move {
+            use futures::StreamExt;
+            // RunningOnionService はドロップするとサービスが停止する
+            // (tor-hsservice の #[must_use] 契約)。受付ループの存続期間
+            // いっぱい保持するため、ここにムーブして握り続ける。
+            let _service = service;
+        let mut rend_stream = Box::pin(rend_stream);
+            while let Some(rend) = rend_stream.next().await {
+                let Ok(mut requests) = rend.accept().await else {
+                    continue;
+                };
+                let handle2 = handle.clone();
+                let handler2 = std::sync::Arc::clone(&handler);
+                // 各レンデヴー回路は独立に駆動する(1 回路に複数ストリームが来うる)。
+                tokio::spawn(async move {
+                    while let Some(req) = requests.next().await {
+                        let Ok(data) = req
+                            .accept(tor_cell::relaycell::msg::Connected::new_empty())
+                            .await
+                        else {
+                            continue;
+                        };
+                        let ts = TorStream {
+                            inner: std::sync::Arc::new(tokio::sync::Mutex::new(data)),
+                            handle: handle2.clone(),
+                        };
+                        let h = std::sync::Arc::clone(&handler2);
+                        // ハンドラ(ノードプロトコル)は同期ブロッキングなので専用スレッド。
+                        std::thread::spawn(move || h(ts));
+                    }
+                });
+            }
+        });
+        Ok(addr)
+    }
+
     fn connect_via(&self, client: Arc<ArtiClient>, addr: &NodeAddr) -> TorResult<TorStream> {
         let host = addr.host().to_string();
         let port = addr.port();

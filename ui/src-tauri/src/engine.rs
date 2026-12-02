@@ -67,6 +67,8 @@ pub struct AppData {
     /// ピア交換で自動発見したノード(到達確認済みのものだけ)。
     /// 手動設定 nodes とは別に保持し、UI で区別できるようにする。
     pub discovered_nodes: Vec<String>,
+    /// このアプリをノードとして公開するか(オニオンサービス)。
+    pub node_hosting: bool,
 }
 
 impl AppData {
@@ -79,6 +81,7 @@ impl AppData {
             device_list_version: 0,
             bundle_epoch: 0,
             discovered_nodes: Vec::new(),
+            node_hosting: false,
         }
     }
 }
@@ -240,6 +243,7 @@ pub fn app_data_to_cbor(d: &AppData) -> Vec<u8> {
         ("mode", Value::text(mode_text)),
         ("dlver", Value::Uint(d.device_list_version)),
         ("bepoch", Value::Uint(d.bundle_epoch)),
+        ("nhost", Value::Uint(d.node_hosting as u64)),
     ]))
     .unwrap_or_default()
 }
@@ -255,6 +259,7 @@ pub fn app_data_from_cbor(bytes: &[u8]) -> AppData {
     out.nodes = ad_texts(&v, "nodes");
     out.nodes.truncate(MAX_NODES);
     out.discovered_nodes = ad_texts(&v, "dnodes");
+    out.node_hosting = v.get_uint("nhost").unwrap_or(0) != 0;
     out.discovered_nodes.retain(|a| valid_node_addr(a));
     out.discovered_nodes.truncate(MAX_DISCOVERED);
     out.device_list_version = v.get_uint("dlver").unwrap_or(0);
@@ -605,6 +610,12 @@ fn discover_nodes_maybe(state: &AppState) {
         .unwrap_or_default();
     let mut candidates: Vec<String> = Vec::new();
 
+    // ノードホスティング: 有効なら起動し、自分のアドレスを
+    // Tor 分離回路で告知する(通常の告知経路とは分離 — clearnet だと
+    // ホスト IP と onion アドレスが結びついて匿名性が崩れる)。
+    ensure_node_hosting(state);
+    gossip_own_node(state, &known);
+
     // 1. 既知ノードに告知し、相手の一覧を集める。
     for addr in known.iter().take(DISCOVERY_FANOUT) {
         if let Ok(mut conn) = connect_node(state, addr) {
@@ -654,6 +665,133 @@ fn discover_nodes_maybe(state: &AppState) {
     if let Ok(true) = changed {
         let _ = persist_vault(state);
     }
+}
+
+/// ノードホスティング用の Tor 回路分離トークン(§10)。
+/// アカウントとは無関係の固定値 — ホスティングという役割だけで分離する。
+const HOSTING_ISOLATION: [u8; 32] = *b"kamelio-node-hosting-isolation!!";
+
+/// ノードホスティングが有効なら、オニオンサービスを起動する(冪等)。
+///
+/// 起動は共有の Tor ランタイム上で行い、受付ループはランタイム内の
+/// タスクとして自律的に動き続ける。v1 では停止はアプリ終了時のみ
+/// (トグルを切っても実行中のサービスは止まらず、次回起動時から反映)。
+fn ensure_node_hosting(state: &crate::AppState) {
+    let enabled = state.app_data.lock().map(|d| d.node_hosting).unwrap_or(false);
+    if !enabled {
+        return;
+    }
+    if state
+        .hosting_onion
+        .lock()
+        .map(|h| h.is_some())
+        .unwrap_or(true)
+    {
+        return;
+    }
+    // Tor ランタイムを確保(接続経路と共有。遅延ブートストラップ)。
+    let mut guard = match state.tor.lock() {
+        Ok(g) => g,
+        Err(_) => return,
+    };
+    if guard.is_none() {
+        match kamelio_tor::tor::TorRuntime::bootstrap() {
+            Ok(rt) => *guard = Some(rt),
+            Err(_) => return,
+        }
+    }
+    let rt = match guard.as_ref() {
+        Some(r) => r,
+        None => return,
+    };
+    // メールボックスノードを立て、オニオンサービスの受付に接続する。
+    // ノードの状態はインメモリ(CLI ノードと同じ)。ニックネームは
+    // インストール単位で一意な固定値 — arti のキーストアに鍵が保持
+    // されるため、再起動後も同じアドレスになる。
+    let node = kamelio_delivery::MailboxNode::new();
+    let server = kamelio_net::server::NodeServer::new(node);
+    if let Ok(addr) = rt.launch_onion_service("kamelio-app-node", move |stream| {
+        let _ = server.handle_stream(kamelio_net::NoTimeout(stream));
+    }) {
+        let onion = format!("{addr}:9393");
+        if let Ok(mut h) = state.hosting_onion.lock() {
+            *h = Some(onion);
+        }
+    }
+}
+
+/// ホスティング中の自分のアドレスを Tor 分離回路で告知する。
+///
+/// これを clearnet でやるとホストの IP と onion アドレスが結びつき
+/// オニオンサービスの匿名性が崩れる。告知は必ず Tor 経由で、かつ
+/// アカウント用とは分離した回路で行う(§10)。
+fn gossip_own_node(state: &crate::AppState, targets: &[String]) {
+    let onion = match state.hosting_onion.lock() {
+        Ok(h) => match h.as_ref() {
+            Some(o) => o.clone(),
+            None => return,
+        },
+        Err(_) => return,
+    };
+    let guard = match state.tor.lock() {
+        Ok(g) => g,
+        Err(_) => return,
+    };
+    let rt = match guard.as_ref() {
+        Some(r) => r,
+        None => return,
+    };
+    // 告知先は 2 つまで。Tor 経由なので clearnet ノードにも届く
+    // (出口ノード経由になり、ホストの IP は見えない)。
+    for addr in targets.iter().take(2) {
+        let parsed = match NodeAddr::parse(addr) {
+            Ok(p) => p,
+            Err(_) => continue,
+        };
+        if let Ok(stream) = rt.connect_isolated(&parsed, &HOSTING_ISOLATION) {
+            let mut conn = NodeClient::over_stream(stream);
+            let _ = conn.announce_nodes(std::slice::from_ref(&onion));
+        }
+    }
+}
+
+#[derive(serde::Serialize)]
+pub struct NodeHostingInfo {
+    pub enabled: bool,
+    /// 起動済みなら onion アドレス(ポートつき)。未起動なら None。
+    pub onion_addr: Option<String>,
+}
+
+#[tauri::command(async)]
+pub fn get_node_hosting(state: tauri::State<crate::AppState>) -> NodeHostingInfo {
+    let enabled = state.app_data.lock().map(|d| d.node_hosting).unwrap_or(false);
+    let onion_addr = state.hosting_onion.lock().ok().and_then(|h| h.clone());
+    NodeHostingInfo { enabled, onion_addr }
+}
+
+#[tauri::command(async)]
+pub fn set_node_hosting(
+    enabled: bool,
+    state: tauri::State<crate::AppState>,
+) -> Result<(), String> {
+    let changed = with_app_data(&state, |d| {
+        if d.node_hosting != enabled {
+            d.node_hosting = enabled;
+            true
+        } else {
+            false
+        }
+    })
+    .map_err(|e| e.to_string())?;
+    if changed {
+        persist_vault(&state).map_err(|e| e.to_string())?;
+    }
+    // 有効化は即座に反映する(無効化は次回起動から — 実行中の
+    // サービスを止める仕組みは v1 では持たない)。
+    if enabled {
+        ensure_node_hosting(&state);
+    }
+    Ok(())
 }
 
 /// 自分の識別情報(ルート鍵・端末リスト・プロフィール・バンドル)を全ノードに公開する。
