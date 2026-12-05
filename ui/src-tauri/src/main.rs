@@ -260,7 +260,12 @@ pub(crate) fn persist_vault_locked(state: &AppState) -> Result<(), String> {
     let app_bytes = state
         .app_data
         .lock()
-        .map(|d| engine::app_data_to_cbor(&d))
+        .map(|mut d| {
+            // 履歴が増えて Vault に収まらなくなる前に、古いものから間引く
+            // (書けない・読めない Vault に陥らないように)。
+            engine::enforce_cbor_budget(&mut d);
+            engine::app_data_to_cbor(&d)
+        })
         .unwrap_or_default();
     let envelope = engine::wrap_envelope(&snapshot, &app_bytes);
     let data = Vault::seal(password.as_bytes(), &envelope).map_err(|_| "seal failed")?;
@@ -882,6 +887,10 @@ fn main() {
             engine::list_conversations,
             engine::publish_post_cmd,
             engine::fetch_timeline,
+            engine::block_account,
+            engine::get_invite_link,
+            engine::unblock_account,
+            engine::list_blocked,
             engine::get_comm_mode,
             engine::set_comm_mode,
             engine::verification_code_cmd,

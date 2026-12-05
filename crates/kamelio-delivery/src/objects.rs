@@ -107,6 +107,24 @@ impl ObjectStore {
         self.total_bytes
     }
 
+    /// 条件に合うキーのオブジェクトをすべて除く(運用者の配信拒否用)。
+    /// 戻り値は除いたもの(種別, キー, 版)。
+    pub(crate) fn remove_matching(&mut self, mut f: impl FnMut(&[u8]) -> bool) -> Vec<(u64, Vec<u8>, u64)> {
+        let mut freed = 0usize;
+        let mut removed = Vec::new();
+        self.objects.retain(|(kind, key), o| {
+            if f(key) {
+                freed += entry_cost(key, &o.object);
+                removed.push((*kind, key.clone(), o.version));
+                false
+            } else {
+                true
+            }
+        });
+        self.total_bytes = self.total_bytes.saturating_sub(freed);
+        removed
+    }
+
     /// 保管中の 1 件(期限は見ない。ジャーナル記録用)。
     pub(crate) fn stored(&self, kind: u64, key: &[u8]) -> Option<&StoredObject> {
         self.objects.get(&(kind, key.to_vec()))
@@ -297,7 +315,34 @@ impl ObjectStore {
     /// 走査中に期限切れ残骸をスキップした場合は 1 秒スロットル付き掃除を起動し、
     /// 期限切れの蓄積で次回以降が O(N) 劣化するのを防ぐ。
     pub fn list(&mut self, kind: u64, prefix: &[u8], now: u64) -> Vec<(Vec<u8>, u64)> {
-        let start = (kind, prefix.to_vec());
+        self.list_from(kind, prefix, None, now)
+    }
+
+    /// `from` 以上のキーから列挙する(`from` が接頭辞より前なら接頭辞の先頭から)。
+    pub fn list_from(
+        &mut self,
+        kind: u64,
+        prefix: &[u8],
+        from: Option<&[u8]>,
+        now: u64,
+    ) -> Vec<(Vec<u8>, u64)> {
+        self.list_from_filtered(kind, prefix, from, now, |_| true)
+    }
+
+    /// `list_from` と同じだが、`keep` に通るキーだけを数える(件数の上限は通ったものに適用)。
+    pub fn list_from_filtered(
+        &mut self,
+        kind: u64,
+        prefix: &[u8],
+        from: Option<&[u8]>,
+        now: u64,
+        keep: impl Fn(&[u8]) -> bool,
+    ) -> Vec<(Vec<u8>, u64)> {
+        let first = match from {
+            Some(f) if f > prefix => f.to_vec(),
+            _ => prefix.to_vec(),
+        };
+        let start = (kind, first);
         let mut out = Vec::new();
         let mut saw_expired = false;
         for ((k, key), o) in self.objects.range(start..) {
@@ -306,6 +351,9 @@ impl ObjectStore {
             }
             if o.expires_at <= now {
                 saw_expired = true;
+                continue;
+            }
+            if !keep(key) {
                 continue;
             }
             out.push((key.clone(), o.version));
@@ -515,5 +563,20 @@ mod tests {
         assert!(store
             .put_immutable(5, b"k", 1, b"v".to_vec(), 1000 + MAX_OBJECT_TTL_SECS + 1, 1000)
             .is_err());
+    }
+
+    #[test]
+    fn list_from_pages_within_prefix() {
+        let mut store = ObjectStore::new();
+        for i in 0u8..10 {
+            store.put(4, &[b'a', i], 1, b"x".to_vec(), 2000, 1000).unwrap();
+        }
+        store.put(4, b"b0", 1, b"x".to_vec(), 2000, 1000).unwrap();
+        let all = store.list_from(4, b"a", None, 1000);
+        assert_eq!(all.len(), 10);
+        let tail = store.list_from(4, b"a", Some(&[b'a', 7]), 1000);
+        assert_eq!(tail.iter().map(|(k, _)| k[1]).collect::<Vec<_>>(), vec![7, 8, 9]);
+        // 接頭辞の外(b...)は含めない。接頭辞より前の start は先頭からと同じ。
+        assert_eq!(store.list_from(4, b"a", Some(b"0"), 1000).len(), 10);
     }
 }

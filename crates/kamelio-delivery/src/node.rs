@@ -79,6 +79,10 @@ pub enum DeliveryError {
     ObjectExpired,
     /// 永続化に失敗した(変更は取り消した、または同期を確認できない)。
     PersistFailed,
+    /// ノードの運用方針で配信を拒否している(§23.4)。
+    Denied,
+    /// 新規登録に計算証明(PoW)が必要。値は要求するビット数(§23.5)。
+    PowRequired(u8),
 }
 
 impl std::fmt::Display for DeliveryError {
@@ -221,6 +225,10 @@ pub struct MailboxNode {
     sync_ticket: Option<crate::journal::SyncTicket>,
     /// ピア表に入れないアドレス(小文字)。
     excluded_peers: std::collections::HashSet<String>,
+    /// 運用者が配信を拒否する公開オブジェクトのキー接頭辞(§23.4)。
+    denied_prefixes: Vec<Vec<u8>>,
+    /// 新規登録に要求する計算証明のビット数(0 = 要求しない)。
+    register_pow_bits: u8,
 }
 
 impl Default for MailboxNode {
@@ -368,6 +376,8 @@ impl MailboxNode {
             journal: None,
             sync_ticket: None,
             excluded_peers: std::collections::HashSet::new(),
+            denied_prefixes: Vec::new(),
+            register_pow_bits: 0,
         }
     }
 
@@ -899,6 +909,9 @@ impl MailboxNode {
         now: u64,
         immutable: bool,
     ) -> DeliveryResult<()> {
+        if self.is_denied(key) {
+            return Err(DeliveryError::Denied);
+        }
         // 同一内容の再公開(版・期限だけの更新)なら、本体ではなくそれだけを記録する。
         let before = self.journal.is_some().then(|| {
             self.objects
@@ -962,6 +975,90 @@ impl MailboxNode {
         let r = j.compact(self);
         self.journal = Some(j);
         r
+    }
+
+    /// 運用者の配信拒否リストを設定する(§23.4)。キーがいずれかの接頭辞で始まる
+    /// 公開オブジェクトは、保管中のものを消し、以後の公開を拒否し、取得・一覧にも
+    /// 出さない。アカウント ID(32 バイト)を指定すればそのアカウントの公開物
+    /// (プロフィール・端末リスト・投稿など)すべて、投稿キー(56 バイト)なら 1 件。
+    /// 暗号文のメールボックスはアカウントと結びつかないので対象外。
+    pub fn set_denied_prefixes(&mut self, prefixes: Vec<Vec<u8>>) {
+        let prefixes: Vec<Vec<u8>> = prefixes
+            .into_iter()
+            .filter(|p| !p.is_empty() && p.len() <= crate::objects::MAX_OBJECT_KEY_LEN)
+            .collect();
+        let removed = self
+            .objects
+            .remove_matching(|key| prefixes.iter().any(|p| key.starts_with(p)));
+        // 消したことをジャーナルにも残す(期限 0 の更新 = 再生時に期限切れとして捨てられる)。
+        // 残さないと、拒否リストから外した後の再起動で、消したはずのものが戻る。
+        let mut append_failed = false;
+        if let Some(j) = self.journal.as_mut() {
+            for (kind, key, version) in &removed {
+                if j
+                    .append(&crate::journal::Record::ObjectMeta {
+                        kind: *kind,
+                        key,
+                        version: *version,
+                        expires_at: 0,
+                    })
+                    .is_err()
+                {
+                    append_failed = true;
+                }
+            }
+        }
+        self.denied_prefixes = prefixes;
+        if append_failed {
+            // 消した記録を書けなかった。このままクラッシュ・再起動すると消したはず
+            // のものが戻るので、肥大の条件を待たずに生きている状態だけで書き直す。
+            if let Some(mut j) = self.journal.take() {
+                let _ = j.compact(self);
+                self.journal = Some(j);
+            }
+        } else {
+            self.maybe_compact();
+        }
+    }
+
+    /// 新規登録に要求する計算証明の強さ(ビット数、0 で無効)を設定する(§23.5)。
+    pub fn set_register_pow_bits(&mut self, bits: u8) {
+        self.register_pow_bits = bits.min(crate::pow::MAX_NODE_POW_BITS);
+    }
+
+    /// 計算証明つきの登録。新規登録で証明が必要なときに `pow`(challenge, expiry,
+    /// nonce)を確かめる。既存メールボックスの再登録・上書きには求めない。
+    pub fn register_with_pow(
+        &mut self,
+        mailbox_id: &[u8],
+        caps: Caps,
+        overwrite_proof: Option<(&[u8; 32], u64, &[u8; HMAC_LEN])>,
+        pow: Option<(&[u8; 32], u64, u64)>,
+        now: u64,
+    ) -> DeliveryResult<()> {
+        let bits = self.register_pow_bits;
+        if bits > 0 && !self.mailboxes.contains_key(mailbox_id) {
+            let Some((challenge, expiry, nonce)) = pow else {
+                return Err(DeliveryError::PowRequired(bits));
+            };
+            // チャレンジはノードが発行した期限内のもの(事前計算を防ぐ)。期限切れ等は
+            // そのまま返す(クライアントは新しいチャレンジで解き直す)。
+            self.check_challenge(challenge, expiry, now)?;
+            if !crate::pow::verify(mailbox_id, challenge, expiry, nonce, bits) {
+                return Err(DeliveryError::PowRequired(bits));
+            }
+        }
+        self.register(mailbox_id, caps, overwrite_proof, now)
+    }
+
+    /// 配信拒否のキー接頭辞。
+    pub fn denied_prefixes(&self) -> &[Vec<u8>] {
+        &self.denied_prefixes
+    }
+
+    /// 配信拒否の対象か。
+    pub fn is_denied(&self, key: &[u8]) -> bool {
+        self.denied_prefixes.iter().any(|p| key.starts_with(p))
     }
 
     /// 期限切れを即座に掃除する(1 秒に 1 回の制限を無視する。起動時の再生後に使う)。
@@ -1189,6 +1286,49 @@ mod tests {
         node.exclude_peer("abc.onion:9393");
         node.announce_peers(vec!["ABC.onion:9393".to_string(), "x.example:1".to_string()], 5);
         assert!(!node.list_peers().iter().any(|a| a.eq_ignore_ascii_case("abc.onion:9393")));
+    }
+
+    #[test]
+    fn denied_prefixes_remove_and_block_objects() {
+        let mut node = MailboxNode::new();
+        let acct = [5u8; 32];
+        let mut post = acct.to_vec();
+        post.extend_from_slice(&[0u8; 24]);
+        node.put_object(4, &post, 1, b"p".to_vec(), 2000, 1000, true).unwrap();
+        node.put_object(1, &acct, 1, b"profile".to_vec(), 2000, 1000, false).unwrap();
+        node.put_object(1, &[6u8; 32], 1, b"other".to_vec(), 2000, 1000, false).unwrap();
+        node.set_denied_prefixes(vec![acct.to_vec()]);
+        // 保管中のものは消え、以後の公開は拒否される。他のアカウントには影響しない。
+        assert!(node.objects.get(4, &post, 1001).is_none());
+        assert!(node.objects.get(1, &acct, 1001).is_none());
+        assert!(node.objects.get(1, &[6u8; 32], 1001).is_some());
+        assert_eq!(
+            node.put_object(4, &post, 1, b"p".to_vec(), 2000, 1000, true),
+            Err(DeliveryError::Denied)
+        );
+        assert!(node.is_denied(&post));
+    }
+
+    #[test]
+    fn registration_pow_is_required_only_for_new_mailboxes_when_enabled() {
+        let mut node = MailboxNode::new();
+        let caps = || Caps { read: [1; 32], ack: [2; 32], delete: [3; 32] };
+        node.set_register_pow_bits(10);
+        assert_eq!(
+            node.register_with_pow(b"m", caps(), None, None, 1000),
+            Err(DeliveryError::PowRequired(10))
+        );
+        let (ch, exp) = node.issue_challenge(1000);
+        let nonce = crate::pow::solve(b"m", &ch, exp, 10).unwrap();
+        // 別の ID 向けの証明は通らない。
+        assert!(node.register_with_pow(b"x", caps(), None, Some((&ch, exp, nonce)), 1000).is_err()
+            || crate::pow::verify(b"x", &ch, exp, nonce, 10));
+        node.register_with_pow(b"m", caps(), None, Some((&ch, exp, nonce)), 1000).unwrap();
+        // 既存メールボックスの(同じ鍵での)再登録には不要。
+        node.register_with_pow(b"m", caps(), None, None, 1001).unwrap();
+        // 無効(0)なら従来どおり。
+        node.set_register_pow_bits(0);
+        node.register_with_pow(b"n", caps(), None, None, 1002).unwrap();
     }
 
     #[test]

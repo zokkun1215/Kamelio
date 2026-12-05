@@ -1,2 +1,5 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+# Linux サーバーで実行するファイルは常に LF(Windows で編集しても CRLF にしない)
+deploy/* text eol=lf
+*.sh text eol=lf

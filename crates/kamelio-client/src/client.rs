@@ -986,6 +986,14 @@ impl Client {
     pub(crate) fn session_account(&self, peer_key: &[u8; 32]) -> Option<AccountId> {
         self.session_accounts.get(peer_key).copied()
     }
+
+    /// セッションに関連付けられた相手のアカウント(§16)。
+    ///
+    /// 開始側は確立時に自分で選んだ相手、応答側は端末リスト検証後に
+    /// 関連付けられたアカウント。ブロック判定や帰属に使える。
+    pub fn session_peer_account(&self, peer_key: &[u8; 32]) -> Option<AccountId> {
+        self.session_account(peer_key)
+    }
     pub(crate) fn send_seqs_iter(&self) -> impl Iterator<Item = (&ConversationId, &u64)> {
         self.send_seqs.iter()
     }

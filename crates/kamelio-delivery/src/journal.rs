@@ -931,6 +931,25 @@ mod tests {
     }
 
     #[test]
+    fn denied_objects_stay_removed_after_restart() {
+        let path = tmp_path("deny");
+        let now = 10_000_000;
+        let acct = [3u8; 32];
+        let mut post = acct.to_vec();
+        post.extend_from_slice(&[1u8; 24]);
+        {
+            let mut node = open_node(&path, now).unwrap();
+            node.put_object(4, &post, 1, b"bad".to_vec(), now + 3600, now, true).unwrap();
+            node.put_object(4, &[9u8; 56], 1, b"ok".to_vec(), now + 3600, now, true).unwrap();
+            node.set_denied_prefixes(vec![acct.to_vec()]);
+        }
+        // 拒否リストを外して再起動しても、消したものは戻らない。
+        let mut node = open_node(&path, now + 1).unwrap();
+        assert!(node.objects.get(4, &post, now + 1).is_none());
+        assert!(node.objects.get(4, &[9u8; 56], now + 1).is_some());
+    }
+
+    #[test]
     fn foreign_file_is_never_overwritten() {
         let path = tmp_path("foreign");
         std::fs::write(&path, b"my important notes").unwrap();

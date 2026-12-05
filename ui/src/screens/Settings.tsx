@@ -3,7 +3,7 @@ import { ScreenHeader } from "../components/ScreenHeader";
 import { Icon, type IconName } from "../components/Icon";
 import { Button } from "../components/Button";
 import { useUiStore } from "../store";
-import { getAccountId, getPublishStatus, getCommMode, getDiscoveredNodes, getNodeHosting, getNodes, listAccounts, lockApp, publishIdentity, setCommMode, setNodeHosting, setNodes, switchAccount, type AccountInfo, type NodeHostingInfo, IDLE_HOSTING } from "../backend";
+import { getAccountId, getPublishStatus, getCommMode, getDiscoveredNodes, getNodeHosting, getNodes, listAccounts, lockApp, publishIdentity, setCommMode, setNodeHosting, setNodes, switchAccount, type AccountInfo, type NodeHostingInfo, IDLE_HOSTING, listBlocked, unblockAccount } from "../backend";
 import { friendlyError } from "../format";
 
 // kamelio 固有の設定: 通信モード(§5)・相互検証(§14)・端末リンク(§18)
@@ -561,6 +561,8 @@ export function SettingsScreen() {
         </div>
       </Section>
 
+      <BlockedSection />
+
       <Section icon="lock" title="ロック">
         <p style={muted}>
           アプリをロックすると、鍵はメモリから消去されます。再開するにはパスワードが必要です。
@@ -586,5 +588,40 @@ export function SettingsScreen() {
         </dl>
       </Section>
     </div>
+  );
+}
+
+/** ブロック中のアカウントの一覧と解除。 */
+function BlockedSection() {
+  const [blocked, setBlocked] = React.useState<string[]>([]);
+  const showToast = useUiStore((s) => s.showToast);
+  const reload = React.useCallback(() => {
+    listBlocked().then(setBlocked).catch(() => {});
+  }, []);
+  React.useEffect(reload, [reload]);
+  const unblock = async (hex: string) => {
+    try {
+      await unblockAccount(hex);
+      showToast("ブロックを解除しました");
+      reload();
+    } catch (e) {
+      showToast(friendlyError(e));
+    }
+  };
+  return (
+    <Section icon="shield" title="ブロック中のアカウント">
+      {blocked.length === 0 ? (
+        <p style={muted}>ブロックしているアカウントはありません。会話画面の「ブロック」から追加できます。</p>
+      ) : (
+        blocked.map((hex) => (
+          <div key={hex} style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, padding: "6px 0" }}>
+            <code style={{ fontSize: 12, overflowWrap: "anywhere" }}>{`${hex.slice(0, 8)}…${hex.slice(-8)}`}</code>
+            <Button variant="secondary" style={{ height: 32, fontSize: 13 }} onClick={() => void unblock(hex)}>
+              解除
+            </Button>
+          </div>
+        ))
+      )}
+    </Section>
   );
 }

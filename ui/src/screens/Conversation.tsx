@@ -1,11 +1,11 @@
 import React from "react";
-import { useParams } from "react-router-dom";
+import { useNavigate, useParams } from "react-router-dom";
 import { ScreenHeader } from "../components/ScreenHeader";
 import { Icon } from "../components/Icon";
 import { conversations } from "../mock/data";
 import { useUiStore } from "../store";
 import { friendlyError, fullDateTime, messageTime } from "../format";
-import { getConversation, pollMessages, sendDm as backendSendDm, verificationCode, type MessageInfo } from "../backend";
+import { blockAccount, getConversation, pollMessages, sendDm as backendSendDm, verificationCode, type MessageInfo } from "../backend";
 
 const ACCOUNT_HEX = /^[0-9a-f]{64}$/;
 
@@ -17,6 +17,19 @@ function RealConversation({ account }: { account: string }) {
   const [sendErr, setSendErr] = React.useState<string | null>(null);
   const bottomRef = React.useRef<HTMLDivElement>(null);
   const showToast = useUiStore((s) => s.showToast);
+  const navigate = useNavigate();
+
+  // ブロック(確認を 1 段挟む。WebView によっては window.confirm が使えない)。
+  const [confirmBlock, setConfirmBlock] = React.useState(false);
+  const doBlock = async () => {
+    try {
+      await blockAccount(account);
+      showToast("ブロックしました。この相手からのメッセージと投稿は表示されません");
+      navigate("/messages");
+    } catch (e) {
+      showToast(friendlyError(e));
+    }
+  };
 
   // 相互検証コード(§14)。相手と読み上げて照合する。
   const [verifyOpen, setVerifyOpen] = React.useState(false);
@@ -92,7 +105,43 @@ function RealConversation({ account }: { account: string }) {
           <Icon name="key" size={16} />
           相互検証
         </button>
+        <button
+          type="button"
+          onClick={() => setConfirmBlock(true)}
+          aria-label="この相手をブロック"
+          style={{ background: "none", border: "none", cursor: "pointer", color: "var(--red)", fontSize: 13, fontWeight: 700 }}
+        >
+          ブロック
+        </button>
       </ScreenHeader>
+      {confirmBlock && (
+        <div
+          role="alertdialog"
+          aria-label="ブロックの確認"
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 12,
+            padding: "12px 16px",
+            borderBottom: "1px solid var(--border)",
+            backgroundColor: "var(--surface)",
+            fontSize: 14,
+          }}
+        >
+          <span>この相手をブロックしますか?相手には通知されません。設定からいつでも解除できます。</span>
+          <span style={{ display: "flex", gap: 8, flexShrink: 0 }}>
+            <button type="button" className="text-button" onClick={() => setConfirmBlock(false)}
+              style={{ background: "none", border: "none", cursor: "pointer", color: "var(--text-secondary)", fontSize: 14 }}>
+              キャンセル
+            </button>
+            <button type="button" onClick={() => void doBlock()}
+              style={{ background: "none", border: "none", cursor: "pointer", color: "var(--red)", fontSize: 14, fontWeight: 700 }}>
+              ブロック
+            </button>
+          </span>
+        </div>
+      )}
       {verifyOpen && codeGroups && (
         <div
           role="dialog"

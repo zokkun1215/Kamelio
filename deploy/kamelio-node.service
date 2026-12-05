@@ -1,0 +1,48 @@
+# kamelio 公式ノードの systemd ユニット(docs/deploy-oracle.md を参照)。
+#
+# 置き換えるもの(deploy/setup-ubuntu.sh が自動で行う):
+#   203.0.113.10  … インスタンスの予約済みパブリック IP(アプリのシードは IP か .onion のみ)
+#   2 台目以降は --advertise の後ろに --seed <既存の公式ノード> を足す
+[Unit]
+Description=kamelio mailbox node
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=kamelio
+Group=kamelio
+# arti(Tor)の鍵ストアと状態はホーム配下に作られる。オニオンアドレスはこの鍵で
+# 決まるので、/var/lib/kamelio はバックアップ対象(ただし中身は秘密として扱う)。
+Environment=HOME=/var/lib/kamelio
+WorkingDirectory=/var/lib/kamelio
+ExecStart=/usr/local/bin/kamelio-node 0.0.0.0:9393 \
+    --advertise 203.0.113.10:9393 \
+    --onion kamelio-official \
+    --state /var/lib/kamelio/node-journal.bin \
+    --register-pow 20 \
+    --deny-list /etc/kamelio/deny-list.txt
+Restart=always
+RestartSec=5
+# 停止時は同期スレッドが未同期分を書き出せるよう、SIGTERM の後に少し待つ。
+TimeoutStopSec=15
+
+# --- 堅牢化(ノードは暗号文と公開物を預かるだけなので、権限は最小にする) ---
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+ReadWritePaths=/var/lib/kamelio
+ReadOnlyPaths=/etc/kamelio
+LimitNOFILE=65536
+# 保管上限(エンベロープ 1 GiB + オブジェクト 256 MiB)に余裕を持たせた上限。
+MemoryMax=3G
+
+[Install]
+WantedBy=multi-user.target

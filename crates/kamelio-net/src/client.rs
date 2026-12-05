@@ -47,6 +47,14 @@ pub type NetResult<T> = Result<T, NetError>;
 pub trait IoStream: Read + Write {}
 impl<T: Read + Write> IoStream for T {}
 
+/// 計算証明の 1 回の探索に使う時間の上限(ノードの無通信切断 30 秒より短く)。
+const POW_ATTEMPT_BUDGET: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// ノードの "PowRequired(<bits>)" 応答から要求ビット数を取り出す。
+fn parse_pow_required(e: &str) -> Option<u8> {
+    e.strip_prefix("PowRequired(")?.strip_suffix(')')?.parse().ok()
+}
+
 /// 型消去されたストリーム上のノードクライアント。
 pub type BoxedNodeClient = NodeClient<Box<dyn IoStream>>;
 
@@ -202,16 +210,55 @@ impl<S: Read + Write> NodeClient<S> {
         ack: &[u8; 32],
         delete: &[u8; 32],
     ) -> NetResult<()> {
-        match self.roundtrip(&Request::Register {
+        let first = self.roundtrip(&Request::Register {
             overwrite_proof: None,
             mailbox_id: mailbox_id.to_vec(),
             read: *read,
             ack: *ack,
             delete: *delete,
-        })? {
-            Response::Ok => Ok(()),
-            _ => Err(NetError::BadResponse),
+            pow: None,
+        });
+        // ノードが計算証明を求めたら(§23.5)、チャレンジを取って解き、付け直す。
+        let bits = match first {
+            Ok(Response::Ok) => return Ok(()),
+            Ok(_) => return Err(NetError::BadResponse),
+            Err(NetError::NodeError(e)) => match parse_pow_required(&e) {
+                Some(b) => b,
+                None => return Err(NetError::NodeError(e)),
+            },
+            Err(e) => return Err(e),
+        };
+        if bits > kamelio_delivery::pow::MAX_CLIENT_POW_BITS {
+            return Err(NetError::NodeError(format!("PowRequired({bits})")));
         }
+        // 1 回の探索はノードの無通信切断(30 秒)より十分短い時間で打ち切り、見つから
+        // なければ新しいチャレンジで探し直す(接続を切られないように)。
+        let mut last_err = NetError::NodeError(format!("PowRequired({bits})"));
+        for _ in 0..4 {
+            let (challenge, expiry) = self.challenge()?;
+            let deadline = Instant::now() + POW_ATTEMPT_BUDGET;
+            let Some(nonce) =
+                kamelio_delivery::pow::solve_until(mailbox_id, &challenge, expiry, bits, deadline)
+            else {
+                continue;
+            };
+            match self.roundtrip(&Request::Register {
+                overwrite_proof: None,
+                mailbox_id: mailbox_id.to_vec(),
+                read: *read,
+                ack: *ack,
+                delete: *delete,
+                pow: Some((challenge, expiry, nonce)),
+            }) {
+                Ok(Response::Ok) => return Ok(()),
+                Ok(_) => return Err(NetError::BadResponse),
+                Err(NetError::NodeError(e)) if e.contains("ChallengeInvalid") || e.contains("ProofExpired") => {
+                    last_err = NetError::NodeError(e);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last_err)
     }
 
     /// 既存メールボックスの鍵を上書き登録する。
@@ -242,6 +289,7 @@ impl<S: Read + Write> NodeClient<S> {
             read: *read,
             ack: *ack,
             delete: *delete,
+            pow: None,
         })? {
             Response::Ok => Ok(()),
             _ => Err(NetError::BadResponse),
@@ -363,9 +411,21 @@ impl<S: Read + Write> NodeClient<S> {
 
     /// キーをプレフィックスで列挙する(タイムライン収集用)。
     pub fn list_objects(&mut self, kind: u64, prefix: &[u8]) -> NetResult<Vec<(Vec<u8>, u64)>> {
+        self.list_objects_from(kind, prefix, None)
+    }
+
+    /// `start` 以上のキーから列挙する。古いノードは `start` を無視して先頭から
+    /// 返すので、呼び出し側は `start` 未満のキーを捨てること。
+    pub fn list_objects_from(
+        &mut self,
+        kind: u64,
+        prefix: &[u8],
+        start: Option<&[u8]>,
+    ) -> NetResult<Vec<(Vec<u8>, u64)>> {
         match self.roundtrip(&crate::protocol::Request::ListObjects {
             kind,
             prefix: prefix.to_vec(),
+            start: start.map(|s| s.to_vec()),
         })? {
             Response::Keys { keys } => Ok(keys),
             _ => Err(NetError::BadResponse),

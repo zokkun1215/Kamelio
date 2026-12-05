@@ -3,6 +3,13 @@
 アプリに焼き込む公式シードノードの立て方。1 台でもネットワークは成立しますが、
 2〜3 台を別々の環境に置くと最初の冗長性が生まれます。
 
+> **Oracle Cloud(Always Free)で立てる場合は [deploy-oracle.md](deploy-oracle.md) の
+> 手順とスクリプト(`deploy/`)を使ってください。** 以下は一般的な説明です。
+>
+> 注意: アプリのシード(`BUILTIN_SEEDS`)は **IP アドレスか .onion アドレスのみ**
+> 有効です(DNS 名には接続しない設計)。また現在のノードは `--state` で保管内容を
+> 永続化でき、`--deny-list` で公開物の配信を拒否できます。
+
 ## 必要なもの
 
 - 常時起動のサーバー(VPS など。固定 IP またはドメイン)
@@ -27,13 +34,13 @@ Wants=network-online.target
 
 [Service]
 User=kamelio
-# --advertise には外部から到達できるアドレスを書く(DNS 名推奨)。
+# --advertise には外部から到達できる IP アドレスを書く(アプリは DNS 名に接続しない)。
 # 2 台目以降は --seed で既存の公式ノードを教えると PEX 網にすぐ参加する。
-ExecStart=/usr/local/bin/kamelio-node 0.0.0.0:9393     --advertise node1.example.net:9393
+ExecStart=/usr/local/bin/kamelio-node 0.0.0.0:9393     --advertise 203.0.113.10:9393     --state /var/lib/kamelio/node-journal.bin
 Restart=always
 RestartSec=5
-# ノードは暗号文の保管だけを行う。状態はメモリ内なので、再起動で
-# 保管物は消える(利用者側は複数ノードに冗長預け入れする設計)。
+# ノードは暗号文の保管だけを行う。--state を付けると保管内容を永続化し、
+# 再起動しても期限内のものは残る(付けないとメモリ内のみ)。
 
 [Install]
 WantedBy=multi-user.target
@@ -48,7 +55,7 @@ sudo ufw allow 9393/tcp
 
 ```sh
 # サーバー上または手元のマシンで(リポジトリの example を使用)
-cargo run -p kamelio-net --example listnodes -- node1.example.net:9393
+cargo run -p kamelio-net --example listnodes -- 203.0.113.10:9393
 # "0 peers" 以上で応答が返ればプロトコルは生きている
 ```
 
@@ -58,7 +65,7 @@ cargo run -p kamelio-net --example listnodes -- node1.example.net:9393
 
 ```rust
 const BUILTIN_SEEDS: &[&str] = &[
-    "node1.example.net:9393",
+    "203.0.113.10:9393",
 ];
 ```
 

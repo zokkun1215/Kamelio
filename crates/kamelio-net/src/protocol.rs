@@ -80,6 +80,9 @@ pub enum Request {
         /// 上書き証明。(challenge, expiry, proof)。proof は旧 delete
         /// ケイパビリティで MailboxOp::Delete として計算する。
         overwrite_proof: Option<([u8; 32], u64, [u8; HMAC_LEN])>,
+        /// 新規登録の計算証明(§23.5)。(challenge, expiry, nonce)。ノードが
+        /// 要求するときだけ付ける。追加の任意フィールドなので、古いノードは無視する。
+        pow: Option<([u8; 32], u64, u64)>,
     },
     /// 暗号文の預け入れ。
     Deposit {
@@ -120,7 +123,13 @@ pub enum Request {
     /// キーのプレフィックス列挙(投稿タイムラインの収集用)。
     ///
     /// 公開投稿は公開情報なので列挙に認証は要らない。
-    ListObjects { kind: u64, prefix: Vec<u8> },
+    /// `start` があれば、そのキー以上から列挙する(ページングと新着の取得用)。
+    /// 任意フィールドなので、古いノードは無視して先頭から返す。
+    ListObjects {
+        kind: u64,
+        prefix: Vec<u8>,
+        start: Option<Vec<u8>>,
+    },
     /// ノードアドレスの告知(ピア交換、PEX)。
     ///
     /// 認証はしない — 誤情報の影響は可用性だけであり、オブジェクトの
@@ -208,10 +217,11 @@ impl std::fmt::Debug for Request {
                 .field("kind", kind)
                 .field("key", key)
                 .finish(),
-            Request::ListObjects { kind, prefix } => f
+            Request::ListObjects { kind, prefix, start } => f
                 .debug_struct("Request::ListObjects")
                 .field("kind", kind)
                 .field("prefix", prefix)
+                .field("start", start)
                 .finish(),
             Request::AnnounceNodes { addrs } => f
                 .debug_struct("Request::AnnounceNodes")
@@ -283,6 +293,7 @@ impl Request {
                 ack,
                 delete,
                 overwrite_proof,
+                pow,
             } => {
                 let mut entries = vec![
                     ("op", Value::text("register")),
@@ -295,6 +306,11 @@ impl Request {
                     entries.push(("ochallenge", Value::bytes(ch.to_vec())));
                     entries.push(("oexpiry", Value::Uint(*exp)));
                     entries.push(("oproof", Value::bytes(proof.to_vec())));
+                }
+                if let Some((ch, exp, nonce)) = pow {
+                    entries.push(("pchallenge", Value::bytes(ch.to_vec())));
+                    entries.push(("pexpiry", Value::Uint(*exp)));
+                    entries.push(("pnonce", Value::Uint(*nonce)));
                 }
                 Value::map(entries)
             }
@@ -363,11 +379,17 @@ impl Request {
                 ("kind", Value::Uint(*kind)),
                 ("key", Value::bytes(key.clone())),
             ]),
-            Request::ListObjects { kind, prefix } => Value::map(vec![
-                ("op", Value::text("list_objects")),
-                ("kind", Value::Uint(*kind)),
-                ("prefix", Value::bytes(prefix.clone())),
-            ]),
+            Request::ListObjects { kind, prefix, start } => {
+                let mut entries = vec![
+                    ("op", Value::text("list_objects")),
+                    ("kind", Value::Uint(*kind)),
+                    ("prefix", Value::bytes(prefix.clone())),
+                ];
+                if let Some(s) = start {
+                    entries.push(("start", Value::bytes(s.clone())));
+                }
+                Value::map(entries)
+            }
             Request::AnnounceNodes { addrs } => Value::map(vec![
                 ("op", Value::text("announce_nodes")),
                 (
@@ -407,12 +429,20 @@ impl Request {
                     // 一部だけ存在するのは形式不正。
                     _ => return Err(err()),
                 };
+                let pow = match (v.get_bytes("pchallenge"), v.get_uint("pexpiry"), v.get_uint("pnonce")) {
+                    (Some(ch), Some(exp), Some(nonce)) => {
+                        Some((<[u8; 32]>::try_from(ch).map_err(|_| err())?, exp, nonce))
+                    }
+                    (None, None, None) => None,
+                    _ => return Err(err()),
+                };
                 Ok(Request::Register {
                     mailbox_id: mbox.ok_or_else(err)?,
                     read: b32(&v, "read")?,
                     ack: b32(&v, "ack")?,
                     delete: b32(&v, "delete")?,
                     overwrite_proof,
+                    pow,
                 })
             }
             "deposit" => Ok(Request::Deposit {
@@ -465,6 +495,7 @@ impl Request {
             "list_objects" => Ok(Request::ListObjects {
                 kind: v.get_uint("kind").ok_or_else(err)?,
                 prefix: v.get_bytes("prefix").ok_or_else(err)?.to_vec(),
+                start: v.get_bytes("start").map(|s| s.to_vec()),
             }),
             "announce_nodes" => {
                 let addrs = v
@@ -671,6 +702,7 @@ mod tests {
                 ack: [2; 32],
                 delete: [3; 32],
                 overwrite_proof: None,
+                pow: Some(([5; 32], 77, 12345)),
             },
             Request::Register {
                 mailbox_id: b"m".to_vec(),
@@ -678,6 +710,7 @@ mod tests {
                 ack: [2; 32],
                 delete: [3; 32],
                 overwrite_proof: Some(([9; 32], 100, [8; 32])),
+                pow: None,
             },
             Request::Deposit {
                 mailbox_id: b"m".to_vec(),
@@ -712,6 +745,12 @@ mod tests {
             Request::ListObjects {
                 kind: objkind::POST,
                 prefix: b"author".to_vec(),
+                start: None,
+            },
+            Request::ListObjects {
+                kind: objkind::POST,
+                prefix: b"author".to_vec(),
+                start: Some(b"author-5".to_vec()),
             },
         ];
         for r in reqs {

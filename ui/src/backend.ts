@@ -274,6 +274,28 @@ export interface PostInfo {
   from_me: boolean;
 }
 
+/// 自分の招待リンク(アカウント ID + 自分が公開しているノード)。
+export async function getInviteLink(mockId: string): Promise<string> {
+  if (!inTauri()) return `kamelio://add?a=${mockId}`;
+  return invoke<string>("get_invite_link");
+}
+
+/// アカウントをブロックする(DM は捨て、投稿は表示しない)。
+export async function blockAccount(accountHex: string): Promise<void> {
+  if (!inTauri()) return;
+  await invoke("block_account", { accountHex });
+}
+
+export async function unblockAccount(accountHex: string): Promise<void> {
+  if (!inTauri()) return;
+  await invoke("unblock_account", { accountHex });
+}
+
+export async function listBlocked(): Promise<string[]> {
+  if (!inTauri()) return [];
+  return invoke<string[]>("list_blocked");
+}
+
 export async function fetchTimeline(): Promise<PostInfo[]> {
   if (inTauri()) {
     return invoke<PostInfo[]>("fetch_timeline");

@@ -6,7 +6,7 @@ import { Button } from "../components/Button";
 import { PostCard } from "../components/PostCard";
 import { me } from "../mock/data";
 import { useUiStore } from "../store";
-import { fetchTimeline, getAccountId, type PostInfo } from "../backend";
+import { fetchTimeline, getAccountId, getInviteLink, type PostInfo } from "../backend";
 import { fullDateTime, messageTime } from "../format";
 
 type Tab = "posts" | "likes";
@@ -50,6 +50,18 @@ export function ProfileScreen() {
       alive = false;
     };
   }, []);
+
+  // 招待リンク: アカウント ID に、自分が公開しているノードを添えたもの。
+  // 相手はこれを貼り付けるだけで、ノードの設定なしにあなたを見つけられる。
+  const copyInvite = async () => {
+    try {
+      const link = await getInviteLink(me.accountId);
+      await navigator.clipboard.writeText(link);
+      showToast("招待リンクをコピーしました。相手に送って、連絡先の追加に貼り付けてもらってください");
+    } catch {
+      showToast("招待リンクを用意できませんでした");
+    }
+  };
 
   const copyId = async () => {
     if (!accountId) return;
@@ -134,6 +146,15 @@ export function ProfileScreen() {
               </Button>
             )}
           </div>
+          {idState === "ok" && (
+            <Button
+              variant="secondary"
+              onClick={() => void copyInvite()}
+              style={{ height: 32, fontSize: 13, marginTop: 8 }}
+            >
+              招待リンクをコピー
+            </Button>
+          )}
         </div>
 
         <div style={{ display: "flex", gap: 16, margin: "12px 0" }}>

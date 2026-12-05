@@ -236,11 +236,13 @@ impl NodeServer {
                 ack,
                 delete,
                 overwrite_proof,
+                pow,
             } => {
                 let proof_ref = overwrite_proof
                     .as_ref()
                     .map(|(ch, exp, pr)| (ch, *exp, pr));
-                match node.register(
+                let pow_ref = pow.as_ref().map(|(ch, exp, nonce)| (ch, *exp, *nonce));
+                match node.register_with_pow(
                     mailbox_id,
                     Caps {
                         read: *read,
@@ -248,6 +250,7 @@ impl NodeServer {
                         delete: *delete,
                     },
                     proof_ref,
+                    pow_ref,
                     t,
                 ) {
                     Ok(()) => Response::Ok,
@@ -290,6 +293,13 @@ impl NodeServer {
                     Err(e) => Response::Error(format!("{e:?}")),
                 }
             }
+            // 投稿のキーは 著者(32) ‖ 端末(16) ‖ 連番(8) の 56 バイトに限る(それ以外は
+            // 一覧を乱すだけのごみ)。
+            Request::PutObject { kind, key, .. }
+                if *kind == crate::protocol::objkind::POST && key.len() != 56 =>
+            {
+                Response::Error("InvalidObject".into())
+            }
             Request::PutObject {
                 kind,
                 key,
@@ -329,13 +339,24 @@ impl NodeServer {
                 Ok(()) => Response::Ok,
                 Err(e) => Response::Error(format!("{e:?}")),
             },
+            // 運用者が配信を拒否したもの(§23.4)は、在るとも答えない。
+            Request::GetObject { kind, key } if node.is_denied(key) => {
+                let _ = kind;
+                Response::NotFound
+            }
             Request::GetObject { kind, key } => match node.objects.get(*kind, key, t) {
                 Some((version, object)) => Response::Object { version, object },
                 None => Response::NotFound,
             },
-            Request::ListObjects { kind, prefix } => Response::Keys {
-                keys: node.objects.list(*kind, prefix, t),
-            },
+            Request::ListObjects { kind, prefix, start } => {
+                // 拒否したキーはページの上限を数える前に除く(ページが短くなって、
+                // クライアントが「最後のページ」と誤解しないように)。
+                let denied = node.denied_prefixes().to_vec();
+                let keys = node.objects.list_from_filtered(*kind, prefix, start.as_deref(), t, |k| {
+                    !denied.iter().any(|p| k.starts_with(p))
+                });
+                Response::Keys { keys }
+            }
             Request::AnnounceNodes { addrs } => {
                 node.announce_peers(addrs.iter().cloned(), t);
                 Response::Ok

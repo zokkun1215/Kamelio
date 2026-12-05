@@ -90,6 +90,7 @@ export function friendlyError(e: unknown): string {
     ["no nodes configured", "接続先のノードがありません。設定でノードを追加してください"],
     ["display name required", "表示名を入力してください"],
     ["profile too long", "表示名または自己紹介が長すぎます"],
+    ["block list full", "ブロックできる数の上限に達しました。不要なブロックを解除してください"],
   ];
   for (const [key, text] of partial) {
     if (raw.includes(key)) return text;

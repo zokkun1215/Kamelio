@@ -30,8 +30,10 @@ export function MessagesScreen() {
   React.useEffect(reload, [reload]);
 
   const add = async () => {
-    const v = accountInput.trim().toLowerCase();
-    if (!ACCOUNT_HEX.test(v) || busy) return;
+    const raw = accountInput.trim();
+    // アカウント ID か招待リンク(kamelio://add?...)を受け付ける。
+    const v = raw.startsWith("kamelio://") ? raw : raw.toLowerCase();
+    if ((!ACCOUNT_HEX.test(v) && !v.startsWith("kamelio://add?")) || busy) return;
     setBusy(true);
     try {
       await addContact(v);
@@ -94,12 +96,12 @@ export function MessagesScreen() {
             <input
               className="text-input"
               aria-label="相手のアカウント ID"
-              placeholder="相手のアカウント ID(64 桁の 16 進数)"
+              placeholder="相手のアカウント ID か招待リンク"
               value={accountInput}
               onChange={(e) => setAccountInput(e.target.value)}
               style={{ flex: 1, minWidth: 0, fontFamily: "ui-monospace, Consolas, monospace", fontSize: 13 }}
             />
-            <Button variant="secondary" disabled={busy || !ACCOUNT_HEX.test(accountInput.trim())} onClick={() => void add()}>
+            <Button variant="secondary" disabled={busy || !(ACCOUNT_HEX.test(accountInput.trim().toLowerCase()) || accountInput.trim().startsWith("kamelio://add?"))} onClick={() => void add()}>
               {busy ? "検証中…" : "追加"}
             </Button>
             <Button variant="secondary" onClick={() => setAdding(false)}>

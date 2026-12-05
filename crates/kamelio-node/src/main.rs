@@ -5,6 +5,12 @@
 //!   --advertise host:port  ピアに告知する自分の公開アドレス
 //!   --gossip-interval sec  ゴシップ間隔(既定 300 秒)
 //!   --onion nickname       オニオンサービスとしても公開(NAT 内から到達可能)
+//!   --register-pow bits    新規メールボックス登録に計算証明を要求する(§23.5)。
+//!                          推奨 20(デスクトップで 1 秒未満)。既定 0 = 要求しない
+//!                          (古いクライアントは要求ありのノードに登録できない)
+//!   --deny-list path       配信を拒否する公開物の一覧(運用方針 §23.4)。1 行に
+//!                          アカウント ID(64 桁 16 進)か投稿キー(112 桁 16 進)。
+//!                          '#' 以降はコメント。変更は 1 分以内に反映される
 //!   --state path           保管内容をこのファイルに永続化する(再起動後も残る)。
 //!                          ケイパビリティを含むので、本人だけが読める場所に置くこと
 //!
@@ -105,6 +111,55 @@ fn gossip_once(
     true
 }
 
+/// 配信拒否リストを読み、ノードに設定する。読めない行は無視して報告する。
+/// 戻り値は反映した内容(変化の検出の基準にする)。反映できなければ None。
+fn apply_deny_list(node: &Arc<Mutex<MailboxNode>>, path: &std::path::Path) -> Option<Vec<u8>> {
+    let raw = match std::fs::read(path) {
+        Ok(b) => b,
+        // ファイルを消したら拒否リストは空(すべて解除)として扱う。
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => {
+            eprintln!("kamelio-node: cannot read deny list {}: {e}", path.display());
+            return None;
+        }
+    };
+    let body = String::from_utf8_lossy(&raw).into_owned();
+    let mut prefixes = Vec::new();
+    for (i, line) in body.lines().enumerate() {
+        let entry = line.split('#').next().unwrap_or("").trim();
+        if entry.is_empty() {
+            continue;
+        }
+        // 16 進の数字だけ(from_str_radix は先頭の '+' を受け付けてしまうので先に確かめる)。
+        let ok_len = (entry.len() == 64 || entry.len() == 112)
+            && entry.bytes().all(|c| c.is_ascii_hexdigit());
+        let bytes: Option<Vec<u8>> = (ok_len && entry.len() % 2 == 0)
+            .then(|| {
+                (0..entry.len())
+                    .step_by(2)
+                    .map(|j| u8::from_str_radix(entry.get(j..j + 2)?, 16).ok())
+                    .collect()
+            })
+            .flatten();
+        match bytes {
+            Some(b) => prefixes.push(b),
+            None => eprintln!("kamelio-node: deny list line {} ignored (expected 64 or 112 hex chars)", i + 1),
+        }
+    }
+    let n = prefixes.len();
+    match node.lock() {
+        Ok(mut node) => {
+            node.set_denied_prefixes(prefixes);
+            eprintln!("kamelio-node: deny list loaded ({n} entries)");
+            Some(raw)
+        }
+        Err(_) => {
+            eprintln!("kamelio-node: ERROR: deny list NOT applied (node state unavailable)");
+            None
+        }
+    }
+}
+
 fn main() {
     let mut listen = "127.0.0.1:9393".to_string();
     let mut seeds: Vec<String> = Vec::new();
@@ -112,6 +167,8 @@ fn main() {
     let mut onion_nick: Option<String> = None;
     let mut interval: u64 = 300;
     let mut state_path: Option<std::path::PathBuf> = None;
+    let mut deny_path: Option<std::path::PathBuf> = None;
+    let mut register_pow: u8 = 0;
     // オニオン公開時は Tor 経由に差し替える(onion 機能なしのビルドでは差し替えない)。
     #[cfg_attr(not(feature = "onion"), allow(unused_mut))]
     let mut connector: Connector = tcp_connector(Vec::new());
@@ -133,6 +190,28 @@ fn main() {
                     onion_nick = Some(v);
                 }
             }
+            "--register-pow" => match args.next().and_then(|v| v.parse::<u8>().ok()) {
+                Some(b) if b <= kamelio_delivery::pow::MAX_NODE_POW_BITS => register_pow = b,
+                Some(b) => {
+                    // 上限を超えるとクライアントが応じず、誰も登録できなくなる。
+                    eprintln!(
+                        "kamelio-node: --register-pow {b} is too large (max {})",
+                        kamelio_delivery::pow::MAX_NODE_POW_BITS
+                    );
+                    std::process::exit(2);
+                }
+                None => {
+                    eprintln!("kamelio-node: --register-pow requires a number of bits (e.g. 20)");
+                    std::process::exit(2);
+                }
+            },
+            "--deny-list" => match args.next() {
+                Some(v) => deny_path = Some(std::path::PathBuf::from(v)),
+                None => {
+                    eprintln!("kamelio-node: --deny-list requires a file path");
+                    std::process::exit(2);
+                }
+            },
             "--state" => match args.next() {
                 Some(v) => state_path = Some(std::path::PathBuf::from(v)),
                 None => {
@@ -172,7 +251,38 @@ fn main() {
         },
         None => MailboxNode::new(),
     };
+    let mut mailbox_node = mailbox_node;
+    if register_pow > 0 {
+        mailbox_node.set_register_pow_bits(register_pow);
+        eprintln!("kamelio-node: registration requires proof-of-work ({register_pow} bits)");
+    }
     let server = Arc::new(NodeServer::new(mailbox_node));
+    if let Some(p) = deny_path {
+        // 起動時に一度読み、以後は変更を 1 分ごとに確かめて読み直す。
+        let node = server.node();
+        let initial = apply_deny_list(&node, &p);
+        std::thread::spawn(move || {
+            // 更新時刻ではなく内容で変化を見る(同じ秒の書き直しを取りこぼさない)。
+            // 書きかけを読まないよう、2 回続けて同じ内容のときだけ反映する。基準は
+            // 実際に反映した内容(読み直した内容ではない)。
+            let mut applied = initial;
+            loop {
+                std::thread::sleep(Duration::from_secs(60));
+                let first = std::fs::read(&p).ok().or_else(|| Some(Vec::new()));
+                if first == applied {
+                    continue;
+                }
+                std::thread::sleep(Duration::from_secs(2));
+                let second = std::fs::read(&p).ok().or_else(|| Some(Vec::new()));
+                if first != second {
+                    continue; // まだ書き込み中。次の周期で見る
+                }
+                if let Some(done) = apply_deny_list(&node, &p) {
+                    applied = Some(done);
+                }
+            }
+        });
+    }
     let node = server.node();
 
     // シードと自分自身をピアテーブルの初期値にする。

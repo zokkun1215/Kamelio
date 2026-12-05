@@ -91,3 +91,34 @@ fn wrong_proof_rejected_over_tcp() {
     assert!(client.fetch(&mbox, &good, &ch, exp).is_ok());
     assert!(client.fetch(&mbox, &good, &ch, exp).is_err());
 }
+
+#[test]
+fn registration_solves_pow_when_node_requires_it() {
+    // 計算証明(§23.5)を要求するノード。クライアントは要求を受けて自動で解き直す。
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    drop(listener);
+    let mut node = MailboxNode::new();
+    node.set_register_pow_bits(14);
+    let server = NodeServer::new(node);
+    let server_addr = addr.clone();
+    std::thread::spawn(move || {
+        let _ = server.serve(&server_addr);
+    });
+    for _ in 0..50 {
+        if std::net::TcpStream::connect(&addr).is_ok() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let mut client = NodeClient::connect(&addr).unwrap();
+    let master = [9u8; 32];
+    let node_id = addr.as_bytes();
+    let mbox = mailbox_id_for(&master, node_id).to_vec();
+    let read = *mailbox::derive_capability(&master, node_id, &mbox, MailboxOp::Read).unwrap();
+    let ack = *mailbox::derive_capability(&master, node_id, &mbox, MailboxOp::Ack).unwrap();
+    let delete = *mailbox::derive_capability(&master, node_id, &mbox, MailboxOp::Delete).unwrap();
+    client.register(&mbox, &read, &ack, &delete).unwrap();
+    // 登録できたので預け入れも通る。
+    client.deposit(&mbox, b"hello", 4_000_000_000).unwrap();
+}
