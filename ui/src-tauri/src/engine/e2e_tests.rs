@@ -239,3 +239,68 @@ fn e2e_dm_from_stranger_appears_after_adding_contact() {
     assert_eq!(conv.len(), 1, "{:?}", messages(&b).iter().map(|m| m.peer_hex.clone()).collect::<Vec<_>>());
     assert_eq!(conv[0].body, "はじめまして");
 }
+
+/// ノードへの参照つきで手元のノードを立てる(索引の作り直しを確かめるため)。
+fn start_node_with_handle() -> (String, std::sync::Arc<std::sync::Mutex<kamelio_delivery::MailboxNode>>) {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap().to_string();
+    drop(l);
+    let server = kamelio_net::server::NodeServer::new(kamelio_delivery::MailboxNode::new());
+    let handle = server.node();
+    let a = addr.clone();
+    std::thread::spawn(move || {
+        let _ = server.serve(&a);
+    });
+    for _ in 0..200 {
+        if NodeClient::connect(&addr).is_ok() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    (addr, handle)
+}
+
+#[test]
+fn e2e_public_timeline() {
+    let (node, handle) = start_node_with_handle();
+    let a = device("pa", &node);
+    let b = device("pb", &node);
+    let a_hex = create_account(&a, &node, "Alice");
+    let _b_hex = create_account(&b, &node, "Bob");
+
+    // 既定で掲載される。連絡先でない B の「みんなの投稿」に出る。
+    let first = social::publish_post_core(&a.state, "みんなに見せる投稿", Vec::new()).unwrap();
+    let first_key = social::cached_key(&first);
+    let page = social::public_timeline_core(&b.state, None).unwrap();
+    assert!(page.supported);
+    assert!(page.next.is_none());
+    let seen = page.posts.iter().find(|p| p.author == a_hex).expect("連絡先でなくても見える");
+    assert_eq!(seen.body, "みんなに見せる投稿");
+    assert_eq!(seen.key, first_key);
+    // 詳細画面から引ける(一時保持に入っている)。
+    assert!(b.state.foreign_posts.lock().unwrap().iter().any(|p| p.id == first.id));
+
+    // いいね・リポストは載せない。
+    social::react_post_core(&b.state, first_key.clone(), "like".into()).unwrap();
+    social::react_post_core(&b.state, first_key.clone(), "repost".into()).unwrap();
+    let page = social::public_timeline_core(&a.state, None).unwrap();
+    assert_eq!(page.posts.len(), 1, "反応は一覧に出ない");
+
+    // 掲載をやめると、それ以後の投稿は載らない(公開済みのものはそのまま)。
+    a.state.app_data.lock().unwrap().list_publicly = false;
+    social::publish_post_core(&a.state, "載せない投稿", Vec::new()).unwrap();
+    let page = social::public_timeline_core(&b.state, None).unwrap();
+    assert!(page.posts.iter().all(|p| p.body != "載せない投稿"));
+    assert!(page.posts.iter().any(|p| p.key == first_key));
+
+    // ノードの再起動(索引の作り直し)後も同じ一覧になる。
+    {
+        let mut n = handle.lock().unwrap();
+        n.rebuild_recent(now());
+        assert_eq!(n.list_recent(None, now()).len(), 1);
+    }
+    // ブロックした相手の投稿は出さない。
+    with_app_data(&b.state, |d| d.blocked.push(a_hex.clone())).unwrap();
+    let page = social::public_timeline_core(&b.state, None).unwrap();
+    assert!(page.posts.iter().all(|p| p.author != a_hex));
+}

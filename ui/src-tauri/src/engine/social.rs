@@ -504,12 +504,17 @@ pub(crate) fn publish_post_core(
     if nodes.is_empty() {
         return Err("no nodes configured".into());
     }
+    let visibility = state
+        .app_data
+        .lock()
+        .map_err(|_| "lock poisoned")
+        .map(|d| listed_visibility(&d, &refs))?;
     let now = now();
     let (post_bytes, cached, account, device, seq) = {
         let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
         let (bytes, cached, account, device, seq) = with_client(state, |c| {
             let bytes = c
-                .publish_post_with_refs(body, "public", refs.clone(), now)
+                .publish_post_with_refs(body, visibility, refs.clone(), now)
                 .map_err(|_| "post build failed".to_string())?;
             // キーは確定後の連番(= この投稿の device_sequence + 1)。既に公開済みの
             // 投稿と衝突しないよう、この取り決めは変えないこと(refresh_own_posts 参照)。
@@ -1268,6 +1273,180 @@ pub fn search(query: String, state: tauri::State<AppState>) -> Result<SearchResu
         posts,
         account,
     })
+}
+
+// ---------------------------------------------------------------------------
+// みんなの投稿(ノードの「最近の掲載投稿」の一覧)
+// ---------------------------------------------------------------------------
+
+/// 「みんなの投稿」の 1 ページ。
+#[derive(Serialize)]
+pub struct PublicPage {
+    pub posts: Vec<PostInfo>,
+    /// 続きを取るときに `before` に渡す値(無ければ終わり)。
+    pub next: Option<String>,
+    /// つながっているノードが「みんなの投稿」に対応しているか。
+    pub supported: bool,
+}
+
+/// 投稿を「みんなの投稿」に載せるか(いいね・リポストとその取り消しは載せない)。
+pub(crate) fn listed_visibility(d: &AppData, refs: &[String]) -> &'static str {
+    let reaction = refs.iter().any(|r| {
+        [REF_LIKE, REF_UNLIKE, REF_REPOST, REF_UNREPOST]
+            .iter()
+            .any(|p| r.starts_with(p))
+    });
+    if d.list_publicly && !reaction {
+        kamelio_delivery::recent::LISTED_VISIBILITY
+    } else {
+        "public"
+    }
+}
+
+/// 続きの位置 `<投稿時刻>.<キー>@<ノード>`。一覧はノードごとに別物なので、続きは
+/// 同じノードから取る。
+fn parse_recent_cursor(s: &str) -> Option<((u64, Vec<u8>), String)> {
+    let (pos, node) = s.split_once('@')?;
+    let (t, k) = pos.split_once('.')?;
+    let key = hex_decode(k)?;
+    (key.len() == 56).then_some(())?;
+    Some(((t.parse().ok()?, key), node.to_string()))
+}
+
+#[tauri::command(async)]
+pub fn fetch_public_timeline(
+    before: Option<String>,
+    state: tauri::State<AppState>,
+) -> Result<PublicPage, String> {
+    public_timeline_core(&state, before)
+}
+
+pub(crate) fn public_timeline_core(state: &AppState, before: Option<String>) -> Result<PublicPage, String> {
+    let before = match before.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(b) => Some(parse_recent_cursor(b).ok_or("bad cursor")?),
+        None => None,
+    };
+    let self_hex = with_client(state, |c| Ok(hex_encode(&c.account().account_id())))?;
+    let own = own_node_addrs(state);
+    let (mut nodes, blocked) = {
+        let d = state.app_data.lock().map_err(|_| "lock poisoned")?;
+        (effective_nodes(&d, &own), d.blocked.clone())
+    };
+    // 続きは、最初のページを返したノードからだけ取る(実効ノードに無いものは使わない)。
+    let before = match before {
+        Some((pos, node)) => {
+            if !nodes.contains(&node) {
+                return Err("bad cursor".into());
+            }
+            nodes.retain(|n| *n == node);
+            Some(pos)
+        }
+        None => None,
+    };
+    let mut conns = NodeConns::new(state, &nodes);
+    // 一覧はノードごとに別物なので、最初に答えたノードのものを使う。答えはしたが要求を
+    // 知らない(古い版の)ノードと、つながらなかったノードは区別する。
+    let mut keys = None;
+    let mut unsupported = false;
+    for i in 0..nodes.len() {
+        let Some(c) = conns.get(i) else { continue };
+        match c.list_recent(before.clone()) {
+            Ok(k) => {
+                keys = Some((k, i));
+                break;
+            }
+            Err(kamelio_net::client::NetError::NodeError(_)) => unsupported = true,
+            Err(_) => conns.mark_failed(i),
+        }
+    }
+    let Some((mut keys, src)) = keys else {
+        if unsupported {
+            return Ok(PublicPage {
+                posts: Vec::new(),
+                next: None,
+                supported: false,
+            });
+        }
+        return Err("ノードに接続できませんでした".into());
+    };
+    let src_addr = nodes[src].clone();
+    // ノードの応答は信用しない(件数を有界にし、形の合わないキーは捨てる)。
+    keys.truncate(kamelio_delivery::recent::RECENT_PAGE);
+    let next = (keys.len() >= kamelio_delivery::recent::RECENT_PAGE)
+        .then(|| keys.last().map(|(k, t)| format!("{t}.{}@{src_addr}", hex_encode(k))))
+        .flatten();
+    let mut lists: HashMap<[u8; 32], Option<kamelio_core::objects::DeviceList>> = HashMap::new();
+    let mut posts: Vec<CachedPost> = Vec::new();
+    let t_now = now();
+    for (key, _) in &keys {
+        if key.len() != 56 {
+            continue;
+        }
+        let mut author = [0u8; 32];
+        author.copy_from_slice(&key[..32]);
+        let mut device = [0u8; 16];
+        device.copy_from_slice(&key[32..48]);
+        let mut seq = [0u8; 8];
+        seq.copy_from_slice(&key[48..]);
+        let seq = u64::from_be_bytes(seq);
+        if blocked.contains(&hex_encode(&author)) {
+            continue;
+        }
+        let list = lists
+            .entry(author)
+            .or_insert_with(|| device_vk(state, &mut conns, &author));
+        let Some(list) = list.as_ref().filter(|l| t_now < l.expires_at) else {
+            continue;
+        };
+        let Some(entry) = list.devices.iter().find(|d| d.device_id == device) else {
+            continue;
+        };
+        let Ok(vk) = HybridVerifyingKey::from_bytes(&entry.verify_key) else {
+            continue;
+        };
+        // 投稿者自身が掲載を選んだものだけを表示する(ノードが他の投稿を混ぜても出さない)。
+        let check = |b: &[u8]| -> Option<SignedObject<PublicPost>> {
+            let obj = SignedObject::<PublicPost>::decode_envelope(b).ok()?;
+            obj.verify(&vk).ok()?;
+            (obj.payload.author_id == author
+                && obj.payload.device_id == device
+                && obj.payload.visibility == kamelio_delivery::recent::LISTED_VISIBILITY)
+                .then_some(obj)
+        };
+        let Some(obj) = conns.fetch_post(key, &check).ok().flatten() else {
+            continue;
+        };
+        if !key_matches(seq, &obj.payload) {
+            continue;
+        }
+        let p = to_cached(seq, &obj.payload);
+        if !is_reaction_only(&p) && !posts.iter().any(|x| x.id == p.id && x.author_hex == p.author_hex) {
+            posts.push(p);
+        }
+    }
+    // 返信・詳細画面から参照できるよう、一時保持に入れる。
+    remember_foreign(state, &posts);
+    let d = state.app_data.lock().map_err(|_| "lock poisoned")?;
+    let agg = aggregate(&d, &self_hex);
+    let mut out: Vec<PostInfo> = posts.iter().map(|p| post_info(&d, p, &self_hex, &agg)).collect();
+    out.sort_by_key(|p| std::cmp::Reverse(p.at));
+    Ok(PublicPage {
+        posts: out,
+        next,
+        supported: true,
+    })
+}
+
+#[tauri::command]
+pub fn get_list_publicly(state: tauri::State<AppState>) -> bool {
+    state.app_data.lock().map(|d| d.list_publicly).unwrap_or(true)
+}
+
+/// 「みんなの投稿」への掲載を切り替える(これからの投稿に効く。公開済みの投稿は変わらない)。
+#[tauri::command(async)]
+pub fn set_list_publicly(enabled: bool, state: tauri::State<AppState>) -> Result<(), String> {
+    with_app_data(&state, |d| d.list_publicly = enabled)?;
+    persist_vault(&state)
 }
 
 #[cfg(all(test, not(kamelio_web)))]

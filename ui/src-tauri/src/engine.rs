@@ -200,6 +200,8 @@ pub struct AppData {
     pub own_dl_published: u64,
     /// この端末が別の端末から解除された(以後は公開・送信しない)。
     pub device_revoked: bool,
+    /// 自分の投稿を「みんなの投稿」に載せる(既定でオン。投稿の visibility を "listed" にする)。
+    pub list_publicly: bool,
 }
 
 /// シード配布の再送状態。重複配布は受信側で no-op(チェーンを巻き戻さ
@@ -264,6 +266,7 @@ impl AppData {
             revoked_devices: Vec::new(),
             own_dl_published: 0,
             device_revoked: false,
+            list_publicly: true,
         }
     }
 }
@@ -725,6 +728,7 @@ pub fn app_data_to_cbor(d: &AppData) -> Vec<u8> {
         ("rdev", texts(&d.revoked_devices)),
         ("odp", Value::Uint(d.own_dl_published)),
         ("drv", Value::Uint(d.device_revoked as u64)),
+        ("lpub", Value::Uint(d.list_publicly as u64)),
     ]))
     .unwrap_or_default()
 }
@@ -979,6 +983,7 @@ pub fn app_data_from_cbor(bytes: &[u8]) -> AppData {
     out.revoked_devices.truncate(64);
     out.own_dl_published = v.get_uint("odp").unwrap_or(0);
     out.device_revoked = v.get_uint("drv").unwrap_or(0) != 0;
+    out.list_publicly = v.get_uint("lpub").unwrap_or(1) != 0;
     if let Some(Value::Array(items)) = v.get("messages") {
         for m in items {
             let id = m.get("id").and_then(|x| x.as_text()).unwrap_or("");

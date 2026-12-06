@@ -303,6 +303,29 @@ cargo audit                               # 依存変更時(install: cargo insta
   (画面に実機とモックの二重経路を持たない)。`format.ts` の時刻関数は**秒**を受け取る
   (以前 `*1000` して渡していた箇所があり日付が壊れていた)
 
+## みんなの投稿(2026-12-07)
+
+- 投稿者が掲載を選んだ投稿は `PublicPost.visibility = "listed"`(署名の内側。第三者は他人の投稿を
+  載せられない)。アプリの設定 `list_publicly`(Vault の `lpub`、**既定でオン**)で決まり、
+  いいね・リポストとその取り消しは常に `"public"`(`social::listed_visibility`)。既存の投稿は遡らない
+- ノード: `kamelio_delivery::recent`。POST の put が成功した後、`NodeServer::handle` が**ロックの外で**
+  同じノードに保管中のルート鍵 → 端末リスト(期限内)→ 投稿の署名を確かめてから索引に入れる。
+  索引はメモリのみ(全体 1000・著者あたり 10)で、`NodeServer::new` が保管中の投稿から作り直す
+  (ジャーナル形式は不変。作り直しでは未来の時刻を除き、著者あたりの上限を候補の段階で当てて
+  から検証する)。一覧時に消えた・deny-list の投稿は除く。**載っている投稿の再 put では検証し直さない**
+  (無認証で重い検証を繰り返させない)。載せる直前に保管中の中身が検証したものと同じか確かめる
+- プロトコル: `Request::ListRecent { before: Option<(投稿時刻, キー)> }`(op `list_recent`)。応答は
+  `Keys` で**新しい順・`ver` は投稿時刻**(他の Keys とは意味が違う)。古いノードは
+  `malformed-request` を返すので、アプリは `supported: false`(タブは出し、「対応したノードに
+  つながっていません」と表示)。つながらないだけのときは `supported: false` にせずエラーを返す。
+  **公式ノードで使うには再デプロイが要る**
+- アプリ: `social::public_timeline_core`(最初に答えたノードの一覧を使う。続きの位置
+  `<時刻>.<キー>@<ノード>` は同じノードにだけ問い合わせる)。ノードの応答は信用せず、
+  端末リストで署名を確かめ、`visibility == "listed"` のものだけを表示。ブロック中は除き、
+  詳細画面用に `foreign_posts` に入れる。Vault には書かない
+- 既知の限界: アカウントは無料で作れるので、多数アカウントの連投は著者あたりの上限と deny-list で
+  抑えるだけ。一覧はノードごと(別ノードの投稿は混ざらない)
+
 ## ブラウザ版・Android 版(2026-12-06)
 
 1 つのエンジン(`ui/src-tauri/src` の `app.rs` と `engine/`)を 3 つの形で配る。
@@ -363,8 +386,10 @@ cargo audit                               # 依存変更時(install: cargo insta
   localStorage の `kamelio-debug` を `"1"` にすると `__kamelioDebug.invoke(cmd, args)` で
   コマンドを直接呼べる
 - 必要なツール: rustup の `wasm32-unknown-unknown` と `wasm-bindgen-cli 0.2.130`
-  (Cargo.toml の wasm-bindgen と同じ版)。PATH 先頭の別の Rust に wasm32 が無いことがあるので
-  `scripts/build-wasm.mjs` は `rustup run stable cargo` を使う
+  (Cargo.toml の wasm-bindgen と同じ版)。PATH 先頭の別の Rust に wasm32 が無いことがある。
+  `rustup run stable cargo` でも cargo は PATH の rustc を呼ぶので、`scripts/build-wasm.mjs` は
+  `rustup which` で stable の cargo と rustc を求め、`RUSTC` で rustc を明示する。別の rustc で
+  途中まで作った `ui/src-web/target` が残ると E0514(incompatible version of rustc)になるので消す
 
 既知の限界: 連絡先でない相手からの DM は、相手を連絡先に足すまで会話一覧に出ない
 (送信者のアカウントを受信時に特定できないため。仮の印 `unknown:<端末鍵>` で保存し、

@@ -128,7 +128,9 @@ pub struct NodeServer {
 }
 
 impl NodeServer {
-    pub fn new(node: MailboxNode) -> Self {
+    pub fn new(mut node: MailboxNode) -> Self {
+        // 「みんなの投稿」の索引はメモリ上だけなので、保管中の投稿から作り直す。
+        node.rebuild_recent(now());
         NodeServer {
             node: Arc::new(Mutex::new(node)),
             http: Arc::new(HttpOptions::default()),
@@ -235,7 +237,42 @@ impl NodeServer {
                 return Response::Error(format!("{:?}", kamelio_delivery::DeliveryError::PersistFailed));
             }
         }
+        // 掲載を希望する投稿は「みんなの投稿」に載せる。署名の検証(重い)はロックの外で行う。
+        if let (
+            Response::Ok,
+            Request::PutObject {
+                kind: crate::protocol::objkind::POST,
+                key,
+                object,
+                ..
+            },
+        ) = (&resp, req)
+        {
+            Self::index_listed_post(node, key, object);
+        }
         resp
+    }
+
+    fn index_listed_post(node: &Arc<Mutex<MailboxNode>>, key: &[u8], object: &[u8]) {
+        use kamelio_delivery::recent;
+        let Some((_, created_at)) = recent::listed_candidate(key, object) else {
+            return;
+        };
+        let t = now();
+        let inputs = match node.lock() {
+            // 載っている投稿の再 put(期限延長)では検証し直さない(無認証で重い検証を
+            // 繰り返させない)。
+            Ok(n) if n.recent_contains(key, created_at) => return,
+            Ok(n) => n.listed_verification_inputs(key, t),
+            Err(_) => return,
+        };
+        let Some((root, devices)) = inputs else { return };
+        let Some((author, created_at)) = recent::verify_listed(key, object, &root, &devices, t) else {
+            return;
+        };
+        if let Ok(mut n) = node.lock() {
+            n.recent_insert(key, object, author, created_at, t);
+        }
     }
 
     fn handle_locked(node: &mut MailboxNode, req: &Request) -> Response {
@@ -395,6 +432,9 @@ impl NodeServer {
             }
             Request::ListNodes => Response::Nodes {
                 addrs: node.list_peers(),
+            },
+            Request::ListRecent { before } => Response::Keys {
+                keys: node.list_recent(before.as_ref(), t),
             },
         }
     }

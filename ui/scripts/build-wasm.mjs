@@ -12,18 +12,31 @@ const outDir = join(ui, "src", "web", "pkg");
 const release = !process.argv.includes("--dev");
 
 /** 実行して終了コード 0 なら true。コマンド自体が無ければ null。 */
-function run(cmd, args) {
-  const r = spawnSync(cmd, args, { stdio: "inherit", cwd: ui, shell: false });
+function run(cmd, args, env = process.env) {
+  const r = spawnSync(cmd, args, { stdio: "inherit", cwd: ui, shell: false, env });
   if (r.error) return null;
   return r.status === 0;
 }
 
-// rustup があればその stable を使う(PATH 上の別の Rust に wasm32 ターゲットが無いことがある)。
+/** rustup の stable ツールチェーンにある実行ファイルのパス(rustup が無ければ null)。 */
+function rustupWhich(tool) {
+  const r = spawnSync("rustup", ["which", tool, "--toolchain", "stable"], { cwd: ui, encoding: "utf8" });
+  if (r.error || r.status !== 0) return null;
+  const path = r.stdout.trim();
+  return path && existsSync(path) ? path : null;
+}
+
+// rustup の stable を使う。PATH の先頭に wasm32 ターゲットの無い別の Rust があると、
+// `rustup run stable cargo` でも cargo は PATH の rustc を呼んでしまうので、cargo と
+// rustc の両方をパスで指定する(RUSTC)。rustup が無いときだけ PATH の cargo を使う。
 const cargoArgs = ["build", "--manifest-path", manifest, "--target", "wasm32-unknown-unknown"];
 if (release) cargoArgs.push("--release");
-// rustup が無いときだけ PATH の cargo を使う(ビルドの失敗を別の Rust でやり直さない)。
-const viaRustup = run("rustup", ["run", "stable", "cargo", ...cargoArgs]);
-const ok = viaRustup === null ? run("cargo", cargoArgs) : viaRustup;
+const stableCargo = rustupWhich("cargo");
+const stableRustc = rustupWhich("rustc");
+const ok =
+  stableCargo && stableRustc
+    ? run(stableCargo, cargoArgs, { ...process.env, RUSTC: stableRustc })
+    : run("cargo", cargoArgs);
 if (!ok) {
   console.error(
     "build-wasm: cargo build に失敗しました(rustup toolchain install stable と " +

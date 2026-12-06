@@ -406,6 +406,37 @@ export async function fetchTimeline(): Promise<PostInfo[]> {
   return mock.posts.filter((p) => !mock.isReaction(p)).map((p) => ({ ...p }));
 }
 
+/** 「みんなの投稿」の 1 ページ。 */
+export interface PublicPage {
+  posts: PostInfo[];
+  /** 続きを取るときに渡す値(null なら終わり)。 */
+  next: string | null;
+  /** つながっているノードが「みんなの投稿」に対応しているか。 */
+  supported: boolean;
+}
+
+/** 「みんなの投稿」(ノードが受け取った、投稿者が掲載を選んだ投稿。新しい順)。 */
+export async function fetchPublicTimeline(before?: string): Promise<PublicPage> {
+  if (inTauri()) return invoke<PublicPage>("fetch_public_timeline", { before: before ?? null });
+  return { posts: mock.posts.filter((p) => !mock.isReaction(p)).map((p) => ({ ...p })), next: null, supported: true };
+}
+
+let mockListPublicly = true;
+
+/** 自分の投稿を「みんなの投稿」に載せるか。 */
+export async function getListPublicly(): Promise<boolean> {
+  if (inTauri()) return invoke<boolean>("get_list_publicly");
+  return mockListPublicly;
+}
+
+export async function setListPublicly(enabled: boolean): Promise<void> {
+  if (inTauri()) {
+    await invoke("set_list_publicly", { enabled });
+    return;
+  }
+  mockListPublicly = enabled;
+}
+
 export async function publishPost(content: string, attachments: string[] = [], replyTo?: string): Promise<PostInfo> {
   if (inTauri()) return invoke<PostInfo>("publish_post_cmd", { content, attachments, replyTo: replyTo ?? null });
   return mock.addPost(content, attachments, replyTo);

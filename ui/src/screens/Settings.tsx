@@ -7,6 +7,8 @@ import { useNavigate } from "react-router-dom";
 import {
   exportRecoveryPhrase,
   getCommMode,
+  getListPublicly,
+  setListPublicly,
   getDiscoveredNodes,
   getNodeHosting,
   getNodes,
@@ -158,6 +160,21 @@ export function SettingsScreen() {
       .catch(() => {});
   }, []);
   const [hostingBusy, setHostingBusy] = React.useState(false);
+  // 自分の投稿を「みんなの投稿」に載せるか(既定でオン)。
+  const [listPublicly, setListPubliclyState] = React.useState(true);
+  React.useEffect(() => {
+    getListPublicly().then(setListPubliclyState).catch(() => {});
+  }, []);
+  const toggleListPublicly = async (next: boolean) => {
+    setListPubliclyState(next);
+    try {
+      await setListPublicly(next);
+      showToast(next ? "これからの投稿を「みんな」に載せます" : "これからの投稿は「みんな」に載せません");
+    } catch (e) {
+      setListPubliclyState(!next);
+      showToast(friendlyError(e));
+    }
+  };
 
   React.useEffect(() => {
     getNodes().then(setNodesState).catch(() => {});
@@ -522,6 +539,46 @@ export function SettingsScreen() {
         {nodes.length === 0 && (
           <p style={{ ...muted, marginTop: 8 }}>公式ノードに公開されます。自分のノードを使う場合は上で追加してください。</p>
         )}
+        <div style={{ marginTop: 20, borderTop: "1px solid var(--border)", paddingTop: 16 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 8 }}>
+            <strong style={{ fontSize: 14 }}>投稿を「みんな」に載せる</strong>
+            <button
+              role="switch"
+              aria-checked={listPublicly}
+              aria-label="投稿を「みんな」に載せるかの切り替え"
+              onClick={() => void toggleListPublicly(!listPublicly)}
+              style={{
+                width: 40,
+                height: 22,
+                borderRadius: 11,
+                border: "none",
+                cursor: "pointer",
+                backgroundColor: listPublicly ? "var(--accent)" : "var(--surface)",
+                position: "relative",
+                flexShrink: 0,
+                transition: "background-color 0.15s",
+              }}
+            >
+              <span
+                style={{
+                  position: "absolute",
+                  top: 3,
+                  left: listPublicly ? 21 : 3,
+                  width: 16,
+                  height: 16,
+                  borderRadius: 8,
+                  backgroundColor: "#fff",
+                  transition: "left 0.15s",
+                }}
+              />
+            </button>
+          </div>
+          <p style={muted}>
+            オンにすると、これからの投稿と返信が、ホームの「みんな」のタブで、あなたをフォローしていない人にも
+            表示されます(いいね・リポストは載りません)。切り替えはこれからの投稿にだけ効き、すでに載った
+            投稿は期限(30 日)まで残ります。オフにしても、アカウント ID を知っている人は投稿を読めます。
+          </p>
+        </div>
       </Section>
 
       <Section icon="shield" title="通信モード">

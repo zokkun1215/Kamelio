@@ -143,6 +143,10 @@ pub enum Request {
     AnnounceNodes { addrs: Vec<String> },
     /// 既知ノードアドレスの一覧要求。
     ListNodes,
+    /// 「みんなの投稿」の一覧(投稿者が掲載を選び、ノードが署名を確かめた投稿)。
+    /// 応答は `Keys` で、新しい順・`ver` は投稿時刻。`before`(投稿時刻, キー)が
+    /// あれば、それより古いものから返す(ページング)。知らないノードはエラーを返す。
+    ListRecent { before: Option<(u64, Vec<u8>)> },
 }
 
 impl Drop for Request {
@@ -233,6 +237,10 @@ impl std::fmt::Debug for Request {
                 .field("count", &addrs.len())
                 .finish(),
             Request::ListNodes => f.write_str("Request::ListNodes"),
+            Request::ListRecent { before } => f
+                .debug_struct("Request::ListRecent")
+                .field("before", before)
+                .finish(),
         }
     }
 }
@@ -403,6 +411,14 @@ impl Request {
                 ),
             ]),
             Request::ListNodes => Value::map(vec![("op", Value::text("list_nodes"))]),
+            Request::ListRecent { before } => {
+                let mut entries = vec![("op", Value::text("list_recent"))];
+                if let Some((t, k)) = before {
+                    entries.push(("bt", Value::Uint(*t)));
+                    entries.push(("bk", Value::bytes(k.clone())));
+                }
+                Value::map(entries)
+            }
         };
         let v = zeroize::Zeroizing::new(v);
         Ok(kamelio_cbor::encode_secret(&v)?)
@@ -513,6 +529,14 @@ impl Request {
                 Ok(Request::AnnounceNodes { addrs })
             }
             "list_nodes" => Ok(Request::ListNodes),
+            "list_recent" => {
+                let before = match (v.get_uint("bt"), v.get_bytes("bk")) {
+                    (Some(t), Some(k)) => Some((t, k.to_vec())),
+                    (None, None) => None,
+                    _ => return Err(err()),
+                };
+                Ok(Request::ListRecent { before })
+            }
             _ => Err(err()),
         }
     }

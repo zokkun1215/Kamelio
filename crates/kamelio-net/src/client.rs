@@ -433,6 +433,16 @@ impl<S: Read + Write> NodeClient<S> {
         }
     }
 
+    /// 「みんなの投稿」の 1 ページ((キー, 投稿時刻)、新しい順)。対応していない
+    /// 古いノードは `NodeError` を返す。
+    pub fn list_recent(&mut self, before: Option<(u64, Vec<u8>)>) -> NetResult<Vec<(Vec<u8>, u64)>> {
+        match self.roundtrip(&crate::protocol::Request::ListRecent { before })? {
+            Response::Keys { keys } => Ok(keys),
+            Response::Error(e) => Err(NetError::NodeError(e)),
+            _ => Err(NetError::BadResponse),
+        }
+    }
+
     /// 既知のノードアドレスを告知する(ピア交換)。
     pub fn announce_nodes(&mut self, addrs: &[String]) -> NetResult<()> {
         match self.roundtrip(&crate::protocol::Request::AnnounceNodes {

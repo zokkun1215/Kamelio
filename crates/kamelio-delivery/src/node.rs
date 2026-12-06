@@ -229,6 +229,8 @@ pub struct MailboxNode {
     denied_prefixes: Vec<Vec<u8>>,
     /// 新規登録に要求する計算証明のビット数(0 = 要求しない)。
     register_pow_bits: u8,
+    /// 「みんなの投稿」の索引(メモリ上のみ。起動時に `rebuild_recent` で作り直す)。
+    recent: crate::recent::RecentIndex,
 }
 
 impl Default for MailboxNode {
@@ -378,6 +380,7 @@ impl MailboxNode {
             excluded_peers: std::collections::HashSet::new(),
             denied_prefixes: Vec::new(),
             register_pow_bits: 0,
+            recent: crate::recent::RecentIndex::new(),
         }
     }
 
@@ -1049,6 +1052,91 @@ impl MailboxNode {
             }
         }
         self.register(mailbox_id, caps, overwrite_proof, now)
+    }
+
+    /// 掲載を希望する投稿の検証に使う、著者のルート鍵と端末リスト(保管中・期限内のもの)。
+    pub fn listed_verification_inputs(&self, key: &[u8], now: u64) -> Option<(Vec<u8>, Vec<u8>)> {
+        use crate::recent::kinds;
+        let author = key.get(..32)?;
+        let live = |kind: u64| {
+            self.objects
+                .stored(kind, author)
+                .filter(|s| s.expires_at > now)
+                .map(|s| s.object.clone())
+        };
+        Some((live(kinds::ROOT_KEY)?, live(kinds::DEVICE_LIST)?))
+    }
+
+    /// 既に「みんなの投稿」に載っているか(同じ投稿の再 put で署名検証をやり直さない)。
+    pub fn recent_contains(&self, key: &[u8], created_at: u64) -> bool {
+        self.recent.contains(key, created_at)
+    }
+
+    /// 署名を確かめた投稿を「みんなの投稿」に載せる。保管中の中身が確かめたもの
+    /// (`object`)と同じで、拒否されていないときだけ(検証中に差し替えられたものは載せない)。
+    pub fn recent_insert(&mut self, key: &[u8], object: &[u8], author: [u8; 32], created_at: u64, now: u64) {
+        let stored = self
+            .objects
+            .stored(crate::recent::kinds::POST, key)
+            .is_some_and(|s| s.expires_at > now && s.object == object);
+        if stored && !self.is_denied(key) {
+            self.recent.insert(key, author, created_at);
+        }
+    }
+
+    /// 「みんなの投稿」を新しい順に 1 ページ返す((キー, 投稿時刻))。消えた・拒否された
+    /// 投稿は飛ばす。
+    pub fn list_recent(&mut self, before: Option<&(u64, Vec<u8>)>, now: u64) -> Vec<(Vec<u8>, u64)> {
+        let objects = &self.objects;
+        let denied = &self.denied_prefixes;
+        self.recent.page(before, |k| {
+            !denied.iter().any(|p| k.starts_with(p))
+                && objects
+                    .stored(crate::recent::kinds::POST, k)
+                    .is_some_and(|s| s.expires_at > now)
+        })
+    }
+
+    /// 保管中の投稿から「みんなの投稿」を作り直す(起動時)。新しいものから確かめ、
+    /// 上限まで載ったら(または確かめる件数の上限で)止める。
+    pub fn rebuild_recent(&mut self, now: u64) {
+        use crate::recent::{kinds, listed_candidate, verify_listed, MAX_FUTURE_SECS, PER_AUTHOR_CAP, RECENT_CAP};
+        let mut cands: Vec<(u64, Vec<u8>, [u8; 32])> = self
+            .objects
+            .iter()
+            .filter(|((kind, key), s)| {
+                *kind == kinds::POST && s.expires_at > now && !self.is_denied(key)
+            })
+            .filter_map(|((_, key), s)| {
+                listed_candidate(key, &s.object).map(|(author, at)| (at, key.clone(), author))
+            })
+            // 未来の時刻のものは put でも載らない。先に除いて、検証の枠を使わせない。
+            .filter(|(at, _, _)| *at <= now.saturating_add(MAX_FUTURE_SECS))
+            .collect();
+        cands.sort_unstable_by(|a, b| b.cmp(a));
+        // 著者あたりの上限を候補の段階で適用する(1 人の大量の投稿で検証の枠を使い切らせない)。
+        let mut per_author: HashMap<[u8; 32], usize> = HashMap::new();
+        cands.retain(|(_, _, author)| {
+            let n = per_author.entry(*author).or_insert(0);
+            *n += 1;
+            *n <= PER_AUTHOR_CAP
+        });
+        self.recent = crate::recent::RecentIndex::new();
+        // 検証は重い(ハイブリッド署名 2 回)ので、確かめる件数にも上限を置く。
+        for (_, key, _) in cands.into_iter().take(RECENT_CAP * 4) {
+            if self.recent.len() >= RECENT_CAP {
+                break;
+            }
+            let Some(post) = self.objects.stored(kinds::POST, &key).map(|s| s.object.clone()) else {
+                continue;
+            };
+            let Some((root, devices)) = self.listed_verification_inputs(&key, now) else {
+                continue;
+            };
+            if let Some((author, at)) = verify_listed(&key, &post, &root, &devices, now) {
+                self.recent.insert(&key, author, at);
+            }
+        }
     }
 
     /// 配信拒否のキー接頭辞。
