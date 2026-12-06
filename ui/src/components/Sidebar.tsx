@@ -3,8 +3,7 @@ import { NavLink, useNavigate } from "react-router-dom";
 import { Icon, type IconName } from "./Icon";
 import { Avatar } from "./Avatar";
 import { Button } from "./Button";
-import { me } from "../mock/data";
-import { useUiStore } from "../store";
+import { shortId, useUiStore } from "../store";
 
 // DESIGN.md §5 Navigation Sidebar 準拠
 export const NAV_ITEMS: { to: string; icon: IconName; label: string }[] = [
@@ -20,6 +19,10 @@ export const NAV_ITEMS: { to: string; icon: IconName; label: string }[] = [
 export function Sidebar({ collapsed }: { collapsed: boolean }) {
   const navigate = useNavigate();
   const setComposeOpen = useUiStore((s) => s.setComposeOpen);
+  const me = useUiStore((s) => s.me);
+  const unread = useUiStore((s) => s.unreadNotifications);
+  const name = me?.name || "プロフィール未設定";
+  const handle = me ? shortId(me.account) : "";
   return (
     <div
       style={{
@@ -53,7 +56,13 @@ export function Sidebar({ collapsed }: { collapsed: boolean }) {
               style={{ textDecoration: "none", display: "block" }}
             >
               {({ isActive }) => (
-                <NavItem icon={item.icon} label={item.label} active={isActive} collapsed={collapsed} />
+                <NavItem
+                  icon={item.icon}
+                  label={item.label}
+                  active={isActive}
+                  collapsed={collapsed}
+                  badge={item.to === "/notifications" ? unread : 0}
+                />
               )}
             </NavLink>
           ))}
@@ -78,19 +87,19 @@ export function Sidebar({ collapsed }: { collapsed: boolean }) {
       </div>
       <button
         onClick={() => navigate("/profile")}
-        aria-label={`${me.displayName} のプロフィール`}
-        title={collapsed ? me.displayName : undefined}
+        aria-label={`${name} のプロフィール`}
+        title={collapsed ? name : undefined}
         className="account-chip"
         style={{ justifyContent: collapsed ? "center" : "flex-start" }}
       >
-        <Avatar name={me.displayName} seed={me.accountId} size={40} />
+        <Avatar name={name} seed={me?.account} avatarRef={me?.avatar} size={40} />
         {!collapsed && (
           <div style={{ minWidth: 0, textAlign: "left" }}>
             <div className="truncate" style={{ fontWeight: 700, fontSize: 15 }}>
-              {me.displayName}
+              {name}
             </div>
             <div className="truncate" style={{ color: "var(--text-secondary)", fontSize: 15 }}>
-              @{me.handle}
+              @{handle}
             </div>
           </div>
         )}
@@ -104,11 +113,13 @@ function NavItem({
   label,
   active,
   collapsed,
+  badge,
 }: {
   icon: IconName;
   label: string;
   active: boolean;
   collapsed: boolean;
+  badge: number;
 }) {
   return (
     <div
@@ -125,8 +136,39 @@ function NavItem({
         width: collapsed ? "fit-content" : undefined,
       }}
     >
-      <Icon name={icon} size={26} strokeWidth={active ? 2.4 : 1.8} />
+      <span style={{ position: "relative", display: "flex" }}>
+        <Icon name={icon} size={26} strokeWidth={active ? 2.4 : 1.8} />
+        {badge > 0 && <Badge count={badge} />}
+      </span>
       {!collapsed && <span>{label}</span>}
     </div>
+  );
+}
+
+/** 未読数のバッジ(アイコンの右上)。 */
+export function Badge({ count }: { count: number }) {
+  return (
+    <span
+      aria-label={`未読 ${count} 件`}
+      style={{
+        position: "absolute",
+        top: -6,
+        right: -8,
+        minWidth: 18,
+        height: 18,
+        padding: "0 5px",
+        borderRadius: 9,
+        backgroundColor: "var(--blue)",
+        color: "#fff",
+        fontSize: 11,
+        fontWeight: 700,
+        lineHeight: "18px",
+        textAlign: "center",
+        border: "2px solid var(--black)",
+        boxSizing: "content-box",
+      }}
+    >
+      {count > 99 ? "99+" : count}
+    </span>
   );
 }

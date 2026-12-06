@@ -3,6 +3,28 @@
 アプリに焼き込む公式シードノードの立て方。1 台でもネットワークは成立しますが、
 2〜3 台を別々の環境に置くと最初の冗長性が生まれます。
 
+## 稼働中の公式ノード
+
+### 1 台目(2026-12-06 稼働開始)
+
+| 項目 | 値 |
+|---|---|
+| clearnet | `168.138.222.165:9393` |
+| onion | `htglwukw33liftvyseuypeaseutwacxpucgru27n2slxu3z27bu2hrad.onion:9393` |
+| 環境 | Oracle Cloud(Always Free)— [deploy-oracle.md](deploy-oracle.md) の手順で構築 |
+| 有効な機能 | `--state` 永続化・`--deny-list`・`--register-pow 20` |
+
+- アプリの `BUILTIN_SEEDS` に両アドレスを焼き込み済み(2026-12-06)。
+  疎通確認済み(`cargo run -p kamelio-net --example listnodes -- 168.138.222.165:9393` で応答あり)
+- **`--register-pow 20` が有効なため、PoW 非対応の古いアプリはこのノードに
+  メールボックスを登録できません**。配布するアプリは PoW 対応版(2026-12-05 以降)であること
+- バックアップ対象: `/var/lib/kamelio`(ジャーナルとオニオン鍵を含む。**秘密として扱う**。
+  失うと預かり物とオニオンアドレスが失われ、オニオンアドレスが変わるとシードを
+  焼き込んだアプリの Tor 経路が切れる)
+- 2 台目以降を立てる場合は `sudo bash deploy/setup-ubuntu.sh <予約IP> 168.138.222.165:9393` で
+  ピア網に参加する
+- 運用上の注意(削除要請・更新手順など)は [deploy-oracle.md](deploy-oracle.md) §6
+
 > **Oracle Cloud(Always Free)で立てる場合は [deploy-oracle.md](deploy-oracle.md) の
 > 手順とスクリプト(`deploy/`)を使ってください。** 以下は一般的な説明です。
 >

@@ -46,7 +46,15 @@ pub struct MessageContent {
     /// 内側は Sender Keys で1回だけ暗号化され、外側の 1対1 チャネルが
     /// 配送ごとの秘匿性と PQ 保護を提供する(Signal と同じ二重構造)。
     pub group_payload: Option<Vec<u8>>,
+    /// アプリケーション層のメタ情報(添付の参照・自分の別端末への同期など)。
+    /// 本文と同じく E2EE チャネル内を流れる。値の形式はアプリが決める。
+    /// None のときはエンコードに現れない(旧形式とバイト単位で同一)。旧クライアントは
+    /// 未知のキーを無視するので、本文だけが表示される。
+    pub app: Option<Vec<u8>>,
 }
+
+/// `app` フィールドの上限(添付参照が数件入る程度)。
+pub const MAX_APP_META_LEN: usize = 64 * 1024;
 
 impl Drop for MessageContent {
     fn drop(&mut self) {
@@ -61,7 +69,7 @@ impl MessageContent {
     /// エンコードする。平文(本文・グループ制御のシード等)を含むため、
     /// 値ツリー・出力ともにゼロ化つきで扱う。
     pub fn encode(&self) -> CoreResult<zeroize::Zeroizing<Vec<u8>>> {
-        Ok(kamelio_cbor::encode_secret(&zeroize::Zeroizing::new(Value::map(vec![
+        let mut fields = vec![
             ("v", Value::Uint(1)),
             ("msg_id", Value::bytes(self.msg_id.to_vec())),
             ("seq", Value::Uint(self.seq)),
@@ -96,7 +104,14 @@ impl MessageContent {
                     None => Value::bytes(Vec::new()),
                 },
             ),
-        ])))?)
+        ];
+        if let Some(app) = &self.app {
+            if app.len() > MAX_APP_META_LEN {
+                return Err(CoreError::MalformedObject("app meta too large"));
+            }
+            fields.push(("app", Value::bytes(app.clone())));
+        }
+        Ok(kamelio_cbor::encode_secret(&zeroize::Zeroizing::new(Value::map(fields)))?)
     }
 
     pub fn decode(bytes: &[u8]) -> CoreResult<Self> {
@@ -128,6 +143,11 @@ impl MessageContent {
             Some(b) if !b.is_empty() => Some(b.to_vec()),
             _ => None,
         };
+        // 上限を超えるメタ情報は無視する(本文は読める)。
+        let app = match v.get_bytes("app") {
+            Some(b) if !b.is_empty() && b.len() <= MAX_APP_META_LEN => Some(b.to_vec()),
+            _ => None,
+        };
         Ok(MessageContent {
             msg_id,
             seq: v.get_uint("seq").ok_or_else(err)?,
@@ -138,6 +158,7 @@ impl MessageContent {
             revoke_envelope,
             group_control,
             group_payload,
+            app,
         })
     }
 }
@@ -293,6 +314,7 @@ mod tests {
             revoke_envelope: None,
             group_control: None,
             group_payload: None,
+            app: None,
         }
     }
 
@@ -358,7 +380,26 @@ mod cap_tests {
             revoke_envelope: None,
             group_control: None,
             group_payload: None,
+            app: None,
         }
+    }
+
+    #[test]
+    fn app_meta_roundtrips_and_is_absent_by_default() {
+        let mut c = content(3, 9);
+        c.body = "hi".into();
+        let plain = c.encode().unwrap();
+        // app が無いときは旧形式と同じキー集合(app キーが現れない)。
+        let v = kamelio_cbor::decode(&plain).unwrap();
+        assert!(v.get("app").is_none());
+        assert_eq!(MessageContent::decode(&plain).unwrap().app, None);
+        c.app = Some(vec![1, 2, 3]);
+        let back = MessageContent::decode(&c.encode().unwrap()).unwrap();
+        assert_eq!(back.app, Some(vec![1, 2, 3]));
+        assert_eq!(back.body, "hi");
+        // 上限超えはエンコードできない。
+        c.app = Some(vec![0u8; MAX_APP_META_LEN + 1]);
+        assert!(c.encode().is_err());
     }
 
     #[test]

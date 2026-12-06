@@ -22,6 +22,8 @@ pub use kamelio_net::protocol::objkind as kinds;
 pub const MAX_FETCH_POSTS: usize = 256;
 /// 1 回の投稿取得での合計バイト数上限(8 MiB)。
 pub const MAX_FETCH_POST_BYTES: usize = 8 * 1024 * 1024;
+/// 1 アカウントに載せる端末の上限(§18.1)。
+pub const MAX_LINKED_DEVICES: usize = 5;
 
 /// 投稿オブジェクトのキーを構成する: account ‖ device ‖ seq(BE)。
 pub fn post_key(account: &AccountId, device: &[u8; 16], seq: u64) -> Vec<u8> {
@@ -188,13 +190,30 @@ impl Client {
         now: u64,
         expires_at: u64,
     ) -> ClientResult<()> {
+        self.publish_profile_full(client, display_name, bio, None, destinations, version, now, expires_at)
+    }
+
+    /// アバター参照つきでプロフィールを公開する(§21)。参照の形式はアプリが決める
+    /// (暗号化添付の保管場所と復号鍵。公開プロフィールなので鍵も公開情報になる)。
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_profile_full<S: Read + Write>(
+        &self,
+        client: &mut NodeClient<S>,
+        display_name: &str,
+        bio: &str,
+        avatar_ref: Option<String>,
+        destinations: Vec<kamelio_core::objects::Destination>,
+        version: u64,
+        now: u64,
+        expires_at: u64,
+    ) -> ClientResult<()> {
         let profile = Profile {
             account: self.account().account_id(),
             version,
             created_at: now,
             display_name: display_name.to_string(),
             bio: bio.to_string(),
-            avatar_ref: None,
+            avatar_ref: avatar_ref.filter(|r| !r.is_empty()),
             destinations,
         };
         let signed = SignedObject::sign(profile, self.account().root().signing_key())
@@ -432,6 +451,70 @@ impl Client {
             )
             .map_err(|_| ClientError::Network)?;
         Ok(())
+    }
+
+    /// 複数端末(§18)を載せた端末リストを署名して公開する。
+    ///
+    /// `others` はこの端末以外の端末(リンク済みの端末)。この端末の項目は常に
+    /// 先頭に入れ直す(呼び出し側の古い項目で自分の鍵を上書きさせない)。同じ端末 ID の
+    /// 重複は捨て、上限 `MAX_LINKED_DEVICES` 台までにする。鍵の形式が不正な項目は
+    /// 載せない(載せると受信側の検証で端末リスト全体が拒否されうる)。
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_device_list_with<S: Read + Write>(
+        &self,
+        client: &mut NodeClient<S>,
+        others: &[kamelio_core::objects::DeviceListEntry],
+        version: u64,
+        now: u64,
+        ttl_secs: u64,
+        expires_at: u64,
+    ) -> ClientResult<()> {
+        use kamelio_core::objects::SignedObject;
+        let list = self.device_list_with(others, version, now, ttl_secs);
+        let signed = SignedObject::sign(list, self.account().root().signing_key())
+            .map_err(ClientError::Core)?;
+        let object = signed.encode_envelope().map_err(ClientError::Core)?;
+        client
+            .put_object(
+                kinds::DEVICE_LIST,
+                &self.account().account_id(),
+                version,
+                &object,
+                expires_at,
+            )
+            .map_err(|_| ClientError::Network)?;
+        Ok(())
+    }
+
+    /// `publish_device_list_with` が署名する端末リスト(公開せずに組み立てる)。
+    pub fn device_list_with(
+        &self,
+        others: &[kamelio_core::objects::DeviceListEntry],
+        version: u64,
+        now: u64,
+        ttl_secs: u64,
+    ) -> kamelio_core::objects::DeviceList {
+        let mut list = self.account().initial_device_list(now, ttl_secs);
+        list.version = version;
+        let own = self.account().device().device_id();
+        for e in others {
+            if list.devices.len() >= MAX_LINKED_DEVICES {
+                break;
+            }
+            if e.device_id == own || list.devices.iter().any(|d| d.device_id == e.device_id) {
+                continue;
+            }
+            let Ok(vk) = kamelio_core::hybrid::HybridVerifyingKey::from_bytes(&e.verify_key) else {
+                continue;
+            };
+            if kamelio_core::keys::device_id_of(&vk) != e.device_id
+                || e.pq_encapsulation.len() != kamelio_crypto::mlkem::EK_LEN
+            {
+                continue;
+            }
+            list.devices.push(e.clone());
+        }
+        list
     }
 
     /// 他アカウントの端末リストを取得して検証する。

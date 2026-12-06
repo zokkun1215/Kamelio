@@ -216,6 +216,10 @@ cargo audit                               # 依存変更時(install: cargo insta
   遅い端末でも解ける範囲。両者は必ず同じ値にする — ノードが上回ると誰も登録できない)
 - Oracle Cloud での公式ノード: `docs/deploy-oracle.md`・`deploy/`。**アプリのシードは
   IP リテラルか .onion のみ**(`NodeAddr::parse` が DNS 名を受け付けない)
+- **稼働中の公式ノード(2026-12-06 起動)**: `168.138.222.165:9393` /
+  `htglwukw33liftvyseuypeaseutwacxpucgru27n2slxu3z27bu2hrad.onion:9393`
+  — Oracle Always Free、`BUILTIN_SEEDS` 焼き込み済み、PoW 20 有効(PoW 非対応の
+  古いアプリは登録不可)。台帳は docs/official-node.md「稼働中の公式ノード」
 
 ## フェーズ 0/1(タイムライン同期・ブロック・招待リンク・PoW・deny-list)の設計
 
@@ -240,6 +244,132 @@ cargo audit                               # 依存変更時(install: cargo insta
 - deny-list: 削除はジャーナルに期限 0 の更新として残し、追記に失敗したら肥大条件を
   待たずコンパクション(消したものが再起動で戻らないように)
 
+## SNS 機能の拡張(2026-12-06: 返信・反応・通知・添付・端末リンク)
+
+エンジンは `ui/src-tauri/src/engine/` のサブモジュールに分けた(`social.rs` 投稿の拡張・
+通知・ユーザーページ・検索、`media.rs` 添付、`devices.rs` 複数端末とリンク、
+`groups.rs` メンバー管理)。子モジュールは `use super::*` で engine.rs の非公開項目を使う。
+
+- **返信・リポスト・いいねは投稿の参照欄(PublicPost.attachment_refs)に載せる**。
+  `re:`/`rp:`/`ur:`/`lk:`/`ul:` + 投稿キー(`著者.端末.キー連番.投稿ID`)、`att:` + 添付参照。
+  投稿形式もノードも変えない(旧クライアントは参照を無視)。いいね・リポストも自分の
+  ハッシュ連鎖に入る 1 件の投稿で、取り消しは取り消し投稿を足す。相手由来の参照は
+  `social::sanitize_refs` で検査してからキャッシュに入れる。数が見えるのはフォロー中の
+  アカウントの反応だけ(中央の索引が無い)。自分の反応の正本は `my_likes`/`my_reposts`
+- 通知は手元で導出する(新着投稿の参照・グループの招待/除去・端末のリンク/解除)。
+  `Notif.at` は届いた時刻(投稿時刻だと遅れて届いた反応が既読扱いになる)
+- **DM の拡張は `MessageContent.app`**(任意フィールド。None ならエンコードに現れず旧形式と
+  同一)。中身は `social::AppMeta` の CBOR: `att`(添付参照)、`sync`(自分の別端末への写し。
+  送信者の鍵が `own_devices` にあるときだけ自分の発言として記録)、`gl`(グループ退出の通知)
+- **添付**: `objkind::ATTACHMENT`(6)。暗号文を 200 KiB の断片にし、キー = SHA-256(断片)の
+  内容アドレスで置く。断片の並び(目録)も同じく置く。参照は
+  `km1|mime|平文長|チャンク数|目録ハッシュ|鍵|平文ハッシュ`(鍵を含むので DM では E2EE の
+  中だけで渡す。公開投稿・アバターでは公開情報)。MIME は中身の先頭バイトで判定し
+  ラスター画像 4 種だけを扱う。put の版は時刻にする(内容アドレス検査の無い古いノードでも
+  同内容の再 put が期限延長になる)。ノードの検査(key = SHA-256(内容)、put_immutable)は
+  kamelio-net に入れたが、**公式ノードへの反映には再デプロイが要る**(未反映でも取得側の
+  ハッシュ照合で安全)。自分の投稿画像・アバターは `own_attachments` を 7 日ごとに置き直す。
+  DM の画像は延長しない(30 日で消える)
+- **複数端末**: このアプリでは全端末がルート鍵を持つ(フレーズ復元と同じ)。公開の前に
+  ノード上の自分の端末リスト・プロフィールを読み、他端末の項目と配送先を引き継ぐ
+  (`devices::merge_devices`/`merge_destinations`)。自分の最後の公開より新しいリストに自分が
+  載っていなければ解除されたとみなし `device_revoked` を立て、以後は公開・送信しない。
+  解除した端末もルート鍵を持ち続ける(紛失時はアカウントの作り直しを案内する)
+- **端末リンク**: リンクコード `kamelio://link?n=<ノード>&k=<16 バイト>` から 2 つの一時
+  メールボックスを導き、挨拶(a→j)・端末情報(j→a)を交換して `kamelio_core::link` の
+  検証コードを両画面で照合し、一致を確かめた既存端末だけが承認・フレーズのエントロピー・
+  アプリデータ(1 MiB 未満)を送る。**ランデブーの鍵は (k, 方向, 番号) で決まりノンスは 0
+  固定なので、同じ番号で別の内容を封じないこと**(再送は保存した同じバイト列。転送も
+  `transfer_blob` を使い回す)
+- グループ: 招待・除去のとき既存メンバーにも作成者の新しいシードつき配布を送る(名簿だけ
+  送ると以後の作成者の発言を復号できない — 以前の実装の不具合)。`RosterUpdated` を
+  受けたメンバーは自分の新しいシードを配り直す(`groups::mark_seed_pending`)。退出は作成者への
+  通知 + 手元の破棄、作成者の退出は解散(全員を外す)
+- リカバリーフレーズは Vault のエントロピーから再構成できる(`RecoveryPhrase::from_entropy`)。
+  表示・保存はパスワードの再入力が必要(`reveal_recovery_phrase`)
+- **使い捨てプレキーは開始側が束から無作為に選ぶ**(kamelio-session)。以前は先頭固定で、
+  受信側が束を出し直すまで(最大 3 日)2 人目以降の初回メッセージが `UnknownPrekey` で
+  永久に読めなかった。受信側は消費を検知したら `refresh_bundle_if_consumed`(poll の末尾)で
+  補充してバンドルだけを出し直す。在庫は `PREKEY_STOCK`(20)
+- コマンドの本体は `*_core(&AppState, …)` に分けてある。`engine/e2e_tests.rs` が手元のノード
+  で 3 端末(投稿・添付・反応・通知・DM・グループ・端末リンク・解除)を通しで確かめる。
+  テストでは公式シードを使わず、Vault の Argon2id は軽いパラメータ(`seal_vault`)
+- **検証用の分離モード**: 環境変数 `KAMELIO_DATA_DIR` で保存先を差し替えると公式シードを
+  使わない(公式ノードを汚さない)。WebView2 も `WEBVIEW2_USER_DATA_FOLDER` で分ければ、
+  ローカルの `kamelio-node 127.0.0.1:<port>` に対して複数インスタンスを同時に CDP で操作できる。
+  利用者の既存 Vault には触れずに実機検証できる。ルーターは **HashRouter**(画面遷移は
+  `location.hash = '#/…'`。git-bash から `/…` を渡すときは `MSYS_NO_PATHCONV=1`)
+- フロントは `backend.ts` だけを経由し、ブラウザ開発のモックは `mock/data.ts` に閉じ込めた
+  (画面に実機とモックの二重経路を持たない)。`format.ts` の時刻関数は**秒**を受け取る
+  (以前 `*1000` して渡していた箇所があり日付が壊れていた)
+
+## ブラウザ版・Android 版(2026-12-06)
+
+1 つのエンジン(`ui/src-tauri/src` の `app.rs` と `engine/`)を 3 つの形で配る。
+
+- **デスクトップ**: Tauri。`lib.rs` が `mod engine; mod platform; include!("app.rs")` と
+  `run()`(Builder)を持ち、`main.rs` は `kamelio_app_host_lib::run()` を呼ぶだけ
+- **Android**: 同じ `lib.rs`(`#[cfg_attr(mobile, tauri::mobile_entry_point)]`)。
+  `ui/src-tauri/gen/android` は `npx tauri android init` の生成物。ビルドは
+  `npx tauri android build --apk --target aarch64 --target x86_64`(環境変数 ANDROID_HOME・
+  NDK_HOME・JAVA_HOME が必要)。Tor の保存先は Android に既定が無いので
+  `kamelio_tor::tor::set_storage_root(<データ>/tor)` を `cfg(mobile)` で設定する
+  (デスクトップで呼ぶと既存のオニオンサービスの鍵の場所が変わりアドレスが変わる)
+- **ブラウザ版**: `ui/src-web`(独立ワークスペース、wasm32)が `#[path]` で engine.rs を、
+  `include!` で app.rs を取り込み、WebAssembly にして Web Worker で動かす
+  (`npm run build:web` → `ui/dist-web`)。共有コードの `tauri::{State, AppHandle, Manager,
+  command}` は `tauri = { package = "kamelio-tauri-shim" }` の代替が解決する
+  (`#[command]` は JSON 引数の包み `__web_cmd_<名前>` を生成、`generate_handler!` が振り分け)
+
+共有コードの約束:
+
+- **ファイル・時刻・スレッド・ノード接続は必ず `crate::platform` を通す**(`std::fs`・
+  `SystemTime::now`・`thread::spawn`・`NodeClient::connect` を直接使わない)。ネイティブは
+  `ui/src-tauri/src/platform.rs`、ブラウザ版は `ui/src-web/src/platform.rs`(同じ名前・型)。
+  `std::time::Instant` は wasm32 で panic するので、コアクレートは `web_time::Instant`
+- ブラウザ版だけの分岐は `#[cfg(kamelio_web)]`(src-web の build.rs が立てる。wasm32 か
+  どうかではない)。ノードホスティング(`engine/hosting.rs`)はネイティブのみで、ブラウザ版は
+  engine.rs の代替(`supported: false`)。engine のテストは `cfg(all(test, not(kamelio_web)))`
+- engine の子モジュールは `#[path = "engine/x.rs"]` で明示する(`#[path]` で取り込まれた
+  ファイルは子モジュールの探索位置が変わる)
+- `spawn` はブラウザ版では後回しのキュー(コマンドの応答後に `kamelio_run_deferred` が実行)。
+  `thread::scope` の並行処理は `cfg(kamelio_web)` で逐次にする
+
+ブラウザ版の設計:
+
+- **保存**: OPFS のファイル 2 つ(`store-a.bin`/`store-b.bin`)を Worker が同期アクセス
+  ハンドルで開き、Rust 側が追記型の仮想ファイルシステムにする(記録ごとに SHA-256 の
+  検査値、壊れた末尾は切り詰め、肥大したら反対側に書き直して見出しで切り替え)。
+  **書き込みは flush の成功を確かめてから返す**(永続化規律)。同期ハンドルは同時に 1 つしか
+  開けないので 2 つ目のタブは起動しない(単一インスタンスの保証)。OPFS は安全な
+  コンテキスト(HTTPS か localhost)でしか使えない
+- **通信**: ノードは同じポートで HTTP/1.1 も受ける(`kamelio_net::http`。先頭バイトが英大文字
+  なら HTTP、フレームは長さ 2 MiB 以下なので先頭 0x00)。`POST /rpc` の本文と応答は TCP と
+  同じフレーム 1 つ。Worker は同期 XHR(Content-Type なしの単純リクエスト)で呼ぶ。
+  HTTPS のページから http:// のノードは呼べないので、配信元ノードが `--gateway` で中継する
+  (`/rpc?to=IP:ポート`。中継先は公開 IP のみ、本文は Request として検査してから送る)。
+  `GET /kamelio-node.json` で中継の可否・分離モード・`--advertise` のアドレスを知らせ、
+  ブラウザ版は配信元ノードをシードにする
+- **Tor は使えない**(onion/strict は選べない。.onion のノードには接続しない)。ノードにもなれない
+- 配信: `kamelio-node <addr> --web-root ui/dist-web [--gateway]`。本番は HTTPS の
+  リバースプロキシの後ろに置く(OPFS と混在コンテンツの制約)。プロキシは同じホストに置く
+  (送信元ごとの同時接続上限 16 はループバックだけ対象外。別ホストのプロキシだと全利用者が
+  1 つの送信元として数えられる)。**ブラウザ版は配信元が
+  JS を差し替えられる**(Web で E2EE を配る一般的な限界)。信頼できるノードから開くこと
+- **検証**: `kamelio-node 127.0.0.1:9494 --web-root ui/dist-web --gateway-private --web-isolated`
+  (`--web-isolated` で公式シードを使わない — 付け忘れると検証が公式ノードに届く)。
+  Chrome を `--headless=new --remote-debugging-port=… --user-data-dir=<一時>` で開いて CDP で
+  操作する(Edge は新しいプロファイルでも Windows のアカウントで自動サインインするので避ける)。
+  localStorage の `kamelio-debug` を `"1"` にすると `__kamelioDebug.invoke(cmd, args)` で
+  コマンドを直接呼べる
+- 必要なツール: rustup の `wasm32-unknown-unknown` と `wasm-bindgen-cli 0.2.130`
+  (Cargo.toml の wasm-bindgen と同じ版)。PATH 先頭の別の Rust に wasm32 が無いことがあるので
+  `scripts/build-wasm.mjs` は `rustup run stable cargo` を使う
+
+既知の限界: 連絡先でない相手からの DM は、相手を連絡先に足すまで会話一覧に出ない
+(送信者のアカウントを受信時に特定できないため。仮の印 `unknown:<端末鍵>` で保存し、
+連絡先に足したときに会話へ移す。以前は再起動で消えていた)。
+
 ## Windows/git-bash 注意
 
 - ヒアドキュメントはファイルを途中で切ることがある。パッチは write ツールで
@@ -252,6 +382,31 @@ Tauri v2 + React + TypeScript。`ui/` で `npm run dev`(ブラウザ開発はモ
 `ui/src-tauri` は独立ワークスペース(`cargo check` はそこで)。Tauri コマンド側が
 永続化規律を内包し、秘密情報はフロントの状態に残さない設計。デザインは
 DESIGN.md(X 準拠のダークモードトークン)に従う。
+
+**フックの順序(2026-12-06 にクラッシュで実証)**: 早期 return(loading/error 分岐)の
+後ろに `useUiStore` 等のフックを置くと、レンダー間でフック数が変わり React が
+ルートごとアンマウントして真っ黒な画面になる。zustand のフックも React の
+フック計数に含まれる。**コンポーネントのフックは必ず早期 return より前に全部書くこと**。
+eslint 未導入のため react-hooks/rules-of-hooks は機械検査されない。
+
+**`cargo build` 直打ちのバイナリは開発モードになる**: Tauri は `custom-protocol`
+feature の有無で本番/開発を決める(`is_dev() = !cfg!(feature = "custom-protocol")`)。
+feature は `npm run tauri build`(tauri-cli)が付けるため、plain cargo で作った exe は
+devUrl(`http://localhost:1420`)を読みに行き、vite が無ければ WebView2 が
+ERR_CONNECTION_REFUSED を表示する。検証用の exe も必ず `npm run tauri build` で作ること。
+
+**プラグインには capabilities が必須**: Tauri v2 ではプラグインのコマンド
+(dialog 等)は `src-tauri/capabilities/` での許可がないと常に拒否される
+(カスタムコマンドは対象外)。新しいプラグインを足すときは default.json に
+権限を追加すること。フロントで catch を丸めない(原因が見えなくなる)。
+
+**WebView2 の CDP で実機検証できる**: 環境変数
+`WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9222` を付けて
+exe を起動すると、`http://127.0.0.1:9222/json/list` から WebSocket でページ内 JS
+を評価できる(リリースでも有効)。UI のクリック・表示確認・IPC の動作検証が
+GUI 自動化なしで行える。ネイティブダイアログだけは CDP から見えない
+(フォアグラウンド確認と SendKeys で操作)。
+
 
 複数アカウント: 切り替え方式(同時並行なし)。Vault は
 `kamelio-vault-<hex16>.bin` でアカウントごとに分離、accounts.json が
@@ -292,5 +447,5 @@ advance_profile_version、端末リストは Vault 内で単調増加管理す�
 通信モード(§5)は CommPolicy で判定し、Tor 失敗時の clearnet
 フォールバックはしない(フェイルクローズ)。
 実機(Tauri)ではモックデータを一切表示しない方針。ブラウザ開発のみモック駆動。
-未実装の機能(グループ・添付・端末リンク)は空状態または「準備中」表示で
-正直に示す。
+未実装の機能があれば、空状態または「準備中」表示で正直に示す
+(2026-12-06 時点で「準備中」表示は無い)。

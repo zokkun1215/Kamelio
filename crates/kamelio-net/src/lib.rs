@@ -17,8 +17,9 @@
 //! レスポンス `{ "ok": bool, "err": text(optional), ...結果 }`。
 
 pub mod client;
+pub mod http;
 pub mod protocol;
 pub mod server;
 
 pub use client::{BoxedNodeClient, IoStream, NodeClient};
-pub use server::{IoTimeout, NoTimeout, NodeServer};
+pub use server::{HttpOptions, IoTimeout, NoTimeout, NodeServer};

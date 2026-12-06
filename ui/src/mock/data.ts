@@ -1,164 +1,151 @@
-// スキャフォールド用モックデータ。
-// 実配線時に Tauri コマンドの実データへ置き換わる。
-import type {
-  Conversation,
-  DirectMessage,
-  Group,
-  Notification,
-  Post,
-  User,
-} from "../types";
+// ブラウザ開発(vite dev)専用のモックデータ。backend.ts からだけ使う。
+// 実機(Tauri)では一切使わない(実在しない投稿やメッセージを本物に見せない)。
+import type { ContactInfo, MessageInfo, MyProfile, NotifInfo, PostInfo } from "../backend";
 
-export const me: User = {
-  accountId: "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
-  displayName: "自分のアカウント",
-  handle: "a1b2…8f90",
+export const now = () => Math.floor(Date.now() / 1000);
+
+export const phrase = [
+  "abandon", "ability", "able", "about", "above", "absent",
+  "absorb", "abstract", "absurd", "abuse", "access", "accident",
+  "account", "accuse", "achieve", "acid", "acoustic", "acquire",
+  "across", "act", "action", "actor", "actress", "actual",
+].join(" ");
+
+export const linkCode = ["48213", "09371", "66120", "73418", "21057", "90843", "13372", "58210", "34901", "77104", "62239", "05518"];
+export const link = { join: 0, accept: 0 };
+
+const ME = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+const DEV = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
+
+export const me: MyProfile = {
+  account: ME,
+  name: "自分のアカウント",
   bio: "kamelio を試している。E2EE で守られた分散 SNS。",
-  followingCount: 42,
-  followerCount: 128,
-  verified: false,
+  avatar: "",
+  following: 2,
+  published: true,
+  device_revoked: false,
 };
 
-export const users: User[] = [
+export const contacts: ContactInfo[] = [
   {
-    accountId: "b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f9001",
-    displayName: "佐藤 葵",
-    handle: "b2c3…9001",
+    account: "b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f9001",
+    name: "佐藤 葵",
+    devices: 2,
+    avatar: "",
     bio: "分散技術とプライバシー。写真を撮ります。",
-    followingCount: 210,
-    followerCount: 1800,
+    following: true,
     verified: true,
   },
   {
-    accountId: "c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f900102",
-    displayName: "Kenji Mori",
-    handle: "c3d4…0102",
+    account: "c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f900102",
+    name: "Kenji Mori",
+    devices: 1,
+    avatar: "",
     bio: "cryptography / rust / running",
-    followingCount: 98,
-    followerCount: 432,
-    verified: true,
-  },
-  {
-    accountId: "d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90010203",
-    displayName: "まゆ",
-    handle: "d4e5…0203",
-    bio: "猫とコーヒーとセキュリティ",
-    followingCount: 150,
-    followerCount: 210,
+    following: true,
     verified: false,
   },
 ];
 
-export const posts: Post[] = [
-  {
-    id: "p1",
-    author: users[0],
-    body: "kamelio のノードを自宅のラズパイに立ててみた。メールボックス方式だから、相手がオフラインでもちゃんと届く。Tor 経由だとメタデータも守られるのが良い。",
-    createdAt: Math.floor(Date.now() / 1000) - 7200,
-    replyCount: 4,
-    repostCount: 12,
-    likeCount: 38,
-  },
-  {
-    id: "p2",
-    author: users[1],
-    body: "ML-KEM-1024 + X25519 のハイブリッド鍵合意、実装は思ったより素直だった。注意点はトランスクリプトへの束縛くらい。",
-    createdAt: Math.floor(Date.now() / 1000) - 18000,
-    replyCount: 2,
-    repostCount: 8,
-    likeCount: 25,
-  },
-  {
-    id: "p3",
-    author: users[2],
-    body: "友達と検証コードを読み合わせて相互検証した。60 桁がぴったり一致したときの安心感がすごい。",
-    createdAt: Math.floor(Date.now() / 1000) - 86400,
-    replyCount: 1,
-    repostCount: 3,
-    likeCount: 17,
-  },
-];
+let seq = 10;
+function post(author: string, name: string, body: string, ago: number, extra: Partial<PostInfo> = {}): PostInfo {
+  seq += 1;
+  const id = seq.toString(16).padStart(64, "0");
+  return {
+    id,
+    key: `${author}.${DEV}.${seq}.${id}`,
+    author,
+    author_name: name,
+    author_avatar: "",
+    body,
+    at: now() - ago,
+    from_me: author === ME,
+    atts: [],
+    reply_to: null,
+    repost_of: null,
+    like_count: 0,
+    reply_count: 0,
+    repost_count: 0,
+    liked: false,
+    reposted: false,
+    bookmarked: false,
+    verified: false,
+    ...extra,
+  };
+}
 
-export const conversations: Conversation[] = [
-  {
-    id: users[0].accountId,
-    peer: users[0],
-    lastMessage: "週末のBBQ、鍵交換もやりましょう",
-    lastMessageAt: Math.floor(Date.now() / 1000) - 3600,
-    unreadCount: 2,
-    e2ee: true,
-  },
-  {
-    id: users[1].accountId,
-    peer: users[1],
-    lastMessage: "ラチェットの実装メモを共有します",
-    lastMessageAt: Math.floor(Date.now() / 1000) - 20000,
-    unreadCount: 0,
-    e2ee: true,
-  },
+export const posts: PostInfo[] = [
+  post(contacts[0].account, contacts[0].name, "kamelio のノードを自宅のラズパイに立ててみた。メールボックス方式だから、相手がオフラインでもちゃんと届く。", 7200, { like_count: 3, verified: true }),
+  post(contacts[1].account, contacts[1].name, "ML-KEM-1024 + X25519 のハイブリッド鍵合意、実装は思ったより素直だった。", 18000, { like_count: 1 }),
+  post(ME, me.name, "はじめての投稿です。", 86400),
 ];
+posts.push(post(contacts[1].account, contacts[1].name, "おめでとうございます!", 80000, { reply_to: posts[2].key }));
+posts[2].reply_count = 1;
 
-export const directMessages: DirectMessage[] = [
-  {
-    id: "m1",
-    conversationId: users[0].accountId,
-    fromMe: false,
-    body: "こんにちは!kamelio つながった?",
-    sentAt: Math.floor(Date.now() / 1000) - 4000,
-  },
-  {
-    id: "m2",
-    conversationId: users[0].accountId,
-    fromMe: true,
-    body: "つながったよ。E2EE できてる",
-    sentAt: Math.floor(Date.now() / 1000) - 3900,
-  },
-  {
-    id: "m3",
-    conversationId: users[0].accountId,
-    fromMe: false,
-    body: "週末のBBQ、鍵交換もやりましょう",
-    sentAt: Math.floor(Date.now() / 1000) - 3600,
-  },
-];
+export function isReaction(p: PostInfo): boolean {
+  return p.body.trim() === "" && p.atts.length === 0 && !p.repost_of && !p.reply_to;
+}
 
-export const groups: Group[] = [
-  {
-    id: "g1",
-    name: "暗号技術読書会",
-    memberCount: 8,
-    lastMessage: "来週の章は Triple Ratchet です",
-    lastMessageAt: Math.floor(Date.now() / 1000) - 5000,
-  },
-  {
-    id: "g2",
-    name: "週末ランニング部",
-    memberCount: 5,
-    lastMessage: "日曜 7 時に集合で",
-    lastMessageAt: Math.floor(Date.now() / 1000) - 30000,
-  },
-];
+export function addPost(body: string, atts: string[], replyTo?: string): PostInfo {
+  const p = post(ME, me.name, body, 0, { atts, reply_to: replyTo ?? null });
+  posts.unshift(p);
+  const parent = replyTo ? posts.find((x) => x.key === replyTo) : undefined;
+  if (parent) parent.reply_count += 1;
+  return p;
+}
 
-export const notifications: Notification[] = [
+export function react(key: string, action: string) {
+  const p = posts.find((x) => x.key === key);
+  if (!p) return;
+  if (action === "like" && !p.liked) {
+    p.liked = true;
+    p.like_count += 1;
+  } else if (action === "unlike" && p.liked) {
+    p.liked = false;
+    p.like_count -= 1;
+  } else if (action === "repost" && !p.reposted) {
+    p.reposted = true;
+    p.repost_count += 1;
+    posts.unshift(post(ME, me.name, "", 0, { repost_of: key }));
+  } else if (action === "unrepost" && p.reposted) {
+    p.reposted = false;
+    p.repost_count -= 1;
+    const i = posts.findIndex((x) => x.from_me && x.repost_of === key && x.body === "");
+    if (i >= 0) posts.splice(i, 1);
+  }
+}
+
+export const messages: Record<string, MessageInfo[]> = {
+  [contacts[0].account]: [
+    { id: "m1", peer: contacts[0].account, from_me: false, body: "こんにちは!kamelio つながった?", at: now() - 4000, atts: [] },
+    { id: "m2", peer: contacts[0].account, from_me: true, body: "つながったよ。E2EE できてる", at: now() - 3900, atts: [] },
+  ],
+};
+
+export const notifications: NotifInfo[] = [
   {
     id: "n1",
-    kind: "verify",
-    actor: users[0],
-    text: "佐藤 葵 さんと相互検証が完了しました",
-    createdAt: Math.floor(Date.now() / 1000) - 1000,
+    kind: "reply",
+    actor: contacts[1].account,
+    actor_name: contacts[1].name,
+    actor_avatar: "",
+    post_key: posts[3].key,
+    text: "おめでとうございます!",
+    at: now() - 80000,
+    unread: true,
   },
   {
     id: "n2",
     kind: "like",
-    actor: users[1],
-    text: "あなたの投稿がいいねされました",
-    createdAt: Math.floor(Date.now() / 1000) - 5000,
-  },
-  {
-    id: "n3",
-    kind: "follow",
-    actor: users[2],
-    text: "まゆ さんにフォローされました",
-    createdAt: Math.floor(Date.now() / 1000) - 40000,
+    actor: contacts[0].account,
+    actor_name: contacts[0].name,
+    actor_avatar: "",
+    post_key: posts[2].key,
+    text: "",
+    at: now() - 82000,
+    unread: false,
   },
 ];
+
+export const media = new Map<string, string>();

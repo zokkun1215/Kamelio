@@ -5,3 +5,8 @@
 .vscode/
 ui/node_modules
 ui/dist
+
+# ブラウザ版の生成物
+ui/dist-web
+ui/src/web/pkg
+ui/src-web/target

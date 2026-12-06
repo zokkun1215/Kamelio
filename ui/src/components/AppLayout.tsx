@@ -1,6 +1,6 @@
 import React from "react";
 import { NavLink, Outlet, useMatch } from "react-router-dom";
-import { NAV_ITEMS, Sidebar } from "./Sidebar";
+import { Badge, NAV_ITEMS, Sidebar } from "./Sidebar";
 import { RightSidebar } from "./RightSidebar";
 import { ComposeModal } from "./ComposeModal";
 import { Icon } from "./Icon";
@@ -35,9 +35,18 @@ export function AppLayout() {
   const setComposeOpen = useUiStore((s) => s.setComposeOpen);
   const toast = useUiStore((s) => s.toast);
   const showToast = useUiStore((s) => s.showToast);
+  const refreshMe = useUiStore((s) => s.refreshMe);
+  const refreshBadges = useUiStore((s) => s.refreshBadges);
+  const unread = useUiStore((s) => s.unreadNotifications);
+
+  // 自分のプロフィール(サイドバー・投稿欄に出す)。
+  React.useEffect(() => {
+    void refreshMe();
+  }, [refreshMe]);
 
   // DM のバックグラウンド受信。画面に関係なく 15 秒間隔で巡回し、
-  // 新着があれば通知する(会話画面ではさらに高速なポーリングが走る)。
+  // 新着があれば知らせる(会話画面ではさらに高速なポーリングが走る)。
+  // 通知(いいね・返信・招待など)の未読数も同じ周期で取り直す。
   React.useEffect(() => {
     let alive = true;
     const poll = async () => {
@@ -49,6 +58,7 @@ export function AppLayout() {
       } catch {
         // ノード未設定・オフライン等は静かに無視。
       }
+      if (alive) void refreshBadges();
     };
     void poll();
     const t = setInterval(() => void poll(), 15000);
@@ -56,7 +66,7 @@ export function AppLayout() {
       alive = false;
       clearInterval(t);
     };
-  }, [showToast]);
+  }, [showToast, refreshBadges]);
 
   return (
     <div style={{ display: "flex", justifyContent: "center", minHeight: "100vh" }}>
@@ -111,7 +121,12 @@ export function AppLayout() {
                 aria-label={item.label}
                 style={{ color: "var(--text-primary)", padding: 12, display: "flex" }}
               >
-                {({ isActive }) => <Icon name={item.icon} size={24} strokeWidth={isActive ? 2.4 : 1.8} />}
+                {({ isActive }) => (
+                  <span style={{ position: "relative", display: "flex" }}>
+                    <Icon name={item.icon} size={24} strokeWidth={isActive ? 2.4 : 1.8} />
+                    {item.to === "/notifications" && unread > 0 && <Badge count={unread} />}
+                  </span>
+                )}
               </NavLink>
             ))}
           </nav>

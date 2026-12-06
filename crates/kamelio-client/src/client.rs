@@ -271,6 +271,33 @@ impl Client {
             revoke_envelope: None,
             group_control: None,
             group_payload: None,
+            app: None,
+        };
+        self.send_content(peer, content)
+    }
+
+    /// アプリのメタ情報つきでテキストを送る(添付の参照・別端末への同期など)。
+    /// 本文は空でもよい(メタ情報だけの制御メッセージ)。
+    pub fn send_text_with_app(
+        &mut self,
+        peer: &PeerDevice,
+        body: &str,
+        app: Option<Vec<u8>>,
+        now: u64,
+    ) -> ClientResult<Vec<u8>> {
+        let conv = conversation_id(&self.account.account_id(), &peer.account);
+        let seq = self.send_seqs.entry(conv).or_insert(0);
+        let content = MessageContent {
+            msg_id: kamelio_crypto::rng::random_bytes(),
+            seq: *seq,
+            created_at: now,
+            body: body.to_string(),
+            expire_after_secs: None,
+            view_once: false,
+            revoke_envelope: None,
+            group_control: None,
+            group_payload: None,
+            app,
         };
         self.send_content(peer, content)
     }
@@ -307,6 +334,7 @@ impl Client {
             revoke_envelope: Some(envelope),
             group_control: None,
             group_payload: None,
+            app: None,
         };
         self.send_content(peer, content)
     }
@@ -893,12 +921,25 @@ impl Client {
         visibility: &str,
         now: u64,
     ) -> ClientResult<Vec<u8>> {
-        let post = self.feed.build_post(
+        self.publish_post_with_refs(content, visibility, Vec::new(), now)
+    }
+
+    /// 参照(添付・返信先など。形式はアプリが決める)つきで公開投稿を発行する。
+    /// 参照は署名対象に含まれ、ハッシュ連鎖も通常の投稿と同じく進む。
+    pub fn publish_post_with_refs(
+        &mut self,
+        content: &str,
+        visibility: &str,
+        refs: Vec<String>,
+        now: u64,
+    ) -> ClientResult<Vec<u8>> {
+        let mut post = self.feed.build_post(
             self.account.account_id(),
             content.to_string(),
             visibility,
             now,
         );
+        post.attachment_refs = refs;
         let signed = kamelio_core::objects::SignedObject::sign(
             post,
             self.account.device().signing_key(),

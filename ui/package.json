@@ -5,7 +5,10 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "dev:web": "node scripts/build-wasm.mjs --dev && vite --mode web",
     "build": "tsc && vite build",
+    "build:wasm": "node scripts/build-wasm.mjs",
+    "build:web": "node scripts/build-wasm.mjs && tsc && vite build --mode web",
     "preview": "vite preview",
     "tauri": "tauri"
   },

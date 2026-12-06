@@ -64,7 +64,7 @@ pub fn solve_until(
     challenge: &[u8; 32],
     expiry: u64,
     bits: u8,
-    deadline: std::time::Instant,
+    deadline: web_time::Instant,
 ) -> Option<u64> {
     if bits > MAX_CLIENT_POW_BITS {
         return None;
@@ -79,7 +79,7 @@ pub fn solve_until(
             }
             n = n.wrapping_add(1);
         }
-        if std::time::Instant::now() >= deadline {
+        if web_time::Instant::now() >= deadline {
             return None;
         }
     }

@@ -1,17 +1,37 @@
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
+import { fileURLToPath } from "node:url";
 
-export default defineConfig({
-  plugins: [react()],
-  clearScreen: false,
-  server: {
-    port: 1420,
-    strictPort: true,
-  },
-  envPrefix: ["VITE_", "TAURI_"],
-  build: {
-    target: "es2021",
-    minify: "esbuild",
-    sourcemap: false,
-  },
+const here = (p: string) => fileURLToPath(new URL(p, import.meta.url));
+
+// mode "web" はブラウザ版(エンジンを WebAssembly で同梱)。それ以外はデスクトップ・
+// Android(Tauri)と、モックで動くブラウザ開発(`npm run dev`)。
+export default defineConfig(({ mode }) => {
+  const web = mode === "web";
+  return {
+    plugins: [react()],
+    clearScreen: false,
+    // ブラウザ版はどのパスに置いても動くよう相対パスにする(ノードの --web-root など)。
+    base: web ? "./" : "/",
+    server: {
+      port: 1420,
+      strictPort: true,
+    },
+    envPrefix: ["VITE_", "TAURI_"],
+    resolve: {
+      alias: {
+        "kamelio:web-engine": web ? here("./src/web/client.ts") : here("./src/web/stub.ts"),
+        "kamelio:wasm": here("./src/web/pkg/kamelio_web.js"),
+      },
+    },
+    worker: {
+      format: "es" as const,
+    },
+    build: {
+      target: "es2021",
+      minify: "esbuild",
+      sourcemap: false,
+      outDir: web ? "dist-web" : "dist",
+    },
+  };
 });

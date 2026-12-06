@@ -2,11 +2,26 @@ import React from "react";
 import { Button } from "../components/Button";
 import { Icon } from "../components/Icon";
 import { useUiStore } from "../store";
-import { abandonOnboarding, createAccount, exportRecoveryPhrase, finalizeAccount, inTauri, restoreAccount } from "../backend";
+import {
+  abandonOnboarding,
+  createAccount,
+  canSavePhraseFile,
+  downloadText,
+  exportRecoveryPhrase,
+  finalizeAccount,
+  recoveryPhraseFileBody,
+  runtime,
+  linkJoinCancel,
+  linkJoinFinish,
+  linkJoinPoll,
+  linkJoinStart,
+  restoreAccount,
+  type LinkStatus,
+} from "../backend";
 import { friendlyError } from "../format";
 
 // オンボーディング(§13.6/§24): アカウント作成 → リカバリーフレーズ → 確認 → パスワード
-type Step = "welcome" | "phrase" | "verify" | "password" | "restore";
+type Step = "welcome" | "phrase" | "verify" | "password" | "restore" | "link";
 
 const WORD_COUNT = 24;
 const MIN_PASSWORD = 8;
@@ -54,7 +69,11 @@ export function OnboardingScreen() {
   const [written, setWritten] = React.useState(false);
   const [phrase, setPhrase] = React.useState("");
   const [restoreInput, setRestoreInput] = React.useState("");
-  const [mode, setMode] = React.useState<"create" | "restore">("create");
+  const [mode, setMode] = React.useState<"create" | "restore" | "link">("create");
+  // 端末リンク(既存の端末から鍵とデータを受け取る)。
+  const [linkCode, setLinkCode] = React.useState("");
+  const [linkStatus, setLinkStatus] = React.useState<LinkStatus | null>(null);
+  const [linkMatched, setLinkMatched] = React.useState(false);
   const [verifyInput, setVerifyInput] = React.useState<Record<number, string>>({});
   const [error, setError] = React.useState("");
   const [busy, setBusy] = React.useState(false);
@@ -65,9 +84,10 @@ export function OnboardingScreen() {
   // Tauri では保存ダイアログで場所を選び、ホストが pending の正本から書き出す。
   // finalize 後はホスト側にフレーズが残らないため再エクスポートはできない。
   const [exportState, setExportState] = React.useState<"idle" | "done" | "error">("idle");
+  const [exportError, setExportError] = React.useState("");
   const exportPhrase = async () => {
     try {
-      if (inTauri()) {
+      if (runtime() === "desktop") {
         const { save } = await import("@tauri-apps/plugin-dialog");
         const path = await save({
           defaultPath: "kamelio-recovery-phrase.txt",
@@ -76,21 +96,12 @@ export function OnboardingScreen() {
         if (!path) return;
         await exportRecoveryPhrase(path);
       } else {
-        // ブラウザ開発のフォールバック: ダウンロード。
-        const blob = new Blob([`kamelio リカバリーフレーズ
-
-${phrase}
-`], {
-          type: "text/plain",
-        });
-        const a = document.createElement("a");
-        a.href = URL.createObjectURL(blob);
-        a.download = "kamelio-recovery-phrase.txt";
-        a.click();
-        URL.revokeObjectURL(a.href);
+        // ブラウザ版(とブラウザ開発): ダウンロード。フレーズはこの画面に表示中のもの。
+        downloadText("kamelio-recovery-phrase.txt", recoveryPhraseFileBody(phrase));
       }
       setExportState("done");
-    } catch {
+    } catch (e) {
+      setExportError(typeof e === "string" ? e : e instanceof Error ? e.message : String(e));
       setExportState("error");
     }
   };
@@ -107,10 +118,52 @@ ${phrase}
       setPassword("");
       setConfirm("");
       setWritten(false);
-      // ホスト側に残っている作成途中のアカウントも破棄する。
+      // ホスト側に残っている作成途中のアカウント・リンクの手続きも破棄する。
       void abandonOnboarding().catch(() => {});
+      void linkJoinCancel().catch(() => {});
+      setLinkCode("");
+      setLinkStatus(null);
+      setLinkMatched(false);
     }
     setStep(s);
+  };
+
+  // リンクの手続きを始め、既存の端末に入力してもらうコードを得る。
+  const beginLink = async () => {
+    setBusy(true);
+    setError("");
+    try {
+      setMode("link");
+      setLinkMatched(false);
+      setLinkStatus({ phase: "waiting", code: [] });
+      setLinkCode(await linkJoinStart());
+      setStep("link");
+    } catch (e) {
+      setError(friendlyError(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  // 既存の端末からの応答を数秒ごとに確かめる。
+  React.useEffect(() => {
+    if (step !== "link" || !linkCode) return;
+    if (linkStatus?.phase === "ready" || linkStatus?.phase === "expired") return;
+    const t = setInterval(() => {
+      linkJoinPoll()
+        .then(setLinkStatus)
+        .catch((e) => setError(friendlyError(e)));
+    }, 3000);
+    return () => clearInterval(t);
+  }, [step, linkCode, linkStatus?.phase]);
+
+  const copyLinkCode = async () => {
+    try {
+      await navigator.clipboard.writeText(linkCode);
+      setError("");
+    } catch {
+      setError("コピーできませんでした。表示されたコードを手で入力してください");
+    }
   };
 
   // アカウント作成: Rust コアで鍵を生成し、実際のフレーズを受け取る。
@@ -146,6 +199,8 @@ ${phrase}
     try {
       if (mode === "create") {
         await finalizeAccount(password);
+      } else if (mode === "link") {
+        await linkJoinFinish(password);
       } else {
         await restoreAccount(restoreWords.join(" ").toLowerCase(), password);
       }
@@ -205,6 +260,9 @@ ${phrase}
               >
                 リカバリーフレーズで復元
               </Button>
+              <Button variant="secondary" style={{ height: 44 }} disabled={busy} onClick={() => void beginLink()}>
+                既存の端末とリンク
+              </Button>
               {addingAccount && (
                 <Button
                   variant="secondary"
@@ -259,16 +317,20 @@ ${phrase}
               ))}
             </ol>
             <div style={{ display: "flex", alignItems: "center", gap: 12, marginBottom: 16 }}>
-              <Button variant="secondary" onClick={() => void exportPhrase()}>
-                テキストファイルに保存
-              </Button>
+              {canSavePhraseFile() && (
+                <Button variant="secondary" onClick={() => void exportPhrase()}>
+                  テキストファイルに保存
+                </Button>
+              )}
               {exportState === "done" && (
                 <span style={{ color: "var(--green)", fontSize: 13 }}>
                   保存しました。安全な場所に移してください
                 </span>
               )}
               {exportState === "error" && (
-                <span style={{ color: "var(--red)", fontSize: 13 }}>保存できませんでした</span>
+                <span style={{ color: "var(--red)", fontSize: 13 }}>
+                  保存できませんでした{exportError ? `: ${exportError}` : ""}
+                </span>
               )}
             </div>
             <label style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 15, marginBottom: 16, cursor: "pointer" }}>
@@ -328,7 +390,7 @@ ${phrase}
               finish();
             }}
           >
-            <BackButton onClick={() => go(mode === "create" ? "verify" : "restore")} />
+            <BackButton onClick={() => go(mode === "create" ? "verify" : mode === "link" ? "link" : "restore")} />
             <h2 style={heading}>パスワードの設定</h2>
             <p style={lead}>
               {"この端末に保存する鍵を守るパスワードです。アプリを開くたびに入力します。" +
@@ -367,7 +429,7 @@ ${phrase}
                   : ""}
             </div>
             <Button variant="large" type="submit" disabled={busy || !passwordOk}>
-              {busy ? "保存しています…" : mode === "create" ? "アカウントを作成" : "復元して始める"}
+              {busy ? "保存しています…" : mode === "create" ? "アカウントを作成" : mode === "link" ? "リンクして始める" : "復元して始める"}
             </Button>
             {error && (
               <div role="alert" style={{ color: "var(--red)", fontSize: 13, marginTop: 8 }}>
@@ -375,6 +437,64 @@ ${phrase}
               </div>
             )}
           </form>
+        )}
+
+        {step === "link" && (
+          <div>
+            <BackButton onClick={() => go("welcome")} />
+            <h2 style={heading}>既存の端末とリンク</h2>
+            {linkStatus?.phase === "waiting" && (
+              <>
+                <p style={lead}>
+                  すでに kamelio を使っている端末で「設定 → リンク済みの端末 → 新しい端末をリンク」を開き、
+                  次のリンクコードを入力してください。この画面は開いたままにしてください。
+                </p>
+                <div style={{ backgroundColor: "var(--surface)", borderRadius: "var(--radius-card)", padding: 16, fontFamily: "ui-monospace, Consolas, monospace", fontSize: 14, overflowWrap: "anywhere", userSelect: "all" }}>
+                  {linkCode || "準備しています…"}
+                </div>
+                <div style={{ display: "flex", alignItems: "center", gap: 12, margin: "12px 0" }}>
+                  <Button variant="secondary" disabled={!linkCode} onClick={() => void copyLinkCode()}>
+                    コードをコピー
+                  </Button>
+                  <span style={{ color: "var(--text-secondary)", fontSize: 13 }}>既存の端末からの応答を待っています…</span>
+                </div>
+                <p style={{ ...lead, fontSize: 13 }}>
+                  このコードはリンクの手続きにだけ使い、30 分で無効になります。他人に見られても、次の画面の検証コードを
+                  照合すれば乗っ取りは防げます。
+                </p>
+              </>
+            )}
+            {(linkStatus?.phase === "verify" || linkStatus?.phase === "ready") && (
+              <>
+                <p style={lead}>
+                  既存の端末に表示された検証コードと、下のコードが 12 組すべて一致することを確かめてください。
+                  一致しない場合は、第三者が割り込んでいます。この画面を閉じて中止してください。
+                </p>
+                <div style={{ display: "grid", gridTemplateColumns: "repeat(4, minmax(0, 1fr))", gap: "8px 12px", fontFamily: "ui-monospace, Consolas, monospace", fontSize: 19, fontWeight: 700, textAlign: "center", backgroundColor: "var(--surface)", borderRadius: "var(--radius-card)", padding: 16, marginBottom: 16 }}>
+                  {linkStatus.code.map((g, i) => (
+                    <span key={i}>{g}</span>
+                  ))}
+                </div>
+                <label style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 15, marginBottom: 16, cursor: "pointer" }}>
+                  <input type="checkbox" checked={linkMatched} onChange={(e) => setLinkMatched(e.target.checked)} style={{ accentColor: "var(--blue)", width: 18, height: 18 }} />
+                  12 組すべて一致しました
+                </label>
+                <Button variant="large" disabled={!linkMatched || linkStatus.phase !== "ready"} onClick={() => go("password")}>
+                  {linkStatus.phase === "ready" ? "次へ" : "既存の端末で「リンクする」を押してください…"}
+                </Button>
+              </>
+            )}
+            {linkStatus?.phase === "expired" && (
+              <p role="alert" style={{ ...lead, color: "var(--red)" }}>
+                時間切れになりました。戻ってもう一度やり直してください。
+              </p>
+            )}
+            {error && (
+              <div role="alert" style={{ color: "var(--red)", fontSize: 13, marginTop: 8 }}>
+                {error}
+              </div>
+            )}
+          </div>
         )}
 
         {step === "restore" && (

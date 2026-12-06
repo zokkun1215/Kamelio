@@ -42,8 +42,8 @@ fn unhex(s: &str) -> Result<Vec<u8>, &'static str> {
         return Err("invalid hex");
     }
     let mut out = Vec::with_capacity(bytes.len() / 2);
-    for pair in bytes.chunks_exact(2) {
-        let hex_pair = std::str::from_utf8(pair).map_err(|_| "invalid hex")?;
+    for pair in bytes.as_chunks::<2>().0 {
+        let hex_pair = std::str::from_utf8(pair.as_slice()).map_err(|_| "invalid hex")?;
         let byte = u8::from_str_radix(hex_pair, 16).map_err(|_| "invalid hex")?;
         out.push(byte);
     }

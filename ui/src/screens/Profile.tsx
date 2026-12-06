@@ -1,170 +1,125 @@
 import React from "react";
+import { useNavigate, useSearchParams } from "react-router-dom";
 import { ScreenHeader } from "../components/ScreenHeader";
 import { Avatar } from "../components/Avatar";
 import { Icon } from "../components/Icon";
 import { Button } from "../components/Button";
 import { PostCard } from "../components/PostCard";
-import { me } from "../mock/data";
-import { useUiStore } from "../store";
-import { fetchTimeline, getAccountId, getInviteLink, type PostInfo } from "../backend";
-import { fullDateTime, messageTime } from "../format";
+import { prepareAvatar } from "../components/Media";
+import { shortId, useUiStore } from "../store";
+import { friendlyError } from "../format";
+import { getInviteLink, likedPosts, listBookmarks, myPosts, updateProfile, uploadMedia, type PostInfo } from "../backend";
 
-type Tab = "posts" | "likes";
+type Tab = "posts" | "likes" | "bookmarks";
 
-// DESIGN.md: バナー 200px + 134px アバターオーバーラップのプロフィールヘッダ
+const MAX_NAME = 50;
+const MAX_BIO = 160;
+
+// DESIGN.md: バナー + アバターオーバーラップのプロフィールヘッダ
 export function ProfileScreen() {
-  const allPosts = useUiStore((s) => s.posts);
+  const me = useUiStore((s) => s.me);
+  const refreshMe = useUiStore((s) => s.refreshMe);
   const showToast = useUiStore((s) => s.showToast);
+  const feedVersion = useUiStore((s) => s.feedVersion);
+  const navigate = useNavigate();
+  const [params, setParams] = useSearchParams();
   const [tab, setTab] = React.useState<Tab>("posts");
-  // 実アプリではホストから本物のアカウント ID を取得する(モックの値を見せない)。
-  const [accountId, setAccountId] = React.useState<string | null>(null);
-  const [idState, setIdState] = React.useState<"loading" | "ok" | "error">("loading");
-  const [idAttempt, setIdAttempt] = React.useState(0);
-  React.useEffect(() => {
-    let alive = true;
-    setIdState("loading");
-    getAccountId(me.accountId).then((id) => {
-      if (!alive) return;
-      setAccountId(id);
-      setIdState(id ? "ok" : "error");
-    });
-    return () => {
-      alive = false;
-    };
-  }, [idAttempt]);
+  const [list, setList] = React.useState<PostInfo[] | null>(null);
+  const editing = params.get("edit") === "1";
 
-  const myPosts = allPosts.filter((p) => p.author.accountId === me.accountId);
-  const liked = allPosts.filter((p) => p.liked);
-  const list = tab === "posts" ? myPosts : liked;
-
-  // 実投稿(Tauri 実行時)。自分の検証済み投稿だけ。
-  const [realPosts, setRealPosts] = React.useState<PostInfo[]>([]);
+  const load = React.useCallback(() => {
+    setList(null);
+    const f = tab === "posts" ? myPosts : tab === "likes" ? likedPosts : listBookmarks;
+    f()
+      .then(setList)
+      .catch(() => setList([]));
+  }, [tab]);
+  React.useEffect(load, [load, feedVersion]);
   React.useEffect(() => {
-    let alive = true;
-    fetchTimeline()
-      .then((t) => {
-        if (alive) setRealPosts(t.filter((x) => x.from_me));
-      })
-      .catch(() => {});
-    return () => {
-      alive = false;
-    };
-  }, []);
+    void refreshMe();
+  }, [refreshMe]);
 
   // 招待リンク: アカウント ID に、自分が公開しているノードを添えたもの。
   // 相手はこれを貼り付けるだけで、ノードの設定なしにあなたを見つけられる。
   const copyInvite = async () => {
     try {
-      const link = await getInviteLink(me.accountId);
-      await navigator.clipboard.writeText(link);
-      showToast("招待リンクをコピーしました。相手に送って、連絡先の追加に貼り付けてもらってください");
+      await navigator.clipboard.writeText(await getInviteLink());
+      showToast("招待リンクをコピーしました。相手に送って、検索欄に貼り付けてもらってください");
     } catch {
       showToast("招待リンクを用意できませんでした");
     }
   };
 
   const copyId = async () => {
-    if (!accountId) return;
+    if (!me) return;
     try {
-      await navigator.clipboard.writeText(accountId);
+      await navigator.clipboard.writeText(me.account);
       showToast("アカウント ID をコピーしました");
     } catch {
       showToast("コピーできませんでした");
     }
   };
 
+  const name = me?.name || "プロフィール未設定";
+
   return (
     <div>
-      <ScreenHeader title={me.displayName} subtitle={`${myPosts.length} 件の投稿`} />
-      {/* バナー(スキャフォールドでは単色。実装では添付画像) */}
+      <ScreenHeader title={name} subtitle={tab === "posts" && list ? `${list.length} 件の投稿` : undefined} />
       <div style={{ height: 200, backgroundColor: "#1a2633" }} />
       <div style={{ padding: "0 16px", borderBottom: "1px solid var(--border)" }}>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 8 }}>
-          <div
-            style={{
-              marginTop: -67,
-              borderRadius: "var(--radius-pill)",
-              border: "4px solid var(--black)",
-              width: "fit-content",
-              flexShrink: 0,
-            }}
-          >
-            <Avatar name={me.displayName} seed={me.accountId} size={126} />
+          <div style={{ marginTop: -67, borderRadius: "var(--radius-pill)", border: "4px solid var(--black)", width: "fit-content", flexShrink: 0 }}>
+            <Avatar name={name} seed={me?.account} avatarRef={me?.avatar} size={126} />
           </div>
           <div style={{ paddingTop: 12 }}>
-            <Button variant="secondary" onClick={() => showToast("プロフィールの編集はまだ準備中です")}>
+            <Button variant="secondary" disabled={!me} onClick={() => setParams({ edit: "1" })}>
               プロフィールを編集
             </Button>
           </div>
         </div>
-        <div style={{ marginTop: 8, fontSize: 20, fontWeight: 800 }}>{me.displayName}</div>
-        <div style={{ color: "var(--text-secondary)", fontSize: 15 }}>@{me.handle}</div>
-        {me.bio && <div style={{ fontSize: 15, marginTop: 12, lineHeight: "20px" }}>{me.bio}</div>}
+        <div style={{ marginTop: 8, fontSize: 20, fontWeight: 800 }}>{name}</div>
+        {me && <div style={{ color: "var(--text-secondary)", fontSize: 15 }}>@{shortId(me.account)}</div>}
+        {me?.bio && <div style={{ fontSize: 15, marginTop: 12, lineHeight: "20px", whiteSpace: "pre-wrap" }}>{me.bio}</div>}
+        {me && !me.published && (
+          <p role="alert" style={{ marginTop: 12, padding: 12, borderRadius: 12, backgroundColor: "var(--surface)", fontSize: 13, color: "var(--text-secondary)" }}>
+            まだプロフィールを公開していません。「プロフィールを編集」で表示名を決めて公開すると、相手があなたを見つけて
+            メッセージを送れるようになります。
+          </p>
+        )}
+        {me?.device_revoked && (
+          <p role="alert" style={{ marginTop: 12, padding: 12, borderRadius: 12, backgroundColor: "var(--surface)", fontSize: 13, color: "var(--red)" }}>
+            この端末は、同じアカウントの別の端末から解除されました。投稿・送信・公開はできません。
+          </p>
+        )}
 
-        <div
-          style={{
-            marginTop: 12,
-            padding: 12,
-            borderRadius: 12,
-            backgroundColor: "var(--surface)",
-            fontSize: 13,
-          }}
-        >
+        <div style={{ marginTop: 12, padding: 12, borderRadius: 12, backgroundColor: "var(--surface)", fontSize: 13 }}>
           <div style={{ display: "flex", alignItems: "center", gap: 6, color: "var(--text-secondary)" }}>
             <Icon name="key" size={14} />
             アカウント ID(相手に伝えると、あなたを見つけて検証できます)
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 6 }}>
-            <code
-              style={{
-                flex: 1,
-                minWidth: 0,
-                fontSize: 12,
-                overflowWrap: "anywhere",
-                color: "var(--text-primary)",
-                lineHeight: "16px",
-              }}
-            >
-              {idState === "ok" ? accountId : idState === "loading" ? "読み込み中…" : "読み込めませんでした"}
+            <code style={{ flex: 1, minWidth: 0, fontSize: 12, overflowWrap: "anywhere", color: "var(--text-primary)", lineHeight: "16px" }}>
+              {me ? me.account : "読み込み中…"}
             </code>
-            {idState === "error" ? (
-              <Button
-                variant="secondary"
-                onClick={() => setIdAttempt((n) => n + 1)}
-                style={{ height: 32, fontSize: 13, flexShrink: 0 }}
-              >
-                再試行
-              </Button>
-            ) : (
-              <Button
-                variant="secondary"
-                onClick={copyId}
-                disabled={idState !== "ok"}
-                style={{ height: 32, fontSize: 13, flexShrink: 0 }}
-              >
-                コピー
-              </Button>
-            )}
-          </div>
-          {idState === "ok" && (
-            <Button
-              variant="secondary"
-              onClick={() => void copyInvite()}
-              style={{ height: 32, fontSize: 13, marginTop: 8 }}
-            >
-              招待リンクをコピー
+            <Button variant="secondary" onClick={() => void copyId()} disabled={!me} style={{ height: 32, fontSize: 13, flexShrink: 0 }}>
+              コピー
             </Button>
-          )}
+          </div>
+          <Button variant="secondary" onClick={() => void copyInvite()} disabled={!me} style={{ height: 32, fontSize: 13, marginTop: 8 }}>
+            招待リンクをコピー
+          </Button>
         </div>
 
         <div style={{ display: "flex", gap: 16, margin: "12px 0" }}>
-          <span style={{ fontSize: 15 }}>
-            <strong>{me.followingCount}</strong>{" "}
-            <span style={{ color: "var(--text-secondary)" }}>フォロー中</span>
-          </span>
-          <span style={{ fontSize: 15 }}>
-            <strong>{me.followerCount}</strong>{" "}
-            <span style={{ color: "var(--text-secondary)" }}>フォロワー</span>
+          <button
+            type="button"
+            onClick={() => navigate("/messages")}
+            style={{ background: "none", border: "none", padding: 0, color: "inherit", fontSize: 15, cursor: "pointer" }}
+          >
+            <strong>{me?.following ?? 0}</strong> <span style={{ color: "var(--text-secondary)" }}>フォロー中</span>
+          </button>
+          <span style={{ color: "var(--text-secondary)", fontSize: 13, alignSelf: "center" }}>
+            フォロワー数は分散型のため数えられません
           </span>
         </div>
       </div>
@@ -173,6 +128,7 @@ export function ProfileScreen() {
           [
             ["posts", "投稿"],
             ["likes", "いいね"],
+            ["bookmarks", "ブックマーク"],
           ] as const
         ).map(([key, label]) => (
           <button
@@ -195,53 +151,146 @@ export function ProfileScreen() {
           >
             {label}
             {tab === key && (
-              <span
-                style={{
-                  position: "absolute",
-                  bottom: 0,
-                  left: "50%",
-                  transform: "translateX(-50%)",
-                  width: 56,
-                  height: 4,
-                  borderRadius: 2,
-                  backgroundColor: "var(--blue)",
-                }}
-              />
+              <span style={{ position: "absolute", bottom: 0, left: "50%", transform: "translateX(-50%)", width: 56, height: 4, borderRadius: 2, backgroundColor: "var(--blue)" }} />
             )}
           </button>
         ))}
       </div>
-      {list.length === 0 ? (
+      {list === null ? (
+        <div style={{ padding: 16 }}>
+          <div className="skeleton" style={{ height: 72 }} />
+        </div>
+      ) : list.length === 0 ? (
         <div className="empty-state">
           {tab === "posts" ? (
             <>
               <strong>まだ投稿がありません</strong>
-              投稿は署名され、フォロワーが本人のものだと検証できます。
+              投稿は署名され、誰でも本人のものだと検証できます。
+            </>
+          ) : tab === "likes" ? (
+            <>
+              <strong>いいねした投稿はありません</strong>
+              ハートを押した投稿がここに表示されます。
             </>
           ) : (
             <>
-              <strong>いいねした投稿はありません</strong>
-              ハートをタップすると、ここに表示されます。
+              <strong>ブックマークはありません</strong>
+              ブックマークはこの端末にだけ保存され、相手やノードには知られません。
             </>
           )}
         </div>
       ) : (
-        <>{tab === "posts" && realPosts.map((p) => (
-          <article key={p.id} style={{ padding: "12px 16px", borderBottom: "1px solid var(--border)", display: "flex", gap: 12 }}>
-            <Avatar name={me.displayName} seed={me.accountId} size={44} />
-            <div style={{ flex: 1, minWidth: 0 }}>
-              <div style={{ display: "flex", gap: 8, alignItems: "baseline" }}>
-                <span style={{ fontWeight: 700, fontSize: 15 }}>{me.displayName}</span>
-                <span style={{ color: "var(--text-secondary)", fontSize: 12 }} title={fullDateTime(p.at * 1000)}>
-                  {messageTime(p.at * 1000)}
-                </span>
-              </div>
-              <div style={{ fontSize: 15, lineHeight: "20px", whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{p.body}</div>
-            </div>
-          </article>
-        ))}
-        {list.map((post) => <PostCard key={post.id} post={post} />)}</>
+        list.map((p) => <PostCard key={p.id} post={p} onChanged={load} />)
       )}
+      {editing && me && <EditProfileModal onClose={() => setParams({})} />}
+    </div>
+  );
+}
+
+/** プロフィールの編集(表示名・自己紹介・アイコン)。保存でノードに公開する。 */
+function EditProfileModal({ onClose }: { onClose: () => void }) {
+  const me = useUiStore((s) => s.me);
+  const refreshMe = useUiStore((s) => s.refreshMe);
+  const showToast = useUiStore((s) => s.showToast);
+  const [name, setName] = React.useState(me?.name ?? "");
+  const [bio, setBio] = React.useState(me?.bio ?? "");
+  // 新しいアイコン(データ URL)。null は据え置き、"" は外す。
+  const [avatar, setAvatar] = React.useState<string | null>(null);
+  const [busy, setBusy] = React.useState(false);
+  const fileRef = React.useRef<HTMLInputElement>(null);
+
+  const nameLen = [...name.trim()].length;
+  const bioLen = [...bio.trim()].length;
+  const ok = nameLen > 0 && nameLen <= MAX_NAME && bioLen <= MAX_BIO && !busy;
+
+  const save = async () => {
+    if (!ok) return;
+    setBusy(true);
+    try {
+      let avatarRef: string | undefined;
+      if (avatar === "") avatarRef = "";
+      else if (avatar) avatarRef = await uploadMedia(avatar);
+      await updateProfile(name.trim(), bio.trim(), avatarRef);
+      await refreshMe();
+      showToast("プロフィールを公開しました");
+      onClose();
+    } catch (e) {
+      showToast(friendlyError(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const pick = async (f: File | undefined) => {
+    if (!f) return;
+    try {
+      setAvatar(await prepareAvatar(f));
+    } catch (e) {
+      showToast(e instanceof Error ? e.message : "この画像は使えません");
+    }
+  };
+
+  return (
+    <div
+      onClick={() => !busy && onClose()}
+      style={{ position: "fixed", inset: 0, backgroundColor: "rgba(91,112,131,0.4)", display: "flex", alignItems: "flex-start", justifyContent: "center", padding: "5vh 16px 0", zIndex: 500 }}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="プロフィールを編集"
+        onClick={(e) => e.stopPropagation()}
+        style={{ backgroundColor: "var(--black)", borderRadius: "var(--radius-card)", width: "100%", maxWidth: 520, padding: 16, boxShadow: "0 0 0 1px rgba(255,255,255,0.15)", animation: "modal-enter 0.15s ease-out" }}
+      >
+        <div style={{ display: "flex", alignItems: "center", gap: 16, marginBottom: 16 }}>
+          <button type="button" aria-label="閉じる" onClick={onClose} disabled={busy} className="nav-item" style={{ background: "none", border: "none", color: "var(--text-primary)", cursor: "pointer", padding: 8, display: "flex", borderRadius: 999 }}>
+            <Icon name="close" size={20} />
+          </button>
+          <h2 style={{ fontSize: 20, fontWeight: 700, margin: 0, flex: 1 }}>プロフィールを編集</h2>
+          <Button disabled={!ok} onClick={() => void save()}>
+            {busy ? "公開中…" : "保存して公開"}
+          </Button>
+        </div>
+        <div style={{ display: "flex", alignItems: "center", gap: 16, marginBottom: 16 }}>
+          {avatar ? (
+            <Avatar name={name || "?"} src={avatar} size={88} />
+          ) : (
+            <Avatar name={name || "?"} seed={me?.account} avatarRef={avatar === "" ? undefined : me?.avatar} size={88} />
+          )}
+          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            <input ref={fileRef} type="file" accept="image/png,image/jpeg,image/gif,image/webp" hidden onChange={(e) => {
+              void pick(e.target.files?.[0]);
+              e.target.value = "";
+            }} />
+            <Button variant="secondary" style={{ height: 32, fontSize: 13 }} onClick={() => fileRef.current?.click()} disabled={busy}>
+              アイコンを選ぶ
+            </Button>
+            {(me?.avatar || avatar) && avatar !== "" && (
+              <Button variant="secondary" style={{ height: 32, fontSize: 13 }} onClick={() => setAvatar("")} disabled={busy}>
+                アイコンを外す
+              </Button>
+            )}
+          </div>
+        </div>
+        <label style={{ display: "block", marginBottom: 12 }}>
+          <div style={{ color: "var(--text-secondary)", fontSize: 13, marginBottom: 4, display: "flex", justifyContent: "space-between" }}>
+            <span>表示名</span>
+            <span style={{ color: nameLen > MAX_NAME ? "var(--red)" : undefined }}>{nameLen} / {MAX_NAME}</span>
+          </div>
+          <input className="text-input" value={name} onChange={(e) => setName(e.target.value)} autoFocus />
+        </label>
+        <label style={{ display: "block", marginBottom: 12 }}>
+          <div style={{ color: "var(--text-secondary)", fontSize: 13, marginBottom: 4, display: "flex", justifyContent: "space-between" }}>
+            <span>自己紹介</span>
+            <span style={{ color: bioLen > MAX_BIO ? "var(--red)" : undefined }}>{bioLen} / {MAX_BIO}</span>
+          </div>
+          <textarea className="text-input" rows={3} value={bio} onChange={(e) => setBio(e.target.value)} style={{ resize: "none" }} />
+        </label>
+        <p style={{ color: "var(--text-secondary)", fontSize: 13, lineHeight: "18px", margin: 0 }}>
+          表示名・自己紹介・アイコンはルート鍵で署名してノードに公開され、あなたのアカウント ID を知る人なら誰でも見られます。
+          アイコンは暗号化して置かれますが、復号鍵もプロフィールに載るため公開情報です。
+        </p>
+      </div>
     </div>
   );
 }

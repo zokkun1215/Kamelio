@@ -1,0 +1,131 @@
+//! kamelio ブラウザ版: 共有エンジン(ui/src-tauri/src の app.rs と engine/)を WebAssembly にし、
+//! Web Worker の中で動かす。JS からは `kamelio_start` → `kamelio_invoke`(コマンド名と
+//! JSON の引数。Tauri の invoke と同じ形)→ `kamelio_run_deferred` の順に呼ぶ。
+//!
+//! 共有コードの `tauri::...` は kamelio-tauri-shim が、ファイル・時刻・通信・スレッドは
+//! platform.rs が引き受ける。暗号処理・鍵・Vault はすべてこの Worker の中に閉じる。
+
+#[path = "../../src-tauri/src/engine.rs"]
+mod engine;
+mod platform;
+
+include!("../../src-tauri/src/app.rs");
+
+use wasm_bindgen::prelude::*;
+
+/// 仮想ファイルシステム上のデータディレクトリ。
+const DATA_DIR: &str = "/kamelio";
+
+fn handler() -> tauri::Handler {
+    tauri::generate_handler![
+            get_status,
+            create_account,
+            finalize_account,
+            list_accounts,
+            switch_account,
+            restore_account,
+            unlock,
+            lock_app,
+            abandon_onboarding,
+            export_recovery_phrase,
+            reveal_recovery_phrase,
+            get_account_id,
+            reset_device,
+            engine::get_nodes,
+            engine::get_discovered_nodes,
+            engine::set_nodes,
+            engine::publish_identity,
+            engine::get_publish_status,
+            engine::add_contact,
+            engine::list_contacts,
+            engine::send_dm,
+            engine::poll_messages,
+            engine::get_conversation,
+            engine::list_conversations,
+            engine::social::publish_post_cmd,
+            engine::fetch_timeline,
+            engine::set_contact_verified,
+            engine::social::my_posts,
+            engine::social::liked_posts,
+            engine::social::react_post,
+            engine::social::toggle_bookmark,
+            engine::social::list_bookmarks,
+            engine::social::get_post,
+            engine::social::get_replies,
+            engine::social::fetch_user,
+            engine::social::follow_account,
+            engine::social::unfollow_account,
+            engine::social::remove_contact,
+            engine::social::list_notifications,
+            engine::social::mark_notifications_read,
+            engine::social::get_badges,
+            engine::social::get_my_profile,
+            engine::social::update_profile,
+            engine::social::search,
+            engine::media::upload_media,
+            engine::media::get_media,
+            engine::groups::group_members,
+            engine::groups::remove_group_member,
+            engine::groups::leave_group,
+            engine::devices::list_devices,
+            engine::devices::revoke_device,
+            engine::devices::link_join_start,
+            engine::devices::link_join_poll,
+            engine::devices::link_join_finish,
+            engine::devices::link_join_cancel,
+            engine::devices::link_accept_start,
+            engine::devices::link_accept_poll,
+            engine::devices::link_accept_confirm,
+            engine::devices::link_accept_cancel,
+            engine::block_account,
+            engine::get_invite_link,
+            engine::unblock_account,
+            engine::list_blocked,
+            engine::get_comm_mode,
+            engine::set_comm_mode,
+            engine::verification_code_cmd,
+            engine::create_group,
+            engine::list_groups,
+            engine::invite_to_group,
+            engine::send_group_message,
+            engine::get_group_messages,
+            engine::set_node_hosting,
+            engine::get_node_hosting,
+        ]
+}
+
+/// 保存領域を読み込み、アプリの状態を用意する(Worker の起動時に 1 回)。
+///
+/// `isolated`: 公式シードを使わない(配信元ノードの `--web-isolated`。検証用)。
+/// `seed`: 配信元ノードのアドレス(IP:ポート。分からなければ空)。
+#[wasm_bindgen]
+pub fn kamelio_start(isolated: bool, seed: &str) -> Result<(), JsValue> {
+    std::panic::set_hook(Box::new(|info| platform::console_error(&format!("kamelio: {info}"))));
+    platform::configure(isolated, (!seed.is_empty()).then(|| seed.to_owned()));
+    platform::open_store().map_err(|e| JsValue::from_str(&e))?;
+    if !tauri::manage(initial_app_state(PathBuf::from(DATA_DIR), Some(platform::InstanceLock))) {
+        return Err(JsValue::from_str("already started"));
+    }
+    Ok(())
+}
+
+/// コマンドを実行する。成功なら結果の JSON、失敗なら理由の文字列を投げる。
+#[wasm_bindgen]
+pub fn kamelio_invoke(cmd: &str, args_json: &str) -> Result<String, JsValue> {
+    let args: serde_json::Value = if args_json.trim().is_empty() {
+        serde_json::Value::Object(Default::default())
+    } else {
+        serde_json::from_str(args_json).map_err(|e| JsValue::from_str(&format!("invalid args: {e}")))?
+    };
+    match handler()(cmd, &tauri::AppHandle, &args) {
+        None => Err(JsValue::from_str(&format!("unknown command: {cmd}"))),
+        Some(Ok(v)) => Ok(v.to_string()),
+        Some(Err(e)) => Err(JsValue::from_str(&e)),
+    }
+}
+
+/// 後回しにした処理(識別情報の再公開など)を実行する。応答を返した後に呼ぶ。
+#[wasm_bindgen]
+pub fn kamelio_run_deferred() {
+    platform::run_deferred();
+}

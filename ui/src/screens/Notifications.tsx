@@ -1,77 +1,123 @@
 import React from "react";
+import { useNavigate } from "react-router-dom";
 import { ScreenHeader } from "../components/ScreenHeader";
 import { Avatar } from "../components/Avatar";
 import { Icon, type IconName } from "../components/Icon";
-import { notifications } from "../mock/data";
-import type { Notification } from "../types";
 import { ago, fullDateTime } from "../format";
-import { inTauri } from "../backend";
+import { postPath } from "../components/PostCard";
+import { useUiStore } from "../store";
+import { listNotifications, markNotificationsRead, type NotifInfo } from "../backend";
 
-const KIND_META: Record<Notification["kind"], { icon: IconName; color: string }> = {
-  follow: { icon: "profile", color: "var(--blue)" },
+// 通知は手元で導出する(フォロー中のアカウントの投稿に含まれる、あなたの投稿への
+// いいね・返信・リポスト、グループの招待、端末のリンクなど)。ノードは通知の存在を知らない。
+
+const KIND_META: Record<string, { icon: IconName; color: string }> = {
   like: { icon: "like-filled", color: "var(--pink)" },
   reply: { icon: "reply", color: "var(--blue)" },
-  mention: { icon: "messages", color: "var(--blue)" },
-  verify: { icon: "shield", color: "var(--green)" },
+  repost: { icon: "repost", color: "var(--green)" },
+  group_invite: { icon: "groups", color: "var(--blue)" },
+  group_removed: { icon: "groups", color: "var(--text-secondary)" },
+  device_linked: { icon: "devices", color: "var(--green)" },
+  device_revoked: { icon: "devices", color: "var(--red)" },
 };
-
-// 通知文は種類と相手から組み立てる(主語の欠けた受け身の文を避ける)。
-// 未知の種類(新しいクライアントからの通知など)でも画面全体を壊さない。
 const FALLBACK_META = { icon: "notifications" as IconName, color: "var(--text-secondary)" };
 
-function describe(n: Notification): React.ReactNode {
-  const name = <strong>{n.actor.displayName}</strong>;
+function describe(n: NotifInfo): React.ReactNode {
+  const name = <strong>{n.actor_name || "相手"}</strong>;
   switch (n.kind) {
-    case "follow":
-      return <>{name} さんがあなたをフォローしました</>;
     case "like":
       return <>{name} さんがあなたの投稿にいいねしました</>;
     case "reply":
       return <>{name} さんがあなたの投稿に返信しました</>;
-    case "mention":
-      return <>{name} さんがあなたについて投稿しました</>;
-    case "verify":
-      return <>{name} さんとの相互検証が完了しました</>;
+    case "repost":
+      return <>{name} さんがあなたの投稿をリポストしました</>;
+    case "group_invite":
+      return <>{name} さんがあなたをグループに招待しました</>;
+    case "group_removed":
+      return <>グループ {n.text.slice(0, 8)} から外れました</>;
+    case "device_linked":
+      return <>新しい端末をリンクしました({n.text.slice(0, 8)})</>;
+    case "device_revoked":
+      return <>端末 {n.text.slice(0, 8)} のリンクを解除しました</>;
     default:
-      return <>{name} さんから新しいお知らせがあります</>;
+      return <>新しいお知らせがあります</>;
   }
 }
 
 export function NotificationsScreen() {
-  // 実機ではモックを表示しない(実在しない通知を本物に見せない)。
-  const shownNotifications = inTauri() ? [] : notifications;
+  const navigate = useNavigate();
+  const refreshBadges = useUiStore((s) => s.refreshBadges);
+  const [items, setItems] = React.useState<NotifInfo[] | null>(null);
+
+  React.useEffect(() => {
+    let alive = true;
+    const load = () =>
+      listNotifications()
+        .then((n) => alive && setItems(n))
+        .catch(() => alive && setItems((x) => x ?? []));
+    void load().then(() => markNotificationsRead().then(refreshBadges).catch(() => {}));
+    const t = setInterval(() => void load(), 30000);
+    return () => {
+      alive = false;
+      clearInterval(t);
+    };
+  }, [refreshBadges]);
+
+  const open = (n: NotifInfo) => {
+    if (n.post_key) navigate(postPath(n.post_key));
+    else if (n.kind.startsWith("group")) navigate("/groups");
+    else if (n.kind.startsWith("device")) navigate("/settings");
+    else if (n.actor) navigate(`/u/${n.actor}`);
+  };
+
   return (
     <div>
       <ScreenHeader title="通知" />
-      {shownNotifications.length === 0 && (
+      {items !== null && items.length === 0 && (
         <div className="empty-state">
           <strong>通知はまだありません</strong>
-          フォローやいいね、相互検証の完了などがここに表示されます。
+          フォロー中のアカウントからのいいね・返信・リポストや、グループへの招待がここに表示されます。
         </div>
       )}
-      {shownNotifications.map((n) => {
+      {(items ?? []).map((n) => {
         const meta = KIND_META[n.kind] ?? FALLBACK_META;
         return (
-          <div
+          <button
             key={n.id}
+            type="button"
+            onClick={() => open(n)}
             className="row-hover"
-            style={{ display: "flex", gap: 12, padding: "12px 16px", borderBottom: "1px solid var(--border)" }}
+            style={{
+              display: "flex",
+              gap: 12,
+              padding: "12px 16px",
+              width: "100%",
+              background: n.unread ? "rgba(29,155,240,0.06)" : "none",
+              border: "none",
+              borderBottom: "1px solid var(--border)",
+              color: "inherit",
+              textAlign: "left",
+              cursor: "pointer",
+            }}
           >
             <div style={{ color: meta.color, width: 32, display: "flex", justifyContent: "flex-end", flexShrink: 0, paddingTop: 4 }}>
               <Icon name={meta.icon} size={24} />
             </div>
             <div style={{ flex: 1, minWidth: 0 }}>
-              <Avatar name={n.actor.displayName} seed={n.actor.accountId} size={32} />
-              <div style={{ marginTop: 8, fontSize: 15, lineHeight: "20px" }}>{describe(n)}</div>
+              {n.actor && <Avatar name={n.actor_name || "?"} seed={n.actor} avatarRef={n.actor_avatar} size={32} />}
+              <div style={{ marginTop: n.actor ? 8 : 0, fontSize: 15, lineHeight: "20px" }}>{describe(n)}</div>
+              {n.kind === "reply" && n.text && (
+                <div style={{ color: "var(--text-secondary)", fontSize: 15, marginTop: 4, overflowWrap: "anywhere" }}>{n.text}</div>
+              )}
               <time
-                dateTime={new Date(n.createdAt * 1000).toISOString()}
-                title={fullDateTime(n.createdAt)}
+                dateTime={new Date(n.at * 1000).toISOString()}
+                title={fullDateTime(n.at)}
                 style={{ color: "var(--text-secondary)", fontSize: 13, marginTop: 2, display: "block" }}
               >
-                {ago(n.createdAt)}
+                {ago(n.at)}
               </time>
             </div>
-          </div>
+          </button>
         );
       })}
     </div>

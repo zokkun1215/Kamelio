@@ -23,6 +23,27 @@ use serde::Serialize;
 
 use crate::{now, persist_vault, AppState};
 
+// 子モジュールのパスは明示する(ブラウザ版は #[path] でこのファイルを取り込むため、
+// 暗黙の探索位置がネイティブと変わる)。
+#[path = "engine/groups.rs"]
+pub(crate) mod groups;
+#[path = "engine/media.rs"]
+pub(crate) mod media;
+#[path = "engine/devices.rs"]
+pub(crate) mod devices;
+#[path = "engine/social.rs"]
+pub(crate) mod social;
+// ネイティブのコマンドは engine::hosting::{get,set}_node_hosting(ブラウザ版は engine 直下の代替)。
+#[cfg(not(kamelio_web))]
+#[path = "engine/hosting.rs"]
+pub(crate) mod hosting;
+#[cfg(not(kamelio_web))]
+use hosting::{gossip_own_node, start_node_hosting_in_background};
+#[cfg(all(test, not(kamelio_web)))]
+#[path = "engine/e2e_tests.rs"]
+mod e2e_tests;
+pub use social::PostInfo;
+
 // ---------------------------------------------------------------------------
 // アプリデータ(Vault 内永続化)
 // ---------------------------------------------------------------------------
@@ -39,6 +60,13 @@ pub struct Contact {
     pub account_hex: String,
     pub display_name: String,
     pub devices: Vec<ContactDevice>,
+    /// 公開プロフィールの自己紹介・アバター参照(タイムライン同期で更新)。
+    pub bio: String,
+    pub avatar: String,
+    /// タイムラインに投稿を表示する(フォロー中)。外しても DM はできる。
+    pub follow: bool,
+    /// 相互検証(§14)で照合済みにした端末鍵の指紋(空 = 未検証)。鍵が変わると外れる。
+    pub verified_fp: String,
 }
 
 #[derive(Clone)]
@@ -48,6 +76,44 @@ pub struct StoredMessage {
     pub from_me: bool,
     pub body: String,
     pub at: u64,
+    /// 添付の参照(media.rs の形式。復号鍵を含むので Vault の外に出さない)。
+    pub atts: Vec<String>,
+}
+
+/// 通知(手元で導出する。ノードは通知の存在を知らない)。
+#[derive(Clone)]
+pub struct Notif {
+    pub id: String,
+    /// "like" / "reply" / "repost" / "group_invite" / "group_removed" /
+    /// "device_linked" / "device_revoked"。
+    pub kind: String,
+    /// 相手のアカウント(16 進。無ければ空)。
+    pub actor_hex: String,
+    /// 関係する投稿のキー(social.rs の形式。無ければ空)。
+    pub post_key: String,
+    /// 補足(返信の本文の抜粋・グループ ID など)。
+    pub text: String,
+    pub at: u64,
+}
+
+/// ブックマーク(手元だけ)。キャッシュから消えても表示できるよう内容も持つ。
+#[derive(Clone)]
+pub struct Bookmark {
+    pub key: String,
+    pub author_hex: String,
+    pub body: String,
+    pub at: u64,
+    pub atts: Vec<String>,
+}
+
+/// 同じアカウントにリンクした自分の別端末(§18)。端末リストの組み立てに使う。
+#[derive(Clone)]
+pub struct OwnDevice {
+    pub device_hex: String,
+    pub vk_hex: String,
+    pub ikx_hex: String,
+    pub pq_hex: String,
+    pub added: u64,
 }
 
 #[derive(Clone)]
@@ -113,6 +179,27 @@ pub struct AppData {
     /// 名簿更新との順序逆転で受信側に捨てられることがあるため、届いても
     /// すぐにはやめず、成功した配布を一定回数重ねてから終える。
     pub pending_seed_groups: Vec<PendingSeedDist>,
+    /// 公開プロフィールのアバター参照(空 = なし)。自動再公開でも同じものを出す。
+    pub profile_avatar: String,
+    /// 通知(新しい順ではなく追加順。上限つき)。
+    pub notifications: Vec<Notif>,
+    /// 通知を最後に見た時刻(これより新しいものが未読)。
+    pub notif_seen_at: u64,
+    /// 自分がいいね・リポストした投稿のキー(表示の正本。キャッシュが間引かれても残る)。
+    pub my_likes: Vec<String>,
+    pub my_reposts: Vec<String>,
+    pub bookmarks: Vec<Bookmark>,
+    /// 自分が公開した添付(投稿・アバター)。保管期限の延長に使う。
+    pub own_attachments: Vec<String>,
+    pub last_attachment_refresh: u64,
+    /// リンク済みの自分の別端末。
+    pub own_devices: Vec<OwnDevice>,
+    /// 解除した自分の端末(端末リストを組み直すときに戻さない)。
+    pub revoked_devices: Vec<String>,
+    /// この端末が最後に公開に成功した端末リストの版(0 = 未公開)。
+    pub own_dl_published: u64,
+    /// この端末が別の端末から解除された(以後は公開・送信しない)。
+    pub device_revoked: bool,
 }
 
 /// シード配布の再送状態。重複配布は受信側で no-op(チェーンを巻き戻さ
@@ -165,9 +252,32 @@ impl AppData {
             lookup_nodes: Vec::new(),
             group_messages: Vec::new(),
             pending_seed_groups: Vec::new(),
+            profile_avatar: String::new(),
+            notifications: Vec::new(),
+            notif_seen_at: 0,
+            my_likes: Vec::new(),
+            my_reposts: Vec::new(),
+            bookmarks: Vec::new(),
+            own_attachments: Vec::new(),
+            last_attachment_refresh: 0,
+            own_devices: Vec::new(),
+            revoked_devices: Vec::new(),
+            own_dl_published: 0,
+            device_revoked: false,
         }
     }
 }
+
+/// 通知の保持上限。
+pub(crate) const MAX_NOTIFICATIONS: usize = 300;
+/// いいね・リポストの記録の上限。
+pub(crate) const MAX_REACTIONS: usize = 4000;
+/// ブックマークの上限。
+pub(crate) const MAX_BOOKMARKS: usize = 500;
+/// 期限延長の対象として覚える自分の添付の上限。
+pub(crate) const MAX_OWN_ATTACHMENTS: usize = 512;
+/// 1 件の投稿・メッセージにつけられる添付の数。
+pub(crate) const MAX_ATTS_PER_ITEM: usize = 4;
 
 
 /// タイムライン同期の位置。キーは著者アカウント・端末ごとに 1 ずつ増える
@@ -199,7 +309,15 @@ pub struct CachedPost {
     pub device_hex: String,
     pub body: String,
     pub at: u64,
+    /// ノード上の投稿キーの連番部分(他の投稿から参照するときに使う)。
+    pub key_seq: u64,
+    /// 投稿の参照(返信先・リポスト・いいね・添付。social.rs の形式)。
+    pub refs: Vec<String>,
 }
+
+/// 使い捨てプレキー(X25519・ML-KEM それぞれ)の在庫。消費されたら補充して
+/// バンドルを出し直す(`refresh_bundle_if_consumed`)。
+pub(crate) const PREKEY_STOCK: usize = 20;
 
 /// 自動発見ノードの保持上限。
 const MAX_DISCOVERED: usize = 32;
@@ -252,7 +370,7 @@ fn own_node_addrs(state: &AppState) -> Vec<String> {
             out.push(a.clone());
         }
     }
-    if let Ok(body) = std::fs::read_to_string(state.vault_dir.join(OWN_NODE_FILE)) {
+    if let Ok(body) = crate::platform::read_to_string(&state.vault_dir.join(OWN_NODE_FILE)) {
         for l in body.lines().map(str::trim).filter(|l| !l.is_empty()) {
             if !is_own_node(l, &out) {
                 out.push(l.to_owned());
@@ -267,15 +385,16 @@ fn is_own_node(addr: &str, own: &[String]) -> bool {
 }
 
 /// 自分のノードのアドレスを記録し、現在のアカウントの発見済み一覧から取り除く。
+#[cfg(not(kamelio_web))]
 fn remember_own_node(state: &AppState, addr: &str) {
     let path = state.vault_dir.join(OWN_NODE_FILE);
-    let mut known: Vec<String> = std::fs::read_to_string(&path)
+    let mut known: Vec<String> = crate::platform::read_to_string(&path)
         .map(|b| b.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned).collect())
         .unwrap_or_default();
     if !is_own_node(addr, &known) {
         known.push(addr.to_owned());
         // 失敗しても動作には影響しない(実行中は hosting_onion で除外される)。
-        let _ = std::fs::write(&path, known.join("\n") + "\n");
+        let _ = crate::platform::write(&path, (known.join("\n") + "\n").as_bytes());
     }
     let own = vec![addr.to_owned()];
     let changed = with_app_data(state, |d| {
@@ -372,6 +491,10 @@ fn ad_texts(v: &kamelio_cbor::Value, key: &str) -> Vec<String> {
     }
 }
 
+fn texts(v: &[String]) -> kamelio_cbor::Value {
+    kamelio_cbor::Value::Array(v.iter().map(|t| kamelio_cbor::Value::text(t.clone())).collect())
+}
+
 pub fn app_data_to_cbor(d: &AppData) -> Vec<u8> {
     use kamelio_cbor::Value;
     let nodes = Value::Array(d.nodes.iter().map(|n| Value::text(n.clone())).collect());
@@ -382,6 +505,10 @@ pub fn app_data_to_cbor(d: &AppData) -> Vec<u8> {
                 Value::map(vec![
                     ("account", Value::text(c.account_hex.clone())),
                     ("name", Value::text(c.display_name.clone())),
+                    ("bio", Value::text(c.bio.clone())),
+                    ("av", Value::text(c.avatar.clone())),
+                    ("fo", Value::Uint(c.follow as u64)),
+                    ("vfp", Value::text(c.verified_fp.clone())),
                     (
                         "devices",
                         Value::Array(
@@ -410,6 +537,7 @@ pub fn app_data_to_cbor(d: &AppData) -> Vec<u8> {
                     ("me", Value::Uint(m.from_me as u64)),
                     ("body", Value::text(m.body.clone())),
                     ("at", Value::Uint(m.at)),
+                    ("att", texts(&m.atts)),
                 ])
             })
             .collect(),
@@ -512,6 +640,8 @@ pub fn app_data_to_cbor(d: &AppData) -> Vec<u8> {
                             ("d", Value::text(p.device_hex.clone())),
                             ("body", Value::text(p.body.clone())),
                             ("at", Value::Uint(p.at)),
+                            ("k", Value::Uint(p.key_seq)),
+                            ("r", texts(&p.refs)),
                         ])
                     })
                     .collect(),
@@ -534,6 +664,67 @@ pub fn app_data_to_cbor(d: &AppData) -> Vec<u8> {
                     .collect(),
             ),
         ),
+        ("pav", Value::text(d.profile_avatar.clone())),
+        (
+            "ntf",
+            Value::Array(
+                d.notifications
+                    .iter()
+                    .map(|n| {
+                        Value::map(vec![
+                            ("id", Value::text(n.id.clone())),
+                            ("k", Value::text(n.kind.clone())),
+                            ("a", Value::text(n.actor_hex.clone())),
+                            ("p", Value::text(n.post_key.clone())),
+                            ("t", Value::text(n.text.clone())),
+                            ("at", Value::Uint(n.at)),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+        ("nsa", Value::Uint(d.notif_seen_at)),
+        ("mlk", texts(&d.my_likes)),
+        ("mrp", texts(&d.my_reposts)),
+        (
+            "bmk",
+            Value::Array(
+                d.bookmarks
+                    .iter()
+                    .map(|b| {
+                        Value::map(vec![
+                            ("k", Value::text(b.key.clone())),
+                            ("a", Value::text(b.author_hex.clone())),
+                            ("body", Value::text(b.body.clone())),
+                            ("at", Value::Uint(b.at)),
+                            ("att", texts(&b.atts)),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+        ("oat", texts(&d.own_attachments)),
+        ("latr", Value::Uint(d.last_attachment_refresh)),
+        (
+            "odev",
+            Value::Array(
+                d.own_devices
+                    .iter()
+                    .map(|o| {
+                        Value::map(vec![
+                            ("d", Value::text(o.device_hex.clone())),
+                            ("vk", Value::text(o.vk_hex.clone())),
+                            ("ikx", Value::text(o.ikx_hex.clone())),
+                            ("pq", Value::text(o.pq_hex.clone())),
+                            ("at", Value::Uint(o.added)),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+        ("rdev", texts(&d.revoked_devices)),
+        ("odp", Value::Uint(d.own_dl_published)),
+        ("drv", Value::Uint(d.device_revoked as u64)),
     ]))
     .unwrap_or_default()
 }
@@ -569,6 +760,13 @@ pub fn enforce_cbor_budget(d: &mut AppData) {
             break;
         }
     }
+}
+
+/// 連絡先でない相手の仮の印("unknown:" + 端末鍵の 16 進 16 文字まで)。
+fn is_unknown_peer_tag(peer: &str) -> bool {
+    peer.strip_prefix("unknown:").is_some_and(|rest| {
+        !rest.is_empty() && rest.len() <= 16 && rest.bytes().all(|c| c.is_ascii_hexdigit())
+    })
 }
 
 pub fn app_data_from_cbor(bytes: &[u8]) -> AppData {
@@ -660,6 +858,8 @@ pub fn app_data_from_cbor(bytes: &[u8]) -> AppData {
                 device_hex: p.get_text("d").unwrap_or("").to_string(),
                 body: body.to_string(),
                 at: p.get_uint("at").unwrap_or(0),
+                key_seq: p.get_uint("k").unwrap_or(0),
+                refs: ad_texts(p, "r"),
             });
         }
     }
@@ -713,9 +913,72 @@ pub fn app_data_from_cbor(bytes: &[u8]) -> AppData {
                 account_hex: account.to_string(),
                 display_name: name.to_string(),
                 devices,
+                bio: c.get_text("bio").unwrap_or("").chars().take(MAX_PROFILE_CHARS).collect(),
+                avatar: c.get_text("av").unwrap_or("").to_string(),
+                // 以前の版の連絡先はすべてタイムラインに表示していた。
+                follow: c.get_uint("fo").unwrap_or(1) != 0,
+                verified_fp: c.get_text("vfp").unwrap_or("").to_string(),
             });
         }
     }
+    out.profile_avatar = v.get_text("pav").unwrap_or("").to_string();
+    if let Some(Value::Array(items)) = v.get("ntf") {
+        for n in items.iter().take(MAX_NOTIFICATIONS) {
+            let (Some(id), Some(k)) = (n.get_text("id"), n.get_text("k")) else {
+                continue;
+            };
+            out.notifications.push(Notif {
+                id: id.to_string(),
+                kind: k.to_string(),
+                actor_hex: n.get_text("a").unwrap_or("").to_string(),
+                post_key: n.get_text("p").unwrap_or("").to_string(),
+                text: n.get_text("t").unwrap_or("").to_string(),
+                at: n.get_uint("at").unwrap_or(0),
+            });
+        }
+    }
+    out.notif_seen_at = v.get_uint("nsa").unwrap_or(0);
+    out.my_likes = ad_texts(&v, "mlk");
+    out.my_likes.truncate(MAX_REACTIONS);
+    out.my_reposts = ad_texts(&v, "mrp");
+    out.my_reposts.truncate(MAX_REACTIONS);
+    if let Some(Value::Array(items)) = v.get("bmk") {
+        for b in items.iter().take(MAX_BOOKMARKS) {
+            let (Some(k), Some(a)) = (b.get_text("k"), b.get_text("a")) else {
+                continue;
+            };
+            out.bookmarks.push(Bookmark {
+                key: k.to_string(),
+                author_hex: a.to_string(),
+                body: b.get_text("body").unwrap_or("").to_string(),
+                at: b.get_uint("at").unwrap_or(0),
+                atts: ad_texts(b, "att"),
+            });
+        }
+    }
+    out.own_attachments = ad_texts(&v, "oat");
+    out.own_attachments.truncate(MAX_OWN_ATTACHMENTS);
+    out.last_attachment_refresh = v.get_uint("latr").unwrap_or(0);
+    if let Some(Value::Array(items)) = v.get("odev") {
+        for o in items.iter().take(kamelio_client::social::MAX_LINKED_DEVICES) {
+            let (Some(dv), Some(vk), Some(ikx), Some(pq)) =
+                (o.get_text("d"), o.get_text("vk"), o.get_text("ikx"), o.get_text("pq"))
+            else {
+                continue;
+            };
+            out.own_devices.push(OwnDevice {
+                device_hex: dv.to_string(),
+                vk_hex: vk.to_string(),
+                ikx_hex: ikx.to_string(),
+                pq_hex: pq.to_string(),
+                added: o.get_uint("at").unwrap_or(0),
+            });
+        }
+    }
+    out.revoked_devices = ad_texts(&v, "rdev");
+    out.revoked_devices.truncate(64);
+    out.own_dl_published = v.get_uint("odp").unwrap_or(0);
+    out.device_revoked = v.get_uint("drv").unwrap_or(0) != 0;
     if let Some(Value::Array(items)) = v.get("messages") {
         for m in items {
             let id = m.get("id").and_then(|x| x.as_text()).unwrap_or("");
@@ -723,13 +986,16 @@ pub fn app_data_from_cbor(bytes: &[u8]) -> AppData {
             let body = m.get("body").and_then(|x| x.as_text()).unwrap_or("");
             let from_me = m.get("me").and_then(|x| x.as_uint()) == Some(1);
             let at = m.get("at").and_then(|x| x.as_uint()).unwrap_or(0);
-            if !id.is_empty() && hex_to_account(peer).is_some() {
+            // 相手はアカウント ID か、連絡先でない相手の仮の印("unknown:" + 端末鍵の短縮)。
+            // 仮の印を捨てると、連絡先に足す前に届いた DM が再起動で消える。
+            if !id.is_empty() && (hex_to_account(peer).is_some() || is_unknown_peer_tag(peer)) {
                 out.messages.push(StoredMessage {
                     id: id.to_string(),
                     peer_hex: peer.to_string(),
                     from_me,
                     body: body.to_string(),
                     at,
+                    atts: ad_texts(m, "att"),
                 });
             }
         }
@@ -801,14 +1067,12 @@ fn connect_node(state: &AppState, addr: &str) -> Result<BoxedNodeClient, String>
         .unwrap_or(CommMode::Standard);
     let policy = CommPolicy::new(mode);
     match policy.decide(&parsed) {
-        Decision::AllowClearnet => NodeClient::connect(addr)
-            .map_err(|_| "node unreachable".to_string())
-            .map(|c| c.boxed()),
+        Decision::AllowClearnet => crate::platform::connect_clearnet(addr),
         Decision::AllowTor => {
             // ランタイムを遅延ブートストラップする。二重起動は mutex で防ぐ。
             let mut guard = state.tor.lock().map_err(|_| "lock poisoned")?;
             if guard.is_none() {
-                let rt = kamelio_tor::tor::TorRuntime::bootstrap()
+                let rt = crate::platform::TorRuntime::bootstrap()
                     .map_err(|_| "tor bootstrap failed".to_string())?;
                 *guard = Some(rt);
             }
@@ -927,6 +1191,11 @@ pub fn set_comm_mode(mode: String, state: tauri::State<AppState>) -> Result<(), 
         "strict" => CommMode::Strict,
         _ => return Err("unknown mode".into()),
     };
+    // ブラウザ版は Tor を使えない。選べてしまうとどのノードにも接続できなくなる。
+    #[cfg(kamelio_web)]
+    if matches!(parsed, CommMode::Onion | CommMode::Strict) {
+        return Err("ブラウザ版ではオニオン・ストリクトモードを使えません".into());
+    }
     with_app_data(&state, |d| d.comm_mode = parsed)?;
     persist_vault(&state)
 }
@@ -988,12 +1257,16 @@ pub fn set_nodes(nodes: Vec<String>, state: tauri::State<AppState>) -> Result<()
 /// 運用者のサーバーが決まったらここにアドレスを追加する。
 /// 形式は host:port または xxxx.onion:port。
 const BUILTIN_SEEDS: &[&str] = &[
-    // 例: "203.0.113.10:9393", "xxxx...xxxx.onion:9393"
-    // (IP リテラルか .onion のみ有効。DNS 名には接続しない。docs/deploy-oracle.md)
+    "168.138.222.165:9393",
+    "htglwukw33liftvyseuypeaseutwacxpucgru27n2slxu3z27bu2hrad.onion:9393",
 ];
 
 /// 公式シードのアドレス一覧(有効な形式のものだけ)。
+/// 検証用の分離モード(`KAMELIO_DATA_DIR`)とテストでは使わない(公式ノードを汚さない)。
 fn builtin_seeds() -> Vec<String> {
+    if cfg!(test) || crate::isolated_mode() {
+        return Vec::new();
+    }
     BUILTIN_SEEDS
         .iter()
         .filter(|a| valid_node_addr(a))
@@ -1015,15 +1288,23 @@ static LAST_DISCOVERY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 /// 発見の最初の足がかりになる(BitTorrent のルータノード相当)。
 fn read_seed_file(state: &AppState) -> Vec<String> {
     let path = state.vault_dir.join("seeds.txt");
-    let Ok(body) = std::fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    body.lines()
-        .map(|l| l.trim())
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .filter(|l| valid_node_addr(l))
-        .map(str::to_owned)
-        .collect()
+    let mut out: Vec<String> = crate::platform::read_to_string(&path)
+        .map(|body| {
+            body.lines()
+                .map(|l| l.trim())
+                .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                .filter(|l| valid_node_addr(l))
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    // ブラウザ版は配信元のノードもシードにする(そこから到達確認して採用する)。
+    for s in crate::platform::extra_seeds() {
+        if valid_node_addr(&s) && !out.contains(&s) {
+            out.push(s);
+        }
+    }
+    out
 }
 
 /// ノード自動発見(PEX)。既知ノードに自分の一覧を告知しつつ相手の一覧を集め、
@@ -1111,13 +1392,15 @@ fn discover_nodes_maybe(app: &tauri::AppHandle, state: &AppState) {
     }
 }
 
-/// ノードホスティング用の Tor 回路分離トークン(§10)。
-/// アカウントとは無関係の固定値 — ホスティングという役割だけで分離する。
-const HOSTING_ISOLATION: [u8; 32] = *b"kamelio-node-hosting-isolation!!";
+
+// ---------------------------------------------------------------------------
+// ノードホスティング(デスクトップ・Android のみ。ブラウザ版はノードになれない)
+// ---------------------------------------------------------------------------
 
 /// ノードホスティングの起動段階(UI 表示用)。
 #[derive(Clone, Copy, PartialEq, Eq, Default, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(kamelio_web, allow(dead_code))]
 pub enum HostingPhase {
     /// 未起動(無効、または次の巡回で起動する)。
     #[default]
@@ -1143,275 +1426,6 @@ pub struct HostingStatus {
     pub persistent: bool,
 }
 
-fn set_hosting_status(state: &AppState, phase: HostingPhase, error: Option<&str>) {
-    if let Ok(mut s) = state.hosting_status.lock() {
-        s.phase = phase;
-        s.error = error.map(str::to_owned);
-        if phase == HostingPhase::Running {
-            s.progress = 100;
-        }
-    }
-}
-
-/// ノードホスティングが有効なら、オニオンサービスを起動する(冪等)。
-///
-/// 起動は共有の Tor ランタイム上で行い、受付ループはランタイム内の
-/// タスクとして動き続ける。停止は `stop_node_hosting`(トグルを切ると即時)。
-fn ensure_node_hosting(state: &crate::AppState) {
-    let enabled = state.app_data.lock().map(|d| d.node_hosting).unwrap_or(false);
-    if !enabled {
-        return;
-    }
-    if state
-        .hosting_onion
-        .lock()
-        .map(|h| h.is_some())
-        .unwrap_or(true)
-    {
-        return;
-    }
-    // 起動処理の重複を防ぐ(巡回と設定画面の操作が同時に来うる)。
-    // ロックの順序は全体で hosting_service → hosting_status(デッドロック防止)。
-    // 先に hosting_service だけを見て手放し、その後で hosting_status を取る。
-    let already_running = state
-        .hosting_service
-        .lock()
-        .map(|h| h.is_some())
-        .unwrap_or(true);
-    match state.hosting_status.lock() {
-        Ok(mut s) => {
-            if already_running
-                || matches!(
-                    s.phase,
-                    HostingPhase::Bootstrapping | HostingPhase::Launching | HostingPhase::Running
-                )
-            {
-                return;
-            }
-            s.phase = HostingPhase::Bootstrapping;
-            s.error = None;
-        }
-        Err(_) => return,
-    }
-    // ノード本体(ジャーナルの再生は重いことがある)は Tor のロックを取る前に
-    // 用意する(Tor 経由の送受信をその間止めないため)。
-    let Some(server) = hosting_server(state) else {
-        set_hosting_status(state, HostingPhase::Failed, Some("launch"));
-        return;
-    };
-    // Tor ランタイムを確保(接続経路と共有。遅延ブートストラップ)。
-    let mut guard = match state.tor.lock() {
-        Ok(g) => g,
-        Err(_) => {
-            set_hosting_status(state, HostingPhase::Failed, Some("tor_bootstrap"));
-            return;
-        }
-    };
-    if guard.is_none() {
-        // 進捗のコールバックは 'static なので、静的な器に書く(起動は同時に 1 つだけ)。
-        HOSTING_PROGRESS.store(0, std::sync::atomic::Ordering::Relaxed);
-        let r = kamelio_tor::tor::TorRuntime::bootstrap_with_progress(|pct| {
-            HOSTING_PROGRESS.store(pct, std::sync::atomic::Ordering::Relaxed);
-        });
-        match r {
-            Ok(rt) => *guard = Some(rt),
-            Err(_) => {
-                set_hosting_status(state, HostingPhase::Failed, Some("tor_bootstrap"));
-                return;
-            }
-        }
-    }
-    set_hosting_status(state, HostingPhase::Launching, None);
-    let rt = match guard.as_ref() {
-        Some(r) => r,
-        None => {
-            set_hosting_status(state, HostingPhase::Failed, Some("tor_bootstrap"));
-            return;
-        }
-    };
-    // メールボックスノードを用意し、オニオンサービスの受付に接続する。
-    // 保管内容は Vault と同じディレクトリのジャーナルに永続化され、アプリを
-    // 閉じても次に開いたとき(期限内のものは)戻る。ノードは停止・再開を
-    // またいで使い回す。ニックネームはインストール単位で一意な固定値 —
-    // arti のキーストアに鍵が保持されるため、再起動後も同じアドレスになる。
-    // Tor の準備中にオフにされていたら、公開(ディスクリプタの配布)をしない。
-    if !state.app_data.lock().map(|d| d.node_hosting).unwrap_or(false) {
-        drop(guard);
-        set_hosting_status(state, HostingPhase::Idle, None);
-        return;
-    }
-    // 停止直後の再開などで一時的に失敗しうるので、短い間隔で数回試す
-    // (待つ間は Tor のロックを手放す)。
-    let srv = std::sync::Arc::clone(&server);
-    let mut launched = rt
-        .launch_onion_service_stoppable("kamelio-app-node", move |stream| {
-            let _ = srv.handle_stream(kamelio_net::NoTimeout(stream));
-        })
-        .ok();
-    drop(guard);
-    for _ in 0..2 {
-        if launched.is_some() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_secs(2));
-        let Ok(guard) = state.tor.lock() else {
-            break;
-        };
-        let Some(rt) = guard.as_ref() else {
-            break;
-        };
-        let srv = std::sync::Arc::clone(&server);
-        launched = rt
-            .launch_onion_service_stoppable("kamelio-app-node", move |stream| {
-                let _ = srv.handle_stream(kamelio_net::NoTimeout(stream));
-            })
-            .ok();
-    }
-    let Some(svc) = launched else {
-        set_hosting_status(state, HostingPhase::Failed, Some("launch"));
-        return;
-    };
-    let onion = format!("{}:9393", svc.address());
-    {
-        // 有効か否かの確認から状態の確定までを hosting_service のロック下で行う。
-        // stop_node_hosting も同じロックを取るので、確認と保存の間に無効化が
-        // 割り込んで「設定はオフなのに動き続ける」ことは起きない。
-        let Ok(mut slot) = state.hosting_service.lock() else {
-            svc.stop();
-            set_hosting_status(state, HostingPhase::Failed, Some("launch"));
-            return;
-        };
-        let still_enabled = state.app_data.lock().map(|d| d.node_hosting).unwrap_or(false);
-        if !still_enabled {
-            drop(slot);
-            svc.stop();
-            set_hosting_status(state, HostingPhase::Idle, None);
-            return;
-        }
-        *slot = Some(svc);
-        if let Ok(mut h) = state.hosting_onion.lock() {
-            *h = Some(onion.clone());
-        }
-        set_hosting_status(state, HostingPhase::Running, None);
-    }
-    remember_own_node(state, &onion);
-}
-
-/// ノードの起動(ジャーナルの再生・Tor の準備・公開の再試行を含み、長くかかる)を
-/// 別スレッドで行う。ポーリング(受信)を待たせない。起動処理の重複は
-/// ensure_node_hosting 自身が状態で防ぐ。
-fn start_node_hosting_in_background(app: &tauri::AppHandle, state: &AppState) {
-    let enabled = state.app_data.lock().map(|d| d.node_hosting).unwrap_or(false);
-    let running = state.hosting_onion.lock().map(|h| h.is_some()).unwrap_or(true);
-    let starting = state
-        .hosting_status
-        .lock()
-        .map(|s| matches!(s.phase, HostingPhase::Bootstrapping | HostingPhase::Launching))
-        .unwrap_or(true);
-    if !enabled || running || starting {
-        return;
-    }
-    let app = app.clone();
-    let _ = std::thread::Builder::new()
-        .name("kamelio-hosting-start".into())
-        .spawn(move || {
-            use tauri::Manager;
-            let state = app.state::<AppState>();
-            ensure_node_hosting(&state);
-        });
-}
-
-/// ホスティング用ノード(初回はジャーナルから復元して作る)。
-fn hosting_server(state: &AppState) -> Option<std::sync::Arc<kamelio_net::server::NodeServer>> {
-    let mut guard = state.hosting_server.lock().ok()?;
-    if let Some(s) = guard.as_ref() {
-        return Some(std::sync::Arc::clone(s));
-    }
-    let path = state.vault_dir.join(NODE_JOURNAL_FILE);
-    let (node, persistent) = match kamelio_delivery::journal::open_node(&path, now()) {
-        Ok(n) => (n, true),
-        // 永続化先が使えなくても、ノードとしては動かす(保管はメモリのみ)。
-        // その旨は status.persistent で画面に出す。
-        Err(_) => (kamelio_delivery::MailboxNode::new(), false),
-    };
-    if let Ok(mut s) = state.hosting_status.lock() {
-        s.persistent = persistent;
-    }
-    let server = std::sync::Arc::new(kamelio_net::server::NodeServer::new(node));
-    // メモリだけの代替も、このアプリの実行中は使い回す(作り直すと、預かっていた
-    // 暗号文がオン・オフのたびに消える)。ジャーナルは次のアプリ起動で開き直す。
-    let _ = persistent;
-    *guard = Some(std::sync::Arc::clone(&server));
-    Some(server)
-}
-
-/// ホスティング用ノードの保管内容のジャーナル(Vault と同じディレクトリ)。
-const NODE_JOURNAL_FILE: &str = "node-journal.bin";
-
-/// 起動中のノードを止める(冪等)。
-fn stop_node_hosting(state: &AppState) {
-    // ensure_node_hosting と同じロックの下で、ハンドル・アドレス・状態をまとめて片付ける。
-    let svc = {
-        let Ok(mut slot) = state.hosting_service.lock() else {
-            return;
-        };
-        let svc = slot.take();
-        if let Ok(mut h) = state.hosting_onion.lock() {
-            *h = None;
-        }
-        // 起動途中(Tor 接続中)なら、完了時に無効化を検出して止まる。
-        if let Ok(mut s) = state.hosting_status.lock() {
-            if !matches!(s.phase, HostingPhase::Bootstrapping | HostingPhase::Launching) {
-                s.phase = HostingPhase::Idle;
-                s.error = None;
-            }
-        }
-        svc
-    };
-    // 停止は受付ループの終了を待つ(ブロックする)ので、ロックの外で行う。
-    if let Some(svc) = svc {
-        svc.stop();
-    }
-}
-
-/// ホスティング中の自分のアドレスを Tor 分離回路で告知する。
-///
-/// これを clearnet でやるとホストの IP と onion アドレスが結びつき
-/// オニオンサービスの匿名性が崩れる。告知は必ず Tor 経由で、かつ
-/// アカウント用とは分離した回路で行う(§10)。
-fn gossip_own_node(state: &crate::AppState, targets: &[String]) {
-    let onion = match state.hosting_onion.lock() {
-        Ok(h) => match h.as_ref() {
-            Some(o) => o.clone(),
-            None => return,
-        },
-        Err(_) => return,
-    };
-    let guard = match state.tor.lock() {
-        Ok(g) => g,
-        Err(_) => return,
-    };
-    let rt = match guard.as_ref() {
-        Some(r) => r,
-        None => return,
-    };
-    // 告知先は 2 つまで。Tor 経由なので clearnet ノードにも届く
-    // (出口ノード経由になり、ホストの IP は見えない)。
-    for addr in targets.iter().take(2) {
-        let parsed = match NodeAddr::parse(addr) {
-            Ok(p) => p,
-            Err(_) => continue,
-        };
-        if let Ok(stream) = rt.connect_isolated(&parsed, &HOSTING_ISOLATION) {
-            let mut conn = NodeClient::over_stream(stream);
-            let _ = conn.announce_nodes(std::slice::from_ref(&onion));
-        }
-    }
-}
-
-/// ホスティング用 Tor ブートストラップの進捗(0〜100)。
-static HOSTING_PROGRESS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-
 #[derive(serde::Serialize)]
 pub struct NodeHostingInfo {
     pub enabled: bool,
@@ -1419,64 +1433,32 @@ pub struct NodeHostingInfo {
     pub onion_addr: Option<String>,
     /// 起動状況。
     pub status: HostingStatus,
+    /// この版でノードになれるか(ブラウザ版は false)。
+    pub supported: bool,
 }
 
-#[tauri::command(async)]
-pub fn get_node_hosting(state: tauri::State<crate::AppState>) -> NodeHostingInfo {
-    let enabled = state.app_data.lock().map(|d| d.node_hosting).unwrap_or(false);
-    let onion_addr = state.hosting_onion.lock().ok().and_then(|h| h.clone());
-    let mut status = state
-        .hosting_status
-        .lock()
-        .map(|s| s.clone())
-        .unwrap_or_default();
-    if status.phase == HostingPhase::Bootstrapping {
-        status.progress = HOSTING_PROGRESS.load(std::sync::atomic::Ordering::Relaxed);
-    }
+#[cfg(kamelio_web)]
+fn start_node_hosting_in_background(_app: &tauri::AppHandle, _state: &AppState) {}
+
+#[cfg(kamelio_web)]
+fn gossip_own_node(_state: &AppState, _targets: &[String]) {}
+
+#[cfg(kamelio_web)]
+#[tauri::command]
+pub fn get_node_hosting(_state: tauri::State<AppState>) -> NodeHostingInfo {
     NodeHostingInfo {
-        enabled,
-        onion_addr,
-        status,
+        enabled: false,
+        onion_addr: None,
+        status: HostingStatus::default(),
+        supported: false,
     }
 }
 
-#[tauri::command(async)]
-pub fn set_node_hosting(
-    enabled: bool,
-    app: tauri::AppHandle,
-    state: tauri::State<crate::AppState>,
-) -> Result<(), String> {
-    let changed = with_app_data(&state, |d| {
-        if d.node_hosting != enabled {
-            d.node_hosting = enabled;
-            true
-        } else {
-            false
-        }
-    })
-    .map_err(|e| e.to_string())?;
-    if changed {
-        persist_vault(&state).map_err(|e| e.to_string())?;
-    }
-    // 無効化は即座にサービスを止める(受付をやめ、受付済みの接続も次の
-    // 読み書きで終わる)。保管中のメッセージは端末に残り、再開時に受け渡しを続ける。
-    if !enabled {
-        stop_node_hosting(&state);
-    }
-    // 有効化は即座に始めるが、Tor の準備には数十秒〜数分かかるので別スレッドで
-    // 進め、画面は get_node_hosting の status で進捗を表示する。
+#[cfg(kamelio_web)]
+#[tauri::command]
+pub fn set_node_hosting(enabled: bool, _app: tauri::AppHandle, _state: tauri::State<AppState>) -> Result<(), String> {
     if enabled {
-        let spawned = std::thread::Builder::new()
-            .name("kamelio-hosting-start".into())
-            .spawn(move || {
-                use tauri::Manager;
-                let state = app.state::<crate::AppState>();
-                ensure_node_hosting(&state);
-            });
-        if spawned.is_err() {
-            // スレッドを作れなければ次の巡回(ポーリング)で起動される。
-            set_hosting_status(&state, HostingPhase::Idle, None);
-        }
+        return Err("ブラウザ版はノードになれません(デスクトップ版・Android 版を使ってください)".into());
     }
     Ok(())
 }
@@ -1484,14 +1466,22 @@ pub fn set_node_hosting(
 /// 自分の識別情報(ルート鍵・端末リスト・プロフィール・バンドル)を全ノードに公開する。
 ///
 /// プレキーを補充した場合は publish 前に永続化する(公開されたバンドルの
-/// 秘密鍵をクラッシュで失わないため)。
+/// 秘密鍵をクラッシュで失わないため)。アバターは保存済みのものを引き継ぐ。
 #[tauri::command(async)]
 pub fn publish_identity(
     display_name: String,
     bio: String,
     state: tauri::State<AppState>,
 ) -> Result<(), String> {
-    publish_identity_core(&state, Some((&display_name, &bio)))
+    publish_identity_core(&state, Some(ProfileInput { name: display_name, bio, avatar: None }))
+}
+
+/// 利用者が入力したプロフィール。`avatar` が None なら保存済みのアバターを使う
+/// (空文字ならアバターを外す)。
+pub(crate) struct ProfileInput {
+    pub name: String,
+    pub bio: String,
+    pub avatar: Option<String>,
 }
 
 /// 開始時のアカウントのまま `f` を実行する。途中で別アカウントへ切り替わって
@@ -1512,50 +1502,68 @@ fn with_same_client<R>(
 
 /// 識別情報(ルート鍵・端末リスト・プロフィール・バンドル)を全ノードに公開する。
 ///
-/// `profile` が None なら保存済みの表示名・自己紹介で出し直す(自動再公開)。
+/// `profile` が None なら保存済みの表示名・自己紹介・アバターで出し直す(自動再公開)。
 /// 内容の確定と版の前進は publish_lock で直列化し、保存済みの内容はロックの
 /// 内側で読む(手動の変更を自動再公開の古い内容が上書きしないように)。
 /// 開始後に別アカウントへ切り替わったら中断する。
-fn publish_identity_core(state: &AppState, profile: Option<(&str, &str)>) -> Result<(), String> {
+///
+/// 複数端末(§18): ノード上の自分の端末リスト・プロフィールを読み、他の端末の項目と
+/// 配送先を引き継ぐ(devices.rs)。自分が外された新しいリストがあれば公開をやめる。
+pub(crate) fn publish_identity_core(state: &AppState, profile: Option<ProfileInput>) -> Result<(), String> {
     // 世代・保存済みの内容・接続先は、アカウント差し替えと同じ persist_lock の下で
     // 一緒に読む(新しい世代と古いアカウントのデータを組み合わせないように)。
     let own = own_node_addrs(state);
-    let (gen, nodes) = {
+    let (gen, nodes, revoked) = {
         let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
         let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
-        let nodes = state
+        let (nodes, revoked) = state
             .app_data
             .lock()
             .map_err(|_| "lock poisoned")
-            .map(|d| effective_nodes(&d, &own))?;
-        (gen, nodes)
+            .map(|d| (effective_nodes(&d, &own), d.device_revoked))?;
+        (gen, nodes, revoked)
     };
+    if revoked {
+        return Err("device revoked".into());
+    }
     if nodes.is_empty() {
         return Err("no nodes configured".into());
     }
-    if let Some((n, b)) = profile {
-        if n.trim().is_empty() {
+    if let Some(p) = &profile {
+        if p.name.trim().is_empty() {
             return Err("display name required".into());
         }
-        if n.chars().count() > MAX_PROFILE_CHARS || b.chars().count() > MAX_PROFILE_CHARS {
+        if p.name.chars().count() > MAX_PROFILE_CHARS || p.bio.chars().count() > MAX_PROFILE_CHARS {
             return Err("profile too long".into());
         }
     }
 
     // 1. 版の計算: 到達できる全ノードの現行版を観測して最大を取り、
     //    ローカル記録と大きい方に +1(§17。ノード間の版の偏りでも単調性を保つ)。
+    //    同時に、自分の端末リスト・プロフィール(他の端末が出したものかもしれない)を読む。
     let now = now();
     let mut observed: Option<u64> = None;
-    let (own_aid, own_rvk) = with_same_client(state, gen, |c| {
-        Ok((c.account().account_id(), c.account().root().verifying_key()))
+    let mut seen_profile: Option<kamelio_core::objects::Profile> = None;
+    let mut seen_list: Option<kamelio_core::objects::DeviceList> = None;
+    let (own_aid, own_rvk, own_dev) = with_same_client(state, gen, |c| {
+        Ok((
+            c.account().account_id(),
+            c.account().root().verifying_key(),
+            c.account().device().device_id(),
+        ))
     })?;
     for addr in &nodes {
         if let Ok(mut conn) = connect_node(state, addr) {
-            if let Ok(Some((v, _, _))) = Client::fetch_profile(&mut conn, &own_aid, &own_rvk) {
-                observed = Some(match observed {
-                    Some(cur) => cur.max(v),
-                    None => v,
-                });
+            if let Ok(Some(p)) = Client::fetch_profile_full(&mut conn, &own_aid, &own_rvk) {
+                observed = Some(observed.map_or(p.version, |cur| cur.max(p.version)));
+                if seen_profile.as_ref().is_none_or(|s| p.version > s.version) {
+                    seen_profile = Some(p);
+                }
+            }
+            if let Ok(Some(l)) = Client::fetch_device_list(&mut conn, &own_aid, &own_rvk) {
+                if seen_list.as_ref().is_none_or(|s| l.version > s.version) {
+                    seen_list = Some(l);
+                }
             }
         }
     }
@@ -1567,40 +1575,54 @@ fn publish_identity_core(state: &AppState, profile: Option<(&str, &str)>) -> Res
     //    後から確定した方がより大きな版を持つので、ネットワーク送信の順序が前後
     //    しても、最後に確定した内容がノードに残る(手動の変更を自動が上書きしない)。
     //    差し替えと同じ persist_lock の下で、世代を確かめてから行う。
-    let (profile_version, dl_version, bundle_epoch, display_name, bio) = {
+    let (profile_version, dl_version, bundle_epoch, display_name, bio, avatar, others) = {
         let _publishing = state.publish_lock.lock().map_err(|_| "lock poisoned")?;
         let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
         if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
             return Err("account switched".into());
         }
-        let (display_name, bio) = match profile {
-            Some((n, b)) => (n.trim().to_owned(), b.trim().to_owned()),
-            None => state
-                .app_data
-                .lock()
-                .map(|d| (d.profile_name.clone(), d.profile_bio.clone()))
-                .map_err(|_| "lock poisoned")?,
+        let (display_name, bio, avatar) = {
+            let d = state.app_data.lock().map_err(|_| "lock poisoned")?;
+            match &profile {
+                Some(p) => (
+                    p.name.trim().to_owned(),
+                    p.bio.trim().to_owned(),
+                    p.avatar.clone().unwrap_or_else(|| d.profile_avatar.clone()),
+                ),
+                None => (d.profile_name.clone(), d.profile_bio.clone(), d.profile_avatar.clone()),
+            }
         };
         if display_name.is_empty() {
             return Err("display name required".into());
         }
+        // 他の端末を引き継ぐ。自分が外されていたら公開しない(状態だけ保存する)。
+        let merged = with_app_data(state, |d| devices::merge_devices(d, &own_dev, seen_list.as_ref()))?;
+        let Ok(others) = merged else {
+            crate::persist_vault_locked(state)?;
+            return Err("device revoked".into());
+        };
         let profile_version = with_same_client(state, gen, |c| {
-            c.ensure_prekey_stock(5, 5)
+            c.ensure_prekey_stock(PREKEY_STOCK, PREKEY_STOCK)
                 .map_err(|_| "prekey replenish failed".to_string())?;
             c.advance_profile_version(observed)
                 .map_err(|_| "profile version overflow".to_string())
         })?;
+        let seen_version = seen_list.as_ref().map_or(0, |l| l.version);
         let (dl_version, bundle_epoch) = with_app_data(state, |d| {
-            d.device_list_version = d.device_list_version.saturating_add(1);
+            d.device_list_version = d.device_list_version.max(seen_version).saturating_add(1);
             d.bundle_epoch = d.bundle_epoch.saturating_add(1);
             // 自動再公開で同じ内容を出し直せるよう、公開する内容も保存しておく。
             d.profile_name = display_name.clone();
             d.profile_bio = bio.clone();
+            d.profile_avatar = avatar.clone();
+            if !avatar.is_empty() {
+                media::remember_own_attachments(d, std::slice::from_ref(&avatar));
+            }
             d.needs_manual_publish = false;
             (d.device_list_version, d.bundle_epoch)
         })?;
         crate::persist_vault_locked(state)?;
-        (profile_version, dl_version, bundle_epoch, display_name, bio)
+        (profile_version, dl_version, bundle_epoch, display_name, bio, avatar, others)
     };
 
     let expires = now + 30 * 86400;
@@ -1617,19 +1639,22 @@ fn publish_identity_core(state: &AppState, profile: Option<(&str, &str)>) -> Res
             let _ = register_mailbox_at(state, reg);
         }
     }
+    let avatar_ref = (!avatar.is_empty()).then(|| avatar.clone());
     for addr in &nodes {
         let r = (|| -> Result<(), String> {
             let mut conn = connect_node(state, addr)?;
             with_same_client(state, gen, |c| {
                 c.publish_root_key(&mut conn, now, expires)
                     .map_err(|_| "root key publish failed".to_string())?;
-                c.publish_device_list(&mut conn, dl_version, now, DEVICE_LIST_TTL_SECS, expires)
+                c.publish_device_list_with(&mut conn, &others, dl_version, now, DEVICE_LIST_TTL_SECS, expires)
                     .map_err(|_| "device list publish failed".to_string())?;
-                let destinations = own_destinations(c, &nodes);
-                c.publish_profile_with_destinations(
+                let destinations =
+                    devices::merge_destinations(seen_profile.as_ref(), &others, own_destinations(c, &nodes));
+                c.publish_profile_full(
                     &mut conn,
                     &display_name,
                     &bio,
+                    avatar_ref.clone(),
                     destinations,
                     profile_version,
                     now,
@@ -1658,10 +1683,14 @@ fn publish_identity_core(state: &AppState, profile: Option<(&str, &str)>) -> Res
             first_err.unwrap_or_default()
         ));
     }
-    // 公開時刻の記録(自動再公開の基準)。失敗しても次回の判定が早まるだけ。
+    // 公開時刻・公開した端末リストの版の記録(自動再公開と解除の検出の基準)。
     if let Ok(_persist) = state.persist_lock.lock() {
         if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) == gen
-            && with_app_data(state, |d| d.last_identity_publish = now).is_ok()
+            && with_app_data(state, |d| {
+                d.last_identity_publish = now;
+                d.own_dl_published = d.own_dl_published.max(dl_version);
+            })
+            .is_ok()
         {
             let _ = crate::persist_vault_locked(state);
         }
@@ -1743,15 +1772,13 @@ fn republish_maybe(app: &tauri::AppHandle, state: &AppState) {
         return;
     }
     let app = app.clone();
-    let spawned = std::thread::Builder::new()
-        .name("kamelio-republish".into())
-        .spawn(move || {
-            use tauri::Manager;
-            let state = app.state::<AppState>();
-            run_republish(&state);
-            REPUBLISH_RUNNING.store(false, std::sync::atomic::Ordering::SeqCst);
-        });
-    if spawned.is_err() {
+    let spawned = crate::platform::spawn("kamelio-republish", move || {
+        use tauri::Manager;
+        let state = app.state::<AppState>();
+        run_republish(&state);
+        REPUBLISH_RUNNING.store(false, std::sync::atomic::Ordering::SeqCst);
+    });
+    if !spawned {
         REPUBLISH_RUNNING.store(false, std::sync::atomic::Ordering::SeqCst);
     }
 }
@@ -1828,6 +1855,17 @@ fn run_republish(state: &AppState) {
         if let Ok(_persist) = state.persist_lock.lock() {
             if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) == gen
                 && with_app_data(state, |d| d.last_post_refresh = now).is_ok()
+            {
+                let _ = crate::persist_vault_locked(state);
+            }
+        }
+    }
+    // 自分の添付(投稿の画像・アバター)の期限も同じ周期で延ばす。
+    let last_media = state.app_data.lock().map(|d| d.last_attachment_refresh).unwrap_or(0);
+    if now.saturating_sub(last_media) >= POST_REFRESH_SECS && media::refresh_own_media(state, gen).is_ok() {
+        if let Ok(_persist) = state.persist_lock.lock() {
+            if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) == gen
+                && with_app_data(state, |d| d.last_attachment_refresh = now).is_ok()
             {
                 let _ = crate::persist_vault_locked(state);
             }
@@ -2094,12 +2132,20 @@ fn refresh_own_posts(state: &AppState) -> Result<bool, String> {
 /// ルート鍵 → 端末リスト → プロフィールの順に検証しながら取得する(§7.2)。
 #[tauri::command(async)]
 pub fn add_contact(account_hex: String, state: tauri::State<AppState>) -> Result<(), String> {
+    add_contact_core(&state, &account_hex)
+}
+
+/// 連絡先に追加する(フォローを兼ねる)。既に連絡先ならプロフィールと端末を更新する。
+pub(crate) fn add_contact_core(state: &AppState, account_hex: &str) -> Result<(), String> {
     let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
     // アカウント ID そのものか、招待リンク(ID + 相手の使うノード)を受け付ける。
-    let (account_hex, invite_nodes) = parse_invite(&account_hex).ok_or("invalid account id")?;
+    let (account_hex, invite_nodes) = parse_invite(account_hex).ok_or("invalid account id")?;
     let account = hex_to_account(&account_hex).ok_or("invalid account id")?;
     let account_hex = account_hex.as_str();
-    let own = own_node_addrs(&state);
+    let own = own_node_addrs(state);
+    if hex_encode(&account) == with_client(state, |c| Ok(hex_encode(&c.account().account_id())))? {
+        return Err("自分自身は追加できません".into());
+    }
     // 招待リンクのノードは、相手を探す先として「この回だけ」使う。実際にそこで相手を
     // 見つけられたときだけ、発見済みノードの末尾に足す(到達と相手の存在を確かめた
     // ものだけを保存する。知らない人のリンクで自分の接続先・配送先を変えさせない)。
@@ -2117,14 +2163,15 @@ pub fn add_contact(account_hex: String, state: tauri::State<AppState>) -> Result
         return Err("no nodes configured".into());
     }
 
-    let mut found: Option<(String, Vec<ContactDevice>)> = None;
+    type Found = (String, String, String, Vec<ContactDevice>);
+    let mut found: Option<Found> = None;
     let mut found_at: Option<String> = None;
     let mut last_err = String::new();
     for addr in &nodes {
-        let r = (|| -> Result<Option<(String, Vec<ContactDevice>)>, String> {
-            let mut conn = connect_node(&state, addr)?;
-            with_client(&state, |c| {
-                let Some((list, _root_vk)) = c
+        let r = (|| -> Result<Option<Found>, String> {
+            let mut conn = connect_node(state, addr)?;
+            with_client(state, |c| {
+                let Some((list, root_vk)) = c
                     .fetch_device_list_by_account(&mut conn, &account)
                     .map_err(|_| "fetch failed".to_string())?
                 else {
@@ -2143,14 +2190,21 @@ pub fn add_contact(account_hex: String, state: tauri::State<AppState>) -> Result
                         vk_hex: hex_encode(&d.verify_key),
                     })
                     .collect();
-                // 表示名はプロフィールから(なくても追加はできる)。
-                let name = c
-                    .fetch_profile_by_account(&mut conn, &account)
-                    .ok()
-                    .flatten()
-                    .map(|(_v, name, _bio, _vk)| name)
+                // 表示名・自己紹介・アバターはプロフィールから(なくても追加はできる)。
+                let prof = Client::fetch_profile_full(&mut conn, &account, &root_vk).ok().flatten();
+                let name: String = prof
+                    .as_ref()
+                    .map(|p| p.display_name.chars().take(MAX_PROFILE_CHARS).collect())
                     .unwrap_or_default();
-                Ok(Some((name, devices)))
+                let bio: String = prof
+                    .as_ref()
+                    .map(|p| p.bio.chars().take(MAX_PROFILE_CHARS).collect())
+                    .unwrap_or_default();
+                let avatar = prof
+                    .and_then(|p| p.avatar_ref)
+                    .filter(|r| media::parse_ref(r).is_some())
+                    .unwrap_or_default();
+                Ok(Some((name, bio, avatar, devices)))
             })
         })();
         match r {
@@ -2163,7 +2217,7 @@ pub fn add_contact(account_hex: String, state: tauri::State<AppState>) -> Result
             Err(e) => last_err = e,
         }
     }
-    let (name, devices) = found.ok_or(if last_err.is_empty() {
+    let (name, bio, avatar, devices) = found.ok_or(if last_err.is_empty() {
         "アカウントが見つかりません。相手が公開済みか確認してください".to_string()
     } else {
         last_err
@@ -2172,12 +2226,18 @@ pub fn add_contact(account_hex: String, state: tauri::State<AppState>) -> Result
         return Err("そのアカウントには端末がありません".into());
     }
 
+    // 連絡先になる前に届いていたメッセージは、送信者の端末鍵の短縮で仮に記録されている
+    // (poll の「未知の相手」)。端末鍵が一致するものをこの連絡先の会話に移す。
+    let unknown_tags: Vec<String> = devices
+        .iter()
+        .map(|dv| format!("unknown:{}", &dv.vk_hex[..16.min(dv.vk_hex.len())]))
+        .collect();
     // 探索中にアカウントが切り替わっていたら、別アカウントに連絡先を足さない。
     let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
     if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
         return Err("account switched".into());
     }
-    with_app_data(&state, |d| {
+    with_app_data(state, |d| {
         // 招待リンクのノードで見つけたときは、探索専用のノードとして覚える(自分の
         // 接続先・配送先にはしない。知らない人のリンクで自分の配送先を変えさせない)。
         if let Some(addr) = found_at.as_ref().filter(|a| invite_nodes.contains(a)) {
@@ -2194,23 +2254,38 @@ pub fn add_contact(account_hex: String, state: tauri::State<AppState>) -> Result
         } else {
             name
         };
-        match d.contacts.iter_mut().find(|c| c.account_hex == account_hex.trim()) {
+        let full = d.contacts.len() >= MAX_CONTACTS;
+        let added = match d.contacts.iter_mut().find(|c| c.account_hex == account_hex.trim()) {
             Some(c) => {
                 c.display_name = name;
                 c.devices = devices;
+                c.bio = bio;
+                c.avatar = avatar;
+                c.follow = true;
+                Ok(())
             }
-            None => {
-                if d.contacts.len() < MAX_CONTACTS {
-                    d.contacts.push(Contact {
-                        account_hex: account_hex.trim().to_string(),
-                        display_name: name,
-                        devices,
-                    });
-                }
+            None if !full => {
+                d.contacts.push(Contact {
+                    account_hex: account_hex.trim().to_string(),
+                    display_name: name,
+                    devices,
+                    bio,
+                    avatar,
+                    follow: true,
+                    verified_fp: String::new(),
+                });
+                Ok(())
+            }
+            None => Err("連絡先の上限(200 件)に達しています".to_string()),
+        };
+        if added.is_ok() {
+            for m in d.messages.iter_mut().filter(|m| unknown_tags.contains(&m.peer_hex)) {
+                m.peer_hex = account_hex.trim().to_string();
             }
         }
-    })?;
-    crate::persist_vault_locked(&state)?;
+        added
+    })??;
+    crate::persist_vault_locked(state)?;
     Ok(())
 }
 
@@ -2219,6 +2294,10 @@ pub struct ContactInfo {
     pub account: String,
     pub name: String,
     pub devices: usize,
+    pub avatar: String,
+    pub bio: String,
+    pub following: bool,
+    pub verified: bool,
 }
 
 #[tauri::command]
@@ -2229,14 +2308,43 @@ pub fn list_contacts(state: tauri::State<AppState>) -> Vec<ContactInfo> {
         .map(|d| {
             d.contacts
                 .iter()
+                .filter(|c| !d.blocked.contains(&c.account_hex))
                 .map(|c| ContactInfo {
                     account: c.account_hex.clone(),
                     name: c.display_name.clone(),
                     devices: c.devices.len(),
+                    avatar: c.avatar.clone(),
+                    bio: c.bio.clone(),
+                    following: c.follow,
+                    verified: social::contact_verified(c),
                 })
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// 相互検証(§14)でコードの一致を確かめた(または取り消した)ことを記録する。
+/// 記録するのは今の端末鍵の指紋で、相手の鍵が変わると自動的に未検証に戻る。
+#[tauri::command(async)]
+pub fn set_contact_verified(account_hex: String, verified: bool, state: tauri::State<AppState>) -> Result<(), String> {
+    let hex = account_hex.trim().to_ascii_lowercase();
+    with_app_data(&state, |d| {
+        let c = d
+            .contacts
+            .iter_mut()
+            .find(|c| c.account_hex == hex)
+            .ok_or_else(|| "連絡先にありません".to_string())?;
+        c.verified_fp = if verified {
+            c.devices
+                .first()
+                .and_then(|dev| vk_fingerprint_hex(&dev.vk_hex))
+                .ok_or_else(|| "bad contact key".to_string())?
+        } else {
+            String::new()
+        };
+        Ok::<(), String>(())
+    })??;
+    persist_vault(&state)
 }
 
 /// DM を送信する。相手の全端末へ個別に暗号化し、相手の公開配送先すべてへ預け入れる。
@@ -2401,23 +2509,58 @@ pub fn create_group(state: tauri::State<AppState>) -> Result<String, String> {
 #[derive(Serialize)]
 pub struct GroupInfo {
     pub id: String,
+    /// メンバーのアカウント数(端末数ではない)。
     pub members: usize,
     pub is_creator: bool,
+    /// 自分以外のメンバーの表示名(先頭の数人)。
+    pub names: Vec<String>,
+    pub last_body: String,
+    pub last_at: u64,
 }
 
 #[tauri::command]
 pub fn list_groups(state: tauri::State<AppState>) -> Vec<GroupInfo> {
-    with_client(&state, |c| {
-        Ok(c.group_ids()
-            .iter()
-            .map(|g| GroupInfo {
-                id: hex_encode(g),
-                members: c.group_members(g).len(),
-                is_creator: c.is_group_creator(g),
-            })
-            .collect())
-    })
-    .unwrap_or_default()
+    let Ok((self_hex, groups)) = with_client(&state, |c| {
+        Ok((
+            hex_encode(&c.account().account_id()),
+            c.group_ids()
+                .iter()
+                .map(|g| {
+                    let mut accts: Vec<String> = c.group_members(g).iter().map(|m| hex_encode(&m.account)).collect();
+                    accts.sort();
+                    accts.dedup();
+                    (*g, accts, c.is_group_creator(g))
+                })
+                .collect::<Vec<_>>(),
+        ))
+    }) else {
+        return Vec::new();
+    };
+    let Ok(d) = state.app_data.lock() else {
+        return Vec::new();
+    };
+    let mut out: Vec<GroupInfo> = groups
+        .into_iter()
+        .map(|(g, accts, is_creator)| {
+            let id = hex_encode(&g);
+            let last = d.group_messages.iter().filter(|m| m.group_hex == id).max_by_key(|m| m.at);
+            GroupInfo {
+                members: accts.len(),
+                is_creator,
+                names: accts
+                    .iter()
+                    .filter(|a| **a != self_hex)
+                    .take(3)
+                    .map(|a| social::identity_of(&d, a, &self_hex).0)
+                    .collect(),
+                last_body: last.map(|m| m.body.clone()).unwrap_or_default(),
+                last_at: last.map(|m| m.at).unwrap_or(0),
+                id,
+            }
+        })
+        .collect();
+    out.sort_by_key(|g| std::cmp::Reverse(g.last_at));
+    out
 }
 
 /// 連絡先をグループに招待する。相手の全端末を名簿に追加し、各端末に
@@ -2429,9 +2572,13 @@ pub fn invite_to_group(
     account_hex: String,
     state: tauri::State<AppState>,
 ) -> Result<(), String> {
+    invite_to_group_core(&state, group_hex, account_hex)
+}
+
+pub(crate) fn invite_to_group_core(state: &AppState, group_hex: String, account_hex: String) -> Result<(), String> {
     let gid = hex_to_32(group_hex.trim()).ok_or("invalid group id")?;
     let account = hex_to_account(account_hex.trim()).ok_or("invalid account id")?;
-    let own = own_node_addrs(&state);
+    let own = own_node_addrs(state);
     let nodes = state
         .app_data
         .lock()
@@ -2441,14 +2588,14 @@ pub fn invite_to_group(
         return Err("no nodes configured".into());
     }
     let now = now();
-    let jobs = discover_peer_devices(&state, &nodes, &account, now)?;
+    let jobs = discover_peer_devices(state, &nodes, &account, now)?;
 
     // 1. 名簿に相手の全端末を追加する(まだネットワークには出さない)。
     //    新しいメンバーにはシードつき配布、既存メンバーには名簿更新を送る
     //    (送らないと既存メンバーが新メンバーの署名を検証できない)。
     let invitee_account = account;
     let mut prepared: Vec<(Vec<Destination>, Vec<u8>)> = Vec::new();
-    let existing_accounts: Vec<AccountId> = with_client(&state, |c| {
+    let existing_accounts: Vec<AccountId> = with_client(state, |c| {
         // 作成者でなければ名簿を変えられない。
         if !c.is_group_creator(&gid) {
             return Err("グループの作成者だけが招待できます".to_string());
@@ -2486,17 +2633,20 @@ pub fn invite_to_group(
     uniq.sort();
     uniq.dedup();
     for acc in &uniq {
-        if let Ok(found) = discover_peer_devices(&state, &nodes, acc, now) {
+        if let Ok(found) = discover_peer_devices(state, &nodes, acc, now) {
             existing_jobs.extend(found);
         }
     }
-    with_client(&state, |c| {
+    with_client(state, |c| {
         bind_job_session_vks(c, &jobs);
         bind_job_session_vks(c, &existing_jobs);
+        // 作成者の配布(シードつき)には新しい名簿とエポックが載る。名簿を進めると作成者の
+        // 送信チェーンも新しくなるので、既存メンバーにも名簿だけでなくシードを送る
+        // (名簿だけを送ると、既存メンバーは以後の作成者の発言を復号できない)。
+        let _ = invitee_account;
         for job in jobs.iter().chain(existing_jobs.iter()) {
-            let roster_only = job.peer.account != invitee_account;
             let blob = c
-                .send_group_distribution(&job.peer, &gid, roster_only, now)
+                .send_group_distribution(&job.peer, &gid, false, now)
                 .map_err(|_| "distribution failed".to_string())?;
             prepared.push((job.dests.clone(), blob));
         }
@@ -2504,13 +2654,13 @@ pub fn invite_to_group(
     })?;
 
     // 3. 名簿変更とセッション状態を永続化してから配送する。
-    persist_vault(&state)?;
+    persist_vault(state)?;
 
     // 4. 各端末の配送先へ預ける。
     let expires = now + 30 * 86400;
     let mut delivered = 0usize;
     for (dests, blob) in &prepared {
-        delivered += deposit_to_dests(&state, dests, blob, expires);
+        delivered += deposit_to_dests(state, dests, blob, expires);
     }
     if delivered == 0 {
         return Err("招待は保存しましたが、どの配送先にも届けられませんでした".into());
@@ -2656,6 +2806,10 @@ pub fn send_group_message(
     body: String,
     state: tauri::State<AppState>,
 ) -> Result<(), String> {
+    send_group_message_core(&state, group_hex, body)
+}
+
+pub(crate) fn send_group_message_core(state: &AppState, group_hex: String, body: String) -> Result<(), String> {
     let gid = hex_to_32(group_hex.trim()).ok_or("invalid group id")?;
     if body.trim().is_empty() {
         return Err("empty message".into());
@@ -2663,7 +2817,7 @@ pub fn send_group_message(
     if body.len() > 8192 {
         return Err("message too long".into());
     }
-    let own = own_node_addrs(&state);
+    let own = own_node_addrs(state);
     let nodes = state
         .app_data
         .lock()
@@ -2675,7 +2829,7 @@ pub fn send_group_message(
     let now = now();
 
     // 1. 自分以外のメンバーをアカウントごとに発見する(端末・配送先)。
-    let members = with_client(&state, |c| {
+    let members = with_client(state, |c| {
         let mine = c.account().account_id();
         Ok(c.group_members(&gid)
             .into_iter()
@@ -2690,7 +2844,7 @@ pub fn send_group_message(
     let mut jobs: Vec<PeerJob> = Vec::new();
     for acc in &accounts {
         // 届かないメンバーがいても他には送る(スキップ)。
-        if let Ok(found) = discover_peer_devices(&state, &nodes, acc, now) {
+        if let Ok(found) = discover_peer_devices(state, &nodes, acc, now) {
             jobs.extend(found);
         }
     }
@@ -2698,7 +2852,7 @@ pub fn send_group_message(
     // 2. Sender Keys で 1 回暗号化し、メンバー端末ごとのチャネルに包む
     //    (まだネットワークには出さない)。
     let mut prepared: Vec<(Vec<Destination>, Vec<u8>)> = Vec::new();
-    with_client(&state, |c| {
+    with_client(state, |c| {
         bind_job_session_vks(c, &jobs);
         let payload = c
             .group_encrypt(&gid, body.trim().as_bytes())
@@ -2715,8 +2869,8 @@ pub fn send_group_message(
     // 3. 自分の表示用の記録を入れて、チェーン進行を含めて永続化する。
     //    ここで失敗したら配送しない(チェーン巻き戻し=鍵再利用を防ぐ)。
     let rb: [u8; 8] = kamelio_crypto::rng::random_bytes();
-    let self_hex = with_client(&state, |c| Ok(hex_encode(&c.account().account_id())))?;
-    with_app_data(&state, |d| {
+    let self_hex = with_client(state, |c| Ok(hex_encode(&c.account().account_id())))?;
+    with_app_data(state, |d| {
         d.group_messages.push(StoredGroupMessage {
             id: hex_encode(&rb),
             group_hex: group_hex.trim().to_string(),
@@ -2729,13 +2883,13 @@ pub fn send_group_message(
             d.group_messages.drain(..drop);
         }
     })?;
-    persist_vault(&state)?;
+    persist_vault(state)?;
 
     // 4. 永続化に成功したので配送する。
     let expires = now + 30 * 86400;
     let mut delivered = 0usize;
     for (dests, blob) in &prepared {
-        delivered += deposit_to_dests(&state, dests, blob, expires);
+        delivered += deposit_to_dests(state, dests, blob, expires);
     }
     if members.is_empty() {
         // 自分だけのグループでは配送先がなくて正常。
@@ -2779,21 +2933,33 @@ pub fn get_group_messages(group_hex: String, state: tauri::State<AppState>) -> V
 pub fn send_dm(
     account_hex: String,
     body: String,
+    attachments: Option<Vec<String>>,
     state: tauri::State<AppState>,
 ) -> Result<(), String> {
+    send_dm_core(&state, account_hex, body, attachments)
+}
+
+pub(crate) fn send_dm_core(state: &AppState, account_hex: String, body: String, attachments: Option<Vec<String>>) -> Result<(), String> {
     let account = hex_to_account(account_hex.trim()).ok_or("invalid account id")?;
-    if body.trim().is_empty() {
+    let atts = attachments.unwrap_or_default();
+    if body.trim().is_empty() && atts.is_empty() {
         return Err("empty message".into());
     }
     if body.len() > 8192 {
         return Err("message too long".into());
     }
-    let own = own_node_addrs(&state);
-    let nodes = state
+    if atts.len() > MAX_ATTS_PER_ITEM || atts.iter().any(|a| media::parse_ref(a).is_none()) {
+        return Err("bad attachment".into());
+    }
+    let own = own_node_addrs(state);
+    let (nodes, revoked, has_other_devices) = state
         .app_data
         .lock()
         .map_err(|_| "lock poisoned")
-        .map(|d| effective_nodes(&d, &own))?;
+        .map(|d| (effective_nodes(&d, &own), d.device_revoked, !d.own_devices.is_empty()))?;
+    if revoked {
+        return Err("device revoked".into());
+    }
     if nodes.is_empty() {
         return Err("no nodes configured".into());
     }
@@ -2801,17 +2967,41 @@ pub fn send_dm(
     // 1. ピアを再発見する(新しいバンドルで最新のプレキーを使い、
     //    配送先も最新のものを得る)。
     let now = now();
-    let jobs = discover_peer_devices(&state, &nodes, &account, now)?;
+    let jobs = discover_peer_devices(state, &nodes, &account, now)?;
+    // 自分の別端末(§18)にも写しを送る(会話の履歴を揃える)。見つからなくても送信は続ける。
+    let (self_acc, own_dev) = with_client(state, |c| Ok((c.account().account_id(), c.account().device().device_id())))?;
+    let own_jobs: Vec<PeerJob> = if has_other_devices {
+        discover_peer_devices(state, &nodes, &self_acc, now)
+            .map(|js| js.into_iter().filter(|j| j.peer.device_id != own_dev).collect())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let meta = social::AppMeta { atts: atts.clone(), ..Default::default() }.encode();
+    let sync_meta = social::AppMeta {
+        atts: atts.clone(),
+        sync_peer: Some(hex_encode(&account)),
+        group_leave: None,
+    }
+    .encode();
 
     // 2. 全端末ぶん暗号化する(この時点ではまだネットワークへ送らない)。
     let mut prepared: Vec<(Vec<Destination>, Vec<u8>)> = Vec::new();
-    with_client(&state, |c| {
+    let mut copies: Vec<(Vec<Destination>, Vec<u8>)> = Vec::new();
+    with_client(state, |c| {
         bind_job_session_vks(c, &jobs);
+        bind_job_session_vks(c, &own_jobs);
         for job in &jobs {
             let blob = c
-                .send_text(&job.peer, body.trim(), now)
+                .send_text_with_app(&job.peer, body.trim(), meta.clone(), now)
                 .map_err(|_| "encrypt failed".to_string())?;
             prepared.push((job.dests.clone(), blob));
+        }
+        for job in &own_jobs {
+            let blob = c
+                .send_text_with_app(&job.peer, body.trim(), sync_meta.clone(), now)
+                .map_err(|_| "encrypt failed".to_string())?;
+            copies.push((job.dests.clone(), blob));
         }
         Ok(())
     })?;
@@ -2820,34 +3010,31 @@ pub fn send_dm(
     //    ここで失敗したら預け入れはしない(鍵の再利用を防ぐ)。
     let rb: [u8; 8] = kamelio_crypto::rng::random_bytes();
     let msg_id = hex_encode(&rb);
-    with_app_data(&state, |d| {
+    with_app_data(state, |d| {
         d.messages.push(StoredMessage {
             id: msg_id.clone(),
             peer_hex: account_hex.trim().to_string(),
             from_me: true,
             body: body.trim().to_string(),
             at: now,
+            atts: atts.clone(),
         });
         if d.messages.len() > MAX_MESSAGES {
             let drop = d.messages.len() - MAX_MESSAGES;
             d.messages.drain(..drop);
         }
     })?;
-    persist_vault(&state)?;
+    persist_vault(state)?;
 
     // 4. 永続化に成功したので預け入れる。各暗号文は対応する端末の
     //    配送先すべてへ(冗長配送、§7.2)。失敗しても状態は安全。
     let expires = now + 30 * 86400;
     let mut delivered = 0usize;
     for (dests, blob) in &prepared {
-        for dest in dests {
-            let addr = String::from_utf8_lossy(&dest.node_id).to_string();
-            if let Ok(mut conn) = connect_node(&state, &addr) {
-                if conn.deposit(&dest.mailbox_id, blob, expires).is_ok() {
-                    delivered += 1;
-                }
-            }
-        }
+        delivered += deposit_to_dests(state, dests, blob, expires);
+    }
+    for (dests, blob) in &copies {
+        deposit_to_dests(state, dests, blob, expires);
     }
     if delivered == 0 {
         return Err("メッセージは保存しましたが、どの配送先にも届けられませんでした。相手のノードが落ちている可能性があります".into());
@@ -2875,7 +3062,11 @@ pub fn poll_messages(
     discover_nodes_maybe(&app, &state);
     // 期限切れ前の自動再公開(間隔は内部で制限。失敗してもポーリングは続ける)。
     republish_maybe(&app, &state);
-    let own = own_node_addrs(&state);
+    poll_messages_core(&state)
+}
+
+pub(crate) fn poll_messages_core(state: &AppState) -> Result<PollResult, String> {
+    let own = own_node_addrs(state);
     let nodes = state
         .app_data
         .lock()
@@ -2904,7 +3095,7 @@ pub fn poll_messages(
             let r = (|| -> Result<Fetched, String> {
                 let node_id = addr.as_bytes();
                 let mbox = mailbox_id_for(master, node_id).to_vec();
-                let mut conn = connect_node(&state, addr)?;
+                let mut conn = connect_node(state, addr)?;
                 let read_cap = mailbox::derive_capability(master, node_id, &mbox, MailboxOp::Read)
                     .map_err(|_| "capability".to_string())?;
                 let (ch, exp) = conn.challenge().map_err(|_| "challenge failed".to_string())?;
@@ -2939,9 +3130,11 @@ pub fn poll_messages(
     let now = now();
     let mut new_count = 0usize;
     let mut err_count = 0usize;
+    // 退出の通知(グループ, 退出したアカウント)。ack の後で名簿から外す。
+    let mut leave_requests: Vec<([u8; 32], AccountId)> = Vec::new();
     for f in &fetched {
         for blob in &f.blobs {
-            let outcome = with_client(&state, |c| {
+            let outcome = with_client(state, |c| {
                 c.receive(blob, now).map_err(|e| format!("{e:?}"))
             });
             match outcome {
@@ -2949,57 +3142,93 @@ pub fn poll_messages(
                     for ev in events {
                         // ブロックした相手(端末鍵、またはセッションに関連付いたアカウント)
                         // からのものは、DM・グループの招待・発言のどれも処理しない。
-                        let (sender_vk, sender_account) = with_client(&state, |c| {
+                        let (sender_vk, sender_account) = with_client(state, |c| {
                             Ok((
                                 c.session_peer_vk(&ev.peer_key).map(|v| hex_encode(&v)),
                                 c.session_peer_account(&ev.peer_key).map(|a| hex_encode(&a)),
                             ))
                         })?;
-                        let sender_blocked = state
+                        let (sender_blocked, from_own_device, contact_hex) = state
                             .app_data
                             .lock()
                             .map(|d| {
+                                let contact_hex = sender_vk.as_ref().and_then(|vk| {
+                                    d.contacts
+                                        .iter()
+                                        .find(|c| c.devices.iter().any(|dev| dev.vk_hex == *vk))
+                                        .map(|c| c.account_hex.clone())
+                                });
+                                let own_dev = sender_vk
+                                    .as_ref()
+                                    .is_some_and(|vk| d.own_devices.iter().any(|o| o.vk_hex == *vk));
                                 // アカウントの関連付けは検証鍵の束縛がない開始側
                                 // セッションでも効く(束縛は送信時にしか付かない)。
-                                if sender_account.as_ref().is_some_and(|a| d.blocked.contains(a)) {
-                                    return true;
-                                }
-                                sender_vk.as_ref().is_some_and(|vk| {
-                                    let fp = vk_fingerprint_hex(vk);
-                                    d.blocked_vks.iter().any(|(_, b)| Some(b) == fp.as_ref())
-                                        || d.contacts.iter().any(|c| {
-                                            d.blocked.contains(&c.account_hex)
-                                                && c.devices.iter().any(|dev| dev.vk_hex == *vk)
-                                        })
-                                })
+                                let blocked = sender_account.as_ref().is_some_and(|a| d.blocked.contains(a))
+                                    || sender_vk.as_ref().is_some_and(|vk| {
+                                        let fp = vk_fingerprint_hex(vk);
+                                        d.blocked_vks.iter().any(|(_, b)| Some(b) == fp.as_ref())
+                                    })
+                                    || contact_hex.as_ref().is_some_and(|h| d.blocked.contains(h));
+                                (blocked, own_dev, contact_hex)
                             })
-                            .unwrap_or(false);
+                            .unwrap_or((false, false, None));
                         if sender_blocked {
                             continue;
                         }
+                        let actor = sender_account.clone().or_else(|| contact_hex.clone()).unwrap_or_default();
                         // グループ制御(配布)とペイロードを先に処理する
                         // (どちらも本文は空。状態の進行は後でまとめて永続化される)。
                         if let Some(gc) = &ev.message.content.group_control {
-                            let evt = with_client(&state, |c| {
+                            let evt = with_client(state, |c| {
                                 Ok(c.handle_group_control_for_session(&ev.peer_key, gc))
                             })?;
-                            // 招待されたら自分のシード配布が必要(後で処理する)。
-                            if let kamelio_client::GroupEvent::Invited { group_id } = evt {
-                                let ghex = hex_encode(&group_id);
-                                with_app_data(&state, |d| {
-                                    if !d.pending_seed_groups.iter().any(|p| p.group_hex == ghex) {
-                                        d.pending_seed_groups.push(PendingSeedDist {
-                                            group_hex: ghex,
-                                            rounds: 0,
-                                            last_attempt: 0,
-                                            started: now,
-                                        });
-                                    }
-                                })?;
+                            match evt {
+                                // 招待されたら自分のシード配布が必要(後で処理する)。
+                                kamelio_client::GroupEvent::Invited { group_id } => {
+                                    let ghex = hex_encode(&group_id);
+                                    with_app_data(state, |d| {
+                                        groups::mark_seed_pending(d, &ghex, now);
+                                        social::push_notif(
+                                            d,
+                                            Notif {
+                                                id: format!("group_invite:{ghex}:{now}"),
+                                                kind: "group_invite".into(),
+                                                actor_hex: actor.clone(),
+                                                post_key: String::new(),
+                                                text: ghex.clone(),
+                                                at: now,
+                                            },
+                                        );
+                                    })?;
+                                }
+                                // 名簿(エポック)が進むと自分の送信チェーンも新しくなる。新しい
+                                // シードを全員に配り直さないと、以後の自分の発言を誰も復号できない。
+                                kamelio_client::GroupEvent::RosterUpdated { group_id, .. } => {
+                                    let ghex = hex_encode(&group_id);
+                                    with_app_data(state, |d| groups::mark_seed_pending(d, &ghex, now))?;
+                                }
+                                kamelio_client::GroupEvent::Removed { group_id } => {
+                                    let ghex = hex_encode(&group_id);
+                                    with_app_data(state, |d| {
+                                        d.pending_seed_groups.retain(|p| p.group_hex != ghex);
+                                        social::push_notif(
+                                            d,
+                                            Notif {
+                                                id: format!("group_removed:{ghex}"),
+                                                kind: "group_removed".into(),
+                                                actor_hex: actor.clone(),
+                                                post_key: String::new(),
+                                                text: ghex.clone(),
+                                                at: now,
+                                            },
+                                        );
+                                    })?;
+                                }
+                                _ => {}
                             }
                         }
                         if let Some(gp) = &ev.message.content.group_payload {
-                            let evt = with_client(&state, |c| Ok(c.handle_group_payload(gp)))?;
+                            let evt = with_client(state, |c| Ok(c.handle_group_payload(gp)))?;
                             if let kamelio_client::GroupEvent::Message {
                                 group_id,
                                 sender,
@@ -3008,7 +3237,7 @@ pub fn poll_messages(
                             {
                                 if let Ok(text) = String::from_utf8(body) {
                                     let rb: [u8; 8] = kamelio_crypto::rng::random_bytes();
-                                    with_app_data(&state, |d| {
+                                    with_app_data(state, |d| {
                                         // ブロックした相手の発言は記録しない。
                                         if d.blocked.contains(&hex_encode(&sender)) {
                                             return;
@@ -3018,7 +3247,7 @@ pub fn poll_messages(
                                             group_hex: hex_encode(&group_id),
                                             sender_hex: hex_encode(&sender),
                                             body: text,
-                                            at: ev.message.content.created_at,
+                                            at: ev.message.content.created_at.min(now.saturating_add(MAX_CLOCK_SKEW_SECS)),
                                         });
                                         if d.group_messages.len() > MAX_MESSAGES {
                                             let drop = d.group_messages.len() - MAX_MESSAGES;
@@ -3028,50 +3257,67 @@ pub fn poll_messages(
                                 }
                             }
                         }
-                        if ev.message.duplicate || ev.message.content.body.is_empty() {
+                        let meta = ev
+                            .message
+                            .content
+                            .app
+                            .as_deref()
+                            .map(social::AppMeta::decode)
+                            .unwrap_or_default();
+                        // グループからの退出の通知(自分が作成者なら、後で名簿から外す)。
+                        if let (Some(g), Some(a)) = (
+                            meta.group_leave.as_deref().and_then(hex_to_32),
+                            hex_to_account(&actor),
+                        ) {
+                            if !ev.message.duplicate {
+                                leave_requests.push((g, a));
+                            }
+                        }
+                        if ev.message.duplicate || (ev.message.content.body.is_empty() && meta.atts.is_empty()) {
+                            continue;
+                        }
+                        let id = hex_encode(&ev.message.content.msg_id[..8]);
+                        let at = ev.message.content.created_at.min(now.saturating_add(MAX_CLOCK_SKEW_SECS));
+                        let body = ev.message.content.body.clone();
+                        // 自分の別端末からの写し(自分が送ったメッセージ)は、その会話に自分の発言として入れる。
+                        if from_own_device {
+                            if let Some(peer) = meta.sync_peer.clone() {
+                                with_app_data(state, |d| {
+                                    if !d.messages.iter().any(|m| m.id == id) {
+                                        d.messages.push(StoredMessage {
+                                            id: id.clone(),
+                                            peer_hex: peer,
+                                            from_me: true,
+                                            body: body.clone(),
+                                            at,
+                                            atts: meta.atts.clone(),
+                                        });
+                                        if d.messages.len() > MAX_MESSAGES {
+                                            let drop = d.messages.len() - MAX_MESSAGES;
+                                            d.messages.drain(..drop);
+                                        }
+                                    }
+                                })?;
+                            }
                             continue;
                         }
                         // 帰属: セッションの相手検証鍵を連絡先の端末鍵と照合する。
-                        let peer_vk_hex = with_client(&state, |c| {
-                            Ok(c.session_peer_vk(&ev.peer_key).map(|v| hex_encode(&v)))
-                        })?;
-                        let peer_hex = peer_vk_hex
-                        .clone()
-                        .map(|vk_hex| {
-                            state
-                                .app_data
-                                .lock()
-                                .ok()
-                                .and_then(|d| {
-                                    d.contacts
-                                        .iter()
-                                        .find(|c| c.devices.iter().any(|dev| dev.vk_hex == vk_hex))
-                                        .map(|c| c.account_hex.clone())
-                                })
-                                // 未知の相手は検証鍵の短縮で仮帰属する。
-                                .unwrap_or_else(|| format!("unknown:{}", &vk_hex[..16.min(vk_hex.len())]))
-                        })
-                        .unwrap_or_else(|| "unknown".to_string());
-                        let id = hex_encode(&ev.message.content.msg_id[..8]);
-                        with_app_data(&state, |d| {
-                            // ブロックした相手の DM は記録しない(受信箱からは通常どおり
-                            // 受領確認して消す — 残すと何度も取得することになる)。
-                            if d.blocked.contains(&peer_hex)
-                                || peer_vk_hex
-                                    .as_ref()
-                                    .and_then(|v| vk_fingerprint_hex(v))
-                                    .is_some_and(|fp| d.blocked_vks.iter().any(|(_, b)| *b == fp))
-                            {
-                                return;
-                            }
+                        // 未知の相手は検証鍵の短縮で仮帰属する。
+                        let peer_hex = match (&contact_hex, &sender_vk) {
+                            (Some(h), _) => h.clone(),
+                            (None, Some(vk)) => format!("unknown:{}", &vk[..16.min(vk.len())]),
+                            (None, None) => "unknown".to_string(),
+                        };
+                        with_app_data(state, |d| {
                             // 同じ msg_id の二重記録はしない(冗長配送・再ポーリング)。
                             if !d.messages.iter().any(|m| m.id == id) {
                                 d.messages.push(StoredMessage {
-                                    id,
+                                    id: id.clone(),
                                     peer_hex,
                                     from_me: false,
-                                    body: ev.message.content.body.clone(),
-                                    at: ev.message.content.created_at,
+                                    body,
+                                    at,
+                                    atts: meta.atts.clone(),
                                 });
                                 if d.messages.len() > MAX_MESSAGES {
                                     let drop = d.messages.len() - MAX_MESSAGES;
@@ -3094,7 +3340,7 @@ pub fn poll_messages(
 
     // 3. 復号後の状態を永続化する。ここで失敗したら ack しない
     //    (メッセージはノードに残り、次回また取得できる。重複は検出される)。
-    persist_vault(&state)?;
+    persist_vault(state)?;
 
     // 4. 永続化できたので ack してノードから消す。
     for f in &fetched {
@@ -3108,7 +3354,7 @@ pub fn poll_messages(
             let node_id = f.addr.as_bytes();
             let ack_cap = mailbox::derive_capability(master, node_id, &f.mbox, MailboxOp::Ack)
                 .map_err(|_| "capability".to_string())?;
-            let mut conn = connect_node(&state, &f.addr)?;
+            let mut conn = connect_node(state, &f.addr)?;
             let (ch, exp) = conn.challenge().map_err(|_| "challenge failed".to_string())?;
             let proof = mailbox::prove(&ack_cap, &f.mbox, &mailbox::ProofRequest::Ack(&f.ids), &ch, exp);
             conn.ack(&f.mbox, &f.ids, &proof, &ch, exp)
@@ -3120,13 +3366,70 @@ pub fn poll_messages(
         }
     }
 
-    // 5. 招待されたグループへの自分のシード配布(重い発見を伴うので末尾で)。
-    process_pending_seed_distributions(&state);
+    // 5. グループからの退出の通知を処理する(自分が作成者のグループだけ)。
+    for (g, a) in &leave_requests {
+        let _ = groups::remove_member_core(state, g, a);
+    }
+
+    // 6. 招待されたグループへの自分のシード配布(重い発見を伴うので末尾で)。
+    process_pending_seed_distributions(state);
+
+    // 7. 使い捨てプレキーが消費されていたら、補充してバンドルを出し直す(次の相手が
+    //    消費済みのプレキーを選ばないように)。
+    let _ = refresh_bundle_if_consumed(state);
 
     Ok(PollResult {
         received: new_count,
         errors: err_count,
     })
+}
+
+/// 使い捨てプレキーが減っていたら補充し、バンドルだけを全ノードに出し直す。
+/// 永続化規律: 補充した秘密鍵を永続化してから公開する(公開した鍵の秘密を失わない)。
+fn refresh_bundle_if_consumed(state: &AppState) -> Result<(), String> {
+    let own = own_node_addrs(state);
+    let (gen, nodes, epoch) = {
+        let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
+        let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
+        let mut d = state.app_data.lock().map_err(|_| "lock poisoned")?;
+        // 公開前(相手がまだバンドルを取れない)・解除済みの端末では出さない。
+        if d.last_identity_publish == 0 || d.device_revoked {
+            return Ok(());
+        }
+        let nodes = effective_nodes(&d, &own);
+        drop(d);
+        let replenished = with_same_client(state, gen, |c| {
+            c.ensure_prekey_stock(PREKEY_STOCK, PREKEY_STOCK)
+                .map_err(|_| "prekey replenish failed".to_string())
+        })?;
+        if !replenished {
+            return Ok(());
+        }
+        d = state.app_data.lock().map_err(|_| "lock poisoned")?;
+        d.bundle_epoch = d.bundle_epoch.saturating_add(1);
+        let epoch = d.bundle_epoch;
+        drop(d);
+        crate::persist_vault_locked(state)?;
+        (gen, nodes, epoch)
+    };
+    let now = now();
+    let mut published = 0usize;
+    for addr in &nodes {
+        if let Ok(mut conn) = connect_node(state, addr) {
+            if with_same_client(state, gen, |c| {
+                c.publish_bundle(&mut conn, epoch, now, now + 30 * 86400)
+                    .map_err(|_| "bundle publish failed".to_string())
+            })
+            .is_ok()
+            {
+                published += 1;
+            }
+        }
+    }
+    if published == 0 {
+        return Err("bundle publish failed".into());
+    }
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -3136,6 +3439,7 @@ pub struct MessageInfo {
     pub from_me: bool,
     pub body: String,
     pub at: u64,
+    pub atts: Vec<String>,
 }
 
 #[tauri::command]
@@ -3153,6 +3457,7 @@ pub fn get_conversation(account_hex: String, state: tauri::State<AppState>) -> V
                     from_me: m.from_me,
                     body: m.body.clone(),
                     at: m.at,
+                    atts: m.atts.clone(),
                 })
                 .collect()
         })
@@ -3163,6 +3468,7 @@ pub fn get_conversation(account_hex: String, state: tauri::State<AppState>) -> V
 pub struct ConversationSummary {
     pub peer: String,
     pub name: String,
+    pub avatar: String,
     pub last_body: String,
     pub last_at: u64,
 }
@@ -3184,11 +3490,15 @@ pub fn list_conversations(state: tauri::State<AppState>) -> Vec<ConversationSumm
                 msgs.sort_by_key(|m| m.at);
                 let (last_body, last_at) = msgs
                     .last()
-                    .map(|m| (m.body.clone(), m.at))
+                    .map(|m| {
+                        let b = if m.body.is_empty() && !m.atts.is_empty() { "画像".to_string() } else { m.body.clone() };
+                        (b, m.at)
+                    })
                     .unwrap_or_default();
                 out.push(ConversationSummary {
                     peer: c.account_hex.clone(),
                     name: c.display_name.clone(),
+                    avatar: c.avatar.clone(),
                     last_body,
                     last_at,
                 });
@@ -3203,68 +3513,6 @@ pub fn list_conversations(state: tauri::State<AppState>) -> Vec<ConversationSumm
 // 公開投稿
 // ---------------------------------------------------------------------------
 
-/// 公開投稿を発行する。永続化規律: チェーン更新 → Vault 永続化 → 配布。
-/// (投稿は前ハッシュつきの連鎖なので、配布後に巻き戻ると連鎖が分岐する)
-#[tauri::command(async)]
-pub fn publish_post_cmd(content: String, state: tauri::State<AppState>) -> Result<(), String> {
-    let body = content.trim();
-    if body.is_empty() {
-        return Err("empty post".into());
-    }
-    if body.len() > 4096 {
-        return Err("post too long".into());
-    }
-    let own = own_node_addrs(&state);
-    let nodes = state
-        .app_data
-        .lock()
-        .map_err(|_| "lock poisoned")
-        .map(|d| effective_nodes(&d, &own))?;
-    if nodes.is_empty() {
-        return Err("no nodes configured".into());
-    }
-
-    let now = now();
-    let mut seq = 0u64;
-    let post_bytes = with_client(&state, |c| {
-        let bytes = c
-            .publish_post(body, "public", now)
-            .map_err(|_| "post build failed".to_string())?;
-        // キーは確定後の連番(= この投稿の device_sequence + 1)。既に公開済みの
-        // 投稿と衝突しないよう、この取り決めは変えないこと(refresh_own_posts 参照)。
-        seq = c.feed_sequence().0;
-        Ok(bytes)
-    })?;
-    // 連鎖状態を先に永続化する。失敗したら配布しない。
-    persist_vault(&state)?;
-
-    let account = with_client(&state, |c| Ok(c.account().account_id()))?;
-    let device = with_client(&state, |c| Ok(c.account().device().device_id()))?;
-    let expires = now + 30 * 86400;
-    let mut distributed = 0usize;
-    for addr in &nodes {
-        if let Ok(mut conn) = connect_node(&state, addr) {
-            if Client::distribute_post(&mut conn, &account, &device, seq, &post_bytes, expires).is_ok() {
-                distributed += 1;
-            }
-        }
-    }
-    if distributed == 0 {
-        return Err("投稿は保存しましたが、どのノードにも配布できませんでした".into());
-    }
-    Ok(())
-}
-
-#[derive(Serialize)]
-pub struct PostInfo {
-    pub id: String,
-    pub author: String,
-    pub author_name: String,
-    pub body: String,
-    pub at: u64,
-    pub from_me: bool,
-}
-
 /// タイムラインを取得する: 自分と連絡先の公開投稿の新着だけをノードから取り、
 /// 署名・端末の有効性・ハッシュ連鎖を検証して手元のキャッシュに足し、
 /// キャッシュから新しい順に返す。
@@ -3274,17 +3522,24 @@ pub struct PostInfo {
 /// (過去の全履歴をたどらない)。
 #[tauri::command(async)]
 pub fn fetch_timeline(state: tauri::State<AppState>) -> Result<Vec<PostInfo>, String> {
-    let own = own_node_addrs(&state);
+    fetch_timeline_core(&state)
+}
+
+pub(crate) fn fetch_timeline_core(state: &AppState) -> Result<Vec<PostInfo>, String> {
+    let own = own_node_addrs(state);
     // 開始時のアカウントを覚える(同期の途中で切り替わったら、結果を別アカウントの
     // Vault に混ぜない)。世代・自分の ID・アプリデータは差し替えと同じロックの下で読む。
     let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
     let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
-    let self_hex = with_client(&state, |c| Ok(hex_encode(&c.account().account_id())))?;
+    let (self_hex, own_dev_hex) = with_client(state, |c| {
+        Ok((hex_encode(&c.account().account_id()), hex_encode(&c.account().device().device_id())))
+    })?;
     let (nodes, mut authors, cursors) = {
         let d = state.app_data.lock().map_err(|_| "lock poisoned")?;
         let mut a: Vec<String> = d
             .contacts
             .iter()
+            .filter(|c| c.follow)
             .map(|c| c.account_hex.clone())
             .filter(|h| !d.blocked.contains(h))
             .collect();
@@ -3297,6 +3552,11 @@ pub fn fetch_timeline(state: tauri::State<AppState>) -> Result<Vec<PostInfo>, St
         authors.push(self_hex.clone());
     }
     let now = now();
+    // 連絡先のプロフィール(表示名・アバター)は数分ごとにだけ取り直す。
+    let want_profiles = now.saturating_sub(LAST_PROFILE_SYNC.load(std::sync::atomic::Ordering::SeqCst)) >= PROFILE_SYNC_SECS;
+    if want_profiles {
+        LAST_PROFILE_SYNC.store(now, std::sync::atomic::Ordering::SeqCst);
+    }
     if !nodes.is_empty() {
         // 著者ごとの同期を scoped スレッドで並行する(Tor では接続が秒単位)。
         const TIMELINE_THREADS: usize = 6;
@@ -3305,18 +3565,44 @@ pub fn fetch_timeline(state: tauri::State<AppState>) -> Result<Vec<PostInfo>, St
         for (i, a) in authors.iter().enumerate() {
             chunks[i % nthreads].push(a.clone());
         }
-        let state_ref: &AppState = &state;
+        let state_ref: &AppState = state;
+        let self_ref = &self_hex;
+        // ブラウザ版(WebAssembly)はスレッドを作れないので順に行う。
+        #[cfg(kamelio_web)]
+        let results: Vec<Vec<AuthorSync>> = chunks
+            .iter()
+            .map(|chunk| {
+                chunk
+                    .iter()
+                    .map(|author_hex| {
+                        let profile = want_profiles && author_hex != self_ref;
+                        sync_author(state_ref, &nodes, author_hex, &cursors, now, profile)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        #[cfg(not(kamelio_web))]
         let results: Vec<Vec<AuthorSync>> = std::thread::scope(|scope| {
             let mut handles = Vec::new();
             for chunk in chunks.into_iter().filter(|c| !c.is_empty()) {
                 let nodes_ref = &nodes;
                 let cursors_ref = &cursors;
-                handles.push(scope.spawn(move || {
-                    chunk
-                        .iter()
-                        .map(|author_hex| sync_author(state_ref, nodes_ref, author_hex, cursors_ref, now))
-                        .collect::<Vec<_>>()
-                }));
+                // scope.spawn はスレッドを作れないと panic する(リリースは panic=abort で
+                // アプリごと落ちる)。作れなかった分は今回は同期せず、次の周期に回す。
+                let spawned = std::thread::Builder::new()
+                    .name("kamelio-timeline".into())
+                    .spawn_scoped(scope, move || {
+                        chunk
+                            .iter()
+                            .map(|author_hex| {
+                                let profile = want_profiles && author_hex != self_ref;
+                                sync_author(state_ref, nodes_ref, author_hex, cursors_ref, now, profile)
+                            })
+                            .collect::<Vec<_>>()
+                    });
+                if let Ok(h) = spawned {
+                    handles.push(h);
+                }
             }
             handles.into_iter().filter_map(|h| h.join().ok()).collect()
         });
@@ -3327,7 +3613,8 @@ pub fn fetch_timeline(state: tauri::State<AppState>) -> Result<Vec<PostInfo>, St
             return Err("account switched".into());
         }
         let mut changed = false;
-        with_app_data(&state, |d| {
+        with_app_data(state, |d| {
+            let mut new_posts: Vec<CachedPost> = Vec::new();
             for r in results.iter().flatten() {
                 // 端末リストを取れた著者は、リストから外れた端末(・期限切れのリスト)の
                 // 投稿を手元のキャッシュからも消す(削除された端末の投稿を見せ続けない)。
@@ -3364,16 +3651,49 @@ pub fn fetch_timeline(state: tauri::State<AppState>) -> Result<Vec<PostInfo>, St
                         let mut p = p.clone();
                         // 投稿時刻は投稿者が決める値なので、未来の日付で枠を占有させない。
                         p.at = p.at.min(now.saturating_add(MAX_CLOCK_SKEW_SECS));
+                        new_posts.push(p.clone());
                         d.timeline.push(p);
                         changed = true;
                     }
                 }
+                // 自分の端末リストに載っている別端末(別の端末がリンクしたもの)を覚える
+                // (その端末から届く、自分が送ったメッセージの写しを見分けるため)。
+                if r.author_hex == self_hex {
+                    for e in &r.entries {
+                        let h = hex_encode(&e.device_id);
+                        if h != own_dev_hex
+                            && !d.revoked_devices.contains(&h)
+                            && !d.own_devices.iter().any(|o| o.device_hex == h)
+                            && d.own_devices.len() + 1 < kamelio_client::social::MAX_LINKED_DEVICES
+                        {
+                            d.own_devices.push(devices::own_of(e, now));
+                            changed = true;
+                        }
+                    }
+                }
+                // 連絡先の表示名・自己紹介・アバターを最新のプロフィールに合わせる。
+                if let Some((name, bio, avatar)) = &r.profile {
+                    if let Some(c) = d.contacts.iter_mut().find(|c| c.account_hex == r.author_hex) {
+                        if !name.is_empty() && c.display_name != *name {
+                            c.display_name = name.clone();
+                            changed = true;
+                        }
+                        if c.bio != *bio || c.avatar != *avatar {
+                            c.bio = bio.clone();
+                            c.avatar = avatar.clone();
+                            changed = true;
+                        }
+                    }
+                }
             }
+            // 自分の投稿への反応(いいね・返信・リポスト)を通知にする。
+            social::notify_from_posts(d, &self_hex, &new_posts);
             if changed {
-                // 表示しない著者(ブロック・連絡先でない)の分で枠を使わない。
+                // 表示しない著者(ブロック・フォローしていない)の分で枠を使わない。
                 let keep: std::collections::HashSet<String> = d
                     .contacts
                     .iter()
+                    .filter(|c| c.follow)
                     .map(|c| c.account_hex.clone())
                     .chain(std::iter::once(self_hex.clone()))
                     .filter(|h| !d.blocked.contains(h))
@@ -3385,7 +3705,7 @@ pub fn fetch_timeline(state: tauri::State<AppState>) -> Result<Vec<PostInfo>, St
                 let mut total = 0usize;
                 let mut cut = d.timeline.len();
                 for (i, p) in d.timeline.iter().enumerate() {
-                    total += p.body.len();
+                    total += p.body.len() + p.refs.iter().map(|r| r.len()).sum::<usize>();
                     if total > MAX_TIMELINE_BYTES {
                         cut = i;
                         break;
@@ -3401,11 +3721,16 @@ pub fn fetch_timeline(state: tauri::State<AppState>) -> Result<Vec<PostInfo>, St
             }
         })?;
         if changed {
-            let _ = crate::persist_vault_locked(&state);
+            let _ = crate::persist_vault_locked(state);
         }
     }
-    timeline_from_cache(&state, &self_hex)
+    social::timeline_view(state, &self_hex)
 }
+
+/// 連絡先のプロフィールを最後に取り直した時刻。
+static LAST_PROFILE_SYNC: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// 連絡先のプロフィールを取り直す間隔(秒)。
+const PROFILE_SYNC_SECS: u64 = 600;
 
 /// 新しい同期結果 `c` が、保存済みの `x` より進んでいるか。
 fn cursor_supersedes(x: &FeedCursor, c: &FeedCursor) -> bool {
@@ -3422,39 +3747,6 @@ fn cursor_supersedes(x: &FeedCursor, c: &FeedCursor) -> bool {
     // または起点が決まった。
     let depth = |v: &FeedCursor| if v.search_below == 0 { 0 } else { v.search_below };
     (x.unanchored && !c.unanchored) || (depth(c) < depth(x))
-}
-
-/// 手元のキャッシュから表示用の一覧を作る(連絡先と自分だけ・ブロックは除く)。
-fn timeline_from_cache(state: &AppState, self_hex: &str) -> Result<Vec<PostInfo>, String> {
-    let d = state.app_data.lock().map_err(|_| "lock poisoned")?;
-    let mut out: Vec<PostInfo> = d
-        .timeline
-        .iter()
-        .filter(|p| !d.blocked.contains(&p.author_hex))
-        .filter_map(|p| {
-            let from_me = p.author_hex == self_hex;
-            let name = if from_me {
-                "あなた".to_string()
-            } else {
-                d.contacts
-                    .iter()
-                    .find(|c| c.account_hex == p.author_hex)?
-                    .display_name
-                    .clone()
-            };
-            Some(PostInfo {
-                id: p.id.clone(),
-                author: p.author_hex.clone(),
-                author_name: name,
-                body: p.body.clone(),
-                at: p.at,
-                from_me,
-            })
-        })
-        .collect();
-    out.sort_by_key(|p| std::cmp::Reverse(p.at));
-    out.truncate(200);
-    Ok(out)
 }
 
 /// 投稿時刻として受け入れる未来方向のずれの上限。
@@ -3482,6 +3774,10 @@ struct AuthorSync {
     /// 端末リストを取得できたときの、有効な端末(16 進)。期限切れなら空。
     /// 取得できなかったら None(手元のキャッシュはそのまま)。
     valid_devices: Option<Vec<String>>,
+    /// プロフィール(表示名・自己紹介・アバター参照)。取りに行かなかったら None。
+    profile: Option<(String, String, String)>,
+    /// 期限内の端末リストの項目(自分のアカウントなら、リンク済みの別端末を知るのに使う)。
+    entries: Vec<kamelio_core::objects::DeviceListEntry>,
 }
 
 /// 次の投稿をどう扱うか(ハッシュ連鎖の判定)。
@@ -3524,13 +3820,13 @@ fn key_matches(key: u64, p: &kamelio_core::objects::PublicPost) -> bool {
 /// 候補のキー(昇順、`cur.next_key` 以上)を順に取り、ハッシュ連鎖を確かめながら
 /// 受理する。`get(key)` は、そのキーの署名・著者・端末の検査に通った投稿を返す
 /// (Ok(None) = どのノードにも本物が無い → 飛ばす、Err = 確かめられない → 止める)。
-/// 戻り値は受理した投稿。
+/// 戻り値は受理した投稿とそのキー連番。
 fn advance_feed(
     cur: &mut FeedCursor,
     candidates: &[u64],
     max_accept: usize,
     mut get: impl FnMut(u64) -> Result<Option<kamelio_core::objects::SignedObject<kamelio_core::objects::PublicPost>>, ()>,
-) -> Vec<kamelio_core::objects::PublicPost> {
+) -> Vec<(u64, kamelio_core::objects::PublicPost)> {
     let mut out = Vec::new();
     // 本物でないキー(ごみ・再掲)に費やす取得の上限。同期位置より先のごみは毎回
     // 一覧に載るので、上限が無いと更新のたびに大量の往復をさせられる。
@@ -3573,7 +3869,7 @@ fn advance_feed(
                 cur.next_seq = obj.payload.device_sequence.saturating_add(1);
                 cur.next_key = key.saturating_add(1);
                 cur.unanchored = false;
-                out.push(obj.payload);
+                out.push((key, obj.payload));
             }
         }
     }
@@ -3743,6 +4039,7 @@ fn sync_author(
     author_hex: &str,
     cursors: &[FeedCursor],
     now: u64,
+    want_profile: bool,
 ) -> AuthorSync {
     use kamelio_core::objects::{PublicPost, SignedObject};
     let mut out = AuthorSync {
@@ -3750,6 +4047,8 @@ fn sync_author(
         cursors: Vec::new(),
         posts: Vec::new(),
         valid_devices: None,
+        profile: None,
+        entries: Vec::new(),
     };
     let Some(account) = hex_to_account(author_hex) else {
         return out;
@@ -3759,10 +4058,20 @@ fn sync_author(
     let mut list = None;
     for i in 0..nodes.len() {
         let Some(conn) = conns.get(i) else { continue };
-        if let Ok(Some((l, _root))) = with_client(state, |c| {
+        if let Ok(Some((l, root))) = with_client(state, |c| {
             c.fetch_device_list_by_account(conn, &account)
                 .map_err(|_| "discovery failed".to_string())
         }) {
+            // 同じノードからプロフィールも取る(ルート鍵で検証)。
+            if want_profile {
+                if let Ok(Some(p)) = Client::fetch_profile_full(conn, &account, &root) {
+                    out.profile = Some((
+                        p.display_name.chars().take(MAX_PROFILE_CHARS).collect(),
+                        p.bio.chars().take(MAX_PROFILE_CHARS).collect(),
+                        p.avatar_ref.filter(|r| media::parse_ref(r).is_some()).unwrap_or_default(),
+                    ));
+                }
+            }
             list = Some(l);
             break;
         }
@@ -3777,6 +4086,7 @@ fn sync_author(
         return out;
     }
     out.valid_devices = Some(list.devices.iter().map(|d| hex_encode(&d.device_id)).collect());
+    out.entries = list.devices.clone();
     // 1 人の著者が大量の端末を載せても、他の連絡先の同期位置を押し出さないよう上限を設ける。
     for dev in list.devices.iter().take(MAX_DEVICES_PER_AUTHOR) {
         let Ok(vk) = HybridVerifyingKey::from_bytes(&dev.verify_key) else {
@@ -3875,13 +4185,15 @@ fn sync_author(
             (cur, cands)
         };
         let accepted = advance_feed(&mut cur, &candidates, MAX_SYNC_PER_DEVICE, |k| fetch(&mut conns, k));
-        for p in accepted {
+        for (key, p) in accepted {
             out.posts.push(CachedPost {
                 id: hex_encode(&p.post_id),
                 author_hex: author_hex.to_string(),
                 device_hex: device_hex.clone(),
                 body: p.content.chars().take(4096).collect(),
                 at: p.created_at,
+                key_seq: key,
+                refs: social::sanitize_refs(&p.attachment_refs),
             });
         }
         out.cursors.push(cur);
@@ -4040,7 +4352,7 @@ pub fn verification_code_cmd(
     Ok(code.split(' ').map(str::to_string).collect())
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(kamelio_web)))]
 mod tests {
     use super::*;
 
@@ -4054,6 +4366,10 @@ mod tests {
                 device_id_hex: hex_encode(&[1u8; 16]),
                 vk_hex: hex_encode(&[2u8; 64]),
             }],
+            bio: String::new(),
+            avatar: String::new(),
+            follow: true,
+            verified_fp: String::new(),
         });
         d.messages.push(StoredMessage {
             id: "abcd".to_string(),
@@ -4061,6 +4377,7 @@ mod tests {
             from_me: true,
             body: "こんにちは".to_string(),
             at: 12345,
+            atts: vec!["km1|image/png|1|1|aa|bb|cc".to_string()],
         });
         d
     }
@@ -4216,12 +4533,34 @@ mod tests {
         ];
         let own = vec![own_addr.to_string()];
         let eff = effective_nodes(&d, &own);
-        assert_eq!(eff, vec!["127.0.0.1:9393".to_string(), "peer.onion:9393".to_string()]);
+        // 順序は 手動 → 公式シード → 自動発見。
+        let mut expected = vec!["127.0.0.1:9393".to_string()];
+        expected.extend(builtin_seeds());
+        expected.push("peer.onion:9393".to_string());
+        assert_eq!(eff, expected);
         // 手動設定に入れても除外される(配送先として公開させない)。
         d.nodes.push(own_addr.to_string());
         assert!(!effective_nodes(&d, &own).iter().any(|a| is_own_node(a, &own)));
-        // 自分のノードがなければ従来どおり。
-        assert_eq!(effective_nodes(&d, &[]).len(), 4);
+        // 自分のノードがなければ従来どおり(手動 2 + 公式シード + 発見 2)。
+        assert_eq!(effective_nodes(&d, &[]).len(), 4 + builtin_seeds().len());
+    }
+
+    #[test]
+    fn unknown_sender_messages_survive_reload() {
+        let mut d = AppData::new();
+        for (i, peer) in ["unknown:0123456789abcdef", "unknown:zz", "unknown:", "x"].iter().enumerate() {
+            d.messages.push(StoredMessage {
+                id: format!("m{i}"),
+                peer_hex: peer.to_string(),
+                from_me: false,
+                body: "hi".into(),
+                at: 1,
+                atts: Vec::new(),
+            });
+        }
+        let back = app_data_from_cbor(&app_data_to_cbor(&d));
+        let peers: Vec<&str> = back.messages.iter().map(|m| m.peer_hex.as_str()).collect();
+        assert_eq!(peers, vec!["unknown:0123456789abcdef"]);
     }
 
     #[test]
@@ -4306,6 +4645,8 @@ mod tests {
                 device_hex: "d".into(),
                 body: "x".repeat(40_000),
                 at: i as u64,
+                key_seq: i as u64,
+                refs: Vec::new(),
             });
         }
         d.messages.push(StoredMessage {
@@ -4314,6 +4655,7 @@ mod tests {
             from_me: false,
             body: "大事なメッセージ".into(),
             at: 1,
+            atts: Vec::new(),
         });
         enforce_cbor_budget(&mut d);
         assert!(app_data_to_cbor(&d).len() <= 8 * 1024 * 1024);

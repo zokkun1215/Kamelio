@@ -3,8 +3,49 @@ import { ScreenHeader } from "../components/ScreenHeader";
 import { Icon, type IconName } from "../components/Icon";
 import { Button } from "../components/Button";
 import { useUiStore } from "../store";
-import { getAccountId, getPublishStatus, getCommMode, getDiscoveredNodes, getNodeHosting, getNodes, listAccounts, lockApp, publishIdentity, setCommMode, setNodeHosting, setNodes, switchAccount, type AccountInfo, type NodeHostingInfo, IDLE_HOSTING, listBlocked, unblockAccount } from "../backend";
-import { friendlyError } from "../format";
+import { useNavigate } from "react-router-dom";
+import {
+  exportRecoveryPhrase,
+  getCommMode,
+  getDiscoveredNodes,
+  getNodeHosting,
+  getNodes,
+  getPublishStatus,
+  IDLE_HOSTING,
+  canSavePhraseFile,
+  downloadText,
+  inTauri,
+  recoveryPhraseFileBody,
+  runtime,
+  linkAcceptCancel,
+  linkAcceptConfirm,
+  linkAcceptPoll,
+  linkAcceptStart,
+  listAccounts,
+  listBlocked,
+  listContacts,
+  listDevices,
+  lockApp,
+  publishIdentity,
+  revealRecoveryPhrase,
+  revokeDevice,
+  setCommMode,
+  setContactVerified,
+  setNodeHosting,
+  setNodes,
+  switchAccount,
+  unblockAccount,
+  verificationCode,
+  type AccountInfo,
+  type ContactInfo,
+  type DevicesView,
+  type LinkStatus,
+  type NodeHostingInfo,
+} from "../backend";
+import { friendlyError, shortDate } from "../format";
+import { Avatar } from "../components/Avatar";
+import { VerifyDialog } from "./Conversation";
+import { clearMediaCache } from "../components/Media";
 
 // kamelio 固有の設定: 通信モード(§5)・相互検証(§14)・端末リンク(§18)
 type TorMode = "standard" | "relay" | "onion" | "strict";
@@ -31,11 +72,6 @@ const TOR_MODES: { id: TorMode; label: string; desc: string }[] = [
     desc: "許可した .onion のノードにだけ接続します。Tor が使えないときは通信を止め、直接接続には切り替えません。",
   },
 ];
-
-// 検証コードは 12 組 × 5 桁(kamelio-core verify.rs と同じ形式)。
-// 実際のコードは相手との鍵から導出する。未配線の間は数字を一切表示しない
-// (固定の数字を見せると、照合が一致したと誤認させ、中間者を見逃させる)。
-const CODE_GROUPS = 12;
 
 function Section({
   icon,
@@ -105,8 +141,10 @@ export function SettingsScreen() {
   const [switchBusy, setSwitchBusy] = React.useState(false);
   const [nodeInput, setNodeInput] = React.useState("");
   const [nodeBusy, setNodeBusy] = React.useState(false);
-  const [displayName, setDisplayName] = React.useState("");
   const [publishBusy, setPublishBusy] = React.useState(false);
+  const me = useUiStore((s) => s.me);
+  const refreshMe = useUiStore((s) => s.refreshMe);
+  const navigate = useNavigate();
 
   const [commMode, setCommModeState] = React.useState<TorMode>("standard");
 
@@ -210,12 +248,14 @@ export function SettingsScreen() {
     void saveNodes([...nodes, v]);
   };
 
+  // 期限切れなどで公開し直すとき(保存済みの表示名・自己紹介・アイコンで出し直す)。
   const publish = async () => {
-    if (!displayName.trim() || publishBusy) return;
+    if (!me?.name || publishBusy) return;
     setPublishBusy(true);
     try {
-      await publishIdentity(displayName.trim(), "");
+      await publishIdentity(me.name, me.bio);
       setNeedsRepublish(false);
+      void refreshMe();
       showToast("ノードに公開しました。アカウント ID を相手に伝えられます");
     } catch (e) {
       showToast(friendlyError(e));
@@ -242,7 +282,8 @@ export function SettingsScreen() {
   const lockNow = async () => {
     try {
       await lockApp();
-      // 復号済みのメッセージ・下書きなどの画面状態もロック時に破棄する。
+      // 復号済みのメッセージ・画像・下書きなどの画面状態もロック時に破棄する。
+      clearMediaCache();
       resetSession();
       setUnlocked(false);
     } catch {
@@ -384,6 +425,12 @@ export function SettingsScreen() {
             ))}
           </div>
         )}
+        {hosting.supported === false ? (
+          <p style={{ ...muted, marginTop: 20 }}>
+            ブラウザ版はノードになれません(Tor のオニオンサービスを動かせないため)。ノードを提供するには
+            デスクトップ版か Android 版を使ってください。
+          </p>
+        ) : (
         <div style={{ marginTop: 20, borderTop: "1px solid var(--border)", paddingTop: 16 }}>
           <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 8 }}>
             <strong style={{ fontSize: 14 }}>このアプリをノードにする</strong>
@@ -440,126 +487,88 @@ export function SettingsScreen() {
             </div>
           )}
         </div>
+        )}
       </Section>
 
       <Section icon="profile" title="公開プロフィール">
         <p style={muted}>
-          表示名を公開すると、あなたのアカウント ID を知る相手が、ノード経由であなたを
+          表示名・自己紹介・アイコンを公開すると、あなたのアカウント ID を知る相手が、ノード経由であなたを
           見つけてメッセージを送れるようになります。配送先(メールボックス)も公開されます。
           公開した情報は、アプリを開いている間に自動で更新されます。
         </p>
         {needsRepublish && (
           <p role="alert" style={{ ...muted, color: "var(--red)" }}>
             以前に公開した情報の有効期限が切れています。このままでは相手から見つけてもらえず、
-            メッセージも届きません。表示名を入力して、もう一度公開してください。
+            メッセージも届きません。もう一度公開してください。
           </p>
         )}
-        <div style={{ display: "flex", gap: 8 }}>
-          <input
-            className="text-input"
-            aria-label="表示名"
-            placeholder="表示名"
-            value={displayName}
-            onChange={(e) => setDisplayName(e.target.value)}
-            style={{ flex: 1, minWidth: 0 }}
-          />
-          <Button
-            variant="secondary"
-            disabled={publishBusy || !displayName.trim() || nodes.length === 0}
-            onClick={publish}
-          >
-            {publishBusy ? "公開中…" : "公開する"}
+        <div style={{ display: "flex", alignItems: "center", gap: 12, marginBottom: 12 }}>
+          <Avatar name={me?.name || "?"} seed={me?.account} avatarRef={me?.avatar} size={48} />
+          <div style={{ flex: 1, minWidth: 0 }}>
+            <div className="truncate" style={{ fontWeight: 700 }}>{me?.name || "(まだ公開していません)"}</div>
+            {me?.bio && <div className="truncate" style={{ color: "var(--text-secondary)", fontSize: 13 }}>{me.bio}</div>}
+          </div>
+        </div>
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+          <Button variant="secondary" onClick={() => navigate("/profile?edit=1")}>
+            プロフィールを編集
           </Button>
+          {needsRepublish && me?.name && (
+            <Button variant="secondary" disabled={publishBusy} onClick={() => void publish()}>
+              {publishBusy ? "公開中…" : "もう一度公開する"}
+            </Button>
+          )}
         </div>
         {nodes.length === 0 && (
-          <p style={{ ...muted, marginTop: 8 }}>先にノードを追加してください</p>
+          <p style={{ ...muted, marginTop: 8 }}>公式ノードに公開されます。自分のノードを使う場合は上で追加してください。</p>
         )}
       </Section>
 
       <Section icon="shield" title="通信モード">
         <div role="radiogroup" aria-label="通信モード">
-          {TOR_MODES.map((m) => (
-            <label
-              key={m.id}
-              style={{ display: "flex", gap: 12, padding: "10px 0", cursor: "pointer", alignItems: "flex-start" }}
-            >
-              <input
-                type="radio"
-                name="tormode"
-                checked={commMode === m.id}
-                onChange={() => void changeMode(m.id)}
-                style={{ marginTop: 3, accentColor: "var(--blue)", flexShrink: 0 }}
-              />
-              <div>
-                <div style={{ fontWeight: 700, fontSize: 15 }}>{m.label}</div>
-                <div style={{ color: "var(--text-secondary)", fontSize: 13, lineHeight: "18px" }}>{m.desc}</div>
-              </div>
-            </label>
-          ))}
+          {runtime() === "web" && (
+            <p style={muted}>
+              ブラウザ版は Tor に接続できないため、.onion のノードは使えず、オニオン・ストリクトは選べません。
+              IP アドレスを隠したいときはデスクトップ版か Android 版を使ってください。
+            </p>
+          )}
+          {TOR_MODES.map((m) => {
+            const unavailable = runtime() === "web" && (m.id === "onion" || m.id === "strict");
+            return (
+              <label
+                key={m.id}
+                style={{
+                  display: "flex",
+                  gap: 12,
+                  padding: "10px 0",
+                  cursor: unavailable ? "not-allowed" : "pointer",
+                  alignItems: "flex-start",
+                  opacity: unavailable ? 0.5 : 1,
+                }}
+              >
+                <input
+                  type="radio"
+                  name="tormode"
+                  checked={commMode === m.id}
+                  disabled={unavailable}
+                  onChange={() => void changeMode(m.id)}
+                  style={{ marginTop: 3, accentColor: "var(--blue)", flexShrink: 0 }}
+                />
+                <div>
+                  <div style={{ fontWeight: 700, fontSize: 15 }}>{m.label}</div>
+                  <div style={{ color: "var(--text-secondary)", fontSize: 13, lineHeight: "18px" }}>{m.desc}</div>
+                </div>
+              </label>
+            );
+          })}
         </div>
       </Section>
 
-      <Section icon="key" title="相互検証">
-        <p style={muted}>
-          {"相手と会うか通話しながら、下の検証コードを読み上げて照合します。" +
-            "すべて一致すれば、間に第三者が入っていない(なりすましや中間者攻撃がない)ことを確認できます。"}
-        </p>
-        <div
-          style={{
-            backgroundColor: "var(--surface)",
-            borderRadius: "var(--radius-card)",
-            padding: 16,
-          }}
-        >
-          <div
-            aria-label="検証コード"
-            style={{
-              display: "grid",
-              gridTemplateColumns: "repeat(4, minmax(0, 1fr))",
-              gap: "8px 12px",
-              fontFamily: "ui-monospace, Consolas, monospace",
-              fontSize: 19,
-              fontWeight: 700,
-              letterSpacing: 1,
-              textAlign: "center",
-            }}
-          >
-            {Array.from({ length: CODE_GROUPS }, (_, i) => (
-              <span key={i} aria-hidden="true" style={{ color: "var(--text-secondary)" }}>
-                -----
-              </span>
-            ))}
-          </div>
-          <p style={{ ...muted, fontSize: 12, margin: "12px 0 0", textAlign: "center" }}>
-            検証コードは、相手との会話画面から表示できるようになる予定です(準備中)。
-            照合するときは 12 組すべてが相手の画面と一致することを確認してください。
-          </p>
-        </div>
-      </Section>
+      <VerificationSection />
 
-      <Section icon="devices" title="リンク済みの端末">
-        <p style={muted}>
-          新しい端末は QR コードでリンクします。リンクした端末は、あなたのルート鍵で署名された端末リストに追加されます。
-        </p>
-        <div
-          style={{
-            display: "flex",
-            justifyContent: "space-between",
-            alignItems: "center",
-            backgroundColor: "var(--surface)",
-            borderRadius: "var(--radius-card)",
-            padding: 12,
-          }}
-        >
-          <div>
-            <div style={{ fontWeight: 700, fontSize: 15 }}>この端末</div>
-            <div style={{ color: "var(--text-secondary)", fontSize: 12 }}>
-              端末のリンク・解除は準備中です
-            </div>
-          </div>
-          <span style={{ color: "var(--green)", fontSize: 13, fontWeight: 700 }}>使用中</span>
-        </div>
-      </Section>
+      <DevicesSection />
+
+      <RecoverySection />
 
       <BlockedSection />
 
@@ -621,6 +630,342 @@ function BlockedSection() {
             </Button>
           </div>
         ))
+      )}
+    </Section>
+  );
+}
+
+/** 相互検証(§14): 連絡先を選んでコードを表示し、照合結果を記録する。 */
+function VerificationSection() {
+  const showToast = useUiStore((s) => s.showToast);
+  const [contacts, setContacts] = React.useState<ContactInfo[]>([]);
+  const [target, setTarget] = React.useState("");
+  const [codes, setCodes] = React.useState<string[] | null>(null);
+  const reload = React.useCallback(() => {
+    listContacts().then(setContacts).catch(() => {});
+  }, []);
+  React.useEffect(reload, [reload]);
+  const contact = contacts.find((c) => c.account === target);
+  const show = async () => {
+    if (!target) return;
+    try {
+      setCodes(await verificationCode(target));
+    } catch (e) {
+      showToast(friendlyError(e));
+    }
+  };
+  const mark = async (v: boolean) => {
+    try {
+      await setContactVerified(target, v);
+      showToast(v ? "相互検証済みとして記録しました" : "検証済みの記録を取り消しました");
+      setCodes(null);
+      reload();
+    } catch (e) {
+      showToast(friendlyError(e));
+    }
+  };
+  return (
+    <Section icon="key" title="相互検証">
+      <p style={muted}>
+        {"相手と会うか通話しながら、検証コードを読み上げて照合します。" +
+          "すべて一致すれば、間に第三者が入っていない(なりすましや中間者攻撃がない)ことを確認できます。" +
+          "検証済みの相手には青いチェックが付き、相手の鍵が変わると自動で外れます。"}
+      </p>
+      {contacts.length === 0 ? (
+        <p style={muted}>連絡先がまだありません。</p>
+      ) : (
+        <div style={{ display: "flex", gap: 8 }}>
+          <select aria-label="検証する連絡先" className="text-input" value={target} onChange={(e) => setTarget(e.target.value)} style={{ flex: 1, minWidth: 0, fontSize: 15, padding: 8 }}>
+            <option value="">連絡先を選ぶ…</option>
+            {contacts.map((c) => (
+              <option key={c.account} value={c.account}>
+                {c.name}
+                {c.verified ? "(検証済み)" : ""}
+              </option>
+            ))}
+          </select>
+          <Button variant="secondary" disabled={!target} onClick={() => void show()}>
+            コードを表示
+          </Button>
+        </div>
+      )}
+      {codes && <VerifyDialog codes={codes} verified={!!contact?.verified} onClose={() => setCodes(null)} onMark={(v) => void mark(v)} />}
+    </Section>
+  );
+}
+
+/** 複数端末(§18): 端末の一覧・解除・新しい端末のリンク。 */
+function DevicesSection() {
+  const showToast = useUiStore((s) => s.showToast);
+  const refreshMe = useUiStore((s) => s.refreshMe);
+  const [view, setView] = React.useState<DevicesView | null>(null);
+  const [confirmRevoke, setConfirmRevoke] = React.useState<string | null>(null);
+  const [linking, setLinking] = React.useState(false);
+  const [code, setCode] = React.useState("");
+  const [status, setStatus] = React.useState<LinkStatus | null>(null);
+  const [busy, setBusy] = React.useState(false);
+
+  const reload = React.useCallback(() => {
+    listDevices().then(setView).catch(() => {});
+  }, []);
+  React.useEffect(reload, [reload]);
+
+  // リンクの進行を数秒ごとに確かめる(新しい端末の情報が届くとコードが出る)。
+  React.useEffect(() => {
+    if (!status || status.phase !== "waiting") return;
+    const t = setInterval(() => {
+      linkAcceptPoll()
+        .then(setStatus)
+        .catch((e) => showToast(friendlyError(e)));
+    }, 3000);
+    return () => clearInterval(t);
+  }, [status, showToast]);
+
+  const start = async () => {
+    setBusy(true);
+    try {
+      await linkAcceptStart(code.trim());
+      setStatus(await linkAcceptPoll());
+    } catch (e) {
+      showToast(friendlyError(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const confirm = async () => {
+    setBusy(true);
+    try {
+      await linkAcceptConfirm();
+      showToast("新しい端末をリンクしました。端末リストを公開し直しています");
+      cancel(false);
+      reload();
+      void refreshMe();
+    } catch (e) {
+      showToast(friendlyError(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const cancel = (notify = true) => {
+    if (notify) void linkAcceptCancel().catch(() => {});
+    setLinking(false);
+    setStatus(null);
+    setCode("");
+  };
+
+  const revoke = async (device: string) => {
+    setBusy(true);
+    try {
+      await revokeDevice(device);
+      showToast("端末のリンクを解除しました");
+      setConfirmRevoke(null);
+      reload();
+    } catch (e) {
+      showToast(friendlyError(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Section icon="devices" title="リンク済みの端末">
+      <p style={muted}>
+        同じアカウントを最大 5 台の端末で使えます。リンクした端末はルート鍵で署名された端末リストに載り、
+        相手からのメッセージは全端末に届きます。あなたが送ったメッセージも他の端末に写しが届きます。
+      </p>
+      {view?.revoked && (
+        <p role="alert" style={{ ...muted, color: "var(--red)" }}>
+          この端末は、同じアカウントの別の端末から解除されました。投稿・送信・公開はできません。
+        </p>
+      )}
+      {(view?.devices ?? []).map((d) => (
+        <div key={d.device} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, backgroundColor: "var(--surface)", borderRadius: 12, padding: "8px 12px", marginBottom: 8 }}>
+          <div style={{ minWidth: 0 }}>
+            <div style={{ fontWeight: 700, fontSize: 15 }}>{d.this ? "この端末" : "リンク済みの端末"}</div>
+            <div style={{ color: "var(--text-secondary)", fontSize: 12, fontFamily: "ui-monospace, Consolas, monospace" }}>
+              {d.device.slice(0, 16)}
+              {d.added > 0 ? ` · ${shortDate(d.added)}から` : ""}
+            </div>
+          </div>
+          {d.this ? (
+            <span style={{ color: "var(--green)", fontSize: 13, fontWeight: 700 }}>使用中</span>
+          ) : confirmRevoke === d.device ? (
+            <span style={{ display: "flex", gap: 8, fontSize: 13 }}>
+              <button type="button" onClick={() => setConfirmRevoke(null)} style={{ background: "none", border: "none", color: "var(--text-secondary)", cursor: "pointer" }}>
+                やめる
+              </button>
+              <button type="button" disabled={busy} onClick={() => void revoke(d.device)} style={{ background: "none", border: "none", color: "var(--red)", fontWeight: 700, cursor: "pointer" }}>
+                解除する
+              </button>
+            </span>
+          ) : (
+            <button type="button" onClick={() => setConfirmRevoke(d.device)} style={{ background: "none", border: "none", color: "var(--red)", fontSize: 13, cursor: "pointer" }}>
+              解除
+            </button>
+          )}
+        </div>
+      ))}
+      {confirmRevoke && (
+        <p style={{ ...muted, fontSize: 12 }}>
+          解除した端末は端末リストから外れ、新しいメッセージは届かなくなります。ただし、リンクした端末はルート鍵を
+          持っているため、紛失・盗難の場合はアカウントを作り直すことをおすすめします。
+        </p>
+      )}
+      {!linking ? (
+        <Button variant="secondary" disabled={!!view?.revoked} onClick={() => setLinking(true)}>
+          新しい端末をリンク
+        </Button>
+      ) : (
+        <div style={{ backgroundColor: "var(--surface)", borderRadius: 12, padding: 12 }}>
+          {!status && (
+            <>
+              <p style={{ ...muted, marginBottom: 8 }}>
+                新しい端末で kamelio を開き、「既存の端末とリンク」を選ぶとリンクコードが表示されます。そのコードをここに入力してください。
+              </p>
+              <div style={{ display: "flex", gap: 8 }}>
+                <input
+                  className="text-input"
+                  aria-label="リンクコード"
+                  placeholder="kamelio://link?n=…&k=…"
+                  value={code}
+                  onChange={(e) => setCode(e.target.value)}
+                  style={{ flex: 1, minWidth: 0, fontSize: 13, fontFamily: "ui-monospace, Consolas, monospace", padding: 8 }}
+                />
+                <Button variant="secondary" disabled={busy || !code.trim().startsWith("kamelio://link?")} onClick={() => void start()}>
+                  {busy ? "接続中…" : "次へ"}
+                </Button>
+              </div>
+            </>
+          )}
+          {status?.phase === "waiting" && <p style={muted}>新しい端末からの応答を待っています…(新しい端末の画面を開いたままにしてください)</p>}
+          {status?.phase === "verify" && (
+            <>
+              <p style={{ ...muted, marginBottom: 8 }}>
+                新しい端末に表示されている検証コードと、下のコードが 12 組すべて一致することを確かめてください。
+                一致しない場合は、第三者が割り込んでいます。リンクせずに中止してください。
+              </p>
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(4, minmax(0, 1fr))", gap: "8px 12px", fontFamily: "ui-monospace, Consolas, monospace", fontSize: 18, fontWeight: 700, textAlign: "center", margin: "8px 0 12px" }}>
+                {status.code.map((g, i) => (
+                  <span key={i}>{g}</span>
+                ))}
+              </div>
+              <p style={{ ...muted, fontSize: 12 }}>
+                一致を確かめてリンクすると、新しい端末にアカウントの鍵(リカバリーフレーズと同じもの)・連絡先・最近のメッセージが
+                暗号化されて送られます。
+              </p>
+              <div style={{ display: "flex", gap: 8 }}>
+                <Button disabled={busy} onClick={() => void confirm()}>
+                  {busy ? "送信中…" : "すべて一致した — リンクする"}
+                </Button>
+              </div>
+            </>
+          )}
+          {status?.phase === "expired" && <p style={{ ...muted, color: "var(--red)" }}>時間切れになりました。最初からやり直してください。</p>}
+          <Button variant="secondary" style={{ marginTop: 8, height: 32, fontSize: 13 }} onClick={() => cancel()}>
+            中止
+          </Button>
+        </div>
+      )}
+    </Section>
+  );
+}
+
+/** リカバリーフレーズの再表示・保存(パスワードの再入力が必要)。 */
+function RecoverySection() {
+  const showToast = useUiStore((s) => s.showToast);
+  const [password, setPassword] = React.useState("");
+  const [phrase, setPhrase] = React.useState<string | null>(null);
+  const [busy, setBusy] = React.useState(false);
+
+  const reveal = async () => {
+    if (!password || busy) return;
+    setBusy(true);
+    try {
+      setPhrase(await revealRecoveryPhrase(password));
+    } catch (e) {
+      showToast(friendlyError(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const save = async () => {
+    if (!password || busy) return;
+    setBusy(true);
+    try {
+      if (runtime() === "desktop") {
+        const { save: saveDialog } = await import("@tauri-apps/plugin-dialog");
+        const path = await saveDialog({
+          defaultPath: "kamelio-recovery-phrase.txt",
+          filters: [{ name: "テキスト", extensions: ["txt"] }],
+        });
+        if (!path) return;
+        await exportRecoveryPhrase(path, password);
+      } else if (phrase) {
+        // ブラウザ版: 表示中のフレーズ(パスワード確認済み)をダウンロードする。
+        downloadText("kamelio-recovery-phrase.txt", recoveryPhraseFileBody(phrase));
+      }
+      showToast("保存しました。安全な場所に移してください");
+    } catch (e) {
+      showToast(friendlyError(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const hide = () => {
+    setPhrase(null);
+    setPassword("");
+  };
+
+  return (
+    <Section icon="key" title="リカバリーフレーズ">
+      <p style={muted}>
+        アカウントを復元できる 24 語です。表示・保存にはパスワードの再入力が必要です。周りに人がいないことを確かめてください。
+      </p>
+      {phrase ? (
+        <>
+          <ol style={{ backgroundColor: "var(--surface)", borderRadius: 12, padding: 12, display: "grid", gridTemplateColumns: "repeat(3, minmax(0, 1fr))", gap: "6px 12px", fontSize: 14, fontFamily: "ui-monospace, Consolas, monospace", margin: "0 0 12px", listStyle: "none" }}>
+            {phrase.split(/\s+/).map((w, i) => (
+              <li key={i} style={{ whiteSpace: "nowrap" }}>
+                <span style={{ color: "var(--text-secondary)", display: "inline-block", minWidth: "2.2em" }}>{i + 1}.</span>
+                {w}
+              </li>
+            ))}
+          </ol>
+          <div style={{ display: "flex", gap: 8 }}>
+            {canSavePhraseFile() && (
+              <Button variant="secondary" disabled={busy} onClick={() => void save()}>
+                テキストファイルに保存
+              </Button>
+            )}
+            <Button variant="secondary" onClick={hide}>
+              隠す
+            </Button>
+          </div>
+        </>
+      ) : (
+        <div style={{ display: "flex", gap: 8 }}>
+          <input
+            className="text-input"
+            type="password"
+            aria-label="パスワード"
+            placeholder="パスワード"
+            autoComplete="current-password"
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+            onKeyDown={(e) => e.key === "Enter" && void reveal()}
+            style={{ flex: 1, minWidth: 0, fontSize: 15, padding: 10 }}
+          />
+          <Button variant="secondary" disabled={busy || !password} onClick={() => void reveal()}>
+            表示
+          </Button>
+          <Button variant="secondary" disabled={busy || !password} onClick={() => void save()}>
+            保存
+          </Button>
+        </div>
       )}
     </Section>
   );

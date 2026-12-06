@@ -1,0 +1,1077 @@
+// 複数端末(§18): 端末リストの統合・端末の解除・端末リンクのセレモニー。
+//
+// このアプリのアカウントは、どの端末もルート鍵を持つ(リカバリーフレーズからの復元と
+// 同じ)。リンクは、新しい端末が自分で生成した端末鍵(§18.3)を既存の端末が承認し、
+// 検証コード(§18.2)を目視で照合してから、ルート鍵の種(フレーズのエントロピー)と
+// 連絡先などのアプリデータを暗号化チャネルで渡す。ラチェット状態は写さない(§18.6)。
+// 結果として、フレーズを手で入力して復元するのと同じ信頼関係になる(リンクはその
+// 入力を安全に省くだけ)。秘密を写すことの帰結(解除した端末もルート鍵を持ち続ける)
+// は画面で説明する。
+//
+// 端末の間の連絡は、リンクコード `kamelio://link?n=<ノード>&k=<秘密 16 バイト>` から
+// 導いた 2 つの一時メールボックス(新端末宛て・既存端末宛て)を使う。秘密を知る者
+// だけが読み書きでき、ノードには暗号文しか見えない。リンクコードを盗み見られても、
+// 検証コードの照合で中間者は見抜ける(コードが一致しない)。
+//
+// 端末リストの統合: どの端末も、公開の前にノード上の自分の端末リストを読み、他の
+// 端末の項目を引き継いで版を進める。自分が載っていない新しい版(自分の最後の公開より
+// 後のもの)が出ていたら、別の端末から解除されたとみなし、以後は公開も送信もしない。
+
+use super::*;
+use kamelio_core::keys::DeviceKeys;
+use kamelio_core::link::{LinkAcceptor, LinkChannel, LinkJoiner, LinkTransfer, QrPayload};
+use kamelio_core::objects::{DeviceList, DeviceListEntry, Profile};
+use zeroize::Zeroizing;
+
+// ---------------------------------------------------------------------------
+// 端末リストの統合
+// ---------------------------------------------------------------------------
+
+pub(crate) fn entry_of(o: &OwnDevice) -> Option<DeviceListEntry> {
+    let device_id: [u8; 16] = hex_decode(&o.device_hex)?.as_slice().try_into().ok()?;
+    Some(DeviceListEntry {
+        device_id,
+        verify_key: hex_decode(&o.vk_hex)?,
+        ikx_public: hex_to_32(&o.ikx_hex)?,
+        pq_encapsulation: hex_decode(&o.pq_hex)?,
+        added_epoch: o.added,
+    })
+}
+
+pub(crate) fn own_of(e: &DeviceListEntry, added: u64) -> OwnDevice {
+    OwnDevice {
+        device_hex: hex_encode(&e.device_id),
+        vk_hex: hex_encode(&e.verify_key),
+        ikx_hex: hex_encode(&e.ikx_public),
+        pq_hex: hex_encode(&e.pq_encapsulation),
+        added,
+    }
+}
+
+/// 公開する端末リストに載せる、この端末以外の端末を決める。
+///
+/// `fetched` はノード上の自分の端末リスト(ルート鍵で検証済み、最も新しい版)。
+/// 自分が載っていない新しい版が出ていたら(自分の最後の公開より後)、解除されたと
+/// して Err を返し、`device_revoked` を立てる。
+pub(crate) fn merge_devices(
+    d: &mut AppData,
+    own_id: &[u8; 16],
+    fetched: Option<&DeviceList>,
+) -> Result<Vec<DeviceListEntry>, ()> {
+    if let Some(l) = fetched {
+        let listed = l.devices.iter().any(|e| &e.device_id == own_id);
+        if !listed && d.own_dl_published > 0 && l.version > d.own_dl_published {
+            d.device_revoked = true;
+            return Err(());
+        }
+    }
+    let own_hex = hex_encode(own_id);
+    let revoked = |h: &str| d.revoked_devices.iter().any(|r| r == h);
+    let mut out: Vec<DeviceListEntry> = Vec::new();
+    if let Some(l) = fetched {
+        for e in &l.devices {
+            let h = hex_encode(&e.device_id);
+            if h != own_hex && !revoked(&h) && !out.iter().any(|x| x.device_id == e.device_id) {
+                out.push(e.clone());
+            }
+        }
+    }
+    for o in &d.own_devices {
+        if o.device_hex == own_hex
+            || revoked(&o.device_hex)
+            || out.iter().any(|x| hex_encode(&x.device_id) == o.device_hex)
+        {
+            continue;
+        }
+        // 自分の最後の公開より後に別の端末が出したリストに載っていない端末は、
+        // その端末が解除したものとして戻さない。ただし、そのリストより後にリンクした
+        // 端末(まだ公開に載せられていないもの)は残す。
+        if let Some(l) = fetched {
+            if l.version > d.own_dl_published && o.added <= l.created_at {
+                continue;
+            }
+        }
+        if let Some(e) = entry_of(o) {
+            out.push(e);
+        }
+    }
+    out.truncate(kamelio_client::social::MAX_LINKED_DEVICES - 1);
+    let previous = std::mem::take(&mut d.own_devices);
+    d.own_devices = out
+        .iter()
+        .map(|e| {
+            let h = hex_encode(&e.device_id);
+            let added = previous
+                .iter()
+                .find(|o| o.device_hex == h)
+                .map(|o| o.added)
+                .unwrap_or(e.added_epoch);
+            own_of(e, added)
+        })
+        .collect();
+    Ok(out)
+}
+
+/// プロフィールの配送先: 他の端末の配送先(ノード上のプロフィールから)を引き継ぎ、
+/// この端末の分は作り直す。
+pub(crate) fn merge_destinations(
+    seen: Option<&Profile>,
+    others: &[DeviceListEntry],
+    own: Vec<Destination>,
+) -> Vec<Destination> {
+    let mut out = own;
+    if let Some(p) = seen {
+        for dst in &p.destinations {
+            if others.iter().any(|e| e.device_id == dst.device_id) && !out.contains(dst) {
+                out.push(dst.clone());
+            }
+        }
+    }
+    out.truncate(MAX_DESTINATIONS * kamelio_client::social::MAX_LINKED_DEVICES);
+    out
+}
+
+#[derive(Serialize)]
+pub struct DeviceInfo {
+    pub device: String,
+    pub this: bool,
+    pub added: u64,
+}
+
+#[derive(Serialize)]
+pub struct DevicesView {
+    pub devices: Vec<DeviceInfo>,
+    pub revoked: bool,
+}
+
+#[tauri::command]
+pub fn list_devices(state: tauri::State<AppState>) -> Result<DevicesView, String> {
+    let (own, created) = with_client(&state, |c| {
+        Ok((
+            hex_encode(&c.account().device().device_id()),
+            c.account().created_at(),
+        ))
+    })?;
+    let d = state.app_data.lock().map_err(|_| "lock poisoned")?;
+    let mut devices = vec![DeviceInfo {
+        device: own,
+        this: true,
+        added: created,
+    }];
+    devices.extend(d.own_devices.iter().map(|o| DeviceInfo {
+        device: o.device_hex.clone(),
+        this: false,
+        added: o.added,
+    }));
+    Ok(DevicesView {
+        devices,
+        revoked: d.device_revoked,
+    })
+}
+
+/// 自分の別端末を解除する(端末リストから外して出し直す)。
+#[tauri::command(async)]
+pub fn revoke_device(device: String, state: tauri::State<AppState>) -> Result<(), String> {
+    revoke_device_core(&state, device)
+}
+
+pub(crate) fn revoke_device_core(state: &AppState, device: String) -> Result<(), String> {
+    let hex = device.trim().to_ascii_lowercase();
+    let own = with_client(state, |c| {
+        Ok(hex_encode(&c.account().device().device_id()))
+    })?;
+    if hex == own {
+        return Err("この端末自身は解除できません".into());
+    }
+    {
+        let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
+        with_app_data(state, |d| {
+            d.own_devices.retain(|o| o.device_hex != hex);
+            if !d.revoked_devices.contains(&hex) {
+                d.revoked_devices.push(hex.clone());
+            }
+            super::social::push_notif(
+                d,
+                Notif {
+                    id: format!("device_revoked:{hex}"),
+                    kind: "device_revoked".into(),
+                    actor_hex: String::new(),
+                    post_key: String::new(),
+                    text: hex.clone(),
+                    at: now(),
+                },
+            );
+        })?;
+        crate::persist_vault_locked(state)?;
+    }
+    publish_identity_core(state, None)
+}
+
+// ---------------------------------------------------------------------------
+// リンクのランデブー(一時メールボックス)
+// ---------------------------------------------------------------------------
+
+const LINK_PREFIX: &str = "kamelio://link?";
+const RDV_MAGIC: &[u8; 8] = b"KMLRDV01";
+/// リンクの手続きの有効時間。過ぎたら最初からやり直す。
+const LINK_TTL_SECS: u64 = 30 * 60;
+/// 転送するアプリデータの上限(メールボックスの 1 通の上限 1 MiB に収める)。
+const MAX_TRANSFER_APP_BYTES: usize = 800 * 1024;
+/// 届いていないかもしれない挨拶・端末情報を送り直す間隔(秒)。
+const RDV_RESEND_SECS: u64 = 15;
+
+fn rdv_master(k: &[u8; 16], who: &str) -> Result<Zeroizing<[u8; 32]>, String> {
+    kamelio_crypto::hkdf::derive_key32(None, k, "kamelio-link-mailbox-v1", who.as_bytes())
+        .map_err(|_| "kdf failed".to_string())
+}
+
+/// 一時メールボックスの ID と、読み出し・受領確認・削除のケイパビリティ。
+type RdvCaps = (Vec<u8>, [Zeroizing<[u8; 32]>; 3]);
+
+fn rdv_caps(master: &[u8; 32], node: &str) -> Result<RdvCaps, String> {
+    let node_id = node.as_bytes();
+    let mbox = mailbox_id_for(master, node_id).to_vec();
+    let cap = |op| {
+        mailbox::derive_capability(master, node_id, &mbox, op)
+            .map(|c| Zeroizing::new(*c))
+            .map_err(|_| "capability".to_string())
+    };
+    Ok((
+        mbox.clone(),
+        [
+            cap(MailboxOp::Read)?,
+            cap(MailboxOp::Ack)?,
+            cap(MailboxOp::Delete)?,
+        ],
+    ))
+}
+
+fn rdv_register(state: &AppState, node: &str, master: &[u8; 32]) -> Result<(), String> {
+    let (mbox, [r, a, d]) = rdv_caps(master, node)?;
+    let mut conn = connect_node(state, node)?;
+    conn.register(&mbox, &r, &a, &d)
+        .map_err(|_| "register failed".to_string())
+}
+
+fn rdv_deposit(state: &AppState, node: &str, master: &[u8; 32], blob: &[u8]) -> Result<(), String> {
+    let (mbox, _) = rdv_caps(master, node)?;
+    let mut conn = connect_node(state, node)?;
+    conn.deposit(&mbox, blob, now() + 3600)
+        .map(|_| ())
+        .map_err(|_| "deposit failed".to_string())
+}
+
+/// 受信箱の中身を取り、読めたものは受領確認して消す(戻り値は中身)。
+fn rdv_take(state: &AppState, node: &str, master: &[u8; 32]) -> Result<Vec<Vec<u8>>, String> {
+    let (mbox, [read, ack, _]) = rdv_caps(master, node)?;
+    let mut conn = connect_node(state, node)?;
+    let (ch, exp) = conn
+        .challenge()
+        .map_err(|_| "challenge failed".to_string())?;
+    let proof = mailbox::prove(&read, &mbox, &mailbox::ProofRequest::Read, &ch, exp);
+    let envs = conn
+        .fetch(&mbox, &proof, &ch, exp)
+        .map_err(|_| "fetch failed".to_string())?;
+    let mut ids: Vec<[u8; 32]> = Vec::new();
+    let mut out = Vec::new();
+    for (id, blob) in envs {
+        if let Ok(a) = <[u8; 32]>::try_from(id.as_slice()) {
+            ids.push(a);
+            out.push(blob);
+        }
+    }
+    if !ids.is_empty() {
+        if let Ok((ch, exp)) = conn.challenge() {
+            let proof = mailbox::prove(&ack, &mbox, &mailbox::ProofRequest::Ack(&ids), &ch, exp);
+            let _ = conn.ack(&mbox, &ids, &proof, &ch, exp);
+        }
+    }
+    Ok(out)
+}
+
+/// ランデブーの 1 通を暗号化する。鍵は (秘密, 方向, 番号) から導くので、同じ番号で
+/// 別の内容を封じないこと(再送は同じバイト列を送り直す)。ノンスは鍵の一意性に頼る。
+fn rdv_seal(k: &[u8; 16], dir: &str, counter: u32, pt: &[u8]) -> Result<Vec<u8>, String> {
+    let ctx = [dir.as_bytes(), &counter.to_be_bytes()].concat();
+    let key = kamelio_crypto::hkdf::derive_key32(None, k, "kamelio-link-rendezvous-v1", &ctx)
+        .map_err(|_| "kdf failed".to_string())?;
+    let header = [&RDV_MAGIC[..], dir.as_bytes(), &counter.to_be_bytes()].concat();
+    let ct = kamelio_crypto::aead::encrypt(&key, &[0u8; 12], &header, pt)
+        .map_err(|_| "seal failed".to_string())?;
+    Ok([header, ct].concat())
+}
+
+fn rdv_open(k: &[u8; 16], dir: &str, blob: &[u8]) -> Option<(u32, Zeroizing<Vec<u8>>)> {
+    let hl = RDV_MAGIC.len() + dir.len() + 4;
+    if blob.len() < hl || &blob[..8] != RDV_MAGIC || &blob[8..8 + dir.len()] != dir.as_bytes() {
+        return None;
+    }
+    let counter = u32::from_be_bytes(blob[hl - 4..hl].try_into().ok()?);
+    if counter > 1 {
+        return None;
+    }
+    let ctx = [dir.as_bytes(), &counter.to_be_bytes()].concat();
+    let key =
+        kamelio_crypto::hkdf::derive_key32(None, k, "kamelio-link-rendezvous-v1", &ctx).ok()?;
+    let pt = kamelio_crypto::aead::decrypt(&key, &[0u8; 12], &blob[..hl], &blob[hl..]).ok()?;
+    Some((counter, Zeroizing::new(pt)))
+}
+
+fn parse_link_code(code: &str) -> Option<(String, Zeroizing<[u8; 16]>)> {
+    let q = code.trim().strip_prefix(LINK_PREFIX)?;
+    let mut node = None;
+    let mut k = None;
+    for part in q.split('&') {
+        let Some((key, v)) = part.split_once('=') else {
+            continue;
+        };
+        match key {
+            "n" if valid_node_addr(v) => node = Some(v.to_string()),
+            "k" => {
+                let b = hex_decode(&v.to_ascii_lowercase())?;
+                k = Some(Zeroizing::new(<[u8; 16]>::try_from(b.as_slice()).ok()?));
+            }
+            _ => {}
+        }
+    }
+    Some((node?, k?))
+}
+
+fn code_groups(code: &str) -> Vec<String> {
+    code.split(' ').map(str::to_string).collect()
+}
+
+// ---------------------------------------------------------------------------
+// 新しい端末の側
+// ---------------------------------------------------------------------------
+
+pub struct JoinState {
+    node: String,
+    k: Zeroizing<[u8; 16]>,
+    device: Option<DeviceKeys>,
+    joiner: Option<LinkJoiner>,
+    qr_bytes: Vec<u8>,
+    info_blob: Option<Vec<u8>>,
+    info_sent_at: u64,
+    channel: Option<LinkChannel>,
+    account: Option<AccountId>,
+    acceptor_vk: Option<Vec<u8>>,
+    code: Option<String>,
+    transfer: Option<Zeroizing<Vec<u8>>>,
+    started: u64,
+}
+
+#[derive(Serialize)]
+pub struct LinkStatus {
+    /// "waiting"(相手を待っている)/ "verify"(コードを照合)/ "ready"(受け取り済み)/
+    /// "done"(完了)/ "expired"。
+    pub phase: String,
+    pub code: Vec<String>,
+}
+
+fn link_nodes(state: &AppState) -> Vec<String> {
+    let own = own_node_addrs(state);
+    let mut out: Vec<String> = state
+        .app_data
+        .lock()
+        .map(|d| effective_nodes(&d, &own))
+        .unwrap_or_default();
+    for n in builtin_seeds().into_iter().chain(read_seed_file(state)) {
+        if !out.contains(&n) && !is_own_node(&n, &own) {
+            out.push(n);
+        }
+    }
+    out
+}
+
+/// 新しい端末でリンクを始める。既存の端末に入力してもらうリンクコードを返す。
+#[tauri::command(async)]
+pub fn link_join_start(state: tauri::State<AppState>) -> Result<String, String> {
+    link_join_start_core(&state)
+}
+
+pub(crate) fn link_join_start_core(state: &AppState) -> Result<String, String> {
+    crate::ensure_single_instance(state)?;
+    let k: Zeroizing<[u8; 16]> = Zeroizing::new(kamelio_crypto::rng::random_bytes());
+    let mj = rdv_master(&k, "j")?;
+    let ma = rdv_master(&k, "a")?;
+    let mut chosen = None;
+    let mut last_err = String::from("no nodes configured");
+    for node in link_nodes(state) {
+        match rdv_register(state, &node, &mj).and_then(|_| rdv_register(state, &node, &ma)) {
+            Ok(()) => {
+                chosen = Some(node);
+                break;
+            }
+            Err(e) => last_err = e,
+        }
+    }
+    let node = chosen.ok_or(last_err)?;
+    let device = DeviceKeys::generate(now());
+    let joiner = LinkJoiner::new(&device);
+    let qr_bytes = joiner
+        .qr_payload()
+        .encode()
+        .map_err(|_| "encode failed".to_string())?;
+    let code = format!("{LINK_PREFIX}n={node}&k={}", hex_encode(&k[..]));
+    *state.link_join.lock().map_err(|_| "lock poisoned")? = Some(JoinState {
+        node,
+        k,
+        device: Some(device),
+        joiner: Some(joiner),
+        qr_bytes,
+        info_blob: None,
+        info_sent_at: 0,
+        channel: None,
+        account: None,
+        acceptor_vk: None,
+        code: None,
+        transfer: None,
+        started: now(),
+    });
+    Ok(code)
+}
+
+/// 新しい端末: 既存の端末からの応答を確かめる(画面から数秒ごとに呼ぶ)。
+#[tauri::command(async)]
+pub fn link_join_poll(state: tauri::State<AppState>) -> Result<LinkStatus, String> {
+    link_join_poll_core(&state)
+}
+
+pub(crate) fn link_join_poll_core(state: &AppState) -> Result<LinkStatus, String> {
+    let (node, k) = {
+        let g = state.link_join.lock().map_err(|_| "lock poisoned")?;
+        let j = g.as_ref().ok_or("no link in progress")?;
+        if now().saturating_sub(j.started) > LINK_TTL_SECS {
+            return Ok(LinkStatus {
+                phase: "expired".into(),
+                code: Vec::new(),
+            });
+        }
+        (j.node.clone(), Zeroizing::new(*j.k))
+    };
+    let mj = rdv_master(&k, "j")?;
+    let ma = rdv_master(&k, "a")?;
+    let blobs = rdv_take(state, &node, &mj)?;
+    let mut g = state.link_join.lock().map_err(|_| "lock poisoned")?;
+    let j = g.as_mut().ok_or("no link in progress")?;
+    for blob in blobs {
+        let Some((counter, pt)) = rdv_open(&k, "a2j", &blob) else {
+            continue;
+        };
+        if counter == 0 && j.joiner.is_some() {
+            // 既存の端末の挨拶: アカウント・一時公開鍵・端末検証鍵。
+            let Ok(v) = kamelio_cbor::decode(&pt) else {
+                continue;
+            };
+            let (Some(acc), Some(eph), Some(vk_bytes)) = (
+                v.get_bytes("account")
+                    .and_then(|b| <[u8; 32]>::try_from(b).ok()),
+                v.get_bytes("eph")
+                    .and_then(|b| <[u8; 32]>::try_from(b).ok()),
+                v.get_bytes("vk"),
+            ) else {
+                continue;
+            };
+            let Ok(vk) = HybridVerifyingKey::from_bytes(vk_bytes) else {
+                continue;
+            };
+            let Some(joiner) = j.joiner.take() else {
+                continue;
+            };
+            let Ok((channel, code)) = joiner.complete(&eph, &vk, &acc) else {
+                continue;
+            };
+            let Some(device) = j.device.as_ref() else {
+                continue;
+            };
+            let info = kamelio_cbor::encode(&kamelio_cbor::Value::map(vec![
+                ("v", kamelio_cbor::Value::Uint(1)),
+                ("qr", kamelio_cbor::Value::bytes(j.qr_bytes.clone())),
+                (
+                    "ikx",
+                    kamelio_cbor::Value::bytes(
+                        device.ikx_secret().public_key().to_bytes().to_vec(),
+                    ),
+                ),
+                (
+                    "pq",
+                    kamelio_cbor::Value::bytes(device.public_keys().pq_encapsulation),
+                ),
+            ]))
+            .map_err(|_| "encode failed".to_string())?;
+            j.info_blob = Some(rdv_seal(&k, "j2a", 0, &info)?);
+            j.channel = Some(channel);
+            j.account = Some(acc);
+            j.acceptor_vk = Some(vk_bytes.to_vec());
+            j.code = Some(code);
+        } else if counter == 1 && j.transfer.is_none() {
+            if let Some(ch) = j.channel.as_mut() {
+                if let Ok(inner) = ch.open(&pt) {
+                    j.transfer = Some(inner);
+                }
+            }
+        }
+    }
+    // 自分の情報を既存の端末へ送る(届くまで同じバイト列を送り直す。受け取った側は
+    // 受領確認で消すので、重複は相手の受信箱に溜まらない)。
+    if j.transfer.is_none() && now().saturating_sub(j.info_sent_at) >= RDV_RESEND_SECS {
+        if let Some(blob) = j.info_blob.clone() {
+            j.info_sent_at = now();
+            drop(g);
+            let _ = rdv_deposit(state, &node, &ma, &blob);
+            g = state.link_join.lock().map_err(|_| "lock poisoned")?;
+        }
+    }
+    let j = g.as_ref().ok_or("no link in progress")?;
+    let code = j.code.as_deref().map(code_groups).unwrap_or_default();
+    let phase = if j.transfer.is_some() {
+        "ready"
+    } else if j.code.is_some() {
+        "verify"
+    } else {
+        "waiting"
+    };
+    Ok(LinkStatus {
+        phase: phase.into(),
+        code,
+    })
+}
+
+/// 新しい端末: 受け取った内容でアカウントを作る(利用者がコードの一致を確かめた後)。
+#[tauri::command(async)]
+pub fn link_join_finish(
+    password: String,
+    app: tauri::AppHandle,
+    state: tauri::State<AppState>,
+) -> Result<(), String> {
+    link_join_finish_core(&state, password)?;
+    // 端末リスト・プロフィールに自分を載せて出し直す(既存の端末も載せているはずだが、
+    // 届いていなくてもこの端末から載せる)。時間がかかるので別スレッドで行う。
+    spawn_publish(&app);
+    Ok(())
+}
+
+/// 端末リスト・プロフィールの公開を別スレッドで行う(リンクの直後)。
+fn spawn_publish(app: &tauri::AppHandle) {
+    let handle = app.clone();
+    crate::platform::spawn("kamelio-link-publish", move || {
+        use tauri::Manager;
+        let st = handle.state::<AppState>();
+        let _ = publish_identity_core(&st, None);
+    });
+}
+
+pub(crate) fn link_join_finish_core(state: &AppState, password: String) -> Result<(), String> {
+    let password = Zeroizing::new(password);
+    if password.len() < 8 {
+        return Err("password too short".into());
+    }
+    let mut js = state
+        .link_join
+        .lock()
+        .map_err(|_| "lock poisoned")?
+        .take()
+        .ok_or("no link in progress")?;
+    let result = (|| -> Result<(kamelio_client::Client, Zeroizing<[u8; 32]>, AppData), String> {
+        let transfer = js.transfer.as_ref().ok_or("link not ready")?;
+        let account_id = js.account.ok_or("link not ready")?;
+        let a_vk =
+            HybridVerifyingKey::from_bytes(js.acceptor_vk.as_deref().ok_or("link not ready")?)
+                .map_err(|_| "bad link".to_string())?;
+        let v = kamelio_cbor::decode(transfer).map_err(|_| "bad link".to_string())?;
+        if v.get_uint("v") != Some(1) {
+            return Err("bad link".into());
+        }
+        let link = LinkTransfer::decode(v.get_bytes("link").ok_or("bad link")?)
+            .map_err(|_| "bad link".to_string())?;
+        let entropy: Zeroizing<[u8; 32]> = Zeroizing::new(
+            v.get_bytes("entropy")
+                .and_then(|b| <[u8; 32]>::try_from(b).ok())
+                .ok_or("bad link")?,
+        );
+        let device = js.device.take().ok_or("link not ready")?;
+        // 承認は既存の端末の鍵で署名され、この端末の鍵を指していること。
+        link.device_link
+            .verify(&a_vk)
+            .map_err(|_| "bad link".to_string())?;
+        if link.device_link.payload.new_device_id != device.device_id()
+            || link.device_link.payload.account != account_id
+        {
+            return Err("bad link".into());
+        }
+        // 受け取った種から作ったルート鍵が、挨拶で名乗ったアカウントのものであること。
+        let seeds = kamelio_core::recovery::derive_root_seeds(&entropy)
+            .map_err(|_| "bad link".to_string())?;
+        let (account, _next) = kamelio_core::account::Account::from_parts(&seeds, device, now())
+            .map_err(|_| "bad link".to_string())?;
+        if account.account_id() != account_id
+            || account.root().verifying_key().to_bytes() != link.root_verify_key
+        {
+            return Err("bad link".into());
+        }
+        let app = app_data_from_cbor(v.get_bytes("app").unwrap_or(&[]));
+        Ok((kamelio_client::Client::new(account, PREKEY_STOCK, PREKEY_STOCK), entropy, app))
+    })();
+    let (client, entropy, app_data) = result?;
+    crate::install_linked_account(state, client, entropy, password, app_data)
+}
+
+#[tauri::command]
+pub fn link_join_cancel(state: tauri::State<AppState>) {
+    if let Ok(mut g) = state.link_join.lock() {
+        *g = None;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 既存の端末の側
+// ---------------------------------------------------------------------------
+
+pub struct AcceptState {
+    node: String,
+    k: Zeroizing<[u8; 16]>,
+    acceptor: Option<LinkAcceptor>,
+    hello_blob: Vec<u8>,
+    hello_sent_at: u64,
+    channel: Option<LinkChannel>,
+    code: Option<String>,
+    /// 封をした転送(再試行では同じバイト列を送る。封じ直すと同じ鍵で別の内容を
+    /// 暗号化することになる)と、新しい端末の項目。
+    transfer_blob: Option<(Vec<u8>, DeviceListEntry)>,
+    qr: Option<QrPayload>,
+    ikx: [u8; 32],
+    pq: Vec<u8>,
+    gen: u64,
+    done: bool,
+    started: u64,
+}
+
+/// 既存の端末: 新しい端末のリンクコードを受け付け、挨拶を送る。
+#[tauri::command(async)]
+pub fn link_accept_start(code: String, state: tauri::State<AppState>) -> Result<(), String> {
+    link_accept_start_core(&state, code)
+}
+
+pub(crate) fn link_accept_start_core(state: &AppState, code: String) -> Result<(), String> {
+    let (node, k) = parse_link_code(&code).ok_or("bad link code")?;
+    // コードのノードが手元のネットワークを指すなら、自分で設定したノードに限る
+    // (知らない人のコードで手元のネットワークへ接続させない)。
+    if !kamelio_delivery::routable_discovered_addr(&node) && !link_nodes(state).contains(&node) {
+        return Err("bad link code".into());
+    }
+    let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
+    if state
+        .app_data
+        .lock()
+        .map(|d| d.device_revoked)
+        .unwrap_or(false)
+    {
+        return Err("device revoked".into());
+    }
+    let count = state
+        .app_data
+        .lock()
+        .map(|d| d.own_devices.len())
+        .unwrap_or(0);
+    if count + 1 >= kamelio_client::social::MAX_LINKED_DEVICES {
+        return Err("リンクできる端末の上限(5 台)に達しています".into());
+    }
+    let acceptor = LinkAcceptor::new();
+    let hello = with_client(state, |c| {
+        kamelio_cbor::encode(&kamelio_cbor::Value::map(vec![
+            ("v", kamelio_cbor::Value::Uint(1)),
+            (
+                "account",
+                kamelio_cbor::Value::bytes(c.account().account_id().to_vec()),
+            ),
+            (
+                "eph",
+                kamelio_cbor::Value::bytes(acceptor.ephemeral_public().to_vec()),
+            ),
+            (
+                "vk",
+                kamelio_cbor::Value::bytes(c.account().device().verifying_key().to_bytes()),
+            ),
+        ]))
+        .map_err(|_| "encode failed".to_string())
+    })?;
+    let hello_blob = rdv_seal(&k, "a2j", 0, &hello)?;
+    let mj = rdv_master(&k, "j")?;
+    rdv_deposit(state, &node, &mj, &hello_blob)?;
+    *state.link_accept.lock().map_err(|_| "lock poisoned")? = Some(AcceptState {
+        node,
+        k,
+        acceptor: Some(acceptor),
+        hello_blob,
+        hello_sent_at: now(),
+        channel: None,
+        code: None,
+        transfer_blob: None,
+        qr: None,
+        ikx: [0u8; 32],
+        pq: Vec::new(),
+        gen,
+        done: false,
+        started: now(),
+    });
+    Ok(())
+}
+
+/// 既存の端末: 新しい端末の情報を待ち、検証コードを出す。
+#[tauri::command(async)]
+pub fn link_accept_poll(state: tauri::State<AppState>) -> Result<LinkStatus, String> {
+    link_accept_poll_core(&state)
+}
+
+pub(crate) fn link_accept_poll_core(state: &AppState) -> Result<LinkStatus, String> {
+    let (node, k, waiting) = {
+        let g = state.link_accept.lock().map_err(|_| "lock poisoned")?;
+        let a = g.as_ref().ok_or("no link in progress")?;
+        if a.done {
+            return Ok(LinkStatus {
+                phase: "done".into(),
+                code: Vec::new(),
+            });
+        }
+        if now().saturating_sub(a.started) > LINK_TTL_SECS {
+            return Ok(LinkStatus {
+                phase: "expired".into(),
+                code: Vec::new(),
+            });
+        }
+        (a.node.clone(), Zeroizing::new(*a.k), a.code.is_none())
+    };
+    if waiting {
+        let ma = rdv_master(&k, "a")?;
+        let blobs = rdv_take(state, &node, &ma)?;
+        let mut g = state.link_accept.lock().map_err(|_| "lock poisoned")?;
+        let a = g.as_mut().ok_or("no link in progress")?;
+        for blob in blobs {
+            let Some((0, pt)) = rdv_open(&k, "j2a", &blob) else {
+                continue;
+            };
+            let Ok(v) = kamelio_cbor::decode(&pt) else {
+                continue;
+            };
+            let (Some(qr_b), Some(ikx), Some(pq)) = (
+                v.get_bytes("qr"),
+                v.get_bytes("ikx")
+                    .and_then(|b| <[u8; 32]>::try_from(b).ok()),
+                v.get_bytes("pq"),
+            ) else {
+                continue;
+            };
+            let Ok(qr) = QrPayload::decode(qr_b) else {
+                continue;
+            };
+            if pq.len() != kamelio_crypto::mlkem::EK_LEN {
+                continue;
+            }
+            let Some(acceptor) = a.acceptor.take() else {
+                continue;
+            };
+            let accepted = with_client(state, |c| {
+                acceptor
+                    .accept(&qr, c.account().device(), &c.account().account_id())
+                    .map_err(|_| "link failed".to_string())
+            });
+            let Ok((channel, code)) = accepted else {
+                continue;
+            };
+            a.channel = Some(channel);
+            a.code = Some(code);
+            a.qr = Some(qr);
+            a.ikx = ikx;
+            a.pq = pq.to_vec();
+            break;
+        }
+        if a.code.is_none() && now().saturating_sub(a.hello_sent_at) >= RDV_RESEND_SECS {
+            // 挨拶がまだ届いていないかもしれないので送り直す(同じバイト列)。
+            a.hello_sent_at = now();
+            let blob = a.hello_blob.clone();
+            drop(g);
+            let mj = rdv_master(&k, "j")?;
+            let _ = rdv_deposit(state, &node, &mj, &blob);
+        }
+    }
+    let g = state.link_accept.lock().map_err(|_| "lock poisoned")?;
+    let a = g.as_ref().ok_or("no link in progress")?;
+    Ok(match &a.code {
+        Some(c) => LinkStatus {
+            phase: "verify".into(),
+            code: code_groups(c),
+        },
+        None => LinkStatus {
+            phase: "waiting".into(),
+            code: Vec::new(),
+        },
+    })
+}
+
+/// 転送するアプリデータ(連絡先・ノード・プロフィール・ブロック・最近の DM など)。
+fn transfer_app_data(d: &AppData, this_device: OwnDevice) -> Vec<u8> {
+    let mut t = AppData::new();
+    t.nodes = d.nodes.clone();
+    t.discovered_nodes = d.discovered_nodes.clone();
+    t.lookup_nodes = d.lookup_nodes.clone();
+    t.contacts = d.contacts.clone();
+    t.comm_mode = d.comm_mode;
+    t.profile_name = d.profile_name.clone();
+    t.profile_bio = d.profile_bio.clone();
+    t.profile_avatar = d.profile_avatar.clone();
+    t.profile_lookup_done = true;
+    t.blocked = d.blocked.clone();
+    t.blocked_vks = d.blocked_vks.clone();
+    t.device_list_version = d.device_list_version;
+    t.my_likes = d.my_likes.clone();
+    t.my_reposts = d.my_reposts.clone();
+    t.bookmarks = d.bookmarks.clone();
+    t.own_attachments = d.own_attachments.clone();
+    t.revoked_devices = d.revoked_devices.clone();
+    t.own_devices = d.own_devices.clone();
+    t.own_devices.push(this_device);
+    t.messages = d.messages.clone();
+    // 上限に収まるまで古いものから落とす(DM の履歴 → ブックマーク)。
+    loop {
+        let bytes = app_data_to_cbor(&t);
+        if bytes.len() <= MAX_TRANSFER_APP_BYTES {
+            return bytes;
+        }
+        if !t.messages.is_empty() {
+            let drop = (t.messages.len() / 4).max(1);
+            t.messages.drain(..drop);
+        } else if !t.bookmarks.is_empty() {
+            t.bookmarks.clear();
+        } else {
+            t.my_likes.clear();
+            t.my_reposts.clear();
+            let bytes = app_data_to_cbor(&t);
+            return if bytes.len() <= MAX_TRANSFER_APP_BYTES {
+                bytes
+            } else {
+                Vec::new()
+            };
+        }
+    }
+}
+
+/// 既存の端末: 利用者がコードの一致を確かめたので、承認と鍵の種・アプリデータを送る。
+#[tauri::command(async)]
+pub fn link_accept_confirm(
+    app: tauri::AppHandle,
+    state: tauri::State<AppState>,
+) -> Result<(), String> {
+    link_accept_confirm_core(&state)?;
+    spawn_publish(&app);
+    Ok(())
+}
+
+pub(crate) fn link_accept_confirm_core(state: &AppState) -> Result<(), String> {
+    let (node, k, gen) = {
+        let g = state.link_accept.lock().map_err(|_| "lock poisoned")?;
+        let a = g.as_ref().ok_or("no link in progress")?;
+        if a.code.is_none() {
+            return Err("link not ready".into());
+        }
+        (a.node.clone(), Zeroizing::new(*a.k), a.gen)
+    };
+    if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
+        return Err("account switched".into());
+    }
+    let now = now();
+    let entropy = state
+        .entropy
+        .lock()
+        .map_err(|_| "lock poisoned")?
+        .as_ref()
+        .map(|e| Zeroizing::new(**e))
+        .ok_or("locked")?;
+    let (blob, new_entry) = {
+        let mut g = state.link_accept.lock().map_err(|_| "lock poisoned")?;
+        let a = g.as_mut().ok_or("no link in progress")?;
+        if let Some(t) = &a.transfer_blob {
+            t.clone()
+        } else {
+            let qr = a.qr.clone().ok_or("link not ready")?;
+            let (transfer, this_device) = with_client(state, |c| {
+                let t = LinkTransfer::build(
+                    c.account().device(),
+                    &c.account().account_id(),
+                    &c.account().root().verifying_key(),
+                    &qr,
+                    a.ikx,
+                    a.pq.clone(),
+                    now,
+                )
+                .map_err(|_| "link failed".to_string())?;
+                let pk = c.account().device().public_keys();
+                let this = DeviceListEntry {
+                    device_id: pk.device_id(),
+                    verify_key: pk.verify.to_bytes(),
+                    ikx_public: pk.ikx.to_bytes(),
+                    pq_encapsulation: pk.pq_encapsulation,
+                    added_epoch: c.account().created_at(),
+                };
+                Ok((t, this))
+            })?;
+            let app_bytes = {
+                let d = state.app_data.lock().map_err(|_| "lock poisoned")?;
+                transfer_app_data(&d, own_of(&this_device, this_device.added_epoch))
+            };
+            let payload = Zeroizing::new(
+                kamelio_cbor::encode_secret(&Zeroizing::new(kamelio_cbor::Value::map(vec![
+                    ("v", kamelio_cbor::Value::Uint(1)),
+                    (
+                        "link",
+                        kamelio_cbor::Value::bytes(
+                            transfer.encode().map_err(|_| "encode failed".to_string())?,
+                        ),
+                    ),
+                    ("entropy", kamelio_cbor::Value::bytes(entropy.to_vec())),
+                    ("app", kamelio_cbor::Value::bytes(app_bytes)),
+                ])))
+                .map_err(|_| "encode failed".to_string())?,
+            );
+            let ch = a.channel.as_mut().ok_or("link not ready")?;
+            let sealed = ch.seal(&payload).map_err(|_| "seal failed".to_string())?;
+            let new_entry = DeviceListEntry {
+                device_id: qr.device_id,
+                verify_key: qr.device_verify_key.clone(),
+                ikx_public: a.ikx,
+                pq_encapsulation: a.pq.clone(),
+                added_epoch: now,
+            };
+            let t = (rdv_seal(&k, "a2j", 1, &sealed)?, new_entry);
+            a.transfer_blob = Some(t.clone());
+            t
+        }
+    };
+    let mj = rdv_master(&k, "j")?;
+    rdv_deposit(state, &node, &mj, &blob)?;
+    // 新しい端末を自分の端末として覚え、端末リストに載せて出し直す。
+    {
+        let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
+        if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
+            return Err("account switched".into());
+        }
+        let hex = hex_encode(&new_entry.device_id);
+        with_app_data(state, |d| {
+            d.revoked_devices.retain(|r| *r != hex);
+            d.own_devices.retain(|o| o.device_hex != hex);
+            d.own_devices.push(own_of(&new_entry, now));
+            super::social::push_notif(
+                d,
+                Notif {
+                    id: format!("device_linked:{hex}"),
+                    kind: "device_linked".into(),
+                    actor_hex: String::new(),
+                    post_key: String::new(),
+                    text: hex.clone(),
+                    at: now,
+                },
+            );
+        })?;
+        crate::persist_vault_locked(state)?;
+    }
+    if let Ok(mut g) = state.link_accept.lock() {
+        if let Some(a) = g.as_mut() {
+            a.done = true;
+            a.channel = None;
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn link_accept_cancel(state: tauri::State<AppState>) {
+    if let Ok(mut g) = state.link_accept.lock() {
+        *g = None;
+    }
+}
+
+#[cfg(all(test, not(kamelio_web)))]
+mod tests {
+    use super::*;
+
+    fn entry(byte: u8) -> DeviceListEntry {
+        let dk = DeviceKeys::generate(byte as u64);
+        let pk = dk.public_keys();
+        DeviceListEntry {
+            device_id: pk.device_id(),
+            verify_key: pk.verify.to_bytes(),
+            ikx_public: pk.ikx.to_bytes(),
+            pq_encapsulation: pk.pq_encapsulation,
+            added_epoch: byte as u64,
+        }
+    }
+
+    fn list(version: u64, created_at: u64, devices: Vec<DeviceListEntry>) -> DeviceList {
+        DeviceList {
+            account: [1u8; 32],
+            version,
+            created_at,
+            expires_at: created_at + 1000,
+            next_root_commitment: [0u8; 32],
+            devices,
+        }
+    }
+
+    #[test]
+    fn merge_keeps_other_devices_and_detects_revocation() {
+        let me = entry(1);
+        let other = entry(2);
+        let mut d = AppData::new();
+        // まだ公開していない端末: ノードのリストの他端末を引き継ぐ。
+        let l = list(3, 100, vec![other.clone()]);
+        let out = merge_devices(&mut d, &me.device_id, Some(&l)).unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(d.own_devices.len(), 1);
+        // 自分が v3 を公開した後で、自分の載っていない v4 が出た → 解除された。
+        d.own_dl_published = 3;
+        let l4 = list(4, 200, vec![other.clone()]);
+        assert!(merge_devices(&mut d, &me.device_id, Some(&l4)).is_err());
+        assert!(d.device_revoked);
+    }
+
+    #[test]
+    fn merge_drops_devices_removed_elsewhere_but_keeps_new_links() {
+        let me = entry(1);
+        let removed = entry(2);
+        let fresh = entry(3);
+        let mut d = AppData::new();
+        d.own_dl_published = 5;
+        d.own_devices = vec![own_of(&removed, 50), own_of(&fresh, 500)];
+        // 別端末が v6(時刻 300)で removed を外した。fresh はその後(500)にリンクした。
+        let l = list(6, 300, vec![me.clone()]);
+        let out = merge_devices(&mut d, &me.device_id, Some(&l)).unwrap();
+        let ids: Vec<_> = out.iter().map(|e| e.device_id).collect();
+        assert_eq!(ids, vec![fresh.device_id]);
+        // 自分で解除した端末は、ノードのリストに残っていても戻さない。
+        d.revoked_devices.push(hex_encode(&fresh.device_id));
+        let l7 = list(7, 600, vec![me.clone(), fresh.clone()]);
+        d.own_dl_published = 7;
+        assert!(merge_devices(&mut d, &me.device_id, Some(&l7))
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn rendezvous_is_directional_and_bound_to_the_secret() {
+        let k = [5u8; 16];
+        let blob = rdv_seal(&k, "a2j", 0, b"hello").unwrap();
+        assert_eq!(&*rdv_open(&k, "a2j", &blob).unwrap().1, b"hello");
+        // 方向違い・秘密違い・改ざんは開けない。
+        assert!(rdv_open(&k, "j2a", &blob).is_none());
+        assert!(rdv_open(&[6u8; 16], "a2j", &blob).is_none());
+        let mut bad = blob.clone();
+        let last = bad.len() - 1;
+        bad[last] ^= 1;
+        assert!(rdv_open(&k, "a2j", &bad).is_none());
+        let code = format!("kamelio://link?n=8.8.4.4:9393&k={}", "ab".repeat(16));
+        let (node, kk) = parse_link_code(&code).unwrap();
+        assert_eq!(node, "8.8.4.4:9393");
+        assert_eq!(*kk, [0xab; 16]);
+        assert!(parse_link_code("kamelio://link?n=8.8.4.4:9393&k=00").is_none());
+    }
+}

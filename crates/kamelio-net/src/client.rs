@@ -4,7 +4,8 @@ use crate::protocol::{RemoveOp, Request, Response, MAX_FRAME_LEN};
 use kamelio_crypto::mac::HMAC_LEN;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 const CLIENT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(30);

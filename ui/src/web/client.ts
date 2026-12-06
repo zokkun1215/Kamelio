@@ -1,0 +1,121 @@
+// ブラウザ版: エンジン(WebAssembly)を動かす Web Worker との窓口。
+//
+// 鍵・Vault・暗号処理はすべて Worker の中に閉じ、ここはコマンドの受け渡しだけをする。
+// 配信元が kamelio のノード(`/kamelio-node.json` に応答する)なら、そのノードを
+// 中継口として使う(HTTPS のページから http:// のノードを直接は呼べないため)。
+
+type Pending = { resolve: (v: unknown) => void; reject: (e: unknown) => void };
+
+let worker: Worker | null = null;
+let seq = 0;
+const pending = new Map<number, Pending>();
+let fatal: string | null = null;
+let markReady: () => void = () => {};
+const ready = new Promise<void>((r) => {
+  markReady = r;
+});
+
+interface GatewayConfig {
+  /** 配信元ノードの基底 URL(末尾 /)。ノードから配信されていなければ null。 */
+  base: string | null;
+  /** 配信元ノードが他ノードへの中継を許すか。 */
+  relay: boolean;
+  /** 公式シードを使わない(配信元ノードの --web-isolated、または開発時の VITE_KAMELIO_ISOLATED=1)。 */
+  isolated: boolean;
+  /** 配信元ノードのアドレス(IP:ポート)。シードとして使う。 */
+  seed: string | null;
+}
+
+const IP_PORT = /^(\d{1,3}(\.\d{1,3}){3}|\[[0-9a-fA-F:]+\]):\d{1,5}$/;
+
+async function gatewayConfig(): Promise<GatewayConfig> {
+  const devIsolated = import.meta.env.VITE_KAMELIO_ISOLATED === "1";
+  try {
+    const r = await fetch(new URL("kamelio-node.json", location.href), { cache: "no-store" });
+    if (r.ok) {
+      const j = await r.json();
+      if (j && j.kamelio === 1) {
+        const advertise = typeof j.advertise === "string" ? j.advertise : null;
+        return {
+          base: new URL(".", location.href).href,
+          relay: j.gateway === true,
+          isolated: j.isolated === true || devIsolated,
+          seed: advertise ?? (IP_PORT.test(location.host) ? location.host : null),
+        };
+      }
+    }
+  } catch {
+    // ノードから配信されていない(開発サーバー・静的ホスティング)。
+  }
+  return { base: null, relay: false, isolated: devIsolated, seed: null };
+}
+
+function fail(reason: string) {
+  fatal = reason;
+  for (const p of pending.values()) p.reject(reason);
+  pending.clear();
+  markReady();
+}
+
+function start() {
+  if (worker) return;
+  worker = new Worker(new URL("./engine.worker.ts", import.meta.url), { type: "module" });
+  worker.onmessage = (e: MessageEvent) => {
+    const m = e.data;
+    if (m?.type === "ready") {
+      markReady();
+      return;
+    }
+    if (m?.type === "fatal") {
+      fail(String(m.error));
+      return;
+    }
+    const p = pending.get(m?.id);
+    if (!p) return;
+    pending.delete(m.id);
+    if (m.ok) p.resolve(m.value);
+    else p.reject(m.error);
+  };
+  worker.onerror = (e) => {
+    fail(`エンジンを起動できませんでした: ${e.message || "unknown error"}`);
+  };
+  // 保存領域を勝手に消されないよう、ブラウザに永続化を求める(断られても動く)。
+  try {
+    void navigator.storage?.persist?.();
+  } catch {
+    // 非対応
+  }
+  void gatewayConfig().then((cfg) => worker?.postMessage({ type: "init", ...cfg }));
+}
+
+export async function webInvoke(cmd: string, args?: Record<string, unknown>): Promise<unknown> {
+  start();
+  await ready;
+  if (fatal) throw fatal;
+  return new Promise((resolve, reject) => {
+    seq += 1;
+    const id = seq;
+    pending.set(id, { resolve, reject });
+    worker?.postMessage({ type: "call", id, cmd, args: JSON.stringify(args ?? {}) });
+  });
+}
+
+// 不具合の調査用: localStorage の kamelio-debug を "1" にすると、コンソールから
+// `__kamelioDebug.invoke("poll_messages")` のようにコマンドを直接呼べる。
+// (同じページのスクリプトはもともと Worker に何でも頼めるので、権限は増えない。)
+try {
+  if (localStorage.getItem("kamelio-debug") === "1") {
+    (globalThis as unknown as { __kamelioDebug: unknown }).__kamelioDebug = { invoke: webInvoke };
+  }
+} catch {
+  // localStorage が使えない環境
+}
+
+export function webEngineError(): string | null {
+  return fatal;
+}
+
+export function webEngineReady(): Promise<void> {
+  start();
+  return ready;
+}

@@ -1,0 +1,427 @@
+// 添付(画像)の保管と取得(§21)。
+//
+// 画像は添付ごとの乱数鍵でチャンク暗号化し(kamelio-core::attachment)、暗号文を
+// 断片に分けてノードに置く。断片のキーは内容の SHA-256(内容アドレス)なので、
+// ノードや第三者が差し替えても取得側のハッシュ照合で見抜ける。断片の並び
+// (目録)も同じく内容アドレスで置き、参照文字列には目録のハッシュと復号鍵を載せる。
+//
+// 参照の形式: `km1|<mime>|<平文長>|<チャンク数>|<目録 SHA-256>|<鍵>|<平文 SHA-256>`
+// 参照は復号鍵を含むので、DM では E2EE メッセージの中だけで渡す。公開投稿・
+// プロフィールでは参照ごと公開する(誰でも見られる画像になる — 投稿と同じ扱い)。
+
+use super::*;
+use kamelio_core::attachment::{decrypt_attachment, encrypt_attachment, AttachmentManifest};
+
+/// 1 断片の上限。ノードの 1 オブジェクト上限(256 KiB)より小さくする。
+const PIECE_LEN: usize = 200 * 1024;
+/// 添付 1 件の平文の上限。
+pub(crate) const MAX_MEDIA_BYTES: usize = 5 * 1024 * 1024;
+/// 断片数の上限(暗号文はチャンクごとに 20 バイト程度増える)。
+const MAX_PIECES: usize = MAX_MEDIA_BYTES / PIECE_LEN + 4;
+/// アップロード先のノード数の上限。
+const MAX_UPLOAD_NODES: usize = 4;
+/// 断片の保管期限(ノードの上限 90 日より短く、投稿と同じ 30 日)。
+const MEDIA_TTL_SECS: u64 = 30 * 86400;
+/// 復号済み画像の手元キャッシュの上限(バイト、data URL の文字数)。
+const MAX_CACHE_BYTES: usize = 48 * 1024 * 1024;
+
+/// 受け付ける画像の種類。中身の先頭バイトで判定し、利用者・相手の申告は信用しない
+/// (SVG などスクリプトを含みうる形式は扱わない)。
+fn sniff_mime(b: &[u8]) -> Option<&'static str> {
+    if b.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]) {
+        Some("image/png")
+    } else if b.starts_with(&[0xff, 0xd8, 0xff]) {
+        Some("image/jpeg")
+    } else if b.starts_with(b"GIF87a") || b.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if b.len() >= 12 && &b[..4] == b"RIFF" && &b[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+/// 解釈済みの添付参照。
+pub(crate) struct MediaRef {
+    pub mime: &'static str,
+    pub len: u64,
+    pub chunks: u32,
+    pub index: [u8; 32],
+    pub key: zeroize::Zeroizing<[u8; 32]>,
+    pub hash: [u8; 32],
+}
+
+/// 参照を解釈する(相手由来の文字列なので、形式・上限をすべて検査する)。
+pub(crate) fn parse_ref(s: &str) -> Option<MediaRef> {
+    if s.len() > 400 {
+        return None;
+    }
+    let mut it = s.split('|');
+    if it.next()? != "km1" {
+        return None;
+    }
+    let mime = match it.next()? {
+        "image/png" => "image/png",
+        "image/jpeg" => "image/jpeg",
+        "image/gif" => "image/gif",
+        "image/webp" => "image/webp",
+        _ => return None,
+    };
+    let len: u64 = it.next()?.parse().ok()?;
+    let chunks: u32 = it.next()?.parse().ok()?;
+    let index = hex_to_32(it.next()?)?;
+    let key = zeroize::Zeroizing::new(hex_to_32(it.next()?)?);
+    let hash = hex_to_32(it.next()?)?;
+    if it.next().is_some() || len == 0 || len > MAX_MEDIA_BYTES as u64 {
+        return None;
+    }
+    let expected = (len as usize)
+        .div_ceil(kamelio_core::attachment::CHUNK_SIZE)
+        .max(1);
+    if chunks as usize != expected {
+        return None;
+    }
+    Some(MediaRef {
+        mime,
+        len,
+        chunks,
+        index,
+        key,
+        hash,
+    })
+}
+
+// --- base64(標準アルファベット。依存を増やさないため自前で持つ) ---
+
+const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+pub(crate) fn b64_encode(data: &[u8]) -> String {
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+        out.push(B64[(n >> 18) as usize & 63] as char);
+        out.push(B64[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            B64[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            B64[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+pub(crate) fn b64_decode(s: &str) -> Option<Vec<u8>> {
+    fn val(c: u8) -> Option<u32> {
+        match c {
+            b'A'..=b'Z' => Some((c - b'A') as u32),
+            b'a'..=b'z' => Some((c - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((c - b'0' + 52) as u32),
+            b'+' | b'-' => Some(62),
+            b'/' | b'_' => Some(63),
+            _ => None,
+        }
+    }
+    let bytes: Vec<u8> = s.bytes().filter(|c| !c.is_ascii_whitespace()).collect();
+    let trimmed: &[u8] = {
+        let mut end = bytes.len();
+        while end > 0 && bytes[end - 1] == b'=' {
+            end -= 1;
+        }
+        &bytes[..end]
+    };
+    if trimmed.len() % 4 == 1 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(trimmed.len() * 3 / 4);
+    for chunk in trimmed.chunks(4) {
+        let mut n = 0u32;
+        for (i, &c) in chunk.iter().enumerate() {
+            n |= val(c)? << (18 - 6 * i);
+        }
+        out.push((n >> 16) as u8);
+        if chunk.len() > 2 {
+            out.push((n >> 8) as u8);
+        }
+        if chunk.len() > 3 {
+            out.push(n as u8);
+        }
+    }
+    Some(out)
+}
+
+/// 画像を暗号化してノードに置き、参照を返す。`data` は base64(データ URL の
+/// 接頭辞つきでもよい)。種類は中身から判定する。
+#[tauri::command(async)]
+pub fn upload_media(data: String, state: tauri::State<AppState>) -> Result<String, String> {
+    upload_media_core(&state, data)
+}
+
+pub(crate) fn upload_media_core(state: &AppState, data: String) -> Result<String, String> {
+    let raw = data.split_once(',').map(|(_, b)| b).unwrap_or(&data);
+    if raw.len() > MAX_MEDIA_BYTES / 3 * 4 + 16 {
+        return Err("media too large".into());
+    }
+    let plain = zeroize::Zeroizing::new(b64_decode(raw).ok_or("bad media data")?);
+    if plain.is_empty() || plain.len() > MAX_MEDIA_BYTES {
+        return Err("media too large".into());
+    }
+    let mime = sniff_mime(&plain).ok_or("unsupported media")?;
+    let (blob, manifest) = encrypt_attachment(&plain).map_err(|_| "encrypt failed".to_string())?;
+    let pieces: Vec<&[u8]> = blob.chunks(PIECE_LEN).collect();
+    if pieces.len() > MAX_PIECES {
+        return Err("media too large".into());
+    }
+    let mut index = Vec::with_capacity(pieces.len() * 32);
+    let mut objects: Vec<([u8; 32], &[u8])> = Vec::with_capacity(pieces.len() + 1);
+    for p in &pieces {
+        let h = kamelio_crypto::hash::sha256(p);
+        index.extend_from_slice(&h);
+        objects.push((h, p));
+    }
+    let index_hash = kamelio_crypto::hash::sha256(&index);
+    objects.push((index_hash, &index));
+
+    let own = own_node_addrs(state);
+    let nodes = state
+        .app_data
+        .lock()
+        .map_err(|_| "lock poisoned")
+        .map(|d| effective_nodes(&d, &own))?;
+    if nodes.is_empty() {
+        return Err("no nodes configured".into());
+    }
+    let stored = put_objects(state, &nodes, &objects);
+    if stored == 0 {
+        return Err("どのノードにも画像を置けませんでした".into());
+    }
+    Ok(format!(
+        "km1|{mime}|{}|{}|{}|{}|{}",
+        manifest.plaintext_len,
+        manifest.chunk_count,
+        hex_encode(&index_hash),
+        hex_encode(&manifest.key[..]),
+        hex_encode(&manifest.plaintext_hash),
+    ))
+}
+
+/// 断片をノードに置く。全断片を置けたノードの数を返す。
+fn put_objects(state: &AppState, nodes: &[String], objects: &[([u8; 32], &[u8])]) -> usize {
+    let now = now();
+    let mut ok_nodes = 0usize;
+    for addr in nodes.iter().take(MAX_UPLOAD_NODES) {
+        let Ok(mut conn) = connect_node(state, addr) else {
+            continue;
+        };
+        // 版は時刻にする: 内容アドレス検査に未対応の古いノードでも、同じ内容の
+        // 再公開(期限の延長)を新しい版として受け付けてもらえる。
+        let all = objects.iter().all(|(h, b)| {
+            conn.put_object(
+                kamelio_net::protocol::objkind::ATTACHMENT,
+                h,
+                now,
+                b,
+                now + MEDIA_TTL_SECS,
+            )
+            .is_ok()
+        });
+        if all {
+            ok_nodes += 1;
+        }
+    }
+    ok_nodes
+}
+
+/// 内容アドレスのオブジェクトを、ハッシュが合うものが見つかるまでノードを順に当たって得る。
+fn get_verified(
+    conns: &mut [(String, Option<BoxedNodeClient>)],
+    state: &AppState,
+    hash: &[u8; 32],
+) -> Option<Vec<u8>> {
+    for (addr, conn) in conns.iter_mut() {
+        if conn.is_none() {
+            *conn = connect_node(state, addr).ok();
+        }
+        let Some(c) = conn.as_mut() else { continue };
+        match c.get_object(kamelio_net::protocol::objkind::ATTACHMENT, hash) {
+            Ok(Some((_v, b))) if kamelio_crypto::hash::sha256(&b) == *hash => return Some(b),
+            Ok(_) | Err(kamelio_net::client::NetError::NodeError(_)) => {}
+            Err(_) => *conn = None,
+        }
+    }
+    None
+}
+
+/// 参照の画像を取得・復号し、データ URL で返す(手元のメモリにだけ一時保持する)。
+#[tauri::command(async)]
+pub fn get_media(r: String, state: tauri::State<AppState>) -> Result<String, String> {
+    get_media_core(&state, r)
+}
+
+pub(crate) fn get_media_core(state: &AppState, r: String) -> Result<String, String> {
+    if let Ok(cache) = state.media_cache.lock() {
+        if let Some((_, url)) = cache.iter().find(|(k, _)| *k == r) {
+            return Ok(url.clone());
+        }
+    }
+    let m = parse_ref(&r).ok_or("bad media ref")?;
+    let own = own_node_addrs(state);
+    let nodes = state
+        .app_data
+        .lock()
+        .map_err(|_| "lock poisoned")
+        .map(|d| search_nodes(&d, &own))?;
+    let mut conns: Vec<(String, Option<BoxedNodeClient>)> =
+        nodes.into_iter().map(|a| (a, None)).collect();
+    let index = get_verified(&mut conns, state, &m.index).ok_or("media not found")?;
+    if index.is_empty() || index.len() % 32 != 0 || index.len() / 32 > MAX_PIECES {
+        return Err("bad media index".into());
+    }
+    let mut blob = Vec::new();
+    for h in index.chunks(32) {
+        let mut hash = [0u8; 32];
+        hash.copy_from_slice(h);
+        let piece = get_verified(&mut conns, state, &hash).ok_or("media not found")?;
+        if blob.len() + piece.len() > MAX_MEDIA_BYTES * 2 {
+            return Err("bad media".into());
+        }
+        blob.extend_from_slice(&piece);
+    }
+    let manifest = AttachmentManifest {
+        key: zeroize::Zeroizing::new(*m.key),
+        plaintext_hash: m.hash,
+        plaintext_len: m.len,
+        chunk_count: m.chunks,
+    };
+    let plain =
+        decrypt_attachment(&blob, &manifest).map_err(|_| "media decrypt failed".to_string())?;
+    // 申告と中身の種類が違うもの(画像に見せかけた別形式)は表示しない。
+    if sniff_mime(&plain) != Some(m.mime) {
+        return Err("bad media type".into());
+    }
+    let url = format!("data:{};base64,{}", m.mime, b64_encode(&plain));
+    if let Ok(mut cache) = state.media_cache.lock() {
+        cache.push_back((r, url.clone()));
+        let mut total: usize = cache.iter().map(|(k, v)| k.len() + v.len()).sum();
+        while total > MAX_CACHE_BYTES {
+            let Some((k, v)) = cache.pop_front() else {
+                break;
+            };
+            total -= k.len() + v.len();
+        }
+    }
+    Ok(url)
+}
+
+/// 自分が公開した添付(投稿・アバター)の保管期限を延ばす(全ノードに置き直す)。
+/// 1 件でも全ノードで見つからないものは延長しようがないので飛ばす。
+pub(crate) fn refresh_own_media(state: &AppState, gen: u64) -> Result<(), String> {
+    let own = own_node_addrs(state);
+    let (refs, nodes) = {
+        let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
+        if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
+            return Err("account switched".into());
+        }
+        let d = state.app_data.lock().map_err(|_| "lock poisoned")?;
+        (d.own_attachments.clone(), effective_nodes(&d, &own))
+    };
+    if nodes.is_empty() {
+        return Err("no nodes configured".into());
+    }
+    let mut conns: Vec<(String, Option<BoxedNodeClient>)> =
+        nodes.iter().map(|a| (a.clone(), None)).collect();
+    for r in &refs {
+        if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
+            return Err("account switched".into());
+        }
+        let Some(m) = parse_ref(r) else { continue };
+        let Some(index) = get_verified(&mut conns, state, &m.index) else {
+            continue;
+        };
+        if index.is_empty() || index.len() % 32 != 0 || index.len() / 32 > MAX_PIECES {
+            continue;
+        }
+        let mut objects: Vec<([u8; 32], Vec<u8>)> = Vec::new();
+        let mut complete = true;
+        for h in index.chunks(32) {
+            let mut hash = [0u8; 32];
+            hash.copy_from_slice(h);
+            match get_verified(&mut conns, state, &hash) {
+                Some(b) => objects.push((hash, b)),
+                None => {
+                    complete = false;
+                    break;
+                }
+            }
+        }
+        if !complete {
+            continue;
+        }
+        objects.push((m.index, index));
+        let borrowed: Vec<([u8; 32], &[u8])> =
+            objects.iter().map(|(h, b)| (*h, b.as_slice())).collect();
+        put_objects(state, &nodes, &borrowed);
+    }
+    Ok(())
+}
+
+/// 自分の添付を期限延長の対象として覚える(新しいものを先頭に、上限つき)。
+pub(crate) fn remember_own_attachments(d: &mut AppData, refs: &[String]) {
+    for r in refs {
+        d.own_attachments.retain(|x| x != r);
+        d.own_attachments.insert(0, r.clone());
+    }
+    d.own_attachments.truncate(MAX_OWN_ATTACHMENTS);
+}
+
+#[cfg(all(test, not(kamelio_web)))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64_roundtrip() {
+        for n in 0..40usize {
+            let data: Vec<u8> = (0..n).map(|i| (i * 37 + 11) as u8).collect();
+            assert_eq!(b64_decode(&b64_encode(&data)).unwrap(), data);
+        }
+        assert_eq!(b64_encode(b"Man"), "TWFu");
+        assert_eq!(b64_decode("TWE=").unwrap(), b"Ma");
+        assert!(b64_decode("@@@@").is_none());
+    }
+
+    #[test]
+    fn media_refs_are_validated() {
+        let ok = format!(
+            "km1|image/png|10|1|{}|{}|{}",
+            "aa".repeat(32),
+            "bb".repeat(32),
+            "cc".repeat(32)
+        );
+        assert!(parse_ref(&ok).is_some());
+        // 種類・長さ・チャンク数の不整合、余計な欄は拒否する。
+        let svg = ok.replace("image/png", "image/svg+xml");
+        assert!(parse_ref(&svg).is_none());
+        let chunks = ok.replace("|10|1|", "|10|2|");
+        assert!(parse_ref(&chunks).is_none());
+        assert!(parse_ref(&format!("{ok}|x")).is_none());
+        let huge = ok.replace("|10|1|", &format!("|{}|1|", MAX_MEDIA_BYTES + 1));
+        assert!(parse_ref(&huge).is_none());
+    }
+
+    #[test]
+    fn only_raster_images_are_sniffed() {
+        assert_eq!(sniff_mime(&[0xff, 0xd8, 0xff, 0xe0]), Some("image/jpeg"));
+        assert_eq!(sniff_mime(b"GIF89a...."), Some("image/gif"));
+        assert_eq!(sniff_mime(b"<svg xmlns"), None);
+        assert_eq!(sniff_mime(b"RIFF\0\0\0\0WEBPVP8 "), Some("image/webp"));
+    }
+}

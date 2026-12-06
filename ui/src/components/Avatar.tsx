@@ -1,30 +1,38 @@
-import React from "react";
+import { useMedia } from "./Media";
 
 // DESIGN.md §4 Avatar: 完全な円、40px 基準
-// kamelio ではアバター画像は添付配布だが、スキャフォールドでは
-// アカウント ID から決定的に色を生成したイニシャルアバターを使う
+// アバター画像は暗号化添付(プロフィールの avatar_ref)。無い・読み込めないときは
+// アカウント ID から決定的に色を決めたイニシャルを出す。
 export function Avatar({
   name,
   seed,
   size = 40,
   src,
+  avatarRef,
 }: {
   name: string;
   seed?: string;
   size?: number;
+  /** 表示済みのデータ URL(編集中のプレビューなど)。 */
   src?: string;
+  /** プロフィールのアバター参照。 */
+  avatarRef?: string;
 }) {
-  if (src) {
+  const { url } = useMedia(src ? null : avatarRef || null);
+  const image = src || url;
+  if (image) {
     return (
       <img
-        src={src}
-        alt={name}
+        src={image}
+        alt=""
+        aria-hidden="true"
         style={{
           width: size,
           height: size,
           borderRadius: "var(--radius-pill)",
           objectFit: "cover",
           flexShrink: 0,
+          display: "block",
         }}
       />
     );
@@ -36,7 +44,7 @@ export function Avatar({
     hash = (hash * 31 + key.charCodeAt(i)) >>> 0;
   }
   const color = ["#1d9bf0", "#00ba7c", "#f91880", "#c7a500", "#7856ff", "#e0653f"][hash % 6];
-  const initial = name.trim().charAt(0) || "?";
+  const initial = [...name.trim()][0] || "?";
   return (
     <div
       aria-hidden="true"

@@ -2158,6 +2158,7 @@ dependencies = [
  "kamelio-cbor",
  "kamelio-core",
  "kamelio-crypto",
+ "web-time",
  "zeroize",
 ]
 
@@ -2180,6 +2181,7 @@ dependencies = [
  "kamelio-core",
  "kamelio-crypto",
  "kamelio-delivery",
+ "web-time",
  "zeroize",
 ]
 

@@ -1,0 +1,557 @@
+//! ブラウザ版の platform(ui/src-tauri/src/platform.rs と同じ名前・同じ型)。
+//!
+//! - ファイル: Web Worker が開いた OPFS の同期アクセスハンドル 2 つ(`__kamelioHost.store*`)
+//!   の上に、追記型の仮想ファイルシステムを作る。書き込みは追記してから flush し、
+//!   成功を確かめてから返す(永続化規律: Vault の保存が確定してから送信する)。
+//!   同期アクセスハンドルは同じオリジンの 1 つの Worker しか開けないので、
+//!   2 つ目のタブは起動できない(単一インスタンスの保証を兼ねる)。
+//! - 通信: ノードの HTTP 受け口(`POST /rpc`)へ同期 XHR(Worker 内なので許される)。
+//! - スレッド: 作れないので、`spawn` は後回しのキューに積み、コマンドの応答を返した
+//!   後に `run_deferred` が順に実行する。
+//! - Tor: 使えない(Onion/Strict モードでは接続しない — フェイルクローズ)。
+
+use kamelio_net::BoxedNodeClient;
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::path::Path;
+use wasm_bindgen::prelude::*;
+
+#[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(js_namespace = __kamelioHost, js_name = storeRead)]
+    fn host_store_read(slot: u32) -> Vec<u8>;
+    #[wasm_bindgen(js_namespace = __kamelioHost, js_name = storeWrite)]
+    fn host_store_write(slot: u32, at: f64, data: &[u8]) -> bool;
+    #[wasm_bindgen(js_namespace = __kamelioHost, js_name = storeTruncate)]
+    fn host_store_truncate(slot: u32, len: f64) -> bool;
+    #[wasm_bindgen(js_namespace = __kamelioHost, js_name = rpc)]
+    fn host_rpc(addr: &str, body: &[u8]) -> Option<Vec<u8>>;
+    #[wasm_bindgen(js_namespace = console, js_name = error)]
+    pub(crate) fn console_error(s: &str);
+}
+
+/// 単一インスタンスの保証(ブラウザ版では OPFS の同期ハンドルの専有が担う)。
+pub struct InstanceLock;
+
+pub const DIR_SYNC_FAILED: &str = "dir sync failed";
+
+thread_local! {
+    static ISOLATED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SEEDS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+/// 起動時の設定(配信元ノードが宣言した分離モードと、配信元ノード自身のアドレス)。
+pub fn configure(isolated: bool, seed: Option<String>) {
+    ISOLATED.with(|c| c.set(isolated));
+    SEEDS.with(|s| *s.borrow_mut() = seed.into_iter().collect());
+}
+
+pub fn isolated_mode() -> bool {
+    ISOLATED.with(|c| c.get())
+}
+
+pub fn extra_seeds() -> Vec<String> {
+    SEEDS.with(|s| s.borrow().clone())
+}
+
+pub fn now_secs() -> u64 {
+    (js_sys::Date::now() / 1000.0) as u64
+}
+
+// ---------------------------------------------------------------------------
+// 仮想ファイルシステム
+// ---------------------------------------------------------------------------
+
+const MAGIC: &[u8; 8] = b"KMLWEBV1";
+const HEADER_LEN: u64 = 24;
+const CHECK_LEN: usize = 8;
+/// 1 件の上限(Vault の上限 16 MiB に余裕を持たせる)。
+const MAX_RECORD: usize = 64 * 1024 * 1024;
+const OP_PUT: u8 = 1;
+const OP_DEL: u8 = 2;
+
+fn check(data: &[u8]) -> [u8; CHECK_LEN] {
+    let h = kamelio_crypto::hash::sha256(data);
+    let mut out = [0u8; CHECK_LEN];
+    out.copy_from_slice(&h[..CHECK_LEN]);
+    out
+}
+
+fn header(gen: u64) -> Vec<u8> {
+    let mut h = Vec::with_capacity(HEADER_LEN as usize);
+    h.extend_from_slice(MAGIC);
+    h.extend_from_slice(&gen.to_le_bytes());
+    let c = check(&h);
+    h.extend_from_slice(&c);
+    h
+}
+
+fn parse_header(data: &[u8]) -> Option<u64> {
+    if data.len() < HEADER_LEN as usize || &data[..8] != MAGIC {
+        return None;
+    }
+    if check(&data[..16])[..] != data[16..24] {
+        return None;
+    }
+    let mut g = [0u8; 8];
+    g.copy_from_slice(&data[8..16]);
+    Some(u64::from_le_bytes(g))
+}
+
+fn record(op: u8, path: &str, data: &[u8]) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(3 + path.len() + data.len());
+    payload.push(op);
+    payload.extend_from_slice(&(path.len() as u16).to_le_bytes());
+    payload.extend_from_slice(path.as_bytes());
+    payload.extend_from_slice(data);
+    let mut rec = Vec::with_capacity(4 + payload.len() + CHECK_LEN);
+    rec.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    let c = check(&payload);
+    rec.extend_from_slice(&payload);
+    rec.extend_from_slice(&c);
+    rec
+}
+
+/// 記録の再生結果。
+#[derive(Debug, PartialEq, Eq)]
+enum Replay {
+    /// 有効な末尾の位置(その先は書き込み中の中断で切れた残り)。
+    End(usize),
+    /// 完全な形の記録が壊れていて、その後ろにもデータがある(途中の破損)。
+    /// 切り詰めると後ろの書き込み(新しい Vault)を捨てて巻き戻すことになるので扱わない。
+    Damaged,
+}
+
+/// 先頭から有効な記録を適用する。
+///
+/// 書き込みは常に末尾への追記なので、中断で壊れうるのは最後の 1 件だけ。止まった記録が
+/// 完全な長さを持ち、なおその後ろにデータが続くなら、途中が壊れている(巻き戻りの元)。
+fn replay(data: &[u8], files: &mut BTreeMap<String, Vec<u8>>) -> Replay {
+    let end = replay_until(data, files);
+    let Some(len_bytes) = data.get(end..end + 4) else {
+        return Replay::End(end);
+    };
+    let len = u32::from_le_bytes([len_bytes[0], len_bytes[1], len_bytes[2], len_bytes[3]]) as usize;
+    // wasm32 の usize は 32 ビットなので、足し算は桁あふれさせない。
+    let record_end = end.saturating_add(4).saturating_add(len).saturating_add(CHECK_LEN);
+    let complete = (3..=MAX_RECORD).contains(&len) && record_end < data.len();
+    if complete {
+        Replay::Damaged
+    } else {
+        Replay::End(end)
+    }
+}
+
+/// 有効な記録を順に適用し、止まった位置を返す。
+fn replay_until(data: &[u8], files: &mut BTreeMap<String, Vec<u8>>) -> usize {
+    let mut pos = HEADER_LEN as usize;
+    loop {
+        let Some(len_bytes) = data.get(pos..pos + 4) else {
+            return pos;
+        };
+        let len = u32::from_le_bytes([len_bytes[0], len_bytes[1], len_bytes[2], len_bytes[3]]) as usize;
+        if !(3..=MAX_RECORD).contains(&len) {
+            return pos;
+        }
+        let Some(payload) = data.get(pos + 4..pos + 4 + len) else {
+            return pos;
+        };
+        let Some(c) = data.get(pos + 4 + len..pos + 4 + len + CHECK_LEN) else {
+            return pos;
+        };
+        if check(payload)[..] != c[..] {
+            return pos;
+        }
+        let op = payload[0];
+        let plen = u16::from_le_bytes([payload[1], payload[2]]) as usize;
+        let Some(path) = payload.get(3..3 + plen).and_then(|p| std::str::from_utf8(p).ok()) else {
+            return pos;
+        };
+        let body = &payload[3 + plen..];
+        match op {
+            OP_PUT => {
+                files.insert(path.to_owned(), body.to_vec());
+            }
+            OP_DEL => {
+                files.remove(path);
+            }
+            _ => return pos,
+        }
+        pos += 4 + len + CHECK_LEN;
+    }
+}
+
+struct Store {
+    files: BTreeMap<String, Vec<u8>>,
+    slot: u32,
+    gen: u64,
+    end: u64,
+    /// 書き込みの失敗後、末尾の残骸を切り詰められなかった。以後は書き込まない
+    /// (残骸の後ろに追記すると、次の起動で途中の破損と区別できなくなる)。
+    broken: bool,
+}
+
+thread_local! {
+    static STORE: RefCell<Option<Store>> = const { RefCell::new(None) };
+    static DEFERRED: RefCell<Vec<Box<dyn FnOnce()>>> = RefCell::new(Vec::new());
+}
+
+const STORE_DAMAGED: &str =
+    "保存領域が壊れています。ブラウザのサイトデータを消すとリカバリーフレーズから復元できます";
+
+/// 使うスロットと世代を選ぶ(見出しの正しい側のうち世代の大きい方。どちらも無ければ None)。
+///
+/// 見出しの読めるスロットが無いのに中身がある = 壊れている。初期化するとアカウントを
+/// 黙って失うので断る(見出しより短い残骸は記録を含まない)。
+fn pick_slot(slots: &[Vec<u8>; 2]) -> Result<Option<(u32, u64)>, &'static str> {
+    let best = (0..2u32)
+        .filter_map(|i| parse_header(&slots[i as usize]).map(|g| (i, g)))
+        .max_by_key(|(_, g)| *g);
+    if best.is_none() && slots.iter().any(|d| d.len() >= HEADER_LEN as usize) {
+        return Err(STORE_DAMAGED);
+    }
+    Ok(best)
+}
+
+/// 保存領域を開いて中身を読み込む(起動時に 1 回)。
+pub fn open_store() -> Result<(), String> {
+    let slots = [host_store_read(0), host_store_read(1)];
+    let store = match pick_slot(&slots)? {
+        Some((slot, gen)) => {
+            let data = &slots[slot as usize];
+            let mut files = BTreeMap::new();
+            let end = match replay(data, &mut files) {
+                Replay::End(end) => end,
+                Replay::Damaged => return Err(STORE_DAMAGED.into()),
+            };
+            // 途中で切れた末尾(書き込み中の中断)は切り詰める。
+            if end < data.len() && !host_store_truncate(slot, end as f64) {
+                return Err("storage truncate failed".into());
+            }
+            // 反対側(古い世代・中断した書き直しの残り)は空にする(巻き戻りの元を残さない)。
+            let other = 1 - slot;
+            if !slots[other as usize].is_empty() && !host_store_truncate(other, 0.0) {
+                return Err("storage truncate failed".into());
+            }
+            Store {
+                files,
+                slot,
+                gen,
+                end: end as u64,
+                broken: false,
+            }
+        }
+        None => {
+            if !host_store_truncate(0, 0.0) || !host_store_write(0, 0.0, &header(1)) {
+                return Err("storage init failed".into());
+            }
+            Store {
+                files: BTreeMap::new(),
+                slot: 0,
+                gen: 1,
+                end: HEADER_LEN,
+                broken: false,
+            }
+        }
+    };
+    STORE.with(|s| *s.borrow_mut() = Some(store));
+    Ok(())
+}
+
+fn key(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+fn with_store<R>(f: impl FnOnce(&mut Store) -> R) -> Option<R> {
+    STORE.with(|s| s.borrow_mut().as_mut().map(f))
+}
+
+fn append(st: &mut Store, rec: &[u8]) -> Result<(), String> {
+    if st.broken {
+        return Err("storage write failed".into());
+    }
+    if !host_store_write(st.slot, st.end as f64, rec) {
+        // 途中まで書けた分は切り詰める。切り詰めにも失敗したら以後は書かない
+        // (残骸は末尾に残るので、次の起動で書き込み中の中断として捨てられる)。
+        if !host_store_truncate(st.slot, st.end as f64) {
+            st.broken = true;
+        }
+        return Err("storage write failed".into());
+    }
+    st.end += rec.len() as u64;
+    Ok(())
+}
+
+/// 書き直し: 生存データだけを反対側に書き、最後に見出しを書いて切り替える。
+/// 見出しを書く前に中断すれば、古い側がそのまま使われる。切り替えた後は古い側を
+/// 空にする(残すと、新しい側の見出しが壊れたときに古い世代 = 巻き戻った Vault で
+/// 起動してしまう。ラチェットの巻き戻りはノンスの再使用につながる)。
+fn compact(st: &mut Store) {
+    let live: u64 = st
+        .files
+        .iter()
+        .map(|(p, d)| (4 + 3 + p.len() + d.len() + CHECK_LEN) as u64)
+        .sum();
+    if st.end <= live * 2 + 4 * 1024 * 1024 {
+        return;
+    }
+    let other = 1 - st.slot;
+    let mut body = Vec::with_capacity(live as usize);
+    for (p, d) in &st.files {
+        body.extend_from_slice(&record(OP_PUT, p, d));
+    }
+    let gen = st.gen + 1;
+    if !host_store_truncate(other, 0.0)
+        || !host_store_write(other, HEADER_LEN as f64, &body)
+        || !host_store_write(other, 0.0, &header(gen))
+    {
+        return;
+    }
+    let old = st.slot;
+    st.slot = other;
+    st.gen = gen;
+    st.end = HEADER_LEN + body.len() as u64;
+    // 失敗しても新しい側が使われる(世代が大きい)。次の書き直しで再び空にする。
+    let _ = host_store_truncate(old, 0.0);
+}
+
+fn put(path: &Path, data: &[u8]) -> Result<(), String> {
+    let k = key(path);
+    if k.len() > u16::MAX as usize || data.len() + k.len() + 3 > MAX_RECORD {
+        return Err("file too large".into());
+    }
+    let rec = record(OP_PUT, &k, data);
+    with_store(|st| {
+        append(st, &rec)?;
+        st.files.insert(k, data.to_vec());
+        compact(st);
+        Ok(())
+    })
+    .unwrap_or_else(|| Err("storage not open".into()))
+}
+
+fn not_found() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::NotFound, "not found")
+}
+
+pub fn read(path: &Path) -> std::io::Result<Vec<u8>> {
+    with_store(|st| st.files.get(&key(path)).cloned())
+        .flatten()
+        .ok_or_else(not_found)
+}
+
+pub fn read_to_string(path: &Path) -> std::io::Result<String> {
+    String::from_utf8(read(path)?).map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "utf8"))
+}
+
+pub fn write(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    put(path, data).map_err(std::io::Error::other)
+}
+
+pub fn write_durable(path: &Path, data: &[u8]) -> Result<(), String> {
+    put(path, data)
+}
+
+pub fn remove(path: &Path) -> std::io::Result<()> {
+    let k = key(path);
+    with_store(|st| {
+        if !st.files.contains_key(&k) {
+            return Err(not_found());
+        }
+        append(st, &record(OP_DEL, &k, &[])).map_err(std::io::Error::other)?;
+        st.files.remove(&k);
+        Ok(())
+    })
+    .unwrap_or_else(|| Err(not_found()))
+}
+
+pub fn exists(path: &Path) -> bool {
+    with_store(|st| st.files.contains_key(&key(path))).unwrap_or(false)
+}
+
+pub fn list_dir_names(dir: &Path) -> Vec<String> {
+    let dir = key(dir);
+    let prefix = format!("{}/", dir.trim_end_matches('/'));
+    with_store(|st| {
+        st.files
+            .keys()
+            .filter_map(|k| k.strip_prefix(&prefix))
+            .filter(|rest| !rest.contains('/'))
+            .map(str::to_owned)
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+pub fn write_user_file(_path: &Path, _data: &[u8]) -> Result<(), String> {
+    Err("ブラウザ版では画面からダウンロードしてください".into())
+}
+
+pub fn acquire_instance_lock(_dir: &Path) -> Result<InstanceLock, String> {
+    Ok(InstanceLock)
+}
+
+pub fn remove_stale_temp_files(_dir: &Path, _min_age: std::time::Duration) {}
+
+// ---------------------------------------------------------------------------
+// 後回しの処理(スレッドの代わり)
+// ---------------------------------------------------------------------------
+
+pub fn spawn(_name: &str, f: impl FnOnce() + Send + 'static) -> bool {
+    DEFERRED.with(|q| q.borrow_mut().push(Box::new(f)));
+    true
+}
+
+/// 積まれた処理を実行する(実行中に積まれた分も、数回まで続けて)。
+pub fn run_deferred() {
+    for _ in 0..8 {
+        let tasks = DEFERRED.with(|q| std::mem::take(&mut *q.borrow_mut()));
+        if tasks.is_empty() {
+            return;
+        }
+        for t in tasks {
+            t();
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ノードへの接続
+// ---------------------------------------------------------------------------
+
+/// 書き込まれたフレームを、読み出しのときに HTTP で 1 往復して応答に差し替えるストリーム。
+struct HttpStream {
+    addr: String,
+    out: Vec<u8>,
+    inp: Vec<u8>,
+    pos: usize,
+}
+
+impl Write for HttpStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.out.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Read for HttpStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.pos >= self.inp.len() {
+            if self.out.is_empty() {
+                return Ok(0);
+            }
+            let resp = host_rpc(&self.addr, &self.out).ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "node unreachable")
+            })?;
+            self.out.clear();
+            self.inp = resp;
+            self.pos = 0;
+        }
+        let n = buf.len().min(self.inp.len() - self.pos);
+        buf[..n].copy_from_slice(&self.inp[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+pub fn connect_clearnet(addr: &str) -> Result<BoxedNodeClient, String> {
+    let stream = HttpStream {
+        addr: addr.to_owned(),
+        out: Vec::new(),
+        inp: Vec::new(),
+        pos: 0,
+    };
+    Ok(kamelio_net::NodeClient::over_stream(stream).boxed())
+}
+
+/// Tor は使えない(ブラウザは Tor 回線を張れない)。
+pub struct TorRuntime;
+
+/// 読み書きできないストリーム(Tor の代わり。作られることはない)。
+pub struct NoStream;
+
+impl Read for NoStream {
+    fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+        Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "tor unavailable"))
+    }
+}
+
+impl Write for NoStream {
+    fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+        Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "tor unavailable"))
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl TorRuntime {
+    pub fn bootstrap() -> Result<Self, &'static str> {
+        Err("ブラウザ版では Tor を使えません")
+    }
+    pub fn connect(&self, _addr: &kamelio_tor::addr::NodeAddr) -> Result<NoStream, &'static str> {
+        Err("ブラウザ版では Tor を使えません")
+    }
+}
+
+/// オニオンサービス(ブラウザ版では作られない)。
+pub struct OnionService;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn records_replay_and_stop_at_damage() {
+        let mut data = header(3);
+        data.extend_from_slice(&record(OP_PUT, "/kamelio/a", b"one"));
+        data.extend_from_slice(&record(OP_PUT, "/kamelio/b", b"two"));
+        data.extend_from_slice(&record(OP_DEL, "/kamelio/a", b""));
+        let good = data.len();
+        data.extend_from_slice(&record(OP_PUT, "/kamelio/c", b"three")[..10]);
+        assert_eq!(parse_header(&data), Some(3));
+        let mut files = BTreeMap::new();
+        assert_eq!(replay(&data, &mut files), Replay::End(good));
+        assert_eq!(files.len(), 1);
+        assert_eq!(files.get("/kamelio/b").map(Vec::as_slice), Some(&b"two"[..]));
+        // 検査値の壊れた記録で止まる。
+        let mut bad = header(1);
+        let mut r = record(OP_PUT, "/x", b"y");
+        let last = r.len() - 1;
+        r[last] ^= 1;
+        bad.extend_from_slice(&r);
+        let mut files = BTreeMap::new();
+        assert_eq!(replay(&bad, &mut files), Replay::End(HEADER_LEN as usize));
+        assert!(files.is_empty());
+        // 壊れた記録の後ろに続きがある = 途中の破損: 切り詰めずに断る(巻き戻り防止)。
+        bad.extend_from_slice(&record(OP_PUT, "/z", b"newer"));
+        let mut files = BTreeMap::new();
+        assert_eq!(replay(&bad, &mut files), Replay::Damaged);
+        // 見出しの検査。
+        let mut h = header(9);
+        h[9] ^= 1;
+        assert_eq!(parse_header(&h), None);
+    }
+
+    #[test]
+    fn slot_choice_prefers_newer_and_refuses_damage() {
+        let empty: Vec<u8> = Vec::new();
+        assert_eq!(pick_slot(&[empty.clone(), empty.clone()]), Ok(None));
+        // 見出しより短い残骸(初期化の中断)は記録を含まないので初期化してよい。
+        assert_eq!(pick_slot(&[vec![b'K'; 5], empty.clone()]), Ok(None));
+        assert_eq!(pick_slot(&[header(2), header(3)]), Ok(Some((1, 3))));
+        assert_eq!(pick_slot(&[header(4), header(3)]), Ok(Some((0, 4))));
+        // 書き直しの中断(見出しの無い側)は無視して古い側を使う。
+        let mut partial = vec![0u8; HEADER_LEN as usize];
+        partial.extend_from_slice(&record(OP_PUT, "/a", b"x"));
+        assert_eq!(pick_slot(&[header(5), partial.clone()]), Ok(Some((0, 5))));
+        // どちらの見出しも読めないのに中身がある: 黙って初期化しない。
+        let mut broken = header(5);
+        broken[0] ^= 1;
+        assert_eq!(pick_slot(&[broken, partial]), Err(STORE_DAMAGED));
+    }
+}

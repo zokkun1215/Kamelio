@@ -17,16 +17,19 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use web_time::Instant;
+
+pub use crate::http::HttpOptions;
 
 /// 同時接続数の上限。
 pub const MAX_CONNECTIONS: usize = 256;
 /// 読み書き 1 回あたりのタイムアウト(アイドル接続の切断)。
-const IO_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const IO_TIMEOUT: Duration = Duration::from_secs(30);
 /// 登録の応答前に、ジャーナルの同期を待つ上限。
 const SYNC_WAIT: Duration = Duration::from_secs(5);
 /// 1 フレームの受信に許す総時間。
-const FRAME_DEADLINE: Duration = Duration::from_secs(60);
+pub(crate) const FRAME_DEADLINE: Duration = Duration::from_secs(60);
 /// 1 接続の最大寿命。
 const MAX_CONN_LIFETIME: Duration = Duration::from_secs(600);
 /// フレーム受信時の読み込み単位。
@@ -105,6 +108,11 @@ fn root_key_object_valid(key: &[u8], object: &[u8]) -> bool {
         && kamelio_core::hybrid::key_id_of_bytes(object)[..] == key[..]
 }
 
+/// 添付断片の内容アドレス検査: キーは内容の SHA-256 であること。
+fn attachment_object_valid(key: &[u8], object: &[u8]) -> bool {
+    key.len() == 32 && kamelio_crypto::hash::sha256(object)[..] == key[..]
+}
+
 fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -115,13 +123,22 @@ fn now() -> u64 {
 /// メールボックスノードのサーバー。
 pub struct NodeServer {
     node: Arc<Mutex<MailboxNode>>,
+    /// 同じポートで受ける HTTP(ブラウザ版)の設定。
+    http: Arc<HttpOptions>,
 }
 
 impl NodeServer {
     pub fn new(node: MailboxNode) -> Self {
         NodeServer {
             node: Arc::new(Mutex::new(node)),
+            http: Arc::new(HttpOptions::default()),
         }
+    }
+
+    /// HTTP の受け口(静的ファイル・中継)の設定を変える。`/rpc` は設定によらず受ける。
+    pub fn with_http_options(mut self, opts: HttpOptions) -> Self {
+        self.http = Arc::new(opts);
+        self
     }
 
     /// 内部ノードへの参照(テスト・登録用)。
@@ -134,7 +151,7 @@ impl NodeServer {
         &self,
         stream: S,
     ) -> std::io::Result<()> {
-        handle_conn(stream, Arc::clone(&self.node))
+        handle_conn(stream, Arc::clone(&self.node), Arc::clone(&self.http))
     }
 
     pub fn node(&self) -> Arc<Mutex<MailboxNode>> {
@@ -188,12 +205,13 @@ impl NodeServer {
                 continue;
             };
             let node = Arc::clone(&self.node);
+            let http = Arc::clone(&self.http);
             // スレッド生成に失敗した場合はクロージャごとガードが破棄され、
             // カウンタは戻る(パニックしない Builder を使う)。
             let _ = std::thread::Builder::new().spawn(move || {
                 let _guard = guard;
                 let _source_guard = source_guard;
-                let _ = handle_conn(s, node);
+                let _ = handle_conn(s, node, http);
             });
         }
         Ok(())
@@ -320,8 +338,22 @@ impl NodeServer {
                 version,
                 object,
                 expires_at,
+            } if *kind == crate::protocol::objkind::ATTACHMENT
+                && !attachment_object_valid(key, object) =>
+            {
+                // 内容アドレスに合わないものは保管しない(他人の断片の枠を占有させない)。
+                let _ = (version, expires_at);
+                Response::Error("InvalidObject".into())
+            }
+            Request::PutObject {
+                kind,
+                key,
+                version,
+                object,
+                expires_at,
             } if *kind == crate::protocol::objkind::ROOT_KEY
-                || *kind == crate::protocol::objkind::POST =>
+                || *kind == crate::protocol::objkind::POST
+                || *kind == crate::protocol::objkind::ATTACHMENT =>
             match node.put_object(*kind, key, *version, object.clone(), *expires_at, t, true) {
                 // ルート鍵は内容が鍵から一意に決まり、投稿は不変(版は常に 1)。
                 // どちらも同じ内容の再公開は版に関係なく期限だけを延ばす(投稿者による
@@ -411,6 +443,7 @@ impl<S> IoTimeout for NoTimeout<S> {
 fn handle_conn<S: Read + Write + IoTimeout>(
     mut stream: S,
     node: Arc<Mutex<MailboxNode>>,
+    http: Arc<HttpOptions>,
 ) -> std::io::Result<()> {
     // 低速読み書きによるスレッド占有(slow-loris 系の枯渇)を防ぐ。
     // タイムアウトを設定できない接続は安全側で閉じる(無期限ブロックを避ける)。
@@ -428,6 +461,11 @@ fn handle_conn<S: Read + Write + IoTimeout>(
             Ok(b) => b,
             Err(_) => return Ok(()), // 切断・期限切れ
         };
+        // HTTP(ブラウザ版)はリクエスト行の英大文字で始まる。フレームの長さは
+        // 2 MiB 以下なので先頭バイトは必ず 0x00 で、取り違えは起きない。
+        if len_buf[0].is_ascii_uppercase() {
+            return crate::http::serve_http(&mut stream, &len_buf, &node, &http, conn_deadline);
+        }
         let len = u32::from_be_bytes([len_buf[0], len_buf[1], len_buf[2], len_buf[3]]);
         if len > MAX_FRAME_LEN {
             return Ok(()); // 過大フレームは接続を閉じる
@@ -464,7 +502,7 @@ fn handle_conn<S: Read + Write + IoTimeout>(
 
 /// TCP ストリームから総時間期限つきでフレーム本体を受信する。
 /// 各 read 前にソケットの read timeout を残り時間以下に縮める。
-fn read_frame_body_tcp<S: Read + Write + IoTimeout>(
+pub(crate) fn read_frame_body_tcp<S: Read + Write + IoTimeout>(
     stream: &mut S,
     len: usize,
     deadline: Instant,
@@ -498,7 +536,7 @@ fn read_frame_body_tcp<S: Read + Write + IoTimeout>(
 }
 
 /// TCP ストリームへ総時間期限つきで全バイトを送信する(Slow-Read DoS 対策)。
-fn write_frame_all_tcp<S: Read + Write + IoTimeout>(
+pub(crate) fn write_frame_all_tcp<S: Read + Write + IoTimeout>(
     stream: &mut S,
     data: &[u8],
     deadline: Instant,
@@ -638,6 +676,30 @@ mod tests {
             expires_at: now() + 3600,
         };
         assert!(matches!(NodeServer::handle(&node, &other), Response::Ok));
+    }
+
+    #[test]
+    fn attachment_objects_are_content_addressed() {
+        let node = Arc::new(Mutex::new(MailboxNode::new()));
+        let blob = vec![7u8; 4096];
+        let id = kamelio_crypto::hash::sha256(&blob).to_vec();
+        let put = |key: Vec<u8>, object: Vec<u8>, version: u64| Request::PutObject {
+            kind: crate::protocol::objkind::ATTACHMENT,
+            key,
+            version,
+            object,
+            expires_at: now() + 3600,
+        };
+        // 内容と合わないキーには置けない(他人の断片の差し替え・占有を防ぐ)。
+        assert!(matches!(NodeServer::handle(&node, &put(id.clone(), vec![8u8; 4096], 1)), Response::Error(_)));
+        assert!(matches!(NodeServer::handle(&node, &put(vec![1u8; 31], vec![], 1)), Response::Error(_)));
+        // 正しい内容は置け、同じ内容の再公開は版に関係なく期限の延長として受理される。
+        assert!(matches!(NodeServer::handle(&node, &put(id.clone(), blob.clone(), 5)), Response::Ok));
+        assert!(matches!(NodeServer::handle(&node, &put(id.clone(), blob.clone(), 1)), Response::Ok));
+        match NodeServer::handle(&node, &Request::GetObject { kind: crate::protocol::objkind::ATTACHMENT, key: id }) {
+            Response::Object { object, .. } => assert_eq!(object, blob),
+            other => panic!("unexpected {other:?}"),
+        }
     }
 
     #[test]

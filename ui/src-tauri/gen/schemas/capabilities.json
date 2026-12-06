@@ -1,1 +1,1 @@
-{}
+{"default":{"identifier":"default","description":"メインウィンドウの権限。ダイアログ(リカバリーフレーズの保存先選択)を許可する","local":true,"windows":["main"],"permissions":["core:default","dialog:default"]}}

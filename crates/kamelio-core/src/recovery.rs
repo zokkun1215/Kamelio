@@ -46,6 +46,13 @@ impl RecoveryPhrase {
         (RecoveryPhrase { phrase }, entropy)
     }
 
+    /// 保管済みのエントロピーからフレーズを作り直す(ロック解除中の再表示用)。
+    pub fn from_entropy(entropy: &[u8; ENTROPY_LEN]) -> Self {
+        RecoveryPhrase {
+            phrase: encode_entropy(entropy),
+        }
+    }
+
     /// フレーズ文字列を返す。表示は利用者の明示操作時のみとすること。
     pub fn as_str(&self) -> &str {
         &self.phrase

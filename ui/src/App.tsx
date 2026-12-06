@@ -2,7 +2,7 @@ import React from "react";
 import { Routes, Route, Navigate } from "react-router-dom";
 import { AppLayout } from "./components/AppLayout";
 import { useUiStore } from "./store";
-import { getStatus } from "./backend";
+import { getStatus, runtime } from "./backend";
 import { friendlyError } from "./format";
 import { Button } from "./components/Button";
 import { OnboardingScreen } from "./screens/Onboarding";
@@ -15,12 +15,15 @@ import { ConversationScreen } from "./screens/Conversation";
 import { GroupsScreen } from "./screens/Groups";
 import { ProfileScreen } from "./screens/Profile";
 import { SettingsScreen } from "./screens/Settings";
+import { PostDetailScreen } from "./screens/PostDetail";
+import { UserScreen } from "./screens/User";
 
 export default function App() {
   const onboarded = useUiStore((s) => s.onboarded);
   const unlocked = useUiStore((s) => s.unlocked);
   const setOnboarded = useUiStore((s) => s.setOnboarded);
   const setUnlocked = useUiStore((s) => s.setUnlocked);
+  const addingAccount = useUiStore((s) => s.addingAccount);
   const [phase, setPhase] = React.useState<"loading" | "ready" | "error">("loading");
   const [loadError, setLoadError] = React.useState("");
 
@@ -36,8 +39,13 @@ export default function App() {
       })
       .catch((e) => {
         const msg = String(e);
+        // ブラウザ版の起動失敗(別タブで使用中・保存領域に非対応など)は理由をそのまま出す。
         setLoadError(
-          msg.includes("already running") || msg.includes("lock unavailable") ? friendlyError(e) : "",
+          runtime() === "web"
+            ? msg
+            : msg.includes("already running") || msg.includes("lock unavailable")
+              ? friendlyError(e)
+              : "",
         );
         setPhase("error");
       });
@@ -67,14 +75,16 @@ export default function App() {
         <span style={{ color: "var(--text-secondary)", fontSize: 15 }}>
           {loadError || "もう一度試しても直らない場合は、アプリを再起動してください。"}
         </span>
-        <Button variant="primary" onClick={load}>
+        <Button
+          variant="primary"
+          onClick={() => (runtime() === "web" ? window.location.reload() : load())}
+        >
           再試行
         </Button>
       </div>
     );
   }
 
-  const addingAccount = useUiStore((s) => s.addingAccount);
   if (addingAccount) {
     return <OnboardingScreen />;
   }
@@ -105,6 +115,8 @@ export default function App() {
         <Route path="/groups" element={<GroupsScreen />} />
         <Route path="/profile" element={<ProfileScreen />} />
         <Route path="/settings" element={<SettingsScreen />} />
+        <Route path="/post/:key" element={<PostDetailScreen />} />
+        <Route path="/u/:id" element={<UserScreen />} />
         <Route path="*" element={<Navigate to="/" replace />} />
       </Route>
     </Routes>

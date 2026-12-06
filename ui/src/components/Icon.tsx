@@ -26,6 +26,7 @@ export type IconName =
   | "devices"
   | "close"
   | "send"
+  | "image"
   | "logo";
 
 const paths: Record<IconName, React.ReactNode> = {
@@ -154,6 +155,13 @@ const paths: Record<IconName, React.ReactNode> = {
   ),
   close: <path d="M18 6 6 18M6 6l12 12" />,
   send: <path d="M22 2 11 13M22 2l-7 20-4-9-9-4 20-7Z" />,
+  image: (
+    <>
+      <rect x="3" y="4" width="18" height="16" rx="2" />
+      <circle cx="9" cy="10" r="1.6" />
+      <path d="m21 16-5-5-9 9" />
+    </>
+  ),
   logo: (
     // kamelio ロゴ: ラクダのこぶ2つをモチーフにした波+点
     <>

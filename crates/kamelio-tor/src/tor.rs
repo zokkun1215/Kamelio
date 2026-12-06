@@ -21,6 +21,7 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
 
+use arti_client::config::TorClientConfigBuilder;
 use arti_client::{HasKind, TorClient, TorClientConfig};
 use tor_rtcompat::PreferredRuntime;
 
@@ -115,10 +116,31 @@ impl Drop for StreamSlot {
     }
 }
 
+/// Tor の状態・キャッシュの置き場所(未設定ならプラットフォームの既定の場所)。
+static STORAGE_ROOT: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// Tor の状態(鍵・ディレクトリ情報)を置く場所を決める。最初の 1 回だけ有効。
+///
+/// Android にはホームディレクトリが無く、既定の場所を決められない(ブートストラップが
+/// 失敗する)ので、アプリのデータディレクトリを渡す。デスクトップでは呼ばない
+/// (既定の場所に既存のオニオンサービスの鍵があり、変えるとアドレスが変わる)。
+pub fn set_storage_root(dir: std::path::PathBuf) {
+    let _ = STORAGE_ROOT.set(dir);
+}
+
+fn default_config() -> TorResult<TorClientConfig> {
+    match STORAGE_ROOT.get() {
+        Some(root) => TorClientConfigBuilder::from_directories(root.join("state"), root.join("cache"))
+            .build()
+            .map_err(|e| TorError::Arti(format!("config: {e}"))),
+        None => Ok(TorClientConfig::default()),
+    }
+}
+
 impl TorRuntime {
     /// 既定の設定で Tor をブートストラップする。
     pub fn bootstrap() -> TorResult<Self> {
-        Self::bootstrap_with_config(TorClientConfig::default())
+        Self::bootstrap_with_config(default_config()?)
     }
 
     /// ブートストラップの進捗(0〜100%)を通知しながら起動する。
@@ -128,7 +150,7 @@ impl TorRuntime {
     where
         F: Fn(u8) + Send + 'static,
     {
-        Self::bootstrap_inner(TorClientConfig::default(), Some(Box::new(on_progress)))
+        Self::bootstrap_inner(default_config()?, Some(Box::new(on_progress)))
     }
 
     /// 設定を指定してブートストラップする。

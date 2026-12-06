@@ -10,6 +10,8 @@ kamelio-crypto = { path = "../kamelio-crypto" }
 kamelio-core = { path = "../kamelio-core" }
 kamelio-delivery = { path = "../kamelio-delivery" }
 zeroize = "1.9.2"
+# ブラウザ版(wasm32)では std::time::Instant が使えない(呼ぶと panic)。ネイティブでは std の再エクスポート。
+web-time = "1.1.0"
 
 [dev-dependencies]
 kamelio-client = { path = "../kamelio-client" }

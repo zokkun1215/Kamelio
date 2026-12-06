@@ -8,6 +8,12 @@ rust-version = "1.89"  # std::fs::File::try_lock
 # (tauri 依存ツリーは巨大で、コアのテスト時間を悪化させないため)
 [workspace]
 
+# Android(Tauri モバイル)はライブラリとして読み込むため lib を持つ。
+# デスクトップは main.rs から kamelio_app_host_lib::run() を呼ぶ。
+[lib]
+name = "kamelio_app_host_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 

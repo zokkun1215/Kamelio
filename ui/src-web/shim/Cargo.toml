@@ -1,0 +1,16 @@
+[package]
+name = "kamelio-tauri-shim"
+version = "0.1.0"
+edition = "2021"
+description = "ブラウザ版で共有エンジンの tauri::{State, AppHandle, Manager, command} を代替する最小の層"
+publish = false
+
+[lib]
+# 共有コード(app.rs・engine/)の `tauri::...` をそのまま解決させるため、
+# kamelio-web 側で `tauri = { package = "kamelio-tauri-shim" }` として使う。
+path = "src/lib.rs"
+
+[dependencies]
+kamelio-tauri-shim-macros = { path = "../shim-macros" }
+serde = "1"
+serde_json = "1"

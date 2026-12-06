@@ -1,0 +1,169 @@
+// ブラウザ版のエンジン本体を動かす Web Worker。
+//
+// - 保存: OPFS(オリジン専用の保存領域)のファイル 2 つを同期アクセスハンドルで開き、
+//   WebAssembly 側の仮想ファイルシステム(追記型)に読み書きさせる。書き込みは毎回
+//   flush してから成功を返す(Vault の保存が確定してから送信する、という規律を保つ)。
+//   同期アクセスハンドルは同時に 1 つしか開けないので、2 つ目のタブは起動できない。
+// - 通信: ノードの HTTP 受け口へ同期 XHR(Worker 内では許される)。
+// - コマンドは 1 つずつ順に実行し、応答を返した後に後回しの処理を実行する。
+
+import init, { kamelio_invoke, kamelio_run_deferred, kamelio_start } from "kamelio:wasm";
+
+interface SyncHandle {
+  getSize(): number;
+  read(buf: Uint8Array, opts: { at: number }): number;
+  write(buf: Uint8Array, opts: { at: number }): number;
+  truncate(len: number): void;
+  flush(): void;
+}
+
+let handles: SyncHandle[] = [];
+let gateway: string | null = null;
+let relay = false;
+/** 配信元ノードのアドレス(中継せず直接 /rpc を呼ぶ)。 */
+let selfAddr: string | null = null;
+let dead: string | null = null;
+
+const post = (m: unknown) => (self as unknown as Worker).postMessage(m);
+
+/** ノードのアドレス(IP:ポート)から HTTP の受け口の URL を決める。 */
+function rpcUrl(addr: string): string | null {
+  // ブラウザは Tor に接続できない。
+  if (/\.onion(:\d+)?$/i.test(addr)) return null;
+  if (gateway) {
+    const own = new URL(gateway).host;
+    if (own === addr || selfAddr === addr) return `${gateway}rpc`;
+    if (relay) return `${gateway}rpc?to=${encodeURIComponent(addr)}`;
+  }
+  return `http://${addr}/rpc`;
+}
+
+(self as unknown as { __kamelioHost: unknown }).__kamelioHost = {
+  storeRead(slot: number): Uint8Array {
+    const h = handles[slot];
+    const size = h.getSize();
+    const buf = new Uint8Array(size);
+    let off = 0;
+    while (off < size) {
+      const n = h.read(buf.subarray(off), { at: off });
+      if (n <= 0) throw new Error("storage read failed");
+      off += n;
+    }
+    return buf;
+  },
+  storeWrite(slot: number, at: number, data: Uint8Array): boolean {
+    try {
+      const h = handles[slot];
+      let off = 0;
+      while (off < data.length) {
+        const n = h.write(data.subarray(off), { at: at + off });
+        if (n <= 0) return false;
+        off += n;
+      }
+      h.flush();
+      return true;
+    } catch {
+      return false;
+    }
+  },
+  storeTruncate(slot: number, len: number): boolean {
+    try {
+      handles[slot].truncate(len);
+      handles[slot].flush();
+      return true;
+    } catch {
+      return false;
+    }
+  },
+  rpc(addr: string, body: Uint8Array): Uint8Array | null {
+    const url = rpcUrl(addr);
+    if (!url) return null;
+    try {
+      const x = new XMLHttpRequest();
+      x.open("POST", url, false);
+      x.responseType = "arraybuffer";
+      x.timeout = 60_000;
+      // Content-Type を付けない(単純リクエストにして事前確認の往復を省く)。
+      x.send(body.slice());
+      if (x.status !== 200 || !(x.response instanceof ArrayBuffer)) return null;
+      return new Uint8Array(x.response);
+    } catch {
+      return null;
+    }
+  },
+};
+
+function describe(err: unknown): string {
+  if (err instanceof DOMException && err.name === "NoModificationAllowedError") {
+    return "別のタブで kamelio が開いています。そちらを閉じてから再読み込みしてください";
+  }
+  if (err instanceof Error) return err.message;
+  return String(err);
+}
+
+async function openStorage() {
+  const storage = navigator.storage as StorageManager | undefined;
+  if (!storage?.getDirectory) {
+    throw new Error("このブラウザは保存領域(OPFS)に対応していません。最新の Chrome・Edge・Firefox・Safari で開いてください");
+  }
+  const root = await storage.getDirectory();
+  const dir = await root.getDirectoryHandle("kamelio", { create: true });
+  const out: SyncHandle[] = [];
+  for (const name of ["store-a.bin", "store-b.bin"]) {
+    const fh = await dir.getFileHandle(name, { create: true });
+    const create = (fh as unknown as { createSyncAccessHandle?: () => Promise<SyncHandle> }).createSyncAccessHandle;
+    if (!create) {
+      throw new Error("このブラウザは保存領域への同期書き込みに対応していません");
+    }
+    out.push(await create.call(fh));
+  }
+  handles = out;
+}
+
+/** WebAssembly が止まった(panic)ら、以後のコマンドはすべて断る。 */
+function crashed(err: unknown): boolean {
+  if (err instanceof WebAssembly.RuntimeError) {
+    dead = "内部エラーでエンジンが停止しました。ページを再読み込みしてください";
+    post({ type: "fatal", error: dead });
+    return true;
+  }
+  return false;
+}
+
+self.onmessage = async (e: MessageEvent) => {
+  const m = e.data;
+  if (m?.type === "init") {
+    try {
+      gateway = typeof m.base === "string" ? m.base : null;
+      relay = m.relay === true;
+      selfAddr = typeof m.seed === "string" ? m.seed : null;
+      await openStorage();
+      await init();
+      kamelio_start(m.isolated === true, selfAddr ?? "");
+      post({ type: "ready" });
+    } catch (err) {
+      post({ type: "fatal", error: describe(err) });
+    }
+    return;
+  }
+  if (m?.type !== "call") return;
+  if (dead) {
+    post({ id: m.id, ok: false, error: dead });
+    return;
+  }
+  try {
+    const out = kamelio_invoke(m.cmd, m.args);
+    post({ id: m.id, ok: true, value: JSON.parse(out) });
+  } catch (err) {
+    if (crashed(err)) {
+      post({ id: m.id, ok: false, error: dead });
+      return;
+    }
+    post({ id: m.id, ok: false, error: String(err) });
+  }
+  try {
+    kamelio_run_deferred();
+  } catch (err) {
+    crashed(err);
+  }
+};

@@ -13,6 +13,12 @@
 //!                          '#' 以降はコメント。変更は 1 分以内に反映される
 //!   --state path           保管内容をこのファイルに永続化する(再起動後も残る)。
 //!                          ケイパビリティを含むので、本人だけが読める場所に置くこと
+//!   --web-root dir         ブラウザ版の静的ファイル(`npm run build:web` の出力)を
+//!                          同じポートの HTTP で配信する。`POST /rpc` は常に受ける
+//!   --gateway              ブラウザ版のために他ノードへの中継(`/rpc?to=`)を許す。
+//!                          中継先は公開 IP のノードに限る
+//!   --gateway-private      中継先に手元のアドレスも許す(ローカル検証専用)
+//!   --web-isolated         配信するブラウザ版に公式シードを使わせない(ローカル検証専用)
 //!
 //! ノードは暗号文の保管と受け渡しだけを行い、平文・通信相手・
 //! アカウント情報を知らない(§1 の設計思想)。
@@ -169,6 +175,7 @@ fn main() {
     let mut state_path: Option<std::path::PathBuf> = None;
     let mut deny_path: Option<std::path::PathBuf> = None;
     let mut register_pow: u8 = 0;
+    let mut http = kamelio_net::HttpOptions::default();
     // オニオン公開時は Tor 経由に差し替える(onion 機能なしのビルドでは差し替えない)。
     #[cfg_attr(not(feature = "onion"), allow(unused_mut))]
     let mut connector: Connector = tcp_connector(Vec::new());
@@ -220,6 +227,19 @@ fn main() {
                     std::process::exit(2);
                 }
             },
+            "--web-root" => match args.next() {
+                Some(v) => http.web_root = Some(std::path::PathBuf::from(v)),
+                None => {
+                    eprintln!("kamelio-node: --web-root requires a directory");
+                    std::process::exit(2);
+                }
+            },
+            "--gateway" => http.gateway = true,
+            "--web-isolated" => http.isolated = true,
+            "--gateway-private" => {
+                http.gateway = true;
+                http.gateway_private = true;
+            }
             "--gossip-interval" => {
                 if let Some(v) = args.next() {
                     if let Ok(n) = v.parse() {
@@ -256,7 +276,14 @@ fn main() {
         mailbox_node.set_register_pow_bits(register_pow);
         eprintln!("kamelio-node: registration requires proof-of-work ({register_pow} bits)");
     }
-    let server = Arc::new(NodeServer::new(mailbox_node));
+    http.advertise = advertise.clone();
+    if let Some(root) = &http.web_root {
+        eprintln!("kamelio-node: serving the browser client from {}", root.display());
+    }
+    if http.gateway {
+        eprintln!("kamelio-node: relaying browser requests to other nodes (/rpc?to=)");
+    }
+    let server = Arc::new(NodeServer::new(mailbox_node).with_http_options(http));
     if let Some(p) = deny_path {
         // 起動時に一度読み、以後は変更を 1 分ごとに確かめて読み直す。
         let node = server.node();

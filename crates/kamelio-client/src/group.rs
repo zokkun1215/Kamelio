@@ -282,6 +282,7 @@ impl Client {
             revoke_envelope: None,
             group_control,
             group_payload,
+            app: None,
         };
         self.send_content(peer, content)
     }

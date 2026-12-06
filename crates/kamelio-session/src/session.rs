@@ -59,13 +59,25 @@ impl InitialMessage {
     }
 }
 
+/// 一様に近い無作為な 1 件(束の件数は小さいので剰余の偏りは無視できる)。
+fn pick<T>(items: &[T]) -> Option<&T> {
+    if items.is_empty() {
+        return None;
+    }
+    let r = u64::from_le_bytes(kamelio_crypto::rng::random_bytes::<8>());
+    items.get((r % items.len() as u64) as usize)
+}
+
 /// `RatchetedMessage` のエイリアス(通常メッセージは生バイト列)。
 pub type RatchetedMessage = Vec<u8>;
 
 impl Session {
     /// 開始側:検証済みプレキー束からセッションを開始する。
     ///
-    /// OPK/PQOPK が束に含まれていれば先頭のものを使う(ワンタイム性のため)。
+    /// OPK/PQOPK が束に含まれていれば、その中から無作為に 1 つずつ使う。
+    /// 公開済みの束は受信側が補充して出し直すまで変わらないので、先頭に固定すると、
+    /// 同じ束を取った 2 人目以降の開始側が消費済みの OPK を選び、受信側で
+    /// `UnknownPrekey` になって初回メッセージが永久に読めなくなる。
     /// 返り値は `(セッション, KIKA メッセージ)`。KIKA メッセージは最初の
     /// 暗号メッセージとともに `InitialMessage::wrap` で包んで送る。
     pub fn initiate(
@@ -74,11 +86,8 @@ impl Session {
         bob_ik_pub: &X25519PublicKey,
         bundle: &PrekeyBundle,
     ) -> SessionResult<(Session, Vec<u8>)> {
-        let opk = bundle
-            .opks
-            .first()
-            .map(|(id, pk)| (*id, X25519PublicKey::from_bytes(*pk)));
-        let pqopk = bundle.pqopks.first().map(|(id, ek)| (*id, ek.clone()));
+        let opk = pick(&bundle.opks).map(|(id, pk)| (*id, X25519PublicKey::from_bytes(*pk)));
+        let pqopk = pick(&bundle.pqopks).map(|(id, ek)| (*id, ek.clone()));
 
         let out = kika::initiate(
             alice_ik,
@@ -231,15 +240,23 @@ mod tests {
         }
     }
 
-    fn bob_responder_keys(bob: &mut Bob, use_opk: bool) -> ResponderKeys<'_> {
-        let (opk, opk_public, pqopk, pqopk_encapsulation) = if use_opk {
-            let opk = bob.prekeys.take_opk(1).expect("opk 1 exists");
-            let opk_pub = opk.public_key().to_bytes();
-            let pqopk = bob.prekeys.take_pqopk(3).expect("pqopk 3 exists");
-            let pqopk_ek = pqopk.encapsulation_key().to_bytes();
-            (Some(opk), Some(opk_pub), Some(pqopk), Some(pqopk_ek))
-        } else {
-            (None, None, None, None)
+    fn bob_responder_keys<'a>(bob: &'a mut Bob, kika_bytes: &[u8]) -> ResponderKeys<'a> {
+        let msg = KikaInitialMessage::decode(kika_bytes).unwrap();
+        let (opk, opk_public) = match msg.opk_id {
+            Some(id) => {
+                let opk = bob.prekeys.take_opk(id).expect("chosen opk exists");
+                let opk_pub = opk.public_key().to_bytes();
+                (Some(opk), Some(opk_pub))
+            }
+            None => (None, None),
+        };
+        let (pqopk, pqopk_encapsulation) = match msg.pqopk_id {
+            Some(id) => {
+                let pqopk = bob.prekeys.take_pqopk(id).expect("chosen pqopk exists");
+                let pqopk_ek = pqopk.encapsulation_key().to_bytes();
+                (Some(pqopk), Some(pqopk_ek))
+            }
+            None => (None, None),
         };
         ResponderKeys {
             ik: bob.device.ikx_secret(),
@@ -251,6 +268,25 @@ mod tests {
             opk_public,
             pqopk_encapsulation,
         }
+    }
+
+    #[test]
+    fn initiators_spread_over_one_time_prekeys() {
+        let bob = make_bob();
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..64 {
+            let alice_device = DeviceKeys::generate(1000);
+            let (_s, kika_bytes) = Session::initiate(
+                alice_device.ikx_secret(),
+                alice_device.signing_key(),
+                &bob.device.public_keys().ikx,
+                &bob.bundle,
+            )
+            .unwrap();
+            seen.insert(KikaInitialMessage::decode(&kika_bytes).unwrap().opk_id);
+        }
+        // 束の OPK が 2 つなら、64 回でどちらも選ばれる(先頭固定なら 1 種類だけ)。
+        assert_eq!(seen.len(), bob.bundle.opks.len().min(2));
     }
 
     #[test]
@@ -275,7 +311,7 @@ mod tests {
         let blob = InitialMessage::wrap(&kika_bytes, &first).unwrap();
 
         // Bob: 初期メッセージを処理。使用された OPK は事前に取り出す。
-        let keys = bob_responder_keys(&mut bob, true);
+        let keys = bob_responder_keys(&mut bob, &kika_bytes);
         let (mut bob_session, pt, sender_vk) = Session::respond(&keys, &blob).unwrap();
         assert_eq!(&pt[..], b"hello bob");
         // 応答側は送信者の検証鍵を取得できる(身分束縛の基礎)。
@@ -315,7 +351,7 @@ mod tests {
         let first = alice.encrypt(b"no opk").unwrap();
         let blob = InitialMessage::wrap(&kika_bytes, &first).unwrap();
 
-        let keys = bob_responder_keys(&mut bob, false);
+        let keys = bob_responder_keys(&mut bob, &kika_bytes);
         let (_bob_session, pt, _vk) = Session::respond(&keys, &blob).unwrap();
         assert_eq!(&pt[..], b"no opk");
     }
@@ -344,12 +380,16 @@ mod tests {
             pqspk_id: msg.pqspk_id,
             pqspk_ek: bob.bundle.pqspk_encapsulation.clone(),
             opk: if use_opk {
-                bob.bundle.opks.first().map(|(id, pk)| (*id, *pk))
+                bob.bundle.opks.iter().find(|(id, _)| Some(*id) == msg.opk_id).map(|(id, pk)| (*id, *pk))
             } else {
                 None
             },
             pqopk: if use_opk {
-                bob.bundle.pqopks.first().map(|(id, ek)| (*id, ek.clone()))
+                bob.bundle
+                    .pqopks
+                    .iter()
+                    .find(|(id, _)| Some(*id) == msg.pqopk_id)
+                    .map(|(id, ek)| (*id, ek.clone()))
             } else {
                 None
             },
@@ -388,7 +428,7 @@ mod tests {
             let blob = InitialMessage::wrap(&kika_bytes, &first).unwrap();
             let forged = substitute_sender(&blob, &bob, use_opk, &mallory);
 
-            let keys = bob_responder_keys(&mut bob, use_opk);
+            let keys = bob_responder_keys(&mut bob, &kika_bytes);
             assert!(
                 Session::respond(&keys, &forged).is_err(),
                 "substituted sender key must not establish a session (opk={use_opk})"
@@ -413,7 +453,7 @@ mod tests {
         )
         .unwrap();
         let first = alice.encrypt(b"x").unwrap();
-        let keys = bob_responder_keys(&mut bob, true);
+        let keys = bob_responder_keys(&mut bob, &kika_bytes);
         for offset in [0usize, 64 + 100] {
             let mut msg = KikaInitialMessage::decode(&kika_bytes).unwrap();
             msg.sender_signature[offset] ^= 1;
@@ -442,7 +482,7 @@ mod tests {
         k[pos] ^= 1;
         let forged = InitialMessage::wrap(&k, &inner).unwrap();
 
-        let keys = bob_responder_keys(&mut bob, true);
+        let keys = bob_responder_keys(&mut bob, &kika_bytes);
         // 復号失敗か CBOR エラーになる。いずれにせよ平文は得られない。
         assert!(Session::respond(&keys, &forged).is_err());
     }
