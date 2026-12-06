@@ -130,6 +130,20 @@ impl ObjectStore {
         self.objects.get(&(kind, key.to_vec()))
     }
 
+    /// 接頭辞に一致する期限内の 1 件ずつを、キーの大きい順に最大 `limit` 件(キー, 中身)。
+    pub(crate) fn last_with_prefix(&self, kind: u64, prefix: &[u8], limit: usize, now: u64) -> Vec<(Vec<u8>, Vec<u8>)> {
+        // 接頭辞のあとに 0xFF を十分並べた値を上端にする(キーの長さは有限)。
+        let mut upper = prefix.to_vec();
+        upper.extend_from_slice(&[0xFF; 64]);
+        self.objects
+            .range((kind, prefix.to_vec())..=(kind, upper))
+            .rev()
+            .filter(|((_, k), o)| k.starts_with(prefix) && o.expires_at > now)
+            .take(limit)
+            .map(|((_, k), o)| (k.clone(), o.object.clone()))
+            .collect()
+    }
+
     /// 全件の走査(ジャーナル圧縮用)。
     pub(crate) fn iter(&self) -> impl Iterator<Item = (&(u64, Vec<u8>), &StoredObject)> {
         self.objects.iter()

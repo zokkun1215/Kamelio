@@ -333,6 +333,28 @@ mod tests {
         assert_eq!(list.len(), PER_AUTHOR_CAP + 1);
         assert!(list.iter().any(|(k, _)| *k == nk));
         assert!(list.iter().all(|(_, at)| *at <= now));
+        // 身元が投稿より後に届いても、取り込み直しで載る(同じ端末リストでは繰り返さない)。
+        let late = author(now);
+        let mut late_node = crate::MailboxNode::new();
+        let mut late_keys = Vec::new();
+        for i in 0..12 {
+            let (k, p) = post(&late, i, now - 100 + i, LISTED_VISIBILITY);
+            put(&mut late_node, kinds::POST, &k, p);
+            late_keys.push(k);
+        }
+        assert!(late_node.listed_backlog(&late.acc.account_id(), now).is_none());
+        put(&mut late_node, kinds::ROOT_KEY, &late.acc.account_id(), late.root.clone());
+        put(&mut late_node, kinds::DEVICE_LIST, &late.acc.account_id(), late.devices.clone());
+        let (root, devices, backlog) = late_node.listed_backlog(&late.acc.account_id(), now).unwrap();
+        assert_eq!(backlog.len(), PER_AUTHOR_CAP);
+        assert_eq!(backlog[0].0, late_keys[11]); // 新しい順
+        for (k, p) in &backlog {
+            let (a, at) = verify_listed(k, p, &root, &devices, now).unwrap();
+            late_node.recent_insert(k, p, a, at, now);
+        }
+        assert_eq!(late_node.list_recent(None, now).len(), PER_AUTHOR_CAP);
+        assert!(late_node.listed_backlog(&late.acc.account_id(), now + 1).is_none());
+
         // 検証した中身と保管中の中身が違えば載せない。
         let mut idx_node = crate::MailboxNode::new();
         let (k, p) = post(&normal, 1, now, LISTED_VISIBILITY);

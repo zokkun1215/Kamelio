@@ -10,7 +10,11 @@
     "build:wasm": "node scripts/build-wasm.mjs",
     "build:web": "node scripts/build-wasm.mjs && tsc && vite build --mode web",
     "preview": "vite preview",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "deploy": "node scripts/deploy.mjs all",
+    "deploy:web": "node scripts/deploy.mjs web",
+    "deploy:node": "node scripts/deploy.mjs node",
+    "deploy:check": "node scripts/deploy.mjs check"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.1.1",

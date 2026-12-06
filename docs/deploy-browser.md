@@ -30,22 +30,19 @@ sudo systemctl start kamelio-node
 
 ```sh
 cd ~/kamelio
-git pull
-cargo build --release -p kamelio-node      # 1 OCPU だと十数分かかる
-sudo install -m755 target/release/kamelio-node /usr/local/bin/
-sudo systemctl restart kamelio-node
+git pull --ff-only
+bash deploy/update-node.sh                 # 1 OCPU だと十数分かかる
 ```
+
+`git pull` で `Permission denied (publickey)` と出る、作業ツリーの変更で止まる、などの
+対処は [update-node.md](update-node.md) を参照してください。
 
 ### A-3. 確かめる
 
-```sh
-journalctl -u kamelio-node -n 30           # エラーが出ていないこと
-```
-
-手元のマシン(リポジトリのルート)からも応答を確かめます。
+手元のマシン(リポジトリのルート)から応答と対応機能を確かめます。
 
 ```sh
-cargo run -p kamelio-net --example listnodes -- 168.138.222.165:9393
+cargo run -p kamelio-net --example checknode -- 168.138.222.165:9393
 ```
 
 ---
@@ -78,11 +75,19 @@ sudo netfilter-persistent save
 
 ### B-3. ブラウザ版を手元でビルドして送る
 
-**手元(Windows)** で、リポジトリのルートから実行します。
+**手元(Windows)** の `ui` フォルダーで実行します。ビルド・送信・配置・確認までまとめて行います
+(詳しくは [update-node.md](update-node.md) の「手元のスクリプトで更新する」)。
+
+```
+cd ui
+npm run deploy:web
+```
+
+手で行う場合は次のとおりです(`-i` には SSH の秘密鍵を指定)。
 
 ```sh
 cd ui && npm run build:web
-scp -r dist-web ubuntu@168.138.222.165:/tmp/
+scp -i ~/.ssh/kamelio.key -r dist-web ubuntu@168.138.222.165:/tmp/
 ```
 
 サーバーで、ノードが読める場所に置きます。
@@ -169,8 +174,9 @@ curl https://kamelio.example.com/kamelio-node.json
 
 | 更新するもの | 手順 |
 |---|---|
-| ブラウザ版だけ | B-3 だけ(ノードの再起動は不要) |
-| ノード本体 | A-2 |
+| ブラウザ版だけ | 手元の `ui` で `npm run deploy:web`(ノードの再起動は不要) |
+| ノード本体 | 手元の `ui` で `npm run deploy:node`(詳しくは [update-node.md](update-node.md)) |
+| 両方 | 手元の `ui` で `npm run deploy` |
 
 ## 注意点
 

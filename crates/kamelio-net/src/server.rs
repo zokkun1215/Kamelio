@@ -250,7 +250,39 @@ impl NodeServer {
         {
             Self::index_listed_post(node, key, object);
         }
+        // 身元(ルート鍵・端末リスト)が投稿より後に届いたときは、その著者の投稿を取り込み直す。
+        if let (
+            Response::Ok,
+            Request::PutObject {
+                kind: crate::protocol::objkind::DEVICE_LIST | crate::protocol::objkind::ROOT_KEY,
+                key,
+                ..
+            },
+        ) = (&resp, req)
+        {
+            Self::index_listed_backlog(node, key);
+        }
         resp
+    }
+
+    fn index_listed_backlog(node: &Arc<Mutex<MailboxNode>>, author: &[u8]) {
+        use kamelio_delivery::recent;
+        let t = now();
+        let backlog = match node.lock() {
+            Ok(mut n) => n.listed_backlog(author, t),
+            Err(_) => return,
+        };
+        let Some((root, devices, posts)) = backlog else { return };
+        // 署名の検証(重い)はロックの外で。
+        let verified: Vec<_> = posts
+            .iter()
+            .filter_map(|(k, p)| recent::verify_listed(k, p, &root, &devices, t).map(|(a, at)| (k, p, a, at)))
+            .collect();
+        if let Ok(mut n) = node.lock() {
+            for (k, p, a, at) in verified {
+                n.recent_insert(k, p, a, at, t);
+            }
+        }
     }
 
     fn index_listed_post(node: &Arc<Mutex<MailboxNode>>, key: &[u8], object: &[u8]) {

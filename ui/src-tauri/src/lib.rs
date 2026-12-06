@@ -15,6 +15,42 @@ include!("app.rs");
 
 /// アプリを起動する(デスクトップは main.rs から、Android はモバイルの入口から)。
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
+/// panic の内容をデータディレクトリの `crash.log` に追記する(既定の出力も残す)。
+///
+/// リリースは panic=abort で、GUI アプリの標準エラーはどこにも残らないため、これが無いと
+/// 「落ちた」ことしか分からない(2026-12-07、Tor のブリッジの panic の調査で必要になった)。
+/// 書くのは panic の文・場所・スレッド名・バックトレースだけ(秘密を含む値は panic の文に
+/// 入れないこと)。ファイルは 1 MiB を超えたら書き直す。
+fn install_crash_log(path: std::path::PathBuf) {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        use std::io::Write;
+        let at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let thread = std::thread::current();
+        let msg = format!(
+            "=== panic at unix {at} (kamelio {}) thread '{}'\n{info}\n{}\n",
+            env!("CARGO_PKG_VERSION"),
+            thread.name().unwrap_or("?"),
+            std::backtrace::Backtrace::force_capture(),
+        );
+        let truncate = std::fs::metadata(&path).map(|m| m.len() > 1024 * 1024).unwrap_or(false);
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(!truncate)
+            .write(true)
+            .truncate(truncate)
+            .open(&path);
+        if let Ok(mut f) = file {
+            let _ = f.write_all(msg.as_bytes());
+            let _ = f.flush();
+        }
+        default_hook(info);
+    }));
+}
+
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -27,6 +63,7 @@ pub fn run() {
                     .unwrap_or_else(|_| std::path::PathBuf::from(".")),
             };
             std::fs::create_dir_all(&dir).ok();
+            install_crash_log(dir.join("crash.log"));
             // Android には Tor の既定の保存場所が無いので、アプリのデータ領域に置く。
             #[cfg(mobile)]
             kamelio_tor::tor::set_storage_root(dir.join("tor"));

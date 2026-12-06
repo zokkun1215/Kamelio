@@ -13,6 +13,7 @@ import { listNotifications, markNotificationsRead, type NotifInfo } from "../bac
 
 const KIND_META: Record<string, { icon: IconName; color: string }> = {
   like: { icon: "like-filled", color: "var(--pink)" },
+  follow: { icon: "profile", color: "var(--blue)" },
   reply: { icon: "reply", color: "var(--blue)" },
   repost: { icon: "repost", color: "var(--green)" },
   group_invite: { icon: "groups", color: "var(--blue)" },
@@ -25,6 +26,8 @@ const FALLBACK_META = { icon: "notifications" as IconName, color: "var(--text-se
 function describe(n: NotifInfo): React.ReactNode {
   const name = <strong>{n.actor_name || "相手"}</strong>;
   switch (n.kind) {
+    case "follow":
+      return <>{name} さんがあなたをフォローしました</>;
     case "like":
       return <>{name} さんがあなたの投稿にいいねしました</>;
     case "reply":
@@ -76,7 +79,7 @@ export function NotificationsScreen() {
       {items !== null && items.length === 0 && (
         <div className="empty-state">
           <strong>通知はまだありません</strong>
-          フォロー中のアカウントからのいいね・返信・リポストや、グループへの招待がここに表示されます。
+          新しいフォロワーや、フォロー中のアカウントからのいいね・返信・リポスト、グループへの招待がここに表示されます。
         </div>
       )}
       {(items ?? []).map((n) => {

@@ -2,9 +2,11 @@
 //!
 //! 設計:
 //! - Arti は async(tokio)。kamelio の通信層は同期なので、専用の
-//!   tokio ランタイムを内部に持ち、`Handle::block_on` で同期 API に
-//!   ブリッジする。ランタイムスレッド上からは絶対に block_on しない
-//!   (このモジュールの公開 API はすべて呼び出しスレッドで実行される)。
+//!   tokio ランタイムを内部に持ち、`bridge`(`Handle::block_on`)で同期 API に
+//!   ブリッジする。呼び出し元が別の tokio ランタイムの中(Tauri の async コマンドは
+//!   tokio のワーカー上で動く)でも panic しないよう、`bridge` が呼び出し元の状況に
+//!   合わせて待ち方を変える(素の `block_on` はランタイムの中から呼ぶと panic し、
+//!   panic=abort のアプリはそのまま落ちる — 2026-12-07 に実際に起きた)。
 //! - `TorStream` は `std::io::Read + Write` を実装し、そのまま
 //!   `kamelio_net::NodeClient::over_stream` に渡せる。
 //! - §10「回路の分離」: アカウントごとに `TorClient::isolated_client` を
@@ -61,12 +63,58 @@ pub type TorResult<T> = Result<T, TorError>;
 /// ブロックする(初回は数十秒かかりうる)。失敗した場合は通信を停止
 /// するポリシー(§5.3 フェイルクローズ)を呼び出し側で適用すること。
 pub struct TorRuntime {
-    runtime: tokio::runtime::Runtime,
+    /// 所有権だけを持つ(Drop で `shutdown_background` する)。操作は `handle` で行う。
+    runtime: Option<tokio::runtime::Runtime>,
+    handle: tokio::runtime::Handle,
     client: Arc<ArtiClient>,
     /// アカウントごとの分離クライアント(§10)。キーは分離用 ID
     /// (アカウント ID 等)。`isolated_client` は作成ごとに新しい
     /// トークンを割り振るため、キャッシュしないと分離が効かない。
     isolated: Mutex<HashMap<[u8; 32], Arc<ArtiClient>>>,
+}
+
+impl Drop for TorRuntime {
+    fn drop(&mut self) {
+        // 素の Runtime のドロップは、別のランタイムの中(async コンテキスト)だと panic する。
+        if let Some(rt) = self.runtime.take() {
+            rt.shutdown_background();
+        }
+    }
+}
+
+/// 同期コードから、Tor ランタイム上で future を完了まで動かして待つ。
+///
+/// - 呼び出し元がどのランタイムの中でもない: そのまま `block_on`
+/// - マルチスレッドのランタイムの中(Tauri の async コマンドなど): `block_in_place` で
+///   そのワーカーを待機用に切り替えてから `block_on`
+/// - シングルスレッドのランタイムの中: 別のスレッドで `block_on` して待つ
+///
+/// 待てなかった(スレッドを作れない・中で panic した)ときは `None`。
+fn bridge<F>(handle: &tokio::runtime::Handle, fut: F) -> Option<F::Output>
+where
+    F: std::future::Future + Send,
+    F::Output: Send,
+{
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    match Handle::try_current() {
+        Err(_) => Some(handle.block_on(fut)),
+        Ok(cur) if cur.runtime_flavor() == RuntimeFlavor::CurrentThread => std::thread::scope(|s| {
+            std::thread::Builder::new()
+                .name("kamelio-tor-bridge".into())
+                .spawn_scoped(s, || handle.block_on(fut))
+                .ok()?
+                .join()
+                .ok()
+        }),
+        Ok(_) => Some(tokio::task::block_in_place(|| handle.block_on(fut))),
+    }
+}
+
+fn bridge_io<T: Send>(
+    handle: &tokio::runtime::Handle,
+    fut: impl std::future::Future<Output = std::io::Result<T>> + Send,
+) -> std::io::Result<T> {
+    bridge(handle, fut).unwrap_or_else(|| Err(std::io::Error::other("tor bridge failed")))
 }
 
 const TOR_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
@@ -172,8 +220,8 @@ impl TorRuntime {
             .enable_all()
             .build()
             .map_err(|e| TorError::Arti(format!("runtime build: {e}")))?;
-        let client = runtime
-            .block_on(async move {
+        let handle = runtime.handle().clone();
+        let result = bridge(&handle, async move {
                 let client = TorClient::builder().config(config).create_unbootstrapped()?;
                 // 進捗の購読はブートストラップ開始前に始める(初期の変化を取りこぼさない)。
                 let watcher = on_progress.map(|cb| {
@@ -191,10 +239,21 @@ impl TorRuntime {
                     w.abort();
                 }
                 r.map(|()| client)
-            })
-            .map_err(|e| TorError::Arti(sanitized("bootstrap", &e)))?;
+            });
+        let client = match result {
+            Some(Ok(c)) => c,
+            other => {
+                // 失敗時もランタイムは async コンテキストで捨てても panic しないように止める。
+                runtime.shutdown_background();
+                return Err(match other {
+                    Some(Err(e)) => TorError::Arti(sanitized("bootstrap", &e)),
+                    _ => TorError::Arti("bootstrap bridge failed".into()),
+                });
+            }
+        };
         Ok(TorRuntime {
-            runtime,
+            runtime: Some(runtime),
+            handle,
             client,
             isolated: Mutex::new(HashMap::new()),
         })
@@ -317,10 +376,10 @@ impl TorRuntime {
         // 受付ループ: rend 要求を accept して DataStream を得て、
         // 同期ラッパーに包んで専用スレッドのハンドラへ渡す。
         let handler = std::sync::Arc::new(handler);
-        let handle = self.runtime.handle().clone();
+        let handle = self.handle.clone();
         let slots = StreamSlots::default();
         let stopped_loop = Arc::clone(&stopped);
-        self.runtime.spawn(async move {
+        self.handle.spawn(async move {
             use futures::StreamExt;
             // RunningOnionService はドロップするとサービスが停止する
             // (tor-hsservice の #[must_use] 契約)。受付ループの存続期間
@@ -413,17 +472,15 @@ impl TorRuntime {
     fn connect_via(&self, client: Arc<ArtiClient>, addr: &NodeAddr) -> TorResult<TorStream> {
         let host = addr.host().to_string();
         let port = addr.port();
-        let stream = self
-            .runtime
-            .block_on(async move {
-                tokio::time::timeout(TOR_CONNECT_TIMEOUT, client.connect((host.as_str(), port)))
-                    .await
-            })
-            .map_err(|_| TorError::Arti("connect timed out".into()))?
+        let stream = bridge(&self.handle, async move {
+            tokio::time::timeout(TOR_CONNECT_TIMEOUT, client.connect((host.as_str(), port))).await
+        })
+        .ok_or_else(|| TorError::Arti("connect bridge failed".into()))?
+        .map_err(|_| TorError::Arti("connect timed out".into()))?
             .map_err(|e| TorError::Arti(sanitized("connect", &e)))?;
         Ok(TorStream {
             inner: Arc::new(tokio::sync::Mutex::new(stream)),
-            handle: self.runtime.handle().clone(),
+            handle: self.handle.clone(),
             stopped: None,
         })
     }
@@ -483,9 +540,8 @@ async fn wait_stop(rx: &mut tokio::sync::watch::Receiver<bool>) {
 
 /// Tor 経由のストリームを `std::io::Read + Write` に適合させたもの。
 ///
-/// 各操作は内部で `Handle::block_on` により async 操作を駆動する。
-/// 呼び出し元がランタイムスレッドでないことが前提(アプリの通信
-/// スレッドから使う)。
+/// 各操作は内部で `bridge`(`Handle::block_on`)により async 操作を駆動する。
+/// 呼び出し元が別の tokio ランタイムの中(Tauri の async コマンド)でも使える。
 pub struct TorStream {
     inner: Arc<tokio::sync::Mutex<arti_client::DataStream>>,
     handle: tokio::runtime::Handle,
@@ -509,7 +565,7 @@ impl Read for TorStream {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         self.check_open()?;
         let inner = Arc::clone(&self.inner);
-        self.handle.block_on(async move {
+        bridge_io(&self.handle, async move {
             use tokio::io::AsyncReadExt;
             let mut guard = inner.lock().await;
             tokio::time::timeout(TOR_IO_TIMEOUT, guard.read(buf))
@@ -528,7 +584,7 @@ impl Write for TorStream {
         // buf のライフタイムを async ブロック内に限定するためコピーする(秘密鍵送信時のゼロ化付き)。
         let data = zeroize::Zeroizing::new(buf.to_vec());
         let len = data.len();
-        self.handle.block_on(async move {
+        bridge_io(&self.handle, async move {
             use tokio::io::AsyncWriteExt;
             let mut guard = inner.lock().await;
             tokio::time::timeout(TOR_IO_TIMEOUT, async {
@@ -545,7 +601,7 @@ impl Write for TorStream {
 
     fn flush(&mut self) -> std::io::Result<()> {
         let inner = Arc::clone(&self.inner);
-        self.handle.block_on(async move {
+        bridge_io(&self.handle, async move {
             use tokio::io::AsyncWriteExt;
             let mut guard = inner.lock().await;
             tokio::time::timeout(TOR_IO_TIMEOUT, guard.flush())
@@ -561,6 +617,66 @@ impl Write for TorStream {
 mod tests {
     use super::*;
     use crate::addr::NodeAddr;
+
+    /// Tor 用のランタイムと同じ形(マルチスレッド・2 ワーカー)。
+    fn tor_like_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    fn sample(handle: &tokio::runtime::Handle) -> Option<u32> {
+        let mut buf = [0u8; 4];
+        let out = bridge(handle, async {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            buf[0] = 7; // 呼び出し元の借用を future に渡せる
+            41u32
+        })?;
+        Some(out + buf[0] as u32 / 7)
+    }
+
+    #[test]
+    fn bridge_works_outside_any_runtime() {
+        let tor = tor_like_runtime();
+        assert_eq!(sample(tor.handle()), Some(42));
+    }
+
+    /// Tauri の async コマンドと同じ状況(マルチスレッドのランタイムのワーカー上で同期コード
+    /// を実行)。以前は「Cannot start a runtime from within a runtime」で panic し、
+    /// panic=abort のアプリが落ちていた。
+    #[test]
+    fn bridge_works_on_a_multi_thread_worker() {
+        let tor = tor_like_runtime();
+        let handle = tor.handle().clone();
+        let app = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let got = app.block_on(async move { tokio::spawn(async move { sample(&handle) }).await.unwrap() });
+        assert_eq!(got, Some(42));
+    }
+
+    #[test]
+    fn bridge_works_inside_a_current_thread_runtime() {
+        let tor = tor_like_runtime();
+        let handle = tor.handle().clone();
+        let app = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        assert_eq!(app.block_on(async move { sample(&handle) }), Some(42));
+    }
+
+    /// TorRuntime と同じく、別のランタイムの中で捨てても panic しない(Drop で
+    /// shutdown_background する)ことの確認に相当: Runtime を素で捨てると panic する状況。
+    #[test]
+    fn shutdown_background_is_safe_inside_a_runtime() {
+        let app = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        app.block_on(async {
+            tokio::spawn(async {
+                let inner = tor_like_runtime();
+                inner.shutdown_background();
+            })
+            .await
+            .unwrap();
+        });
+    }
 
     #[test]
     fn wait_stop_fires_on_stop_but_not_on_handle_drop() {

@@ -240,6 +240,58 @@ fn e2e_dm_from_stranger_appears_after_adding_contact() {
     assert_eq!(conv[0].body, "はじめまして");
 }
 
+/// フォローすると、相手(連絡先でない)にフォローの通知が届く。名乗りをかたった通知は出ない。
+#[test]
+fn e2e_follow_notifies_the_followed_account() {
+    let node = start_node();
+    let a = device("fa", &node);
+    let b = device("fb", &node);
+    let c = device("fc", &node);
+    let a_hex = create_account(&a, &node, "Alice");
+    let b_hex = create_account(&b, &node, "Bob");
+    let _c_hex = create_account(&c, &node, "Carol");
+    add_contact_core(&a.state, &b_hex).unwrap();
+    social::send_follow_notice(&a.state, &hex_to_account(&b_hex).unwrap()).unwrap();
+    poll_messages_core(&b.state).unwrap();
+    let follows: Vec<Notif> = b
+        .state
+        .app_data
+        .lock()
+        .unwrap()
+        .notifications
+        .iter()
+        .filter(|n| n.kind == "follow")
+        .cloned()
+        .collect();
+    assert_eq!(follows.len(), 1);
+    assert_eq!(follows[0].actor_hex, a_hex);
+    assert_eq!(follows[0].text, "Alice");
+    // 会話には何も入らない(本文の無い通知)。
+    assert!(messages(&b).is_empty());
+
+    // C が A を名乗って送っても、C の端末は A の端末リストに無いので通知にならない。
+    add_contact_core(&c.state, &b_hex).unwrap();
+    let own = own_node_addrs(&c.state);
+    let nodes = effective_nodes(&c.state.app_data.lock().unwrap(), &own);
+    let jobs = discover_peer_devices(&c.state, &nodes, &hex_to_account(&b_hex).unwrap(), now()).unwrap();
+    let meta = social::AppMeta { follow: Some(a_hex.clone()), ..Default::default() }.encode();
+    let mut blobs = Vec::new();
+    with_client(&c.state, |cl| {
+        for j in &jobs {
+            blobs.push((j.dests.clone(), cl.send_text_with_app(&j.peer, "", meta.clone(), now()).unwrap()));
+        }
+        Ok(())
+    })
+    .unwrap();
+    persist_vault(&c.state).unwrap();
+    for (d, bl) in &blobs {
+        deposit_to_dests(&c.state, d, bl, now() + 3600);
+    }
+    b.state.app_data.lock().unwrap().notifications.clear();
+    poll_messages_core(&b.state).unwrap();
+    assert!(!b.state.app_data.lock().unwrap().notifications.iter().any(|n| n.kind == "follow"));
+}
+
 /// ノードへの参照つきで手元のノードを立てる(索引の作り直しを確かめるため)。
 fn start_node_with_handle() -> (String, std::sync::Arc<std::sync::Mutex<kamelio_delivery::MailboxNode>>) {
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -266,7 +318,7 @@ fn e2e_public_timeline() {
     let a = device("pa", &node);
     let b = device("pb", &node);
     let a_hex = create_account(&a, &node, "Alice");
-    let _b_hex = create_account(&b, &node, "Bob");
+    let b_hex = create_account(&b, &node, "Bob");
 
     // 既定で掲載される。連絡先でない B の「みんなの投稿」に出る。
     let first = social::publish_post_core(&a.state, "みんなに見せる投稿", Vec::new()).unwrap();
@@ -286,6 +338,19 @@ fn e2e_public_timeline() {
     let page = social::public_timeline_core(&a.state, None).unwrap();
     assert_eq!(page.posts.len(), 1, "反応は一覧に出ない");
 
+    // フォローしていない相手(B)の返信も、「みんなの投稿」から見つけて通知にする。
+    social::publish_post_core(&b.state, "返信です", vec![format!("{}{first_key}", social::REF_REPLY)]).unwrap();
+    social::public_timeline_core(&a.state, None).unwrap();
+    assert!(a
+        .state
+        .app_data
+        .lock()
+        .unwrap()
+        .notifications
+        .iter()
+        .any(|n| n.kind == "reply" && n.actor_hex == b_hex));
+    assert!(a.state.foreign_posts.lock().unwrap().iter().any(|p| p.body == "返信です"));
+
     // 掲載をやめると、それ以後の投稿は載らない(公開済みのものはそのまま)。
     a.state.app_data.lock().unwrap().list_publicly = false;
     social::publish_post_core(&a.state, "載せない投稿", Vec::new()).unwrap();
@@ -297,7 +362,7 @@ fn e2e_public_timeline() {
     {
         let mut n = handle.lock().unwrap();
         n.rebuild_recent(now());
-        assert_eq!(n.list_recent(None, now()).len(), 1);
+        assert_eq!(n.list_recent(None, now()).len(), 2);
     }
     // ブロックした相手の投稿は出さない。
     with_app_data(&b.state, |d| d.blocked.push(a_hex.clone())).unwrap();

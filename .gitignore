@@ -10,3 +10,6 @@ ui/dist
 ui/dist-web
 ui/src/web/pkg
 ui/src-web/target
+
+# デプロイ用の手元の設定(SSH の鍵のパスなど)
+ui/scripts/deploy.local.json

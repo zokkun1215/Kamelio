@@ -99,7 +99,7 @@ const BUILTIN_SEEDS: &[&str] = &[
 
 | 作業 | 方法 |
 |---|---|
-| 更新 | `git pull && cargo build --release -p kamelio-node && sudo install -m755 target/release/kamelio-node /usr/local/bin/ && sudo systemctl restart kamelio-node` |
+| 更新 | `bash deploy/update-node.sh`(手順・確かめ方・失敗時の対処は [update-node.md](update-node.md))。サーバーのソースは `git pull` だけで更新し、ファイルを直接上書きしない |
 | ログ | `journalctl -u kamelio-node` |
 | 公開物の削除要請への対応 | `/etc/kamelio/deny-list.txt` にアカウント ID(64 桁)か投稿キー(112 桁)を追記。1 分以内に反映、再起動不要 |
 | バックアップ | `/var/lib/kamelio` を停止中にコピー。**中身は秘密として扱う**(メールボックスの鍵と、オニオンアドレスの鍵を含む)。失うと預かり物とオニオンアドレスが失われる |

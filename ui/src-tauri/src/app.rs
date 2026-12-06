@@ -33,7 +33,8 @@ struct AppState {
     /// が後から rename されて新しい状態を上書きする(ラチェット巻き戻し)のを防ぐ。
     persist_lock: Mutex<()>,
     /// 内蔵 Tor(arti)ランタイム。必要になってから遅延ブートストラップする。
-    tor: Mutex<Option<platform::TorRuntime>>,
+    /// 接続はロックの外で行う(`engine::tor_runtime` で共有を得る)。
+    tor: Mutex<Option<std::sync::Arc<platform::TorRuntime>>>,
     /// 単一インスタンスの保証。Vault と同じディレクトリのロックファイルに対する
     /// OS の排他ロック(プロセス終了で自動解放)。取れなかった(別インスタンスが
     /// 起動中)場合は None で、Vault に触れるコマンドはすべて拒否する。

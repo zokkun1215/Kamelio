@@ -1056,6 +1056,32 @@ pub fn unwrap_envelope(payload: &[u8]) -> Result<(Vec<u8>, AppData), String> {
 // ノード接続ヘルパー
 // ---------------------------------------------------------------------------
 
+/// このアドレスへの接続が Tor 経由になるか(今の通信モードで)。
+fn routes_via_tor(state: &AppState, addr: &str) -> bool {
+    let Ok(parsed) = NodeAddr::parse(addr) else {
+        return false;
+    };
+    let mode = state
+        .app_data
+        .lock()
+        .map(|d| d.comm_mode)
+        .unwrap_or(CommMode::Standard);
+    matches!(CommPolicy::new(mode).decide(&parsed), Decision::AllowTor)
+}
+
+/// Tor ランタイムを(必要なら起動して)共有で得る。ロックは起動の間だけ持ち、接続中は
+/// 持たない(以前は接続の間ずっと持っていたため、受信処理の Tor 接続が投稿などを
+/// 最大 60 秒ずつ待たせていた)。
+pub(crate) fn tor_runtime(state: &AppState) -> Result<std::sync::Arc<crate::platform::TorRuntime>, String> {
+    let mut guard = state.tor.lock().map_err(|_| "lock poisoned")?;
+    if guard.is_none() {
+        let rt = crate::platform::TorRuntime::bootstrap()
+            .map_err(|_| "tor bootstrap failed".to_string())?;
+        *guard = Some(std::sync::Arc::new(rt));
+    }
+    guard.clone().ok_or_else(|| "tor unavailable".to_string())
+}
+
 /// ポリシー判定(§5/§6.2)を経てノードに接続する。
 ///
 /// - clearnet アドレス: モードが許せば直接接続
@@ -1075,15 +1101,7 @@ fn connect_node(state: &AppState, addr: &str) -> Result<BoxedNodeClient, String>
         Decision::AllowClearnet => crate::platform::connect_clearnet(addr),
         Decision::AllowTor => {
             // ランタイムを遅延ブートストラップする。二重起動は mutex で防ぐ。
-            let mut guard = state.tor.lock().map_err(|_| "lock poisoned")?;
-            if guard.is_none() {
-                let rt = crate::platform::TorRuntime::bootstrap()
-                    .map_err(|_| "tor bootstrap failed".to_string())?;
-                *guard = Some(rt);
-            }
-            let stream = guard
-                .as_ref()
-                .ok_or("tor unavailable")?
+            let stream = tor_runtime(state)?
                 .connect(&parsed)
                 .map_err(|_| "tor connect failed".to_string())?;
             Ok(NodeClient::over_stream(stream).boxed())
@@ -2136,8 +2154,12 @@ fn refresh_own_posts(state: &AppState) -> Result<bool, String> {
 /// アカウント ID からピアを発見し、連絡先に追加する。
 /// ルート鍵 → 端末リスト → プロフィールの順に検証しながら取得する(§7.2)。
 #[tauri::command(async)]
-pub fn add_contact(account_hex: String, state: tauri::State<AppState>) -> Result<(), String> {
-    add_contact_core(&state, &account_hex)
+pub fn add_contact(
+    account_hex: String,
+    app: tauri::AppHandle,
+    state: tauri::State<AppState>,
+) -> Result<(), String> {
+    social::follow_and_notify(&app, &state, &account_hex)
 }
 
 /// 連絡先に追加する(フォローを兼ねる)。既に連絡先ならプロフィールと端末を更新する。
@@ -2987,6 +3009,7 @@ pub(crate) fn send_dm_core(state: &AppState, account_hex: String, body: String, 
         atts: atts.clone(),
         sync_peer: Some(hex_encode(&account)),
         group_leave: None,
+        follow: None,
     }
     .encode();
 
@@ -3137,6 +3160,8 @@ pub(crate) fn poll_messages_core(state: &AppState) -> Result<PollResult, String>
     let mut err_count = 0usize;
     // 退出の通知(グループ, 退出したアカウント)。ack の後で名簿から外す。
     let mut leave_requests: Vec<([u8; 32], AccountId)> = Vec::new();
+    // フォローの通知(名乗ったアカウント, 送信端末の検証鍵)。ack の後で確かめる。
+    let mut follow_claims: Vec<(String, String)> = Vec::new();
     for f in &fetched {
         for blob in &f.blobs {
             let outcome = with_client(state, |c| {
@@ -3278,6 +3303,15 @@ pub(crate) fn poll_messages_core(state: &AppState) -> Result<PollResult, String>
                                 leave_requests.push((g, a));
                             }
                         }
+                        if let (Some(fo), Some(vk), false, false) =
+                            (meta.follow.clone(), sender_vk.clone(), ev.message.duplicate, from_own_device)
+                        {
+                            if follow_claims.len() < social::MAX_FOLLOW_CHECKS
+                                && !follow_claims.iter().any(|(a, _)| *a == fo)
+                            {
+                                follow_claims.push((fo, vk));
+                            }
+                        }
                         if ev.message.duplicate || (ev.message.content.body.is_empty() && meta.atts.is_empty()) {
                             continue;
                         }
@@ -3374,6 +3408,11 @@ pub(crate) fn poll_messages_core(state: &AppState) -> Result<PollResult, String>
     // 5. グループからの退出の通知を処理する(自分が作成者のグループだけ)。
     for (g, a) in &leave_requests {
         let _ = groups::remove_member_core(state, g, a);
+    }
+
+    // フォローの通知を確かめて通知にする(ノードへの問い合わせを伴う)。
+    if !follow_claims.is_empty() {
+        social::process_follow_claims(state, &follow_claims);
     }
 
     // 6. 招待されたグループへの自分のシード配布(重い発見を伴うので末尾で)。

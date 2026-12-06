@@ -231,7 +231,13 @@ pub struct MailboxNode {
     register_pow_bits: u8,
     /// 「みんなの投稿」の索引(メモリ上のみ。起動時に `rebuild_recent` で作り直す)。
     recent: crate::recent::RecentIndex,
+    /// 著者ごとの直近の取り込み直し(端末リストの中身の指紋, 時刻)。同じ端末リストでの
+    /// 繰り返し(版だけ変えた再 put)で検証をやり直させない。
+    backlog_checked: HashMap<[u8; 32], (u64, u64)>,
 }
+
+/// `MailboxNode::listed_backlog` の結果(ルート鍵, 端末リスト, [(キー, 投稿)])。
+pub type ListedBacklog = (Vec<u8>, Vec<u8>, Vec<(Vec<u8>, Vec<u8>)>);
 
 impl Default for MailboxNode {
     fn default() -> Self {
@@ -381,6 +387,7 @@ impl MailboxNode {
             denied_prefixes: Vec::new(),
             register_pow_bits: 0,
             recent: crate::recent::RecentIndex::new(),
+            backlog_checked: HashMap::new(),
         }
     }
 
@@ -1095,6 +1102,47 @@ impl MailboxNode {
                     .stored(crate::recent::kinds::POST, k)
                     .is_some_and(|s| s.expires_at > now)
         })
+    }
+
+    /// ルート鍵・端末リストが届いたときに、その著者のまだ載っていない掲載希望の投稿を
+    /// 取り込み直すための材料(ルート鍵, 端末リスト, [(キー, 投稿)])。
+    ///
+    /// 投稿が先に届き、身元(ルート鍵・端末リスト)が後から届いた場合、投稿の put の時点
+    /// では確かめられずに載らない(2026-12-07 に公式ノードで実際に起きた)。新しい順に
+    /// 著者あたりの上限ぶんだけを返し、同じ端末リストでは 10 分に 1 回まで。
+    pub fn listed_backlog(&mut self, author: &[u8], now: u64) -> Option<ListedBacklog> {
+        use crate::recent::{listed_candidate, MAX_FUTURE_SECS, PER_AUTHOR_CAP};
+        use std::hash::{Hash, Hasher};
+        const RECHECK_SECS: u64 = 600;
+        const SCAN_LIMIT: usize = 256;
+        let author: [u8; 32] = author.try_into().ok()?;
+        let (root, devices) = self.listed_verification_inputs(&author, now)?;
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        devices.hash(&mut h);
+        let fp = h.finish();
+        if let Some((f, at)) = self.backlog_checked.get(&author) {
+            if *f == fp && now < at.saturating_add(RECHECK_SECS) {
+                return None;
+            }
+        }
+        if self.backlog_checked.len() >= 4096 {
+            self.backlog_checked.clear();
+        }
+        self.backlog_checked.insert(author, (fp, now));
+        let mut cands: Vec<(u64, Vec<u8>, Vec<u8>)> = self
+            .objects
+            .last_with_prefix(crate::recent::kinds::POST, &author, SCAN_LIMIT, now)
+            .into_iter()
+            .filter(|(k, _)| !self.is_denied(k))
+            .filter_map(|(k, p)| listed_candidate(&k, &p).map(|(_, at)| (at, k, p)))
+            .filter(|(at, k, _)| *at <= now.saturating_add(MAX_FUTURE_SECS) && !self.recent.contains(k, *at))
+            .collect();
+        cands.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        cands.truncate(PER_AUTHOR_CAP);
+        if cands.is_empty() {
+            return None;
+        }
+        Some((root, devices, cands.into_iter().map(|(_, k, p)| (k, p)).collect()))
     }
 
     /// 保管中の投稿から「みんなの投稿」を作り直す(起動時)。新しいものから確かめ、

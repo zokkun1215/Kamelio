@@ -214,6 +214,13 @@ cargo audit                               # 依存変更時(install: cargo insta
   で拒否、Get/List にも出さない。1 分ごとに再読込
 - PoW の上限はノード・クライアントとも 20 ビット(チャレンジ 60 秒・無通信切断 30 秒の内に
   遅い端末でも解ける範囲。両者は必ず同じ値にする — ノードが上回ると誰も登録できない)
+- 公式ノードの更新は手元の `ui` で `npm run deploy:node` / `deploy:web` / `deploy` / `deploy:check`
+  (`ui/scripts/deploy.mjs`。SSH でサーバーの `deploy/update-node.sh` を呼ぶ。接続先は環境変数
+  `KAMELIO_SSH`・`KAMELIO_SSH_KEY`・`KAMELIO_NODE`、既定は公式ノードと `~/.ssh/kamelio.key`)。
+  サーバー側の本体は `deploy/update-node.sh`(手順は `docs/update-node.md`)。**サーバーのソースは
+  `git pull` だけで更新する**(2026-12-07、アーカイブで上書きしたソースが pull とぶつかった)。
+  サーバーは読み取り専用の Deploy key で GitHub から取り込む。更新後は手元から
+  `cargo run -p kamelio-net --example checknode -- <ノード>`(読み取りだけ)で対応機能を確かめる
 - Oracle Cloud での公式ノード: `docs/deploy-oracle.md`・`deploy/`。**アプリのシードは
   IP リテラルか .onion のみ**(`NodeAddr::parse` が DNS 名を受け付けない)
 - **稼働中の公式ノード(2026-12-06 起動)**: `168.138.222.165:9393` /
@@ -291,6 +298,14 @@ cargo audit                               # 依存変更時(install: cargo insta
   受信側が束を出し直すまで(最大 3 日)2 人目以降の初回メッセージが `UnknownPrekey` で
   永久に読めなかった。受信側は消費を検知したら `refresh_bundle_if_consumed`(poll の末尾)で
   補充してバンドルだけを出し直す。在庫は `PREKEY_STOCK`(20)
+- **投稿の配布**(`social::publish_post_with`)は直通のノードへ並行して置き、1 つでも置けたら
+  返す。Tor 経由のノードは裏で続ける(以前は全ノードを順に待ち、.onion の公式シードのせいで
+  投稿に数十秒〜数分かかった)。Tor ランタイムは `engine::tor_runtime` で `Arc` を得て、
+  **接続中に `state.tor` のロックを持たない**(持つと受信処理の Tor 接続が他の処理を待たせる)
+- **フォローの通知**: 新しくフォロー(連絡先追加)したら、相手の全端末へ本文の無い E2EE メッセージ
+  (`AppMeta.follow` = 自分のアカウント)を裏で送る(`social::follow_and_notify`)。受信側は名乗りを
+  信用せず、送信端末がそのアカウントの期限内の端末リストに載っているかを確かめてから
+  (`process_follow_claims`、1 回の受信で 8 件まで)`kind = "follow"` の通知にする。フォロー解除は伝えない
 - コマンドの本体は `*_core(&AppState, …)` に分けてある。`engine/e2e_tests.rs` が手元のノード
   で 3 端末(投稿・添付・反応・通知・DM・グループ・端末リンク・解除)を通しで確かめる。
   テストでは公式シードを使わず、Vault の Argon2id は軽いパラメータ(`seal_vault`)
@@ -313,7 +328,12 @@ cargo audit                               # 依存変更時(install: cargo insta
   索引はメモリのみ(全体 1000・著者あたり 10)で、`NodeServer::new` が保管中の投稿から作り直す
   (ジャーナル形式は不変。作り直しでは未来の時刻を除き、著者あたりの上限を候補の段階で当てて
   から検証する)。一覧時に消えた・deny-list の投稿は除く。**載っている投稿の再 put では検証し直さない**
-  (無認証で重い検証を繰り返させない)。載せる直前に保管中の中身が検証したものと同じか確かめる
+  (無認証で重い検証を繰り返させない)。載せる直前に保管中の中身が検証したものと同じか確かめる。
+  **身元(ルート鍵・端末リスト)が投稿より後に届いた場合**は、その put の後に
+  `MailboxNode::listed_backlog` でその著者のまだ載っていない投稿(新しい順に著者上限ぶん)を確かめ
+  直して載せる(同じ端末リストの中身では 10 分に 1 回。2026-12-07 に公式ノードで、クラッシュで身元の
+  公開が遅れた利用者の投稿が載らないままになった)。調査用に
+  `cargo run -p kamelio-net --example inspectposts -- <ノード> <アカウント>`(読み取りのみ)
 - プロトコル: `Request::ListRecent { before: Option<(投稿時刻, キー)> }`(op `list_recent`)。応答は
   `Keys` で**新しい順・`ver` は投稿時刻**(他の Keys とは意味が違う)。古いノードは
   `malformed-request` を返すので、アプリは `supported: false`(タブは出し、「対応したノードに
@@ -322,7 +342,9 @@ cargo audit                               # 依存変更時(install: cargo insta
 - アプリ: `social::public_timeline_core`(最初に答えたノードの一覧を使う。続きの位置
   `<時刻>.<キー>@<ノード>` は同じノードにだけ問い合わせる)。ノードの応答は信用せず、
   端末リストで署名を確かめ、`visibility == "listed"` のものだけを表示。ブロック中は除き、
-  詳細画面用に `foreign_posts` に入れる。Vault には書かない
+  詳細画面用に `foreign_posts` に入れる。Vault には書かない。取得した中に自分の投稿への返信があれば
+  通知にする(フォローしていない相手の返信を知る唯一の経路)。`get_replies` も「みんなの投稿」の
+  先頭ページを取り直してから返信を集める
 - 既知の限界: アカウントは無料で作れるので、多数アカウントの連投は著者あたりの上限と deny-list で
   抑えるだけ。一覧はノードごと(別ノードの投稿は混ざらない)
 

@@ -78,7 +78,7 @@ fn ensure_node_hosting(state: &crate::AppState) {
             HOSTING_PROGRESS.store(pct, std::sync::atomic::Ordering::Relaxed);
         });
         match r {
-            Ok(rt) => *guard = Some(rt),
+            Ok(rt) => *guard = Some(std::sync::Arc::new(rt)),
             Err(_) => {
                 set_hosting_status(state, HostingPhase::Failed, Some("tor_bootstrap"));
                 return;
@@ -249,13 +249,10 @@ pub(super) fn gossip_own_node(state: &crate::AppState, targets: &[String]) {
         },
         Err(_) => return,
     };
-    let guard = match state.tor.lock() {
-        Ok(g) => g,
-        Err(_) => return,
-    };
-    let rt = match guard.as_ref() {
-        Some(r) => r,
-        None => return,
+    // 接続の間は Tor のロックを持たない(投稿・受信の Tor 接続を待たせない)。
+    let rt = match state.tor.lock().map(|g| g.clone()) {
+        Ok(Some(r)) => r,
+        _ => return,
     };
     // 告知先は 2 つまで。Tor 経由なので clearnet ノードにも届く
     // (出口ノード経由になり、ホストの IP は見えない)。

@@ -1,0 +1,261 @@
+# 公式ノードの更新手順
+
+稼働中の公式ノード(`168.138.222.165:9393`、Oracle Cloud)を、GitHub の最新のコードに
+更新する手順です。初回の構築は [deploy-oracle.md](deploy-oracle.md)、ブラウザ版の公開は
+[deploy-browser.md](deploy-browser.md) を参照してください。
+
+**サーバーのソースは `git pull` だけで更新します。** 手元のファイルをアーカイブで送って
+上書きすると、git から見て「ローカルの変更」になり、以後の `git pull` が止まります
+(2026-12-07 に実際に起きました)。
+
+---
+
+## 手元のスクリプトで更新する(おすすめ)
+
+手元のマシンの `ui` フォルダーで、次のどれか 1 つを実行します。SSH でサーバーに入る必要は
+ありません。
+
+| コマンド | すること |
+|---|---|
+| `npm run deploy:node` | ノードを更新する(サーバーで git pull → ビルド → 入れ替え → 再起動) |
+| `npm run deploy:web` | ブラウザ版をビルドしてサーバーに配置する(ノードの再起動なし) |
+| `npm run deploy` | 両方(ノード → ブラウザ版の順) |
+| `npm run deploy:check` | 反映されているかを確かめるだけ(読み取りのみ。SSH は使わない) |
+
+```
+O:\Project\Kamelio>cd ui
+O:\Project\Kamelio\ui>npm run deploy:node
+```
+
+最後に次のように出れば完了です。
+
+```
+== 確認: 168.138.222.165:9393
+応答: OK
+みんなの投稿: 対応
+ブラウザ版の配信: {"kamelio":1,"gateway":true,...}
+
+完了しました
+```
+
+スクリプト(`ui/scripts/deploy.mjs`)が自動で行うこと:
+
+- **事前確認**: SSH で入れるか。ノードの更新では、手元にコミットしていない変更や、push して
+  いないコミットが無いか(サーバーは GitHub から取り込むので、push していないものは届かない)。
+  問題があれば何もせずに止まる
+- **ノード**: サーバーで `git pull --ff-only` → `deploy/update-node.sh`(下の「サーバーで更新する」と
+  同じ。起動しなければ古いバイナリに戻す)
+- **ブラウザ版**: `npm run build:web` → サーバーの一時フォルダーに送る → 今の版を
+  `/opt/kamelio/web.prev` に残して入れ替える
+- **確認**: ノードに読み取りだけの要求を送り、応答・「みんなの投稿」への対応・ブラウザ版の配信を表示
+
+### 接続先と鍵
+
+既定では `ubuntu@168.138.222.165` に、鍵 `~/.ssh/kamelio.key`(あれば)で接続します。
+別の鍵・接続先を使うときは、`ui/scripts/deploy.local.json` に書いておきます(手元専用の
+ファイルで、git には入りません。パスの区切りは `/` で書く)。
+
+```json
+{
+  "key": "G:/keys/ssh-key-2026-12-05.key",
+  "ssh": "ubuntu@168.138.222.165",
+  "node": "168.138.222.165:9393"
+}
+```
+
+書いた項目だけが既定を上書きします。一時的に変えるときは環境変数 `KAMELIO_SSH_KEY`・
+`KAMELIO_SSH`・`KAMELIO_NODE` でも指定できます(ファイルより優先)。
+
+### 鍵が使えないとき
+
+まず鍵だけで入れるかを確かめます。
+
+```powershell
+ssh -i "<鍵のパス>" ubuntu@168.138.222.165 echo OK
+```
+
+| 表示 | 原因と対処 |
+|---|---|
+| `WARNING: UNPROTECTED PRIVATE KEY FILE!` | 鍵が他のユーザーからも読める。下のコマンドで自分だけが読めるようにする |
+| `Load key "…": Permission denied` | 自分も鍵を読めない(権限を外しすぎた)。下の 2 行目だけを実行する |
+| `Permission denied (publickey)` だけ | 鍵は読めたが、サーバーに登録されていない別の鍵 |
+
+自分だけが読めるようにするコマンドは、**PowerShell と cmd で書き方が違います**
+(PowerShell で `%USERNAME%` と書くと名前に置き換わらず失敗します)。
+
+```powershell
+# PowerShell
+icacls "<鍵のパス>" /inheritance:r
+icacls "<鍵のパス>" /grant:r "$($env:USERNAME):R"
+```
+
+```
+:: cmd
+icacls "<鍵のパス>" /inheritance:r
+icacls "<鍵のパス>" /grant:r "%USERNAME%:R"
+```
+
+`icacls` が「アクセスが拒否されました」で失敗するときは、先に
+`takeown /f "<鍵のパス>"` で自分を持ち主にしてから実行します。
+
+---
+
+## サーバーで更新する(スクリプトを使わない場合)
+
+### 1. 手元で変更を push する
+
+サーバーは GitHub から取り込むので、先に push しておきます。
+
+```sh
+git push
+```
+
+### 2. サーバーで更新スクリプトを実行する
+
+SSH でサーバーに入り、`ubuntu` ユーザーで実行します(root では実行しない)。
+
+```sh
+cd ~/kamelio
+git pull --ff-only          # スクリプト自体を最新にする(1 回目の取り込み)
+bash deploy/update-node.sh
+```
+
+スクリプトは次を順に行います。
+
+1. 作業ツリーにコミットされていない変更があれば、何もせずに止まる
+2. `git pull --ff-only` で取り込む
+3. `cargo build --release -p kamelio-node`(1 OCPU だと十数分かかることがある)
+4. 今のバイナリを `/usr/local/bin/kamelio-node.prev` に残してから入れ替え、再起動する
+5. 10 秒後もノードが動いているか確かめる。**落ちていたらログを表示し、古いバイナリに戻して
+   再起動する**
+
+最後に `更新しました(<コミット>)` と出れば成功です。
+
+### 3. 手元から確かめる
+
+手元のマシンで、リポジトリのルートから実行します(読み取りだけで、ノードには何も書き込みません)。
+
+```sh
+cargo run -p kamelio-net --example checknode -- 168.138.222.165:9393
+```
+
+次のように出れば、新しい版が動いています。
+
+```
+応答: OK(ピア 1 件)
+みんなの投稿: 対応(0 件)
+```
+
+`みんなの投稿: 未対応(古い版です…)` と出たら、古い版のままです(下の「うまくいかないとき」へ)。
+
+ブラウザ版を公開している場合は、配信の設定も確かめます。
+
+```sh
+curl http://168.138.222.165:9393/kamelio-node.json
+# {"kamelio":1,"gateway":true,"isolated":false,"advertise":"168.138.222.165:9393"}
+```
+
+---
+
+## 何を更新したら何が要るか
+
+| 変えたもの | サーバーでの作業 |
+|---|---|
+| ノード・プロトコル(`crates/` 以下) | この文書の手順(ビルドと再起動) |
+| ブラウザ版の画面・エンジン(`ui/` 以下) | [deploy-browser.md](deploy-browser.md) の B-3(手元でビルドして送る。再起動は不要) |
+| 両方 | 両方 |
+| アプリ(デスクトップ・Android)だけ | サーバーの作業は不要 |
+
+ノードの再起動で、預かっているメッセージや公開物は消えません(`--state` のジャーナルから
+復元されます)。「みんなの投稿」の一覧も、起動時に保管中の投稿から作り直されます。
+再起動の数秒間だけ接続できなくなりますが、アプリは次の周期で自動的に再試行します。
+
+---
+
+## 初回だけ: サーバーが GitHub から取り込めるようにする
+
+リポジトリが非公開なので、サーバーに読み取り専用の鍵(Deploy key)を登録します。
+`git pull` で `Permission denied (publickey)` と出るときもこの手順です。
+
+1. サーバーで鍵を作り、公開鍵を表示する
+
+   ```sh
+   ssh-keygen -t ed25519 -f ~/.ssh/kamelio_deploy -N "" -C "kamelio-server"
+   cat ~/.ssh/kamelio_deploy.pub
+   cat >> ~/.ssh/config <<'EOF'
+   Host github.com
+       IdentityFile ~/.ssh/kamelio_deploy
+       IdentitiesOnly yes
+   EOF
+   chmod 600 ~/.ssh/config
+   ```
+
+2. GitHub のリポジトリの **Settings → Deploy keys → Add deploy key** で、表示された
+   `ssh-ed25519 …` の 1 行を登録する。**Allow write access はチェックしない**
+   (サーバーが乗っ取られても、リポジトリを書き換えられないようにする)
+
+3. 確かめる
+
+   ```sh
+   cd ~/kamelio && git fetch && git status -sb
+   ```
+
+---
+
+## うまくいかないとき
+
+### 作業ツリーに変更があるとき
+
+`update-node.sh` が「サーバー上にコミットされていない変更があります」で止まったときです。
+サーバー上でファイルを直接書き換えた・アーカイブで上書きした場合に起きます。
+
+変更が手元のリポジトリに(コミットとして)すでにあるなら、サーバー側は捨てて構いません。
+念のため退避してから GitHub の最新に合わせます。
+
+```sh
+cd ~
+tar czf ~/kamelio-worktree-backup-$(date +%F).tgz --exclude=kamelio/target kamelio
+cd ~/kamelio
+git reset --hard origin/main   # 変更したファイルを最新に戻す
+git clean -fd                  # 追跡していないファイルを消す(target などの無視対象は残る)
+git status --short             # 何も出ないこと
+bash deploy/update-node.sh
+```
+
+サーバー上でしか持っていない変更(運用上の設定など)がある場合は、捨てる前に手元の
+リポジトリに取り込んでコミットしてください。ノードの設定(起動オプション)は
+`/etc/systemd/system/kamelio-node.service`、拒否リストは `/etc/kamelio/deny-list.txt` で、
+どちらもリポジトリの外にあるので、この操作では消えません。
+
+### `cargo build` が失敗するとき
+
+エラーの最後の数行を確かめます。よくある原因:
+
+- **Rust が古い**: `rustup update stable` で更新してから、もう一度実行する
+- **メモリ不足で強制終了(`signal: 9, SIGKILL`)**: スワップを足すか、`cargo build --release -p kamelio-node -j 1` で並列数を減らす
+
+ビルドに失敗した場合、スクリプトは入れ替え前に止まるので、動いているノードはそのままです。
+
+### 再起動後に起動しないとき
+
+スクリプトは古いバイナリに戻して再起動します。原因はログで確かめます。
+
+```sh
+journalctl -u kamelio-node -n 50 --no-pager
+```
+
+起動オプション(`ExecStart`)に、新しい版で名前が変わった・無くなったオプションが無いかを、
+`crates/kamelio-node/src/main.rs` 冒頭の「使い方」と見比べます(知らないオプションは
+エラーにならず無視されるので、効いていないだけのこともあります)。手で戻すときは次のとおりです。
+
+```sh
+sudo install -m755 /usr/local/bin/kamelio-node.prev /usr/local/bin/kamelio-node
+sudo systemctl restart kamelio-node
+```
+
+### 更新したのに checknode が「未対応」と出るとき
+
+- サーバーで `git log --oneline -1` が手元の最新のコミットと同じか(push 忘れ・pull の失敗)
+- `cargo build` が `Finished … in 0.3s` のように一瞬で終わっていないか(ソースが変わって
+  いない = 取り込めていない)
+- `systemctl status kamelio-node` の起動時刻が、入れ替えた後になっているか
