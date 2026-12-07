@@ -5,6 +5,7 @@
 
 import { hasEngine, invoke, runtime } from "./transport";
 import * as mock from "./mock/data";
+import { reportQuiet } from "./format";
 
 export { runtime };
 export type { Runtime } from "./transport";
@@ -66,7 +67,9 @@ export async function getAccountId(): Promise<string | null> {
   if (inTauri()) {
     try {
       return await invoke<string>("get_account_id");
-    } catch {
+    } catch (e) {
+      // ロック中・アカウント未作成は正常な状態(呼び出し側が null を扱う)。
+      reportQuiet("getAccountId", e, "debug");
       return null;
     }
   }
@@ -140,6 +143,11 @@ export interface MyProfile {
   bio: string;
   avatar: string;
   following: number;
+  followers: number;
+  /** ヘッダー画像(添付参照。無ければ空)。 */
+  header: string;
+  /** 固定した投稿のキー(無ければ空)。 */
+  pinned: string;
   published: boolean;
   device_revoked: boolean;
 }
@@ -399,6 +407,10 @@ export interface PostInfo {
   reposted: boolean;
   bookmarked: boolean;
   verified: boolean;
+  /** メンションした相手。 */
+  mentions: { account: string; name: string }[];
+  /** 投稿の直後だけ: 保存はしたが、まだどのノードにも置けていない(後で自動的に置き直す)。 */
+  undelivered?: boolean;
 }
 
 export async function fetchTimeline(): Promise<PostInfo[]> {
@@ -437,14 +449,120 @@ export async function setListPublicly(enabled: boolean): Promise<void> {
   mockListPublicly = enabled;
 }
 
-export async function publishPost(content: string, attachments: string[] = [], replyTo?: string): Promise<PostInfo> {
-  if (inTauri()) return invoke<PostInfo>("publish_post_cmd", { content, attachments, replyTo: replyTo ?? null });
-  return mock.addPost(content, attachments, replyTo);
+export interface PublishOptions {
+  /** 返信先の投稿キー。 */
+  replyTo?: string;
+  /** 引用する投稿キー。 */
+  quoteOf?: string;
+  /** メンションするアカウント(最大 5)。 */
+  mentions?: string[];
+}
+
+export async function publishPost(content: string, attachments: string[] = [], opts: PublishOptions = {}): Promise<PostInfo> {
+  if (inTauri())
+    return invoke<PostInfo>("publish_post_cmd", {
+      content,
+      attachments,
+      replyTo: opts.replyTo ?? null,
+      quoteOf: opts.quoteOf ?? null,
+      mentions: opts.mentions ?? [],
+    });
+  return mock.addPost(content, attachments, opts);
+}
+
+/** 自分の投稿を削除する(フォロワーの手元・ノードからも消える)。 */
+export async function deletePost(key: string): Promise<void> {
+  if (inTauri()) {
+    await invoke("delete_post", { key });
+    return;
+  }
+  mock.deletePost(key);
+}
+
+/** 投稿をプロフィールに固定する(空文字で外す)。 */
+export async function pinPost(key: string): Promise<void> {
+  if (inTauri()) {
+    await invoke("pin_post", { key });
+    return;
+  }
+  mock.me.pinned = key;
+}
+
+/** ヘッダー画像を設定する(添付参照。空文字で外す)。 */
+export async function setProfileHeader(header: string): Promise<void> {
+  if (inTauri()) {
+    await invoke("set_profile_header", { header });
+    return;
+  }
+  mock.me.header = header;
+}
+
+export interface ReactionCount {
+  key: string;
+  likes: number;
+  reposts: number;
+  replies: number;
+}
+
+/** ノードが数えた反応の数(フォローしていない人の反応も入る。目安)。 */
+export async function reactionCounts(keys: string[]): Promise<ReactionCount[]> {
+  if (!inTauri() || keys.length === 0) return [];
+  return invoke<ReactionCount[]>("reaction_counts", { keys });
+}
+
+/** 投稿の数に、ノードが数えた数を合わせる(大きい方を使う)。 */
+/**
+ * 利用者が最近いいね・リポストを切り替えた投稿(キー → 時刻 ms)。ノードの数はまだ前の状態の
+ * ことがある(取り消しの投稿が届く・数えられるまで)ので、この間は手元の数を使う(大きい方を
+ * 取ると、取り消した後も自分の分が残って見える)。
+ */
+const ownToggles = new Map<string, { like: number; repost: number }>();
+const OWN_TOGGLE_MS = 10 * 60 * 1000;
+
+function recentlyToggled(key: string, field: "like" | "repost"): boolean {
+  const t = ownToggles.get(key);
+  return !!t && Date.now() - t[field] < OWN_TOGGLE_MS;
+}
+
+export async function withNodeCounts(posts: PostInfo[]): Promise<PostInfo[]> {
+  const keys = posts.slice(0, 64).map((p) => p.key);
+  let counts: ReactionCount[] = [];
+  try {
+    counts = await reactionCounts(keys);
+  } catch (e) {
+    // ノードの数は検証できない目安なので、取れなければ手元の数だけで表示する
+    // (投稿の表示そのものは失敗させない)。画面ごとに呼ばれるので debug で残す。
+    reportQuiet("reactionCounts", e, "debug");
+    return posts;
+  }
+  if (counts.length === 0) return posts;
+  const by = new Map(counts.map((c) => [c.key, c]));
+  return posts.map((p) => {
+    const c = by.get(p.key);
+    if (!c) return p;
+    return {
+      ...p,
+      like_count: recentlyToggled(p.key, "like") ? p.like_count : Math.max(p.like_count, c.likes),
+      repost_count: recentlyToggled(p.key, "repost") ? p.repost_count : Math.max(p.repost_count, c.reposts),
+      reply_count: Math.max(p.reply_count, c.replies),
+    };
+  });
 }
 
 export type ReactAction = "like" | "unlike" | "repost" | "unrepost";
 
 export async function reactPost(key: string, action: ReactAction): Promise<void> {
+  const t = ownToggles.get(key) ?? { like: 0, repost: 0 };
+  if (action === "like" || action === "unlike") t.like = Date.now();
+  else t.repost = Date.now();
+  ownToggles.delete(key);
+  ownToggles.set(key, t);
+  // 古いものから捨てる(Map は挿入順)。
+  while (ownToggles.size > 256) {
+    const first = ownToggles.keys().next().value;
+    if (first === undefined) break;
+    ownToggles.delete(first);
+  }
   if (inTauri()) {
     await invoke("react_post", { key, action });
     return;
@@ -502,6 +620,11 @@ export interface UserView {
   blocked: boolean;
   verified: boolean;
   posts: PostInfo[];
+  header: string;
+  pinned: string;
+  /** 相手が自分をフォローしている。 */
+  follows_you: boolean;
+  muted: boolean;
 }
 
 export async function fetchUser(account: string): Promise<UserView> {
@@ -520,6 +643,10 @@ export async function fetchUser(account: string): Promise<UserView> {
     blocked: false,
     verified: !!c?.verified,
     posts: mock.posts.filter((p) => p.author === account && !mock.isReaction(p)).map((p) => ({ ...p })),
+    header: self ? mock.me.header : "",
+    pinned: self ? mock.me.pinned : "",
+    follows_you: !!c,
+    muted: false,
   };
 }
 
@@ -550,9 +677,132 @@ export async function search(query: string): Promise<SearchResult> {
   };
 }
 
+/** 「みんなの投稿」の検索(ハッシュタグ・語句)。 */
+export async function searchPublic(query: string, before?: string): Promise<PublicPage> {
+  if (inTauri()) return invoke<PublicPage>("search_public", { query, before: before ?? null });
+  const q = query.trim().toLowerCase();
+  return {
+    posts: mock.posts.filter((p) => !mock.isReaction(p) && q && p.body.toLowerCase().includes(q)).map((p) => ({ ...p })),
+    next: null,
+    supported: true,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// フォロワー・ミュート・リスト・おすすめ
+// ---------------------------------------------------------------------------
+
+export async function listFollowers(): Promise<UserHit[]> {
+  if (inTauri()) return invoke<UserHit[]>("list_followers");
+  return mock.contacts.map((c) => ({ account: c.account, name: c.name, avatar: c.avatar, following: c.following }));
+}
+
+export async function listFollowing(): Promise<UserHit[]> {
+  if (inTauri()) return invoke<UserHit[]>("list_following");
+  return mock.contacts
+    .filter((c) => c.following)
+    .map((c) => ({ account: c.account, name: c.name, avatar: c.avatar, following: true }));
+}
+
+export interface MuteSettings {
+  words: string[];
+  accounts: UserHit[];
+}
+
+const mockMutes: { words: string[]; accounts: string[] } = { words: [], accounts: [] };
+
+export async function getMutes(): Promise<MuteSettings> {
+  if (inTauri()) return invoke<MuteSettings>("get_mutes");
+  return {
+    words: [...mockMutes.words],
+    accounts: mockMutes.accounts.map((a) => ({ account: a, name: `${a.slice(0, 8)}…`, avatar: "", following: false })),
+  };
+}
+
+export async function setMutedWords(words: string[]): Promise<void> {
+  if (inTauri()) {
+    await invoke("set_muted_words", { words });
+    return;
+  }
+  mockMutes.words = words;
+}
+
+export async function muteAccount(account: string, muted: boolean): Promise<void> {
+  if (inTauri()) {
+    await invoke("mute_account", { account, muted });
+    return;
+  }
+  mockMutes.accounts = mockMutes.accounts.filter((a) => a !== account);
+  if (muted) mockMutes.accounts.push(account);
+}
+
+export interface ListInfo {
+  id: string;
+  name: string;
+  members: UserHit[];
+}
+
+const mockLists: ListInfo[] = [];
+
+export async function getLists(): Promise<ListInfo[]> {
+  if (inTauri()) return invoke<ListInfo[]>("get_lists");
+  return mockLists.map((l) => ({ ...l, members: [...l.members] }));
+}
+
+export async function createList(name: string): Promise<string> {
+  if (inTauri()) return invoke<string>("create_list", { name });
+  const id = String(mockLists.length + 1);
+  mockLists.push({ id, name, members: [] });
+  return id;
+}
+
+export async function renameList(id: string, name: string): Promise<void> {
+  if (inTauri()) {
+    await invoke("rename_list", { id, name });
+    return;
+  }
+  const l = mockLists.find((x) => x.id === id);
+  if (l) l.name = name;
+}
+
+export async function deleteList(id: string): Promise<void> {
+  if (inTauri()) {
+    await invoke("delete_list", { id });
+    return;
+  }
+  const i = mockLists.findIndex((x) => x.id === id);
+  if (i >= 0) mockLists.splice(i, 1);
+}
+
+export async function setListMember(id: string, account: string, member: boolean): Promise<void> {
+  if (inTauri()) {
+    await invoke("set_list_member", { id, account, member });
+    return;
+  }
+  const l = mockLists.find((x) => x.id === id);
+  if (!l) return;
+  l.members = l.members.filter((m) => m.account !== account);
+  if (member) {
+    const c = mock.contacts.find((x) => x.account === account);
+    l.members.push({ account, name: c?.name ?? `${account.slice(0, 8)}…`, avatar: "", following: !!c?.following });
+  }
+}
+
+export async function listTimeline(id: string): Promise<PostInfo[]> {
+  if (inTauri()) return invoke<PostInfo[]>("list_timeline", { id });
+  const l = mockLists.find((x) => x.id === id);
+  const members = new Set(l?.members.map((m) => m.account) ?? []);
+  return mock.posts.filter((p) => members.has(p.author) && !mock.isReaction(p)).map((p) => ({ ...p }));
+}
+
+export async function suggestAccounts(): Promise<UserHit[]> {
+  if (inTauri()) return invoke<UserHit[]>("suggest_accounts");
+  return [];
+}
+
 export interface NotifInfo {
   id: string;
-  /// like / reply / repost / group_invite / group_removed / device_linked / device_revoked
+  /// like / reply / repost / quote / mention / follow / group_invite / group_removed / device_linked / device_revoked
   kind: string;
   actor: string;
   actor_name: string;

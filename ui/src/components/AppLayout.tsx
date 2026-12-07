@@ -6,6 +6,7 @@ import { ComposeModal } from "./ComposeModal";
 import { Icon } from "./Icon";
 import { useUiStore } from "../store";
 import { pollMessages } from "../backend";
+import { reportQuiet } from "../format";
 
 // DESIGN.md §5/§8: 3カラムレイアウトとレスポンシブ分岐
 // Desktop XL(>=1400): 全表示 / Desktop(1005-1399): 縮小ナビ + 右カラム
@@ -21,7 +22,7 @@ export function useViewportWidth() {
 }
 
 // モバイルのボトムナビは 6 項目(プロフィールはホーム見出しのアバターから)。
-const MOBILE_NAV = NAV_ITEMS.filter((n) => n.to !== "/profile");
+const MOBILE_NAV = NAV_ITEMS.filter((n) => n.to !== "/profile" && n.to !== "/lists");
 
 export function AppLayout() {
   const width = useViewportWidth();
@@ -55,8 +56,9 @@ export function AppLayout() {
         if (alive && r.received > 0) {
           showToast(`新しいメッセージが ${r.received} 件届きました`);
         }
-      } catch {
-        // ノード未設定・オフライン等は静かに無視。
+      } catch (e) {
+        // ノード未設定・オフライン等。画面には出さず、15 秒ごとなので debug で残す。
+        reportQuiet("pollMessages", e, "debug");
       }
       if (alive) void refreshBadges();
     };

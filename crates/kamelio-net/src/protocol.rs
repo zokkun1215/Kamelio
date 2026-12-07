@@ -39,6 +39,8 @@ pub mod objkind {
     /// 対応ノードは key と内容の一致を検査し、同じ内容の再公開を期限の延長として
     /// 受理する。未対応の古いノードでも保管はできる(取得側がハッシュを照合する)。
     pub const ATTACHMENT: u64 = 6;
+    /// プロフィールの拡張(ヘッダー画像・固定投稿、ルート鍵で署名)。key = account_id(32B)。
+    pub const PROFILE_EXT: u64 = 7;
 }
 
 /// 投稿オブジェクトのキーを組み立てる。
@@ -147,6 +149,15 @@ pub enum Request {
     /// 応答は `Keys` で、新しい順・`ver` は投稿時刻。`before`(投稿時刻, キー)が
     /// あれば、それより古いものから返す(ページング)。知らないノードはエラーを返す。
     ListRecent { before: Option<(u64, Vec<u8>)> },
+    /// 「みんなの投稿」のうち、本文に `query` を含むもの(ハッシュタグ・語句の検索)。
+    /// 応答は `ListRecent` と同じ。
+    SearchRecent {
+        query: String,
+        before: Option<(u64, Vec<u8>)>,
+    },
+    /// 投稿への反応の数(このノードが署名を確かめた反応から数えたもの)。
+    /// 応答は `Keys` で、`ver` は `kamelio_delivery::reactions::pack` した数。
+    ReactionCounts { keys: Vec<Vec<u8>> },
 }
 
 impl Drop for Request {
@@ -240,6 +251,15 @@ impl std::fmt::Debug for Request {
             Request::ListRecent { before } => f
                 .debug_struct("Request::ListRecent")
                 .field("before", before)
+                .finish(),
+            Request::SearchRecent { query, before } => f
+                .debug_struct("Request::SearchRecent")
+                .field("query", query)
+                .field("before", before)
+                .finish(),
+            Request::ReactionCounts { keys } => f
+                .debug_struct("Request::ReactionCounts")
+                .field("count", &keys.len())
                 .finish(),
         }
     }
@@ -419,6 +439,18 @@ impl Request {
                 }
                 Value::map(entries)
             }
+            Request::SearchRecent { query, before } => {
+                let mut entries = vec![("op", Value::text("search_recent")), ("q", Value::text(query.clone()))];
+                if let Some((t, k)) = before {
+                    entries.push(("bt", Value::Uint(*t)));
+                    entries.push(("bk", Value::bytes(k.clone())));
+                }
+                Value::map(entries)
+            }
+            Request::ReactionCounts { keys } => Value::map(vec![
+                ("op", Value::text("reaction_counts")),
+                ("keys", Value::Array(keys.iter().map(|k| Value::bytes(k.clone())).collect())),
+            ]),
         };
         let v = zeroize::Zeroizing::new(v);
         Ok(kamelio_cbor::encode_secret(&v)?)
@@ -536,6 +568,25 @@ impl Request {
                     _ => return Err(err()),
                 };
                 Ok(Request::ListRecent { before })
+            }
+            "search_recent" => {
+                let before = match (v.get_uint("bt"), v.get_bytes("bk")) {
+                    (Some(t), Some(k)) => Some((t, k.to_vec())),
+                    (None, None) => None,
+                    _ => return Err(err()),
+                };
+                let query = v.get_text("q").ok_or_else(err)?.to_string();
+                Ok(Request::SearchRecent { query, before })
+            }
+            "reaction_counts" => {
+                let keys = v
+                    .get("keys")
+                    .and_then(|x| x.as_array())
+                    .ok_or_else(err)?
+                    .iter()
+                    .map(|k| k.as_bytes().map(<[u8]>::to_vec).ok_or_else(err))
+                    .collect::<CoreResult<Vec<_>>>()?;
+                Ok(Request::ReactionCounts { keys })
             }
             _ => Err(err()),
         }
@@ -780,6 +831,22 @@ mod tests {
                 kind: objkind::POST,
                 prefix: b"author".to_vec(),
                 start: Some(b"author-5".to_vec()),
+            },
+            Request::ListRecent { before: None },
+            Request::ListRecent {
+                before: Some((123, b"key".to_vec())),
+            },
+            Request::SearchRecent {
+                query: "#タグ".into(),
+                before: None,
+            },
+            Request::SearchRecent {
+                query: "word".into(),
+                before: Some((456, b"key2".to_vec())),
+            },
+            Request::ReactionCounts { keys: vec![] },
+            Request::ReactionCounts {
+                keys: vec![b"k1".to_vec(), b"k2".to_vec()],
             },
         ];
         for r in reqs {

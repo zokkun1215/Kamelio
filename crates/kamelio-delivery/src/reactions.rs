@@ -1,0 +1,525 @@
+//! 反応の数の索引 — いいね・リポスト・返信を、ノードが署名を確かめた投稿から数える。
+//!
+//! 反応(いいね・リポスト・返信)は投稿の参照欄に `lk:` `rp:` `re:` などとして載る
+//! (取り消しは `ul:` `ur:`、投稿の削除は `dl:`)。ノードは put された投稿の署名を
+//! 同じノードの端末リストで確かめてから数える(偽の反応で数を水増しさせない)。
+//! 数えるのは「アカウントごとの最後の操作」(いいね・リポスト)と返信の投稿の数。
+//!
+//! 索引はメモリ上だけに持ち、起動時に保管中の投稿から作り直す。件数は有界で、
+//! 上限に達したら取り込んだ順に古い投稿の分から追い出す(追い出した投稿が期限延長で
+//! 再び put されたら、新しい投稿と同じく確かめ直して取り込む)。
+//! 数はこのノードが受け取った投稿からのもので、全体の数ではない(目安)。
+
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+
+use kamelio_core::objects::PublicPost;
+
+/// 索引の上限(反応の件数)。
+pub const MAX_ENTRIES: usize = 200_000;
+/// 取り込んだ投稿(反応・削除を含むもの)の上限。
+pub const MAX_POSTS: usize = 100_000;
+/// 1 回の問い合わせで数を返す投稿の数。
+pub const MAX_QUERY_KEYS: usize = 64;
+/// 1 回の問い合わせで「反応を書いた投稿が今も保管されているか」を確かめる件数の上限
+/// (無認証の問い合わせでノードのロックを長く持たせない)。超えた分は確かめずに数える
+/// (数は検証できない目安)。
+pub const MAX_ALIVE_CHECKS: usize = 4096;
+/// 1 件の投稿から読む参照の数。
+const MAX_REFS: usize = 16;
+/// 数の詰め方(`Keys` の `ver` に いいね << 42 | リポスト << 21 | 返信)。
+const COUNT_BITS: u32 = 21;
+const COUNT_MAX: u64 = (1 << COUNT_BITS) - 1;
+
+const LIKE: u8 = 0;
+const REPOST: u8 = 1;
+const REPLY: u8 = 2;
+
+/// (対象の投稿キー, 種類, 反応した側: アカウントか返信の投稿キー)。
+type EntryKey = (Vec<u8>, u8, Vec<u8>);
+/// 操作の順序(投稿時刻, 端末の連番)。時刻は秒単位なので、同じ秒の操作は連番で決める
+/// (アプリの集計と同じ順序)。
+type Stamp = (u64, u64);
+
+/// 1 つの操作(いいね・取り消しなど)と、それを書いた投稿。
+struct Rec {
+    on: bool,
+    stamp: Stamp,
+    setter: Vec<u8>,
+}
+
+/// 覚えておく操作の数(アカウント・対象・種類ごと)。最後の操作の投稿が削除されたら、
+/// 削除されていない 1 つ前の操作に戻す(引用の後に本文の無いリポストをして、そのリポストを
+/// 消したら引用のリポストが残る — アプリの集計と同じ)。
+const MAX_RECS: usize = 4;
+
+/// 反応 1 件の状態。操作を時刻の古い順に持ち、最後のものが今の状態。
+struct Entry {
+    recs: Vec<Rec>,
+}
+
+impl Entry {
+    /// 操作を時刻の順に入れる。覚えておく数を超えたら最も古いものを捨てる。入れた操作が
+    /// 残らなかった(すべてより古かった)ら false。
+    fn insert(&mut self, rec: Rec) -> bool {
+        if self.recs.iter().any(|r| r.setter == rec.setter && r.stamp == rec.stamp) {
+            return false;
+        }
+        let pos = self.recs.partition_point(|r| r.stamp <= rec.stamp);
+        if self.recs.len() >= MAX_RECS && pos == 0 {
+            return false;
+        }
+        self.recs.insert(pos, rec);
+        if self.recs.len() > MAX_RECS {
+            self.recs.remove(0);
+        }
+        true
+    }
+
+    /// `setter` が書いた操作を外す(著者の削除 — 1 つ前の操作が今の状態になる)。空になったら true。
+    fn forget(&mut self, setter: &[u8]) -> bool {
+        self.recs.retain(|r| r.setter != setter);
+        self.recs.is_empty()
+    }
+
+    /// 上限で追い出した投稿 `setter` の操作を外す。それが今の状態(最後の操作)だったら、
+    /// それより古い操作も外す(追い出しは取り込んだ順なので、後の取り消しを追い出して前の
+    /// いいねを今の状態に戻さない)。空になったら true。
+    fn evict(&mut self, setter: &[u8]) -> bool {
+        if let Some(i) = self.recs.iter().rposition(|r| r.setter == setter) {
+            if i + 1 == self.recs.len() {
+                self.recs.clear();
+            } else {
+                self.recs.retain(|r| r.setter != setter);
+            }
+        }
+        self.recs.is_empty()
+    }
+}
+
+fn hex_bytes(s: &str, len: usize) -> Option<Vec<u8>> {
+    if s.len() != len * 2 || !s.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    (0..len)
+        .map(|i| u8::from_str_radix(s.get(i * 2..i * 2 + 2)?, 16).ok())
+        .collect()
+}
+
+/// 参照の投稿キー(`<著者>.<端末>.<キー連番>.<投稿 ID>`)をノードのキー
+/// (著者 32 ‖ 端末 16 ‖ 連番 8)にする。
+pub fn node_key(s: &str) -> Option<Vec<u8>> {
+    let mut it = s.split('.');
+    let author = hex_bytes(it.next()?, 32)?;
+    let device = hex_bytes(it.next()?, 16)?;
+    let seq: u64 = it.next()?.parse().ok()?;
+    hex_bytes(it.next()?, 32)?;
+    if it.next().is_some() {
+        return None;
+    }
+    let mut k = author;
+    k.extend_from_slice(&device);
+    k.extend_from_slice(&seq.to_be_bytes());
+    Some(k)
+}
+
+/// 反応・削除の参照を含む投稿か(署名を確かめる前の安価な検査)。
+pub fn has_reactions(p: &PublicPost) -> bool {
+    p.attachment_refs
+        .iter()
+        .take(MAX_REFS)
+        .any(|r| ["lk:", "ul:", "rp:", "ur:", "re:", "dl:"].iter().any(|pre| r.starts_with(pre)))
+}
+
+/// 数を `Keys` の `ver` に詰める。
+pub fn pack(likes: u64, reposts: u64, replies: u64) -> u64 {
+    (likes.min(COUNT_MAX) << (2 * COUNT_BITS)) | (reposts.min(COUNT_MAX) << COUNT_BITS) | replies.min(COUNT_MAX)
+}
+
+/// `pack` の逆(いいね, リポスト, 返信)。
+pub fn unpack(v: u64) -> (u64, u64, u64) {
+    (
+        (v >> (2 * COUNT_BITS)) & COUNT_MAX,
+        (v >> COUNT_BITS) & COUNT_MAX,
+        v & COUNT_MAX,
+    )
+}
+
+#[derive(Default)]
+pub struct ReactionIndex {
+    /// 反応 → 状態。対象ごとに範囲で数えるため BTreeMap。
+    map: BTreeMap<EntryKey, Entry>,
+    /// 投稿キー → その投稿が書いた反応(削除・追い出しで取り消すため)。
+    by_post: HashMap<Vec<u8>, Vec<EntryKey>>,
+    /// 取り込み済みの投稿キー(期限延長の再 put で検証をやり直さない)。
+    seen: HashSet<Vec<u8>>,
+    /// 取り込んだ順(追い出しに使う)。
+    order: VecDeque<Vec<u8>>,
+    /// 著者が削除した投稿のキー(削除が対象より先に届いても、後から届いた対象を数えない)。
+    deleted: HashSet<Vec<u8>>,
+    deleted_order: VecDeque<Vec<u8>>,
+}
+
+impl ReactionIndex {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    /// 取り込み済みの投稿か。
+    pub fn seen(&self, post_key: &[u8]) -> bool {
+        self.seen.contains(post_key)
+    }
+
+    /// 著者が署名した削除(`dl:`)を確かめた投稿か。
+    pub fn author_deleted(&self, post_key: &[u8]) -> bool {
+        self.deleted.contains(post_key)
+    }
+
+    /// 最も古く取り込んだ投稿の分を追い出す。
+    fn evict_oldest(&mut self) -> bool {
+        let Some(old) = self.order.pop_front() else {
+            return false;
+        };
+        self.seen.remove(&old);
+        for e in self.by_post.remove(&old).unwrap_or_default() {
+            // 後の投稿の操作は残す。
+            if self.map.get_mut(&e).is_some_and(|v| v.evict(&old)) {
+                self.map.remove(&e);
+            }
+        }
+        true
+    }
+
+    /// 署名を確かめた投稿の反応を取り込む。
+    pub fn apply(&mut self, post_key: &[u8], p: &PublicPost) {
+        if self.seen.contains(post_key) {
+            return;
+        }
+        // 上限なら古い投稿の分を追い出して場所を空ける(新しい反応を数えなくならないように)。
+        while self.seen.len() >= MAX_POSTS || self.map.len() + MAX_REFS > MAX_ENTRIES {
+            if !self.evict_oldest() {
+                break;
+            }
+        }
+        self.seen.insert(post_key.to_vec());
+        self.order.push_back(post_key.to_vec());
+        if self.deleted.contains(post_key) {
+            return;
+        }
+        let stamp: Stamp = (p.created_at, p.device_sequence);
+        let author = p.author_id.to_vec();
+        for r in p.attachment_refs.iter().take(MAX_REFS) {
+            if let Some(t) = r.strip_prefix("dl:") {
+                // 削除は著者自身の投稿にだけ効く。
+                let Some(dk) = node_key(t).filter(|k| k[..32] == author[..]) else {
+                    continue;
+                };
+                if !self.deleted.contains(&dk) {
+                    if self.deleted.len() >= MAX_POSTS {
+                        if let Some(old) = self.deleted_order.pop_front() {
+                            self.deleted.remove(&old);
+                        }
+                    }
+                    self.deleted.insert(dk.clone());
+                    self.deleted_order.push_back(dk.clone());
+                }
+                // 削除した投稿の操作だけを外す(同じアカウントの別の投稿の操作は残し、それが
+                // 今の状態になる)。削除した投稿は `deleted` にあるので後から取り込まれない。
+                for e in self.by_post.get(&dk).cloned().unwrap_or_default() {
+                    if self.map.get_mut(&e).is_some_and(|v| v.forget(&dk)) {
+                        self.map.remove(&e);
+                    }
+                }
+                continue;
+            }
+            let (kind, on, target) = if let Some(t) = r.strip_prefix("lk:") {
+                (LIKE, true, t)
+            } else if let Some(t) = r.strip_prefix("ul:") {
+                (LIKE, false, t)
+            } else if let Some(t) = r.strip_prefix("rp:") {
+                (REPOST, true, t)
+            } else if let Some(t) = r.strip_prefix("ur:") {
+                (REPOST, false, t)
+            } else if let Some(t) = r.strip_prefix("re:") {
+                (REPLY, true, t)
+            } else {
+                continue;
+            };
+            let Some(tk) = node_key(target) else { continue };
+            let id = if kind == REPLY { post_key.to_vec() } else { author.clone() };
+            let key: EntryKey = (tk, kind, id);
+            let rec = Rec {
+                on,
+                stamp,
+                setter: post_key.to_vec(),
+            };
+            // 後から届いた古い操作は時刻の順に入る(今の状態は最も新しい操作)。
+            let full = self.map.len() >= MAX_ENTRIES;
+            match self.map.get_mut(&key) {
+                Some(v) => {
+                    if !v.insert(rec) {
+                        continue;
+                    }
+                }
+                None if full => continue,
+                None => {
+                    self.map.insert(key.clone(), Entry { recs: vec![rec] });
+                }
+            }
+            let list = self.by_post.entry(post_key.to_vec()).or_default();
+            if list.len() < MAX_REFS && !list.contains(&key) {
+                list.push(key);
+            }
+        }
+    }
+
+    /// 投稿への反応の数(いいね, リポスト, 返信)。`alive` はその反応を書いた投稿が今も
+    /// 保管されているか(期限切れ・配信拒否・削除の印への置き換えで消えた投稿の反応は数えない)。
+    pub fn counts(&self, target: &[u8], alive: impl Fn(&[u8]) -> bool) -> (u64, u64, u64) {
+        let mut unlimited = usize::MAX;
+        self.counts_budgeted(target, alive, &mut unlimited)
+    }
+
+    /// `counts` と同じだが、`alive` を呼ぶ回数を `budget` までにする(呼ぶたびに減らす)。
+    /// 使い切った後の反応は確かめずに数える。範囲の走査は対象ごとの件数(全体で
+    /// `MAX_ENTRIES` まで)だけで、確かめる重い処理は問い合わせ全体で有界になる。
+    pub fn counts_budgeted(&self, target: &[u8], alive: impl Fn(&[u8]) -> bool, budget: &mut usize) -> (u64, u64, u64) {
+        let mut c = [0u64; 3];
+        let start: EntryKey = (target.to_vec(), 0, Vec::new());
+        for ((t, kind, _), e) in self.map.range(start..) {
+            if t[..] != target[..] {
+                break;
+            }
+            let Some(last) = e.recs.last().filter(|r| r.on) else {
+                continue;
+            };
+            let ok = if *budget > 0 {
+                *budget -= 1;
+                alive(&last.setter)
+            } else {
+                true
+            };
+            if ok {
+                if let Some(x) = c.get_mut(*kind as usize) {
+                    *x += 1;
+                }
+            }
+        }
+        (c[0], c[1], c[2])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hex(b: &[u8]) -> String {
+        b.iter().map(|x| format!("{x:02x}")).collect()
+    }
+
+    fn key_str(author: u8, seq: u64) -> String {
+        format!("{}.{}.{seq}.{}", hex(&[author; 32]), hex(&[author; 16]), hex(&[9; 32]))
+    }
+
+    fn post(author: u8, at: u64, refs: Vec<String>) -> PublicPost {
+        PublicPost {
+            post_id: [at as u8; 32],
+            author_id: [author; 32],
+            device_id: [author; 16],
+            device_sequence: at,
+            previous_hash: [0; 32],
+            created_at: at,
+            visibility: "public".into(),
+            content: String::new(),
+            attachment_refs: refs,
+            revision: 0,
+        }
+    }
+
+    fn pk(author: u8, seq: u64) -> Vec<u8> {
+        node_key(&key_str(author, seq)).unwrap()
+    }
+
+    #[test]
+    fn counts_last_action_per_account_and_deletions() {
+        let mut idx = ReactionIndex::new();
+        let target = key_str(1, 5);
+        let tk = node_key(&target).unwrap();
+        idx.apply(&pk(2, 1), &post(2, 10, vec![format!("lk:{target}")]));
+        idx.apply(&pk(3, 1), &post(3, 11, vec![format!("lk:{target}")]));
+        // 同じアカウントのいいねは 1 回だけ数える。
+        idx.apply(&pk(3, 2), &post(3, 12, vec![format!("lk:{target}")]));
+        assert_eq!(idx.counts(&tk, |_| true), (2, 0, 0));
+        // 取り消し。後から届いた古いいいねでは戻らない。
+        idx.apply(&pk(2, 3), &post(2, 20, vec![format!("ul:{target}")]));
+        idx.apply(&pk(2, 2), &post(2, 15, vec![format!("lk:{target}")]));
+        assert_eq!(idx.counts(&tk, |_| true), (1, 0, 0));
+        // 返信は投稿ごと。削除で減る(他人の削除は効かない)。
+        idx.apply(&pk(4, 1), &post(4, 30, vec![format!("re:{target}")]));
+        idx.apply(&pk(4, 2), &post(4, 31, vec![format!("re:{target}")]));
+        idx.apply(&pk(5, 1), &post(5, 32, vec![format!("rp:{target}")]));
+        assert_eq!(idx.counts(&tk, |_| true), (1, 1, 2));
+        idx.apply(&pk(6, 1), &post(6, 40, vec![format!("dl:{}", key_str(4, 1))]));
+        assert_eq!(idx.counts(&tk, |_| true), (1, 1, 2));
+        idx.apply(&pk(4, 3), &post(4, 41, vec![format!("dl:{}", key_str(4, 1))]));
+        assert_eq!(idx.counts(&tk, |_| true), (1, 1, 1));
+        // 削除が対象より先に届いても、後から届いた対象は数えない。
+        idx.apply(&pk(7, 2), &post(7, 51, vec![format!("dl:{}", key_str(7, 1))]));
+        idx.apply(&pk(7, 1), &post(7, 50, vec![format!("re:{target}")]));
+        assert_eq!(idx.counts(&tk, |_| true), (1, 1, 1));
+        // 別の投稿の数は混ざらない。
+        assert_eq!(idx.counts(&pk(1, 6), |_| true), (0, 0, 0));
+        assert_eq!(unpack(pack(3, 2, 1)), (3, 2, 1));
+        assert_eq!(unpack(pack(u64::MAX, 0, 0)).0, COUNT_MAX);
+    }
+
+    fn post_seq(author: u8, at: u64, seq: u64, refs: Vec<String>) -> PublicPost {
+        PublicPost {
+            device_sequence: seq,
+            ..post(author, at, refs)
+        }
+    }
+
+    #[test]
+    fn same_second_actions_follow_sequence_order() {
+        let target = key_str(1, 5);
+        let tk = node_key(&target).unwrap();
+        // いいね(連番 1)→ 取り消し(連番 2)が同じ秒。届く順が逆でも取り消しが勝つ。
+        let mut idx = ReactionIndex::new();
+        idx.apply(&pk(2, 2), &post_seq(2, 10, 2, vec![format!("ul:{target}")]));
+        idx.apply(&pk(2, 1), &post_seq(2, 10, 1, vec![format!("lk:{target}")]));
+        assert_eq!(idx.counts(&tk, |_| true), (0, 0, 0));
+    }
+
+    #[test]
+    fn deleting_a_quote_keeps_a_later_repost() {
+        let target = key_str(1, 5);
+        let tk = node_key(&target).unwrap();
+        let mut idx = ReactionIndex::new();
+        // 引用(連番 1)の後に本文の無いリポスト(連番 2)。引用を消してもリポストは残る。
+        idx.apply(&pk(2, 1), &post_seq(2, 10, 1, vec![format!("rp:{target}")]));
+        idx.apply(&pk(2, 2), &post_seq(2, 11, 2, vec![format!("rp:{target}")]));
+        idx.apply(&pk(2, 3), &post_seq(2, 12, 3, vec![format!("dl:{}", key_str(2, 1))]));
+        assert_eq!(idx.counts(&tk, |_| true), (0, 1, 0));
+        // リポストを消せば 0。
+        idx.apply(&pk(2, 4), &post_seq(2, 13, 4, vec![format!("dl:{}", key_str(2, 2))]));
+        assert_eq!(idx.counts(&tk, |_| true), (0, 0, 0));
+    }
+
+    #[test]
+    fn deleting_the_latest_reaction_falls_back_to_the_previous_one() {
+        let target = key_str(1, 5);
+        let tk = node_key(&target).unwrap();
+        let mut idx = ReactionIndex::new();
+        // 引用(連番 1)の後に本文の無いリポスト(連番 2)。リポストを消しても引用のリポストが残る。
+        idx.apply(&pk(2, 1), &post_seq(2, 10, 1, vec![format!("rp:{target}")]));
+        idx.apply(&pk(2, 2), &post_seq(2, 11, 2, vec![format!("rp:{target}")]));
+        idx.apply(&pk(2, 3), &post_seq(2, 12, 3, vec![format!("dl:{}", key_str(2, 2))]));
+        assert_eq!(idx.counts(&tk, |_| true), (0, 1, 0));
+        // いいね → 取り消しの取り消し投稿を消すと、いいねに戻る(届く順が逆でも)。
+        idx.apply(&pk(3, 2), &post_seq(3, 21, 2, vec![format!("ul:{target}")]));
+        idx.apply(&pk(3, 1), &post_seq(3, 20, 1, vec![format!("lk:{target}")]));
+        assert_eq!(idx.counts(&tk, |_| true), (0, 1, 0));
+        idx.apply(&pk(3, 3), &post_seq(3, 22, 3, vec![format!("dl:{}", key_str(3, 2))]));
+        assert_eq!(idx.counts(&tk, |_| true), (1, 1, 0));
+    }
+
+    #[test]
+    fn evicting_the_latest_action_does_not_revive_an_older_one() {
+        let target = key_str(1, 5);
+        let tk = node_key(&target).unwrap();
+        let mut idx = ReactionIndex::new();
+        // 取り消し(時刻は後)が先に届き、いいね(時刻は前)が後から届いた。
+        idx.apply(&pk(3, 2), &post_seq(3, 21, 2, vec![format!("ul:{target}")]));
+        idx.apply(&pk(3, 1), &post_seq(3, 20, 1, vec![format!("lk:{target}")]));
+        assert_eq!(idx.counts(&tk, |_| true), (0, 0, 0));
+        // 取り込んだ順に追い出すと取り消しが先に消える。前のいいねを今の状態に戻さない。
+        assert!(idx.evict_oldest());
+        assert_eq!(idx.counts(&tk, |_| true), (0, 0, 0));
+        // 最後の操作でないものを追い出しても、今の状態は変わらない。
+        idx.apply(&pk(4, 1), &post_seq(4, 30, 1, vec![format!("lk:{target}")]));
+        idx.apply(&pk(4, 2), &post_seq(4, 31, 2, vec![format!("rp:{target}")]));
+        idx.apply(&pk(4, 3), &post_seq(4, 32, 3, vec![format!("ul:{target}")]));
+        idx.apply(&pk(4, 4), &post_seq(4, 33, 4, vec![format!("lk:{target}")]));
+        assert_eq!(idx.counts(&tk, |_| true), (1, 1, 0));
+        assert!(idx.evict_oldest()); // (3, 1) のいいね(既に外れている)
+        assert!(idx.evict_oldest()); // (4, 1) のいいね(最後の操作ではない)
+        assert_eq!(idx.counts(&tk, |_| true), (1, 1, 0));
+    }
+
+    #[test]
+    fn evicts_oldest_posts_instead_of_saturating() {
+        let mut idx = ReactionIndex::new();
+        let target = key_str(1, 5);
+        let tk = node_key(&target).unwrap();
+        let author = |i: usize| -> PublicPost {
+            let mut p = post_seq(2, 10 + i as u64, i as u64, vec![format!("lk:{target}")]);
+            p.author_id[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            p
+        };
+        let key = |i: usize| -> Vec<u8> {
+            let mut k = pk(2, i as u64);
+            k[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            k
+        };
+        for i in 0..MAX_POSTS + 10 {
+            idx.apply(&key(i), &author(i));
+        }
+        // 上限を超えても新しい反応は数え、古いものから追い出す。
+        assert_eq!(idx.counts(&tk, |_| true).0, MAX_POSTS as u64);
+        assert!(idx.seen(&key(MAX_POSTS + 9)));
+        assert!(!idx.seen(&key(0)));
+        assert!(idx.seen.len() <= MAX_POSTS && idx.order.len() == idx.seen.len());
+    }
+
+    #[test]
+    fn reactions_of_vanished_posts_are_not_counted() {
+        let target = key_str(1, 5);
+        let tk = node_key(&target).unwrap();
+        let mut idx = ReactionIndex::new();
+        idx.apply(&pk(2, 1), &post(2, 10, vec![format!("lk:{target}")]));
+        idx.apply(&pk(3, 1), &post(3, 11, vec![format!("re:{target}")]));
+        assert_eq!(idx.counts(&tk, |_| true), (1, 0, 1));
+        // いいねを書いた投稿が消えた(期限切れ・配信拒否)。
+        let gone = pk(2, 1);
+        assert_eq!(idx.counts(&tk, |k| k != gone.as_slice()), (0, 0, 1));
+    }
+
+    #[test]
+    fn alive_checks_are_bounded_per_query() {
+        let target = key_str(1, 5);
+        let tk = node_key(&target).unwrap();
+        let mut idx = ReactionIndex::new();
+        for a in 2..12u8 {
+            idx.apply(&pk(a, 1), &post(a, 10, vec![format!("lk:{target}")]));
+        }
+        let calls = std::cell::Cell::new(0usize);
+        let mut budget = 3;
+        // 確かめるのは 3 件まで(すべて消えた扱い)。残りの 7 件は確かめずに数える。
+        let c = idx.counts_budgeted(
+            &tk,
+            |_| {
+                calls.set(calls.get() + 1);
+                false
+            },
+            &mut budget,
+        );
+        assert_eq!(c, (7, 0, 0));
+        assert_eq!(calls.get(), 3);
+        assert_eq!(budget, 0);
+    }
+
+    #[test]
+    fn rejects_malformed_keys() {
+        assert!(node_key("zz").is_none());
+        assert!(node_key(&format!("{}.x", key_str(1, 1))).is_none());
+        assert!(node_key(&key_str(1, 1)).is_some_and(|k| k.len() == 56));
+    }
+}

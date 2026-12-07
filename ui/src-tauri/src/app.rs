@@ -134,6 +134,7 @@ fn clear_session_caches(state: &AppState) {
     if let Ok(mut a) = state.link_accept.lock() {
         *a = None;
     }
+    engine::extras::forget_identities();
 }
 
 /// アクティブな Vault のパスを返す。

@@ -1,4 +1,4 @@
-// 添付(画像)の保管と取得(§21)。
+// 添付(画像・動画)の保管と取得(§21)。
 //
 // 画像は添付ごとの乱数鍵でチャンク暗号化し(kamelio-core::attachment)、暗号文を
 // 断片に分けてノードに置く。断片のキーは内容の SHA-256(内容アドレス)なので、
@@ -14,8 +14,9 @@ use kamelio_core::attachment::{decrypt_attachment, encrypt_attachment, Attachmen
 
 /// 1 断片の上限。ノードの 1 オブジェクト上限(256 KiB)より小さくする。
 const PIECE_LEN: usize = 200 * 1024;
-/// 添付 1 件の平文の上限。
-pub(crate) const MAX_MEDIA_BYTES: usize = 5 * 1024 * 1024;
+/// 添付 1 件の平文の上限(動画を含む。画像はフロントで縮めてから渡す)。
+/// 以前の版は 5 MiB で、それを超える参照は古いアプリでは表示されない。
+pub(crate) const MAX_MEDIA_BYTES: usize = 12 * 1024 * 1024;
 /// 断片数の上限(暗号文はチャンクごとに 20 バイト程度増える)。
 const MAX_PIECES: usize = MAX_MEDIA_BYTES / PIECE_LEN + 4;
 /// アップロード先のノード数の上限。
@@ -25,8 +26,11 @@ const MEDIA_TTL_SECS: u64 = 30 * 86400;
 /// 復号済み画像の手元キャッシュの上限(バイト、data URL の文字数)。
 const MAX_CACHE_BYTES: usize = 48 * 1024 * 1024;
 
-/// 受け付ける画像の種類。中身の先頭バイトで判定し、利用者・相手の申告は信用しない
-/// (SVG などスクリプトを含みうる形式は扱わない)。
+/// MP4 として受け付ける主ブランド(ftyp の直後の 4 バイト)。
+const MP4_BRANDS: &[&[u8]] = &[b"isom", b"iso2", b"iso4", b"iso5", b"iso6", b"mp41", b"mp42", b"avc1", b"dash", b"M4V "];
+
+/// 受け付ける画像・動画の種類。中身の先頭バイトで判定し、利用者・相手の申告は信用しない
+/// (SVG などスクリプトを含みうる形式は扱わない)。動画は MP4(ftyp)と WebM だけ。
 fn sniff_mime(b: &[u8]) -> Option<&'static str> {
     if b.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]) {
         Some("image/png")
@@ -36,6 +40,12 @@ fn sniff_mime(b: &[u8]) -> Option<&'static str> {
         Some("image/gif")
     } else if b.len() >= 12 && &b[..4] == b"RIFF" && &b[8..12] == b"WEBP" {
         Some("image/webp")
+    } else if b.len() >= 12 && &b[4..8] == b"ftyp" && MP4_BRANDS.contains(&&b[8..12]) {
+        // ISO-BMFF は AVIF・HEIC・QuickTime なども同じ形なので、MP4 の主ブランドだけを受け付ける
+        // (それ以外を動画として出すと、再生できない動画プレイヤーになる)。
+        Some("video/mp4")
+    } else if b.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) {
+        Some("video/webm")
     } else {
         None
     }
@@ -65,6 +75,8 @@ pub(crate) fn parse_ref(s: &str) -> Option<MediaRef> {
         "image/jpeg" => "image/jpeg",
         "image/gif" => "image/gif",
         "image/webp" => "image/webp",
+        "video/mp4" => "video/mp4",
+        "video/webm" => "video/webm",
         _ => return None,
     };
     let len: u64 = it.next()?.parse().ok()?;
@@ -89,6 +101,11 @@ pub(crate) fn parse_ref(s: &str) -> Option<MediaRef> {
         key,
         hash,
     })
+}
+
+/// 画像の添付参照か(アバター・ヘッダーは画像だけ。動画を置かれると表示で <img> が壊れる)。
+pub(crate) fn is_image_ref(s: &str) -> bool {
+    parse_ref(s).is_some_and(|m| m.mime.starts_with("image/"))
 }
 
 // --- base64(標準アルファベット。依存を増やさないため自前で持つ) ---
@@ -422,6 +439,12 @@ mod tests {
         assert_eq!(sniff_mime(&[0xff, 0xd8, 0xff, 0xe0]), Some("image/jpeg"));
         assert_eq!(sniff_mime(b"GIF89a...."), Some("image/gif"));
         assert_eq!(sniff_mime(b"<svg xmlns"), None);
+        assert_eq!(sniff_mime(b"\0\0\0\x20ftypisom\0\0"), Some("video/mp4"));
+        // 同じ ISO-BMFF でも画像(AVIF・HEIC)や QuickTime は動画として扱わない。
+        assert_eq!(sniff_mime(b"\0\0\0\x20ftypavif\0\0"), None);
+        assert_eq!(sniff_mime(b"\0\0\0\x20ftypheic\0\0"), None);
+        assert_eq!(sniff_mime(b"\0\0\0\x20ftypqt  \0\0"), None);
+        assert_eq!(sniff_mime(&[0x1a, 0x45, 0xdf, 0xa3, 1, 0]), Some("video/webm"));
         assert_eq!(sniff_mime(b"RIFF\0\0\0\0WEBPVP8 "), Some("image/webp"));
     }
 }

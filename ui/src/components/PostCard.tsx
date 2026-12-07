@@ -3,9 +3,10 @@ import { useNavigate } from "react-router-dom";
 import { Avatar } from "./Avatar";
 import { Icon } from "./Icon";
 import { MediaGrid } from "./Media";
+import { RichText } from "./RichText";
 import { useUiStore } from "../store";
-import { friendlyError, fullDateTime, reltime } from "../format";
-import { getPost, reactPost, toggleBookmark, type PostInfo } from "../backend";
+import { fallbackOnError, friendlyError, fullDateTime, reltime } from "../format";
+import { deletePost, getPost, muteAccount, pinPost, reactPost, toggleBookmark, type PostInfo } from "../backend";
 
 // DESIGN.md §4 Post Card + Action Icons 準拠
 
@@ -20,6 +21,10 @@ export function postPath(key: string): string {
 
 // リポスト元・返信先の投稿は画面をまたいで使い回す(同じ投稿を何度も取りに行かない)。
 const postCache = new Map<string, Promise<PostInfo | null>>();
+/** 使い回しから外す(削除した投稿が引用・返信先の埋め込みに残らないように)。 */
+export function forgetPost(key: string) {
+  postCache.delete(key);
+}
 export function usePost(key: string | null | undefined): PostInfo | null | undefined {
   const [p, setP] = React.useState<PostInfo | null | undefined>(undefined);
   React.useEffect(() => {
@@ -30,7 +35,7 @@ export function usePost(key: string | null | undefined): PostInfo | null | undef
     let alive = true;
     let pr = postCache.get(key);
     if (!pr) {
-      pr = getPost(key).catch(() => null);
+      pr = getPost(key).catch(fallbackOnError("getPost", null));
       postCache.set(key, pr);
       pr.then((v) => {
         if (v === null) postCache.delete(key); // 見つからなかったものは次回取り直す
@@ -116,7 +121,7 @@ function EmbeddedPost({ postKey }: { postKey: string }) {
   if (p === null) {
     return (
       <div style={{ marginTop: 12, padding: 12, border: "1px solid var(--border)", borderRadius: 16, color: "var(--text-secondary)", fontSize: 14 }}>
-        元の投稿を表示できません(期限切れか、ノードに見つかりません)
+        元の投稿を表示できません(削除されたか、期限切れか、ノードに見つかりません)
       </div>
     );
   }
@@ -137,19 +142,103 @@ function EmbeddedPost({ postKey }: { postKey: string }) {
         <span style={{ color: "var(--text-secondary)", fontSize: 14, flexShrink: 0 }}>· {reltime(p.at)}</span>
       </div>
       {p.body && (
-        <div style={{ fontSize: 15, lineHeight: "20px", whiteSpace: "pre-wrap", overflowWrap: "anywhere", marginTop: 4 }}>{p.body}</div>
+        <div style={{ fontSize: 15, lineHeight: "20px", whiteSpace: "pre-wrap", overflowWrap: "anywhere", marginTop: 4 }}>
+          <RichText text={p.body} mentions={p.mentions} />
+        </div>
       )}
       <MediaGrid atts={p.atts} maxHeight={200} />
     </div>
   );
 }
 
-export function PostCard({ post, onChanged }: { post: PostInfo; onChanged?: () => void }) {
+export function PostCard({
+  post,
+  onChanged,
+  pinned,
+  threadLine,
+}: {
+  post: PostInfo;
+  onChanged?: () => void;
+  /** プロフィールの固定投稿として出す。 */
+  pinned?: boolean;
+  /** スレッドの途中(下の投稿へ線をつなぐ)。 */
+  threadLine?: boolean;
+}) {
   // 本文の無いリポストは「◯◯さんがリポスト」と元の投稿を出す。
   if (post.repost_of && !post.body.trim() && post.atts.length === 0) {
     return <RepostItem post={post} onChanged={onChanged} />;
   }
-  return <PostBody post={post} onChanged={onChanged} />;
+  return <PostBody post={post} onChanged={onChanged} pinned={pinned} threadLine={threadLine} />;
+}
+
+type MenuItem = { label: string; icon: "trash" | "pin" | "mute" | "quote" | "repost"; danger?: boolean; onClick: () => void };
+
+/** 投稿の「…」・リポストのメニュー。 */
+function PopMenu({ items, onClose }: { items: MenuItem[]; onClose: () => void }) {
+  const ref = React.useRef<HTMLDivElement>(null);
+  React.useEffect(() => {
+    const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+  // 開いたらキーボードの操作を最初の項目へ移す。
+  React.useEffect(() => {
+    ref.current?.querySelector<HTMLButtonElement>("button")?.focus();
+  }, []);
+  return (
+    <>
+      <div
+        onClick={(e) => {
+          e.stopPropagation();
+          onClose();
+        }}
+        style={{ position: "fixed", inset: 0, zIndex: 40 }}
+      />
+      <div
+        ref={ref}
+        role="menu"
+        onClick={(e) => e.stopPropagation()}
+        style={{
+          position: "absolute",
+          right: 0,
+          top: 28,
+          zIndex: 41,
+          minWidth: 220,
+          backgroundColor: "var(--black)",
+          borderRadius: 12,
+          boxShadow: "0 0 15px rgba(255,255,255,0.2), 0 0 3px 1px rgba(255,255,255,0.15)",
+          overflow: "hidden",
+        }}
+      >
+        {items.map((it) => (
+          <button
+            key={it.label}
+            role="menuitem"
+            type="button"
+            className="row-hover"
+            onClick={() => it.onClick()}
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 12,
+              width: "100%",
+              padding: "12px 16px",
+              background: "none",
+              border: "none",
+              color: it.danger ? "var(--red)" : "var(--text-primary)",
+              fontSize: 15,
+              fontWeight: 700,
+              cursor: "pointer",
+              textAlign: "left",
+            }}
+          >
+            <Icon name={it.icon} size={18} />
+            {it.label}
+          </button>
+        ))}
+      </div>
+    </>
+  );
 }
 
 function RepostItem({ post, onChanged }: { post: PostInfo; onChanged?: () => void }) {
@@ -173,7 +262,7 @@ function RepostItem({ post, onChanged }: { post: PostInfo; onChanged?: () => voi
         <div className="skeleton" style={{ height: 72, margin: "8px 16px 12px" }} />
       ) : original === null ? (
         <div style={{ padding: "8px 16px 12px 60px", color: "var(--text-secondary)", fontSize: 14 }}>
-          元の投稿を表示できません(期限切れか、ノードに見つかりません)
+          元の投稿を表示できません(削除されたか、期限切れか、ノードに見つかりません)
         </div>
       ) : (
         <PostBody post={original} onChanged={onChanged} borderless />
@@ -182,14 +271,97 @@ function RepostItem({ post, onChanged }: { post: PostInfo; onChanged?: () => voi
   );
 }
 
-function PostBody({ post, onChanged, borderless }: { post: PostInfo; onChanged?: () => void; borderless?: boolean }) {
+function PostBody({
+  post,
+  onChanged,
+  borderless,
+  pinned,
+  threadLine,
+}: {
+  post: PostInfo;
+  onChanged?: () => void;
+  borderless?: boolean;
+  pinned?: boolean;
+  threadLine?: boolean;
+}) {
   const showToast = useUiStore((s) => s.showToast);
   const openCompose = useUiStore((s) => s.openCompose);
+  const openQuote = useUiStore((s) => s.openQuote);
   const bumpFeed = useUiStore((s) => s.bumpFeed);
+  const me = useUiStore((s) => s.me);
+  const refreshMe = useUiStore((s) => s.refreshMe);
   const navigate = useNavigate();
   // 押した直後に反映し、失敗したら戻す。
   const [state, setState] = React.useState(post);
   React.useEffect(() => setState(post), [post]);
+  const [menu, setMenu] = React.useState<null | "more" | "repost" | "confirm-delete">(null);
+  const [deleted, setDeleted] = React.useState(false);
+  const isPinned = !!me?.pinned && me.pinned === state.key;
+
+  const run = async (f: () => Promise<void>, done: string) => {
+    setMenu(null);
+    try {
+      await f();
+      showToast(done);
+      bumpFeed();
+      onChanged?.();
+    } catch (e) {
+      showToast(friendlyError(e));
+    }
+  };
+  const moreItems: MenuItem[] = state.from_me
+    ? [
+        {
+          label: isPinned ? "固定を外す" : "プロフィールに固定",
+          icon: "pin",
+          onClick: () =>
+            void run(async () => {
+              await pinPost(isPinned ? "" : state.key);
+              await refreshMe();
+            }, isPinned ? "固定を外しました" : "プロフィールに固定しました"),
+        },
+        { label: "削除", icon: "trash", danger: true, onClick: () => setMenu("confirm-delete") },
+      ]
+    : [
+        {
+          label: `${state.author_name} さんをミュート`,
+          icon: "mute",
+          onClick: () => void run(() => muteAccount(state.author, true), "ミュートしました"),
+        },
+      ];
+  const confirmItems: MenuItem[] = [
+    {
+      label: "削除する(取り消せません)",
+      icon: "trash",
+      danger: true,
+      onClick: () =>
+        void run(async () => {
+          await deletePost(state.key);
+          forgetPost(state.key);
+          setDeleted(true);
+          // 固定していた投稿なら、手元のプロフィールの固定も外れている。
+          if (isPinned) await refreshMe();
+        }, "投稿を削除しました"),
+    },
+  ];
+  const repostItems: MenuItem[] = [
+    {
+      label: state.reposted ? "リポストを取り消す" : "リポスト",
+      icon: "repost",
+      onClick: () => {
+        setMenu(null);
+        void toggle("repost");
+      },
+    },
+    {
+      label: "引用",
+      icon: "quote",
+      onClick: () => {
+        setMenu(null);
+        openQuote(state);
+      },
+    },
+  ];
 
   const toggle = async (kind: "like" | "repost") => {
     const on = kind === "like" ? !state.liked : !state.reposted;
@@ -238,23 +410,35 @@ function PostBody({ post, onChanged, borderless }: { post: PostInfo; onChanged?:
 
   const quote = state.repost_of && (state.body.trim() || state.atts.length > 0) ? state.repost_of : null;
 
+  if (deleted) return null;
+
   return (
     <article
       className="row-hover"
       onClick={() => navigate(postPath(state.key))}
       style={{
-        borderBottom: borderless ? "none" : "1px solid var(--border)",
+        borderBottom: borderless || threadLine ? "none" : "1px solid var(--border)",
         padding: "12px 16px",
         display: "flex",
-        gap: 12,
+        flexDirection: "column",
         cursor: "pointer",
       }}
     >
-      <button type="button" onClick={toUser} aria-label={`${state.author_name} のプロフィール`} style={{ background: "none", border: "none", padding: 0, cursor: "pointer", alignSelf: "flex-start" }}>
-        <Avatar name={state.author_name} seed={state.author} avatarRef={state.author_avatar} size={40} />
-      </button>
+      {pinned && (
+        <div style={{ display: "flex", alignItems: "center", gap: 8, padding: "0 0 4px 28px", color: "var(--text-secondary)", fontSize: 13, fontWeight: 700 }}>
+          <Icon name="pin" size={14} />
+          固定された投稿
+        </div>
+      )}
+      <div style={{ display: "flex", gap: 12 }}>
+      <div style={{ display: "flex", flexDirection: "column", alignItems: "center", alignSelf: "stretch" }}>
+        <button type="button" onClick={toUser} aria-label={`${state.author_name} のプロフィール`} style={{ background: "none", border: "none", padding: 0, cursor: "pointer" }}>
+          <Avatar name={state.author_name} seed={state.author} avatarRef={state.author_avatar} size={40} />
+        </button>
+        {threadLine && <div style={{ width: 2, flex: 1, backgroundColor: "var(--border)", marginTop: 4, marginBottom: -12 }} />}
+      </div>
       <div style={{ flex: 1, minWidth: 0 }}>
-        <div style={{ display: "flex", alignItems: "center", gap: 4, minWidth: 0 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 4, minWidth: 0, position: "relative" }}>
           <button
             type="button"
             onClick={toUser}
@@ -279,6 +463,23 @@ function PostBody({ post, onChanged, borderless }: { post: PostInfo; onChanged?:
           >
             {reltime(state.at)}
           </time>
+          <span style={{ flex: 1 }} />
+          <button
+            type="button"
+            aria-label="その他"
+            title="その他"
+            onClick={(e) => {
+              e.stopPropagation();
+              setMenu(menu ? null : "more");
+            }}
+            className="nav-item"
+            style={{ background: "none", border: "none", color: "var(--text-secondary)", cursor: "pointer", padding: 4, borderRadius: 999, display: "flex", flexShrink: 0 }}
+          >
+            <Icon name="more" size={18} />
+          </button>
+          {(menu === "more" || menu === "confirm-delete") && (
+            <PopMenu items={menu === "more" ? moreItems : confirmItems} onClose={() => setMenu(null)} />
+          )}
         </div>
         {state.reply_to && (
           <button
@@ -294,21 +495,24 @@ function PostBody({ post, onChanged, borderless }: { post: PostInfo; onChanged?:
         )}
         {state.body && (
           <div style={{ fontSize: 15, lineHeight: "20px", whiteSpace: "pre-wrap", wordBreak: "break-word", overflowWrap: "anywhere", marginTop: 2 }}>
-            {state.body}
+            <RichText text={state.body} mentions={state.mentions} />
           </div>
         )}
         <MediaGrid atts={state.atts} />
         {quote && <EmbeddedPost postKey={quote} />}
         <div style={{ display: "flex", justifyContent: "space-between", maxWidth: 425, marginTop: 8, marginLeft: -8 }}>
           <ActionButton icon="reply" count={state.reply_count} color="#1d9bf0" label="返信" onClick={() => openCompose(state)} />
-          <ActionButton
-            icon="repost"
-            count={state.repost_count}
-            color="#00ba7c"
-            active={state.reposted}
-            label={state.reposted ? "リポストを取り消す" : "リポスト"}
-            onClick={() => void toggle("repost")}
-          />
+          <span style={{ position: "relative" }}>
+            <ActionButton
+              icon="repost"
+              count={state.repost_count}
+              color="#00ba7c"
+              active={state.reposted}
+              label="リポスト・引用"
+              onClick={() => setMenu(menu === "repost" ? null : "repost")}
+            />
+            {menu === "repost" && <PopMenu items={repostItems} onClose={() => setMenu(null)} />}
+          </span>
           <ActionButton
             icon={state.liked ? "like-filled" : "like"}
             count={state.like_count}
@@ -326,6 +530,7 @@ function PostBody({ post, onChanged, borderless }: { post: PostInfo; onChanged?:
           />
           <ActionButton icon="share" color="#1d9bf0" label="本文をコピー" onClick={() => void share()} />
         </div>
+      </div>
       </div>
     </article>
   );

@@ -5,6 +5,8 @@
 
 /// 公開プロフィール(§13.2: ルート鍵で署名)。
 pub const LABEL_PROFILE: &str = "kamelio-profile-v1";
+/// プロフィールの拡張(ヘッダー画像・固定投稿。ルート鍵で署名)。
+pub const LABEL_PROFILE_EXT: &str = "kamelio-profile-ext-v1";
 /// 端末リスト(ルート鍵で署名)。
 pub const LABEL_DEVICE_LIST: &str = "kamelio-device-list-v1";
 /// 預け先リスト(ルート鍵で署名)。

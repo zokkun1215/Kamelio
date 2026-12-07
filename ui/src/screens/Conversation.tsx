@@ -4,9 +4,9 @@ import { ScreenHeader } from "../components/ScreenHeader";
 import { Icon } from "../components/Icon";
 import { Avatar } from "../components/Avatar";
 import { Button } from "../components/Button";
-import { MediaGrid, prepareImage } from "../components/Media";
+import { MediaGrid, MediaPreview, prepareMedia } from "../components/Media";
 import { useUiStore } from "../store";
-import { friendlyError, fullDateTime, messageTime } from "../format";
+import { friendlyError, fullDateTime, logFailure, messageTime, reportQuiet } from "../format";
 import {
   blockAccount,
   getConversation,
@@ -55,7 +55,7 @@ function RealConversation({ account }: { account: string }) {
   const loadContact = React.useCallback(() => {
     listContacts()
       .then((cs) => setContact(cs.find((c) => c.account === account) ?? null))
-      .catch(() => {});
+      .catch(logFailure("listContacts"));
   }, [account]);
   React.useEffect(loadContact, [loadContact]);
 
@@ -92,7 +92,7 @@ function RealConversation({ account }: { account: string }) {
   };
 
   const reload = React.useCallback(() => {
-    getConversation(account).then(setMsgs).catch(() => {});
+    getConversation(account).then(setMsgs).catch(logFailure("getConversation"));
   }, [account]);
 
   // 初回 + 定期ポーリングで新着を受け取る。
@@ -102,8 +102,9 @@ function RealConversation({ account }: { account: string }) {
       try {
         const r = await pollMessages();
         if (alive && r.received > 0) reload();
-      } catch {
-        // ノード未設定・オフライン等は静かに無視(表示は取得分だけ)。
+      } catch (e) {
+        // ノード未設定・オフライン等。表示は取得分だけにし、繰り返すので debug で残す。
+        reportQuiet("pollMessages", e, "debug");
       }
     };
     reload();
@@ -123,10 +124,10 @@ function RealConversation({ account }: { account: string }) {
     if (!files) return;
     for (const f of Array.from(files).slice(0, MAX_IMAGES - images.length)) {
       try {
-        const url = await prepareImage(f);
+        const url = await prepareMedia(f);
         setImages((xs) => (xs.length < MAX_IMAGES ? [...xs, url] : xs));
       } catch (e) {
-        showToast(e instanceof Error ? e.message : "この画像は添付できません");
+        showToast(friendlyError(e, "この画像は添付できません"));
       }
     }
   };
@@ -142,7 +143,8 @@ function RealConversation({ account }: { account: string }) {
       const refs: string[] = [];
       for (const img of images) refs.push(await uploadMedia(img));
       await sendDm(account, body, refs);
-      setDraft("");
+      // 送信中に書き足した分は消さない。
+      setDraft((d) => (d.trim() === body ? "" : d));
       setImages([]);
       reload();
     } catch (e) {
@@ -259,7 +261,7 @@ function RealConversation({ account }: { account: string }) {
         <div style={{ display: "flex", gap: 8, padding: "8px 16px 0" }}>
           {images.map((src, i) => (
             <div key={i} style={{ position: "relative", width: 64, height: 64, borderRadius: 12, overflow: "hidden" }}>
-              <img src={src} alt="" style={{ width: "100%", height: "100%", objectFit: "cover" }} />
+              <MediaPreview src={src} />
               <button
                 type="button"
                 aria-label="画像を外す"
@@ -282,7 +284,7 @@ function RealConversation({ account }: { account: string }) {
         <input
           ref={fileRef}
           type="file"
-          accept="image/png,image/jpeg,image/gif,image/webp"
+          accept="image/png,image/jpeg,image/gif,image/webp,video/mp4,video/webm"
           multiple
           hidden
           onChange={(e) => {

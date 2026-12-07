@@ -47,10 +47,34 @@ export function fullDateTime(epochSecs: number): string {
 }
 
 /**
+ * 画面に出すほどではない失敗(裏での読み込み・後片付け)を開発者ツールに残す。catch で黙って
+ * 捨てない(AGENTS.md「フロントで catch を丸めない」— 原因が見えなくなる)。定期的に繰り返す
+ * 処理(受信のポーリングなど)は level = "debug" にする(オフラインの間に警告で埋めない)。
+ */
+export function reportQuiet(context: string, e: unknown, level: "warn" | "debug" = "warn"): void {
+  const log = level === "debug" ? console.debug : console.warn;
+  log(`[kamelio] ${context}: ${friendlyError(e)}`, e);
+}
+
+/** `.catch(logFailure("…"))` 用。 */
+export function logFailure(context: string, level: "warn" | "debug" = "warn"): (e: unknown) => void {
+  return (e) => reportQuiet(context, e, level);
+}
+
+/** 失敗を記録して代わりの値を返す(`.catch(fallbackOnError("…", []))`)。 */
+export function fallbackOnError<T>(context: string, value: T): (e: unknown) => T {
+  return (e) => {
+    reportQuiet(context, e);
+    return value;
+  };
+}
+
+/**
  * Tauri ホストのエラー文字列(英語の内部コード)を利用者向けの日本語にする。
  * 未知のものは汎用文言にし、内部の詳細はそのまま見せない。
+ * `fallback` は対応表にも日本語の理由にも当たらないときの文(既定は汎用の文)。
  */
-export function friendlyError(e: unknown): string {
+export function friendlyError(e: unknown, fallback = "問題が発生しました。もう一度お試しください"): string {
   const raw = String(e ?? "").replace(/^Error:\s*/, "");
   const map: Record<string, string> = {
     "wrong password": "パスワードが違います",
@@ -78,6 +102,8 @@ export function friendlyError(e: unknown): string {
     "export failed": "データを保存できませんでした。もう一度お試しください",
     "dir sync failed": "データを保存できませんでした。空き容量とディスクの状態を確認してください",
     "lock poisoned": "内部エラーが発生しました。アプリを再起動してください",
+    "account switched": "アカウントが切り替わったため中断しました",
+    "device revoked": "この端末はアカウントから外されています。公開や送信はできません",
   };
   if (map[raw]) return map[raw];
   // ネットワーク系のエラーはノードのアドレスなどが前に付くことがあるので、部分一致で探す。
@@ -95,5 +121,7 @@ export function friendlyError(e: unknown): string {
   for (const [key, text] of partial) {
     if (raw.includes(key)) return text;
   }
-  return "問題が発生しました。もう一度お試しください";
+  // エンジンが日本語で返す理由(「語句は 100 文字までです」など)は利用者向けの文なのでそのまま出す。
+  if (/[\u3040-\u30ff\u4e00-\u9fff]/.test(raw) && raw.length <= 300) return raw;
+  return fallback;
 }

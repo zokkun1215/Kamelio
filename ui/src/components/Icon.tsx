@@ -27,7 +27,13 @@ export type IconName =
   | "close"
   | "send"
   | "image"
-  | "logo";
+  | "trash"
+  | "pin"
+  | "list"
+  | "mute"
+  | "at"
+  | "plus"
+  | "quote";
 
 const paths: Record<IconName, React.ReactNode> = {
   home: (
@@ -154,20 +160,49 @@ const paths: Record<IconName, React.ReactNode> = {
     </>
   ),
   close: <path d="M18 6 6 18M6 6l12 12" />,
+  trash: (
+    <>
+      <path d="M4 7h16M10 11v6M14 11v6" />
+      <path d="M6 7l1 13h10l1-13M9 7V4h6v3" />
+    </>
+  ),
+  pin: (
+    <>
+      <path d="M9 3h6l-1 6 4 4H6l4-4-1-6Z" />
+      <path d="M12 13v8" />
+    </>
+  ),
+  list: (
+    <>
+      <rect x="4" y="3" width="16" height="18" rx="2" />
+      <path d="M8 8h8M8 12h8M8 16h5" />
+    </>
+  ),
+  mute: (
+    <>
+      <path d="M4 9h4l5-4v14l-5-4H4V9Z" />
+      <path d="m17 9 4 6m0-6-4 6" />
+    </>
+  ),
+  at: (
+    <>
+      <circle cx="12" cy="12" r="4" />
+      <path d="M16 12v1.5a2.5 2.5 0 0 0 5 0V12a9 9 0 1 0-3.5 7.1" />
+    </>
+  ),
+  plus: <path d="M12 5v14M5 12h14" />,
+  quote: (
+    <>
+      <path d="M4 5h16v11H9l-5 4V5Z" />
+      <path d="M9 9h6M9 12h4" />
+    </>
+  ),
   send: <path d="M22 2 11 13M22 2l-7 20-4-9-9-4 20-7Z" />,
   image: (
     <>
       <rect x="3" y="4" width="18" height="16" rx="2" />
       <circle cx="9" cy="10" r="1.6" />
       <path d="m21 16-5-5-9 9" />
-    </>
-  ),
-  logo: (
-    // kamelio ロゴ: ラクダのこぶ2つをモチーフにした波+点
-    <>
-      <path d="M2 15c2.5-6 5-6 7.5 0 2.5-6 5-6 7.5 0" />
-      <circle cx="19.5" cy="15" r="1.3" fill="currentColor" stroke="none" />
-      <path d="M4 19h13" />
     </>
   ),
 };

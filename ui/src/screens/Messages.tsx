@@ -5,7 +5,7 @@ import { Avatar } from "../components/Avatar";
 import { Icon } from "../components/Icon";
 import { Button } from "../components/Button";
 import { useUiStore } from "../store";
-import { friendlyError, fullDateTime, messageTime } from "../format";
+import { friendlyError, fullDateTime, messageTime, reportQuiet } from "../format";
 import { addContact, listConversations, type ConversationSummary } from "../backend";
 
 const ACCOUNT_HEX = /^[0-9a-f]{64}$/;
@@ -23,7 +23,10 @@ export function MessagesScreen() {
   const reload = React.useCallback(() => {
     listConversations()
       .then(setConvs)
-      .catch(() => setConvs((c) => c ?? []));
+      .catch((e) => {
+        reportQuiet("listConversations", e);
+        setConvs((c) => c ?? []);
+      });
   }, []);
 
   React.useEffect(() => {
@@ -71,7 +74,10 @@ export function MessagesScreen() {
               placeholder="相手のアカウント ID か招待リンク"
               value={accountInput}
               onChange={(e) => setAccountInput(e.target.value)}
-              onKeyDown={(e) => e.key === "Enter" && void add()}
+              onKeyDown={(e) => {
+                // IME の変換確定の Enter では追加しない。
+                if (e.key === "Enter" && !e.nativeEvent.isComposing && e.keyCode !== 229) void add();
+              }}
               autoFocus
               style={{ flex: 1, minWidth: 0, fontFamily: "ui-monospace, Consolas, monospace", fontSize: 13 }}
             />

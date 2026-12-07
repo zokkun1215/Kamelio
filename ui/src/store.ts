@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { getBadges, getMyProfile, type MyProfile, type PostInfo } from "./backend";
+import { reportQuiet } from "./format";
 
 // UI 全体の状態。投稿・メッセージなどの内容はホスト(Tauri)が正本で、
 // 画面は都度 backend.ts から読み直す。ここに置くのは画面をまたぐ状態だけ。
@@ -8,7 +9,10 @@ interface UiState {
   composeOpen: boolean;
   /** 返信として書くときの返信先。 */
   composeReplyTo: PostInfo | null;
+  /** 引用として書くときの引用元。 */
+  composeQuote: PostInfo | null;
   openCompose: (replyTo?: PostInfo | null) => void;
+  openQuote: (quote: PostInfo) => void;
   setComposeOpen: (open: boolean) => void;
 
   onboarded: boolean;
@@ -43,8 +47,11 @@ let toastTimer: ReturnType<typeof setTimeout> | undefined;
 export const useUiStore = create<UiState>((set) => ({
   composeOpen: false,
   composeReplyTo: null,
-  openCompose: (replyTo) => set({ composeOpen: true, composeReplyTo: replyTo ?? null }),
-  setComposeOpen: (open) => set(open ? { composeOpen: true } : { composeOpen: false, composeReplyTo: null }),
+  composeQuote: null,
+  openCompose: (replyTo) => set({ composeOpen: true, composeReplyTo: replyTo ?? null, composeQuote: null }),
+  openQuote: (quote) => set({ composeOpen: true, composeReplyTo: null, composeQuote: quote }),
+  setComposeOpen: (open) =>
+    set(open ? { composeOpen: true } : { composeOpen: false, composeReplyTo: null, composeQuote: null }),
 
   // ブラウザ開発ではメイン画面から確認できるよう true 開始。
   onboarded: true,
@@ -58,8 +65,9 @@ export const useUiStore = create<UiState>((set) => ({
   refreshMe: async () => {
     try {
       set({ me: await getMyProfile() });
-    } catch {
+    } catch (e) {
       // ロック中など。表示は前の値のまま(ロック時は resetSession で消す)。
+      reportQuiet("getMyProfile", e, "debug");
     }
   },
 
@@ -68,8 +76,9 @@ export const useUiStore = create<UiState>((set) => ({
     try {
       const b = await getBadges();
       set({ unreadNotifications: b.notifications });
-    } catch {
+    } catch (e) {
       // 取得できなければ前の値のまま。
+      reportQuiet("getBadges", e, "debug");
     }
   },
 
@@ -87,6 +96,7 @@ export const useUiStore = create<UiState>((set) => ({
     set({
       composeOpen: false,
       composeReplyTo: null,
+      composeQuote: null,
       me: null,
       unreadNotifications: 0,
       toast: null,

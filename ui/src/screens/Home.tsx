@@ -7,7 +7,7 @@ import { Button } from "../components/Button";
 import { useUiStore } from "../store";
 import { useNavigate } from "react-router-dom";
 import { useViewportWidth } from "../components/AppLayout";
-import { fetchPublicTimeline, fetchTimeline, type PostInfo } from "../backend";
+import { fetchPublicTimeline, fetchTimeline, withNodeCounts, type PostInfo } from "../backend";
 import { friendlyError } from "../format";
 
 type Tab = "following" | "public";
@@ -42,6 +42,7 @@ export function HomeScreen() {
         ? fetchTimeline().then((t) => ({ posts: t, next: null as string | null, supported: true }))
         : fetchPublicTimeline();
     req
+      .then(async (r) => ({ ...r, posts: await withNodeCounts(r.posts) }))
       .then((r) => {
         if (tabRef.current !== want) return;
         if (want === "public" && extendedRef.current) {
@@ -71,6 +72,12 @@ export function HomeScreen() {
     setError("");
   }, [tab]);
 
+  // ミュート・ブロックなど手元の変更(feedVersion)の後は、読み込んだ続きも含めて先頭から取り直す
+  // (足し込むだけだと、ミュートした相手の投稿が続きの部分に残る)。
+  React.useEffect(() => {
+    extendedRef.current = false;
+  }, [feedVersion]);
+
   React.useEffect(() => {
     load();
     // 公開投稿はポーリングで追随する(フォロー中は 30 秒、みんなは 60 秒間隔)。
@@ -91,7 +98,7 @@ export function HomeScreen() {
       });
       setNext(r.next);
     } catch (e) {
-      setError(friendlyError(e));
+      if (tabRef.current === "public") setError(friendlyError(e));
     } finally {
       setMoreBusy(false);
     }

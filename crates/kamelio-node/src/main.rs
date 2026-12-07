@@ -26,7 +26,9 @@
 //! ## ピア交換(PEX)
 //!
 //! ノードはクライアントの告知とゴシップで他ノードのアドレスを学び、
-//! list_nodes でクライアントに提供する。BitTorrent の PEX と同じく
+//! list_nodes でクライアントに提供する。告知されたアドレスはまず保留し、
+//! ゴシップで実際につながったものだけを一覧に載せる(偽のアドレスで
+//! クライアントの探索を詰まらせない)。BitTorrent の PEX と同じく
 //! 内容はベストエフォート(可用性レベル)であり、オブジェクトの真正性は
 //! すべてクライアント側の暗号検証で閉じる設計。起動時にシードが
 //! いなければ、クライアント経由の告知で徐々に学習する。
@@ -47,8 +49,10 @@ fn now() -> u64 {
         .unwrap_or(0)
 }
 
-/// ゴシップ 1 回の往復で接続を試みるピアの最大数。
+/// ゴシップ 1 回の往復で接続を試みる確認済みピアの最大数。
 const GOSSIP_FANOUT: usize = 8;
+/// ゴシップ 1 回で確かめに行く未確認のアドレスの数(並行して確かめる)。
+const VERIFY_PER_ROUND: usize = 16;
 
 /// ピアと 1 回ゴシップする。自分のアドレスと既知の一覧を告知し、
 /// 相手の一覧を持ち帰る。成否を返す。
@@ -111,8 +115,9 @@ fn gossip_once(
     };
     let t = now();
     if let Ok(mut n) = node.lock() {
-        // 成功したピアは時刻を更新(追い出しを遅らせる)、持ち帰った一覧を取り込む。
-        n.announce_peers(std::iter::once(peer.to_string()).chain(theirs), t);
+        // つながったピアは確認済みとして一覧に載せ、持ち帰った一覧は未確認として保留する。
+        n.peer_reachable(peer, t);
+        n.announce_peers(theirs, t);
     }
     true
 }
@@ -320,7 +325,8 @@ fn main() {
                 .iter()
                 .cloned()
                 .chain(advertise.iter().cloned());
-            n.announce_peers(initial, t);
+            // 運用者の指定は確かめずに載せる(シードが手元のアドレスでもよい)。
+            n.add_trusted_peers(initial, t);
         }
     }
 
@@ -388,31 +394,50 @@ fn main() {
         eprintln!("kamelio-node: built without onion support (feature 'onion')");
     }
 
-    // ゴシップスレッド: 既知ピアに散発的に接続し、アドレスを交換する。
-    // 到達不能ピアは即座には除去しない(一時障害がありうる)。時刻が
-    // 更新されないまま古くなったものは、テーブルが満杯のときに追い出される。
+    // Tor で接続できる(オニオンサービスとして公開した)ノードだけが .onion を確かめられる。
+    // 確かめられないノードは未確認の .onion を一覧の後ろに少しだけ載せて伝える。
+    let tor_capable = own_onion.is_some();
+    if let Ok(mut n) = node.lock() {
+        n.set_list_unverified_onions(!tor_capable);
+    }
+
+    // ゴシップスレッド: 確認済みのピアを順に巡回してアドレスを交換し、未確認のアドレスを
+    // 並行して確かめる。確認済みのピアは一時障害で外さないよう、続けて 6 回つながらない
+    // ときだけ外す(未確認のものは 2 回)。
     {
         let node = Arc::clone(&node);
         std::thread::spawn(move || loop {
             std::thread::sleep(Duration::from_secs(interval.max(10)));
-            let peers = {
-                match node.lock() {
-                    Ok(n) => n.list_peers(),
-                    Err(_) => continue,
-                }
-            };
-            // 先頭(新しい順)から fanout 件。単純だが、成功で時刻が
-            // 更新されるため自然にローテーションする。
             // 自分自身は除く。シード以外で手元のネットワークを指すアドレスにも
             // 接続しない(他ノードが教えたアドレスで内部ネットワークを探らせない)。
-            let peers: Vec<String> = peers
-                .into_iter()
-                .filter(|p| Some(p) != advertise.as_ref() && Some(p) != own_onion.as_ref())
-                .filter(|p| seeds.contains(p) || kamelio_delivery::routable_discovered_addr(p))
-                .collect();
-            for peer in peers.into_iter().take(GOSSIP_FANOUT) {
-                gossip_once(&node, &peer, advertise.as_deref(), &connector);
+            // Tor を使えないノードは .onion に行かない(失敗として数えて外さない)。
+            let usable = |p: &str| {
+                advertise.as_deref() != Some(p)
+                    && own_onion.as_deref() != Some(p)
+                    && (seeds.iter().any(|s| s == p) || kamelio_delivery::routable_discovered_addr(p))
+                    && (tor_capable || !p.to_ascii_lowercase().contains(".onion:"))
+            };
+            let (verified, pending) = match node.lock() {
+                Ok(n) => n.gossip_targets(GOSSIP_FANOUT, VERIFY_PER_ROUND, usable),
+                Err(_) => continue,
+            };
+            let check = |peer: &String| {
+                if !gossip_once(&node, peer, advertise.as_deref(), &connector) {
+                    if let Ok(mut n) = node.lock() {
+                        n.peer_unreachable(peer, now());
+                    }
+                }
+            };
+            for peer in &verified {
+                check(peer);
             }
+            std::thread::scope(|s| {
+                for peer in &pending {
+                    let check = &check;
+                    // 生成に失敗しても panic しない(その回は確かめない)。
+                    let _ = std::thread::Builder::new().spawn_scoped(s, move || check(peer));
+                }
+            });
         });
     }
 

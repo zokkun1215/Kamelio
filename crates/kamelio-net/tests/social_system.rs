@@ -256,11 +256,13 @@ fn client_version_gate_detects_rollback_after_node_forgets() {
     let alice_aid = alice.account().account_id();
     let alice_root_vk = alice.account().root().verifying_key();
 
-    // v2 のプロフィールを 1 秒で切れる期限で公開。
+    // v2 のプロフィールをすぐ切れる期限で公開。時刻は公開の直前に読む(鍵の生成に時間が
+    // かかると、先に読んだ時刻 + 1 秒が公開の時点で過ぎていて ObjectExpired になる)。
+    let short_until = now_secs() + 2;
     {
         let mut conn = NodeClient::connect(&addr).unwrap();
         alice
-            .publish_profile(&mut conn, "Alice", "v2 bio", 2, now, now + 1)
+            .publish_profile(&mut conn, "Alice", "v2 bio", 2, now, short_until)
             .unwrap();
     }
     // Bob が gated 取得 → v2 を受理し、ゲートに記録。
@@ -287,7 +289,9 @@ fn client_version_gate_detects_rollback_after_node_forgets() {
     }
 
     // 期限切れを待ち、ノードの掃除を起動してから古い版を再公開する。
-    std::thread::sleep(std::time::Duration::from_millis(1600));
+    while now_secs() < short_until {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
     {
         let mut conn = NodeClient::connect(&addr).unwrap();
         // 期限切れの掃除を起動(get は期限切れを除去して NotFound)。

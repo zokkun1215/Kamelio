@@ -5,28 +5,57 @@ import { PostCard } from "../components/PostCard";
 import { Avatar } from "../components/Avatar";
 import { Icon } from "../components/Icon";
 import { shortId } from "../store";
-import { search, type SearchResult } from "../backend";
+import { search, searchPublic, withNodeCounts, type PostInfo, type SearchResult } from "../backend";
+import { friendlyError, logFailure } from "../format";
 
 // kamelio には中央の検索サーバーがない。名前・本文は手元に届いている投稿と連絡先から探し、
+// 「みんなの投稿」(ノードが受け取った掲載希望の投稿)はノードに本文で絞り込んでもらう。
 // アカウント ID・招待リンクはノードに直接問い合わせてユーザーページを開く。
+/** 「みんなの投稿」をノードに問い合わせる入力か(アカウント ID・招待リンクでは聞かない)。 */
+function asksNode(query: string): boolean {
+  const q = query.trim();
+  return !!q && !/^[0-9a-f]{64}$/i.test(q) && !q.startsWith("kamelio://");
+}
+
 export function ExploreScreen() {
   const [params, setParams] = useSearchParams();
   const navigate = useNavigate();
   const query = params.get("q") ?? "";
   const [result, setResult] = React.useState<SearchResult>({ users: [], posts: [], account: null });
+  // ノードの「みんなの投稿」からの結果(null は検索中、supported=false は対応していないノード、
+  // error は問い合わせの失敗 — 「見つからない」とは区別して表示する)。
+  const [pub, setPub] = React.useState<{ posts: PostInfo[]; supported: boolean; error?: string } | null>(null);
 
   React.useEffect(() => {
     let alive = true;
     const t = setTimeout(() => {
       search(query)
+        .then(async (r) => ({ ...r, posts: await withNodeCounts(r.posts) }))
         .then((r) => alive && setResult(r))
-        .catch(() => {});
+        .catch(logFailure("search"));
     }, 200);
+    // ノードへの問い合わせは入力が落ち着いてから。アカウント ID・招待リンクでは聞かない
+    // (聞かないときは「みんなの投稿」の結果を空として扱う — 読み込み中のまま残さない)。
+    const askNode = asksNode(query);
+    const q = query.trim();
+    setPub(askNode ? null : { posts: [], supported: true });
+    const t2 =
+      askNode
+        ? setTimeout(() => {
+            searchPublic(q)
+              .then(async (r) => ({ supported: r.supported, posts: await withNodeCounts(r.posts) }))
+              .then((r) => alive && setPub(r))
+              .catch((e) => alive && setPub({ posts: [], supported: true, error: friendlyError(e) }));
+          }, 500)
+        : undefined;
     return () => {
       alive = false;
       clearTimeout(t);
+      if (t2) clearTimeout(t2);
     };
   }, [query]);
+  const localKeys = new Set(result.posts.map((p) => p.key));
+  const publicOnly = (pub?.posts ?? []).filter((p) => !localKeys.has(p.key));
 
   const isInvite = query.trim().startsWith("kamelio://add?");
   const target = result.account;
@@ -41,14 +70,14 @@ export function ExploreScreen() {
             aria-label="名前・投稿・アカウント ID・招待リンクを検索"
             value={query}
             onChange={(e) => setParams(e.target.value ? { q: e.target.value } : {}, { replace: true })}
-            placeholder="名前・投稿・アカウント ID・招待リンク"
+            placeholder="名前・投稿・#タグ・アカウント ID・招待リンク"
             autoFocus
             style={{ background: "none", border: "none", outline: "none", color: "var(--text-primary)", fontSize: 15, width: "100%", minWidth: 0 }}
           />
         </div>
         <p style={{ color: "var(--text-secondary)", fontSize: 13, margin: "8px 4px 0", lineHeight: "18px" }}>
-          kamelio には中央の検索サーバーがありません。名前と本文は、手元に届いている投稿(あなたとフォロー中のアカウント)と
-          連絡先から探します。知らない相手は、アカウント ID か招待リンクを貼り付けるとノードから直接見つけられます。
+          kamelio には中央の検索サーバーがありません。名前と本文は、手元に届いている投稿と連絡先、それにつながっている
+          ノードの「みんなの投稿」から探します。知らない相手は、アカウント ID か招待リンクを貼り付けるとノードから直接見つけられます。
         </p>
       </div>
 
@@ -91,18 +120,46 @@ export function ExploreScreen() {
         </section>
       )}
 
-      {query.trim() && !target && result.users.length === 0 && result.posts.length === 0 ? (
+      {query.trim() && !target && result.users.length === 0 && result.posts.length === 0 && pub !== null && !pub.error && publicOnly.length === 0 ? (
         <div className="empty-state">
           <strong>「{query}」に一致するものはありません</strong>
           別のキーワードか、相手のアカウント ID・招待リンクで探してみてください。
         </div>
       ) : (
-        result.posts.map((p) => <PostCard key={p.id} post={p} />)
+        <>
+          {result.posts.map((p) => (
+            <PostCard key={p.id} post={p} />
+          ))}
+          {asksNode(query) && !target && (
+            <section>
+              <h2 style={{ fontSize: 15, fontWeight: 700, margin: 0, padding: "12px 16px 4px", color: "var(--text-secondary)", borderBottom: "1px solid var(--border)" }}>
+                みんなの投稿から
+              </h2>
+              {pub === null ? (
+                <div style={{ padding: 16 }}>
+                  <div className="skeleton" style={{ height: 56 }} />
+                </div>
+              ) : pub.error ? (
+                <p role="alert" style={{ color: "var(--text-secondary)", fontSize: 13, padding: "8px 16px" }}>
+                  「みんなの投稿」を検索できませんでした({pub.error})。
+                </p>
+              ) : !pub.supported ? (
+                <p style={{ color: "var(--text-secondary)", fontSize: 13, padding: "8px 16px" }}>
+                  つながっているノードは「みんなの投稿」の検索に対応していません。
+                </p>
+              ) : publicOnly.length === 0 ? (
+                <p style={{ color: "var(--text-secondary)", fontSize: 13, padding: "8px 16px" }}>見つかりませんでした。</p>
+              ) : (
+                publicOnly.map((p) => <PostCard key={p.id} post={p} />)
+              )}
+            </section>
+          )}
+        </>
       )}
       {!query.trim() && (
         <div className="empty-state">
           <strong>何を探しますか?</strong>
-          名前・投稿の言葉、または相手のアカウント ID・招待リンクを入力してください。
+          名前・投稿の言葉・#タグ、または相手のアカウント ID・招待リンクを入力してください。
         </div>
       )}
     </div>

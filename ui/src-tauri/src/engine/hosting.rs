@@ -268,6 +268,30 @@ pub(super) fn gossip_own_node(state: &crate::AppState, targets: &[String]) {
     }
 }
 
+/// このアプリのノード(ホスティング)のピア一覧に公式シードを載せる。
+///
+/// アプリ埋め込みノードはゴシップしない(相手を確かめに行かない)ので、告知を受けても
+/// 一覧(`ListNodes`)は空のままになる。そこで、全利用者に共通の公式シードだけを載せる。
+/// 利用者ごとの発見ノードや接続の記録は載せない(その利用者が clearnet で告知する一覧と
+/// .onion の一覧を照合されると、ホストの IP と onion アドレスが結びつく)。自分のアドレスは
+/// 載せない。ノードをまだ作っていなければ何もしない(ホスティングを使わない利用者のために
+/// ノードを作らない)。
+pub(crate) fn vouch_hosted_peers(state: &crate::AppState, own: &[String]) {
+    let server = match state.hosting_server.lock() {
+        Ok(g) => match g.as_ref() {
+            Some(s) => std::sync::Arc::clone(s),
+            None => return,
+        },
+        Err(_) => return,
+    };
+    let node = server.node();
+    let Ok(mut n) = node.lock() else { return };
+    for a in own {
+        n.exclude_peer(a);
+    }
+    n.add_trusted_peers(builtin_seeds(), now());
+}
+
 /// ホスティング用 Tor ブートストラップの進捗(0〜100)。
 static HOSTING_PROGRESS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 

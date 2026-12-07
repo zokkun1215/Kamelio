@@ -1,6 +1,7 @@
 import React from "react";
 import { Button } from "../components/Button";
 import { Icon } from "../components/Icon";
+import { Logo } from "../components/Logo";
 import { useUiStore } from "../store";
 import {
   abandonOnboarding,
@@ -18,7 +19,7 @@ import {
   restoreAccount,
   type LinkStatus,
 } from "../backend";
-import { friendlyError } from "../format";
+import { friendlyError, logFailure } from "../format";
 
 // オンボーディング(§13.6/§24): アカウント作成 → リカバリーフレーズ → 確認 → パスワード
 type Step = "welcome" | "phrase" | "verify" | "password" | "restore" | "link";
@@ -101,7 +102,7 @@ export function OnboardingScreen() {
       }
       setExportState("done");
     } catch (e) {
-      setExportError(typeof e === "string" ? e : e instanceof Error ? e.message : String(e));
+      setExportError(friendlyError(e, "リカバリーフレーズを保存できませんでした"));
       setExportState("error");
     }
   };
@@ -119,8 +120,8 @@ export function OnboardingScreen() {
       setConfirm("");
       setWritten(false);
       // ホスト側に残っている作成途中のアカウント・リンクの手続きも破棄する。
-      void abandonOnboarding().catch(() => {});
-      void linkJoinCancel().catch(() => {});
+      void abandonOnboarding().catch(logFailure("abandonOnboarding"));
+      void linkJoinCancel().catch(logFailure("linkJoinCancel"));
       setLinkCode("");
       setLinkStatus(null);
       setLinkMatched(false);
@@ -237,8 +238,8 @@ export function OnboardingScreen() {
       <div style={{ width: "100%", maxWidth: 480 }}>
         {step === "welcome" && (
           <div style={{ textAlign: "center" }}>
-            <div style={{ color: "var(--blue)", display: "flex", justifyContent: "center" }}>
-              <Icon name="logo" size={64} />
+            <div style={{ display: "flex", justifyContent: "center" }}>
+              <Logo size={72} />
             </div>
             <h1 style={{ fontSize: 31, fontWeight: 800, margin: "24px 0 8px" }}>kamelio</h1>
             <p style={{ ...lead, textAlign: "center" }}>
@@ -268,7 +269,7 @@ export function OnboardingScreen() {
                   variant="secondary"
                   style={{ height: 44 }}
                   onClick={() => {
-                    void abandonOnboarding().catch(() => {});
+                    void abandonOnboarding().catch(logFailure("abandonOnboarding"));
                     setAddingAccount(false);
                   }}
                 >

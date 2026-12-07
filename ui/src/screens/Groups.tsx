@@ -20,7 +20,7 @@ import {
   type GroupMessageInfo,
   type MemberInfo,
 } from "../backend";
-import { friendlyError, fullDateTime, messageTime } from "../format";
+import { friendlyError, fullDateTime, logFailure, messageTime } from "../format";
 
 function groupTitle(g: GroupInfo | undefined, id: string): string {
   if (g && g.names.length > 0) {
@@ -37,7 +37,7 @@ export function GroupsScreen() {
   const [busy, setBusy] = React.useState(false);
 
   const refresh = React.useCallback(() => {
-    listGroups().then(setGroups).catch(() => {});
+    listGroups().then(setGroups).catch(logFailure("listGroups"));
   }, []);
 
   React.useEffect(() => {
@@ -150,14 +150,14 @@ function GroupConversation({
   const bottomRef = React.useRef<HTMLDivElement>(null);
 
   const refresh = React.useCallback(() => {
-    getGroupMessages(groupId).then(setMessages).catch(() => {});
-    groupMembers(groupId).then(setMembers).catch(() => {});
+    getGroupMessages(groupId).then(setMessages).catch(logFailure("getGroupMessages"));
+    groupMembers(groupId).then(setMembers).catch(logFailure("groupMembers"));
   }, [groupId]);
 
   React.useEffect(() => {
     refresh();
-    listContacts().then(setContacts).catch(() => {});
-    getAccountId().then((id) => setOwnHex(id ?? "")).catch(() => {});
+    listContacts().then(setContacts).catch(logFailure("listContacts"));
+    getAccountId().then((id) => setOwnHex(id ?? "")).catch(logFailure("getAccountId"));
     const t = setInterval(refresh, 5000);
     return () => clearInterval(t);
   }, [refresh]);
@@ -168,11 +168,13 @@ function GroupConversation({
 
   const send = async () => {
     const text = draft.trim();
-    if (!text) return;
+    // 送信中の Enter の連打で同じ発言を二重に送らない。
+    if (!text || busy) return;
     setBusy(true);
     try {
       await sendGroupMessage(groupId, text);
-      setDraft("");
+      // 送信中に書き足した分は消さない。
+      setDraft((d) => (d.trim() === text ? "" : d));
       refresh();
     } catch (e) {
       showToast(friendlyError(e));

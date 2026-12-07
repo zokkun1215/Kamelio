@@ -4,7 +4,7 @@ import { Icon, type IconName } from "../components/Icon";
 import { Button } from "../components/Button";
 import { useUiStore } from "../store";
 import { useNavigate } from "react-router-dom";
-import {
+import { getMutes, muteAccount, setMutedWords,
   exportRecoveryPhrase,
   getCommMode,
   getListPublicly,
@@ -16,7 +16,6 @@ import {
   IDLE_HOSTING,
   canSavePhraseFile,
   downloadText,
-  inTauri,
   recoveryPhraseFileBody,
   runtime,
   linkAcceptCancel,
@@ -44,7 +43,7 @@ import {
   type LinkStatus,
   type NodeHostingInfo,
 } from "../backend";
-import { friendlyError, shortDate } from "../format";
+import { friendlyError, logFailure, shortDate } from "../format";
 import { Avatar } from "../components/Avatar";
 import { VerifyDialog } from "./Conversation";
 import { clearMediaCache } from "../components/Media";
@@ -157,13 +156,13 @@ export function SettingsScreen() {
   React.useEffect(() => {
     getPublishStatus()
       .then((s) => setNeedsRepublish(s.needs_manual_publish))
-      .catch(() => {});
+      .catch(logFailure("getPublishStatus"));
   }, []);
   const [hostingBusy, setHostingBusy] = React.useState(false);
   // 自分の投稿を「みんなの投稿」に載せるか(既定でオン)。
   const [listPublicly, setListPubliclyState] = React.useState(true);
   React.useEffect(() => {
-    getListPublicly().then(setListPubliclyState).catch(() => {});
+    getListPublicly().then(setListPubliclyState).catch(logFailure("getListPublicly"));
   }, []);
   const toggleListPublicly = async (next: boolean) => {
     setListPubliclyState(next);
@@ -177,19 +176,19 @@ export function SettingsScreen() {
   };
 
   React.useEffect(() => {
-    getNodes().then(setNodesState).catch(() => {});
-    getDiscoveredNodes().then(setDiscovered).catch(() => {});
-    getNodeHosting().then(setHostingInfo).catch(() => {});
-    listAccounts().then(setAccounts).catch(() => {});
+    getNodes().then(setNodesState).catch(logFailure("getNodes"));
+    getDiscoveredNodes().then(setDiscovered).catch(logFailure("getDiscoveredNodes"));
+    getNodeHosting().then(setHostingInfo).catch(logFailure("getNodeHosting"));
+    listAccounts().then(setAccounts).catch(logFailure("listAccounts"));
     getCommMode().then((m) => {
       if (m === "standard" || m === "relay" || m === "onion" || m === "strict") {
         setCommModeState(m);
       }
-    }).catch(() => {});
+    }).catch(logFailure("getCommMode"));
     // 発見はバックグラウンドで進むため、定期的に再取得する。
     const t = setInterval(() => {
-      getDiscoveredNodes().then(setDiscovered).catch(() => {});
-      getNodeHosting().then(setHostingInfo).catch(() => {});
+      getDiscoveredNodes().then(setDiscovered).catch(logFailure("getDiscoveredNodes"));
+      getNodeHosting().then(setHostingInfo).catch(logFailure("getNodeHosting"));
     }, 15000);
     return () => clearInterval(t);
   }, []);
@@ -206,7 +205,7 @@ export function SettingsScreen() {
   React.useEffect(() => {
     if (!hostingStarting) return;
     const t = setInterval(() => {
-      getNodeHosting().then(setHostingInfo).catch(() => {});
+      getNodeHosting().then(setHostingInfo).catch(logFailure("getNodeHosting"));
     }, 1500);
     return () => clearInterval(t);
   }, [hostingStarting]);
@@ -289,8 +288,8 @@ export function SettingsScreen() {
     try {
       await switchAccount(switchTarget, switchPassword);
       window.location.reload();
-    } catch {
-      showToast("切り替えられませんでした。パスワードを確認してください");
+    } catch (e) {
+      showToast(friendlyError(e, "切り替えられませんでした。パスワードを確認してください"));
       setSwitchBusy(false);
       setSwitchPassword("");
     }
@@ -303,8 +302,8 @@ export function SettingsScreen() {
       clearMediaCache();
       resetSession();
       setUnlocked(false);
-    } catch {
-      showToast("ロックできませんでした");
+    } catch (e) {
+      showToast(friendlyError(e, "ロックできませんでした"));
     }
   };
 
@@ -627,6 +626,7 @@ export function SettingsScreen() {
 
       <RecoverySection />
 
+      <MuteSection />
       <BlockedSection />
 
       <Section icon="lock" title="ロック">
@@ -657,12 +657,119 @@ export function SettingsScreen() {
   );
 }
 
+/** ミュート(語句・アカウント)。手元だけの設定で、相手には知られない。 */
+function MuteSection() {
+  const showToast = useUiStore((s) => s.showToast);
+  const bumpFeed = useUiStore((s) => s.bumpFeed);
+  const [words, setWords] = React.useState<string[]>([]);
+  const [accounts, setAccounts] = React.useState<{ account: string; name: string }[]>([]);
+  const [draft, setDraft] = React.useState("");
+  const reload = React.useCallback(() => {
+    getMutes()
+      .then((m) => {
+        setWords(m.words);
+        setAccounts(m.accounts);
+      })
+      .catch(logFailure("getMutes"));
+  }, []);
+  React.useEffect(reload, [reload]);
+  const saveWords = async (next: string[]) => {
+    try {
+      await setMutedWords(next);
+      setWords(next);
+      bumpFeed();
+      return true;
+    } catch (e) {
+      showToast(friendlyError(e));
+      return false;
+    }
+  };
+  const add = async () => {
+    const w = draft.trim();
+    if (!w) return;
+    if (words.some((x) => x.toLowerCase() === w.toLowerCase())) {
+      setDraft("");
+      return;
+    }
+    // 保存できなかった(長すぎる・件数の上限)ときは、入力を残して直せるようにする。
+    if (await saveWords([...words, w])) setDraft("");
+  };
+  const unmute = async (account: string) => {
+    try {
+      await muteAccount(account, false);
+      showToast("ミュートを解除しました");
+      bumpFeed();
+      reload();
+    } catch (e) {
+      showToast(friendlyError(e));
+    }
+  };
+  return (
+    <Section icon="mute" title="ミュート">
+      <p style={muted}>
+        ミュートした語句を含む投稿と、ミュートしたアカウントの投稿・通知を表示しません。この端末だけの設定で、
+        相手やノードには知られません。
+      </p>
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          void add();
+        }}
+        style={{ display: "flex", gap: 8, marginBottom: 8 }}
+      >
+        <input
+          className="text-input"
+          aria-label="ミュートする語句"
+          placeholder="ミュートする語句(#タグも可)"
+          value={draft}
+          onChange={(e) => setDraft(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && (e.nativeEvent.isComposing || e.keyCode === 229)) e.preventDefault();
+          }}
+        />
+        <Button variant="secondary" type="submit" disabled={!draft.trim()} style={{ flexShrink: 0 }}>
+          追加
+        </Button>
+      </form>
+      {words.length > 0 && (
+        <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 12 }}>
+          {words.map((w) => (
+            <span key={w} style={{ display: "inline-flex", alignItems: "center", gap: 4, padding: "4px 6px 4px 12px", borderRadius: 999, backgroundColor: "var(--surface)", fontSize: 14 }}>
+              {w}
+              <button
+                type="button"
+                aria-label={`「${w}」のミュートを解除`}
+                onClick={() => void saveWords(words.filter((x) => x !== w))}
+                style={{ background: "none", border: "none", color: "var(--text-secondary)", cursor: "pointer", display: "flex", padding: 2 }}
+              >
+                <Icon name="close" size={14} />
+              </button>
+            </span>
+          ))}
+        </div>
+      )}
+      {accounts.length === 0 ? (
+        <p style={{ ...muted, margin: 0 }}>ミュート中のアカウントはありません。投稿の「…」やユーザーページから追加できます。</p>
+      ) : (
+        accounts.map((a) => (
+          <div key={a.account} style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, padding: "6px 0" }}>
+            <span className="truncate" style={{ fontWeight: 700 }}>{a.name}</span>
+            <Button variant="secondary" style={{ height: 32, fontSize: 13 }} onClick={() => void unmute(a.account)}>
+              解除
+            </Button>
+          </div>
+        ))
+      )}
+    </Section>
+  );
+}
+
 /** ブロック中のアカウントの一覧と解除。 */
 function BlockedSection() {
   const [blocked, setBlocked] = React.useState<string[]>([]);
   const showToast = useUiStore((s) => s.showToast);
   const reload = React.useCallback(() => {
-    listBlocked().then(setBlocked).catch(() => {});
+    listBlocked().then(setBlocked).catch(logFailure("listBlocked"));
   }, []);
   React.useEffect(reload, [reload]);
   const unblock = async (hex: string) => {
@@ -699,7 +806,7 @@ function VerificationSection() {
   const [target, setTarget] = React.useState("");
   const [codes, setCodes] = React.useState<string[] | null>(null);
   const reload = React.useCallback(() => {
-    listContacts().then(setContacts).catch(() => {});
+    listContacts().then(setContacts).catch(logFailure("listContacts"));
   }, []);
   React.useEffect(reload, [reload]);
   const contact = contacts.find((c) => c.account === target);
@@ -763,7 +870,7 @@ function DevicesSection() {
   const [busy, setBusy] = React.useState(false);
 
   const reload = React.useCallback(() => {
-    listDevices().then(setView).catch(() => {});
+    listDevices().then(setView).catch(logFailure("listDevices"));
   }, []);
   React.useEffect(reload, [reload]);
 
@@ -806,7 +913,7 @@ function DevicesSection() {
   };
 
   const cancel = (notify = true) => {
-    if (notify) void linkAcceptCancel().catch(() => {});
+    if (notify) void linkAcceptCancel().catch(logFailure("linkAcceptCancel"));
     setLinking(false);
     setStatus(null);
     setCode("");

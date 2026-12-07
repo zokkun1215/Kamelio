@@ -131,6 +131,7 @@ impl NodeServer {
     pub fn new(mut node: MailboxNode) -> Self {
         // 「みんなの投稿」の索引はメモリ上だけなので、保管中の投稿から作り直す。
         node.rebuild_recent(now());
+        node.rebuild_reactions(now());
         NodeServer {
             node: Arc::new(Mutex::new(node)),
             http: Arc::new(HttpOptions::default()),
@@ -221,6 +222,20 @@ impl NodeServer {
 
     /// リクエスト 1 件を処理する(トランスポート非依存)。
     pub fn handle(node: &Arc<Mutex<MailboxNode>>, req: &Request) -> Response {
+        // プロフィールの拡張は、このノードに保管中のルート鍵で署名を確かめてから受け付ける
+        // (署名の検証は重いのでロックの外で)。
+        if let Request::PutObject {
+            kind: crate::protocol::objkind::PROFILE_EXT,
+            key,
+            version,
+            object,
+            ..
+        } = req
+        {
+            if !Self::profile_ext_valid(node, key, *version, object) {
+                return Response::Error("InvalidObject".into());
+            }
+        }
         let (resp, ticket) = {
             let mut guard = match node.lock() {
                 Ok(n) => n,
@@ -248,7 +263,13 @@ impl NodeServer {
             },
         ) = (&resp, req)
         {
-            Self::index_listed_post(node, key, object);
+            Self::index_post(node, key, object);
+            // 身元より先に届いていた反応の取り込みが途中なら、著者の投稿が届くたびに続ける。
+            if let Some(author) = key.get(..32) {
+                if node.lock().is_ok_and(|n| n.backlog_more(author)) {
+                    Self::index_listed_backlog(node, author);
+                }
+            }
         }
         // 身元(ルート鍵・端末リスト)が投稿より後に届いたときは、その著者の投稿を取り込み直す。
         if let (
@@ -265,45 +286,131 @@ impl NodeServer {
         resp
     }
 
-    fn index_listed_backlog(node: &Arc<Mutex<MailboxNode>>, author: &[u8]) {
-        use kamelio_delivery::recent;
-        let t = now();
-        let backlog = match node.lock() {
-            Ok(mut n) => n.listed_backlog(author, t),
-            Err(_) => return,
+    /// プロフィールの拡張の put を確かめる: 中身がそのアカウント(キー)のもので、署名した版が
+    /// put の版と同じで、このノードに保管中のルート鍵で署名が通ること。put は無認証なので、
+    /// 確かめないと第三者がごみを最大の版で置き、著者のヘッダー・固定投稿の更新を期限
+    /// (最長 90 日)まで版の巻き戻しとして拒否させられる。版を束縛するのは、著者が以前に署名した
+    /// 拡張を大きな版で置き直させないため。ルート鍵をまだ預かっていなければ受け付けない
+    /// (アプリは身元を公開してから拡張を出す)。
+    fn profile_ext_valid(node: &Arc<Mutex<MailboxNode>>, key: &[u8], version: u64, object: &[u8]) -> bool {
+        use kamelio_core::objects::{ProfileExt, SignedObject};
+        let Ok(signed) = SignedObject::<ProfileExt>::decode_envelope(object) else {
+            return false;
         };
-        let Some((root, devices, posts)) = backlog else { return };
-        // 署名の検証(重い)はロックの外で。
-        let verified: Vec<_> = posts
-            .iter()
-            .filter_map(|(k, p)| recent::verify_listed(k, p, &root, &devices, t).map(|(a, at)| (k, p, a, at)))
-            .collect();
-        if let Ok(mut n) = node.lock() {
-            for (k, p, a, at) in verified {
-                n.recent_insert(k, p, a, at, t);
+        if signed.payload.account[..] != key[..] || signed.payload.version != version {
+            return false;
+        }
+        let root = match node.lock() {
+            Ok(mut n) => n.objects.get(crate::protocol::objkind::ROOT_KEY, key, now()).map(|(_, o)| o),
+            Err(_) => return false,
+        };
+        let Some(root) = root else { return false };
+        let Ok(vk) = kamelio_core::hybrid::HybridVerifyingKey::from_bytes(&root) else {
+            return false;
+        };
+        signed.verify(&vk).is_ok()
+    }
+
+    fn index_listed_backlog(node: &Arc<Mutex<MailboxNode>>, author: &[u8]) {
+        // 1 回の put で取り込む反応の投稿は `BACKLOG_PAGES` ページ(1 ページ 16 件)まで。残りは
+        // その著者の次の put で続ける(無認証の put 1 回で重い検証を際限なく行わない)。
+        const BACKLOG_PAGES: usize = 4;
+        for _ in 0..BACKLOG_PAGES {
+            if !Self::index_listed_backlog_page(node, author) {
+                break;
             }
         }
     }
 
-    fn index_listed_post(node: &Arc<Mutex<MailboxNode>>, key: &[u8], object: &[u8]) {
+    /// 取り込み直しを 1 ページ行う。続きがあれば true。
+    fn index_listed_backlog_page(node: &Arc<Mutex<MailboxNode>>, author: &[u8]) -> bool {
         use kamelio_delivery::recent;
-        let Some((_, created_at)) = recent::listed_candidate(key, object) else {
-            return;
-        };
         let t = now();
-        let inputs = match node.lock() {
-            // 載っている投稿の再 put(期限延長)では検証し直さない(無認証で重い検証を
-            // 繰り返させない)。
-            Ok(n) if n.recent_contains(key, created_at) => return,
-            Ok(n) => n.listed_verification_inputs(key, t),
+        let backlog = match node.lock() {
+            Ok(mut n) => n.listed_backlog(author, t),
+            Err(_) => return false,
+        };
+        let Some(b) = backlog else { return false };
+        let more = b.more;
+        // 署名の検証(重い)はロックの外で。端末リストは 1 回だけ確かめて使い回す。
+        let Some(devices) = recent::verify_devices(&b.root, &b.devices, t) else {
+            // 端末リストが確かめられない: この中身では候補をどれも確かめられないので、同じ
+            // 端末リストでは繰り返さない(続きを取り込もうとして毎回確かめ直さない)。
+            if let Ok(mut n) = node.lock() {
+                let keys = b.listed.iter().chain(b.reactions.iter()).map(|(k, _)| k.clone()).collect();
+                n.backlog_rejected(author, b.fingerprint, keys);
+            }
+            return false;
+        };
+        let mut rejected: Vec<Vec<u8>> = Vec::new();
+        let mut verified = Vec::new();
+        for (k, p) in &b.listed {
+            match recent::verify_listed_with(k, p, &devices, t) {
+                Some((a, at)) => verified.push((k, p, a, at)),
+                None => rejected.push(k.clone()),
+            }
+        }
+        // 身元より先に届いていた反応も数に入れる(古い順)。
+        let mut reacted = Vec::new();
+        for (k, p) in &b.reactions {
+            match recent::verify_post_with(k, p, &devices, t) {
+                Some(o) => reacted.push((k, p, o)),
+                None => rejected.push(k.clone()),
+            }
+        }
+        let Ok(mut n) = node.lock() else { return false };
+        // 確かめられなかった投稿は、同じ端末リストでは確かめ直さない。
+        n.backlog_rejected(author, b.fingerprint, rejected);
+        for (k, p, a, at) in verified {
+            n.recent_insert(k, p, a, at, t);
+        }
+        for (k, p, o) in reacted {
+            n.reaction_apply(k, p, &o.payload, t);
+        }
+        more
+    }
+
+    /// put された投稿を索引に入れる: 掲載を希望する投稿は「みんなの投稿」に、反応(いいね・
+    /// リポスト・返信・削除)を含む投稿は反応の数に。署名の検証(重い)はロックの外で、
+    /// 両方に入る投稿(掲載つきの返信・引用など)でも端末リストと投稿の署名は 1 回だけ確かめる。
+    fn index_post(node: &Arc<Mutex<MailboxNode>>, key: &[u8], object: &[u8]) {
+        use kamelio_core::objects::{PublicPost, SignedObject};
+        use kamelio_delivery::{reactions, recent};
+        let listed = recent::listed_candidate(key, object);
+        let reacts = SignedObject::<PublicPost>::decode_envelope(object)
+            .map(|o| reactions::has_reactions(&o.payload))
+            .unwrap_or(false);
+        if listed.is_none() && !reacts {
+            return;
+        }
+        let t = now();
+        let (need_listed, need_react, inputs) = match node.lock() {
+            Ok(n) => {
+                // 載っている投稿・取り込み済みの反応の再 put(期限延長)では検証し直さない
+                // (無認証で重い検証を繰り返させない)。
+                let need_listed = listed.is_some_and(|(_, at)| !n.recent_contains(key, at));
+                let need_react = reacts && !n.reaction_seen(key);
+                if !need_listed && !need_react {
+                    return;
+                }
+                (need_listed, need_react, n.listed_verification_inputs(key, t))
+            }
             Err(_) => return,
         };
         let Some((root, devices)) = inputs else { return };
-        let Some((author, created_at)) = recent::verify_listed(key, object, &root, &devices, t) else {
+        let Some(devices) = recent::verify_devices(&root, &devices, t) else { return };
+        let Some(obj) = recent::verify_post_with(key, object, &devices, t) else {
             return;
         };
         if let Ok(mut n) = node.lock() {
-            n.recent_insert(key, object, author, created_at, t);
+            if need_listed {
+                if let Some((author, created_at)) = listed {
+                    n.recent_insert(key, object, author, created_at, t);
+                }
+            }
+            if need_react {
+                n.reaction_apply(key, object, &obj.payload, t);
+            }
         }
     }
 
@@ -467,6 +574,17 @@ impl NodeServer {
             },
             Request::ListRecent { before } => Response::Keys {
                 keys: node.list_recent(before.as_ref(), t),
+            },
+            Request::SearchRecent { query, .. }
+                if query.trim().is_empty() || query.chars().count() > kamelio_delivery::recent::MAX_QUERY_CHARS =>
+            {
+                Response::Error("InvalidQuery".into())
+            }
+            Request::SearchRecent { query, before } => Response::Keys {
+                keys: node.search_recent(before.as_ref(), query.trim(), t),
+            },
+            Request::ReactionCounts { keys } => Response::Keys {
+                keys: node.reaction_counts(keys, t),
             },
         }
     }
@@ -748,6 +866,51 @@ mod tests {
             expires_at: now() + 3600,
         };
         assert!(matches!(NodeServer::handle(&node, &other), Response::Ok));
+    }
+
+    #[test]
+    fn profile_ext_puts_are_signed_by_the_stored_root_key() {
+        use kamelio_core::objects::{ProfileExt, SignedObject};
+        let node = Arc::new(Mutex::new(MailboxNode::new()));
+        let sk = kamelio_core::hybrid::HybridSigningKey::generate();
+        let vk = sk.verifying_key().to_bytes();
+        let id = kamelio_core::hybrid::key_id_of_bytes(&vk);
+        let ext = |account: [u8; 32], version: u64, signer: &kamelio_core::hybrid::HybridSigningKey| {
+            let p = ProfileExt {
+                account,
+                version,
+                created_at: now(),
+                header_ref: String::new(),
+                pinned: "x".into(),
+            };
+            SignedObject::sign(p, signer).unwrap().encode_envelope().unwrap()
+        };
+        let put = |object: Vec<u8>, version: u64| Request::PutObject {
+            kind: crate::protocol::objkind::PROFILE_EXT,
+            key: id.to_vec(),
+            version,
+            object,
+            expires_at: now() + 3600,
+        };
+        let good = ext(id, 5, &sk);
+        // ルート鍵を預かっていなければ確かめられないので受け付けない。
+        assert!(matches!(NodeServer::handle(&node, &put(good.clone(), 5)), Response::Error(_)));
+        let root = Request::PutObject {
+            kind: crate::protocol::objkind::ROOT_KEY,
+            key: id.to_vec(),
+            version: 1,
+            object: vk.clone(),
+            expires_at: now() + 3600,
+        };
+        assert!(matches!(NodeServer::handle(&node, &root), Response::Ok));
+        // ごみ・別の鍵の署名・署名と違う版(最大の版で塞ぐ)は置けない。
+        assert!(matches!(NodeServer::handle(&node, &put(vec![1, 2, 3], u64::MAX)), Response::Error(_)));
+        let other = kamelio_core::hybrid::HybridSigningKey::generate();
+        assert!(matches!(NodeServer::handle(&node, &put(ext(id, 5, &other), 5)), Response::Error(_)));
+        assert!(matches!(NodeServer::handle(&node, &put(good.clone(), u64::MAX)), Response::Error(_)));
+        // 著者の署名した拡張は置け、新しい版で更新できる。
+        assert!(matches!(NodeServer::handle(&node, &put(good, 5)), Response::Ok));
+        assert!(matches!(NodeServer::handle(&node, &put(ext(id, 6, &sk), 6)), Response::Ok));
     }
 
     #[test]

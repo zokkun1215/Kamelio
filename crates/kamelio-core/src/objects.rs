@@ -617,6 +617,65 @@ impl SignedPayload for Profile {
 }
 
 // ---------------------------------------------------------------------------
+// プロフィールの拡張(ヘッダー画像・固定投稿)
+// ---------------------------------------------------------------------------
+
+/// プロフィールの拡張。`Profile` は欄の数を厳密に検査する(古いアプリが新しい欄を
+/// 持つプロフィールを読めなくなる)ので、追加の欄は別のオブジェクトにする。
+/// 将来の欄を足せるよう、デコードは知らない欄を無視する。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProfileExt {
+    pub account: crate::keys::AccountId,
+    pub version: u64,
+    pub created_at: u64,
+    /// ヘッダー画像の参照(暗号化添付、空 = 無し)。
+    pub header_ref: String,
+    /// 固定した投稿のキー(アプリの形式、空 = 無し)。
+    pub pinned: String,
+}
+
+/// 拡張の文字列欄の上限(相手由来なので有界にする)。
+const PROFILE_EXT_MAX_TEXT: usize = 1024;
+
+impl SignedPayload for ProfileExt {
+    const LABEL: &'static str = labels::LABEL_PROFILE_EXT;
+
+    fn encode_body(&self) -> CoreResult<Value> {
+        Ok(Value::map(vec![
+            ("account", Value::bytes(self.account.to_vec())),
+            ("version", Value::Uint(self.version)),
+            ("created_at", Value::Uint(self.created_at)),
+            ("header", Value::text(self.header_ref.clone())),
+            ("pinned", Value::text(self.pinned.clone())),
+        ]))
+    }
+
+    fn decode_body(v: &Value) -> CoreResult<Self> {
+        let err = || CoreError::MalformedObject("profile ext field");
+        let acc = v.get_bytes("account").ok_or_else(err)?;
+        let account: crate::keys::AccountId = acc.try_into().map_err(|_| err())?;
+        let text = |k: &str| -> CoreResult<String> {
+            match v.get_text(k) {
+                None => Ok(String::new()),
+                Some(t) if t.len() <= PROFILE_EXT_MAX_TEXT => Ok(t.to_string()),
+                Some(_) => Err(err()),
+            }
+        };
+        Ok(ProfileExt {
+            account,
+            version: v.get_uint("version").ok_or_else(err)?,
+            created_at: v.get_uint("created_at").ok_or_else(err)?,
+            header_ref: text("header")?,
+            pinned: text("pinned")?,
+        })
+    }
+
+    fn version(&self) -> u64 {
+        self.version
+    }
+}
+
+// ---------------------------------------------------------------------------
 // メッセージ撤回(§22.1)
 // ---------------------------------------------------------------------------
 

@@ -17,6 +17,8 @@ import { ProfileScreen } from "./screens/Profile";
 import { SettingsScreen } from "./screens/Settings";
 import { PostDetailScreen } from "./screens/PostDetail";
 import { UserScreen } from "./screens/User";
+import { ListScreen, ListsScreen } from "./screens/Lists";
+import { FollowsScreen } from "./screens/Follows";
 
 export default function App() {
   const onboarded = useUiStore((s) => s.onboarded);
@@ -117,6 +119,9 @@ export default function App() {
         <Route path="/settings" element={<SettingsScreen />} />
         <Route path="/post/:key" element={<PostDetailScreen />} />
         <Route path="/u/:id" element={<UserScreen />} />
+        <Route path="/lists" element={<ListsScreen />} />
+        <Route path="/lists/:id" element={<ListScreen />} />
+        <Route path="/follows" element={<FollowsScreen />} />
         <Route path="*" element={<Navigate to="/" replace />} />
       </Route>
     </Routes>

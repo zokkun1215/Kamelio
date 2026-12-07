@@ -2,13 +2,24 @@ import React from "react";
 import { Avatar } from "./Avatar";
 import { Button } from "./Button";
 import { Icon } from "./Icon";
-import { prepareImage } from "./Media";
+import { MediaPreview, prepareMedia } from "./Media";
 import { useUiStore } from "../store";
-import { friendlyError, reltime } from "../format";
-import { publishPost, uploadMedia } from "../backend";
+import { fallbackOnError, friendlyError, reltime } from "../format";
+import {
+  listContacts,
+  listFollowers,
+  publishPost,
+  uploadMedia,
+  type PostInfo,
+  type UserHit,
+} from "../backend";
 
 const MAX_CHARS = 280;
-const MAX_IMAGES = 4;
+const MAX_MEDIA = 4;
+/** メンションできる相手の数(エンジンの上限と同じ)。 */
+const MAX_MENTIONS = 5;
+/** 1 回で投稿できるスレッドの数。 */
+const MAX_THREAD = 10;
 
 const segmenter: Intl.Segmenter | null =
   typeof Intl !== "undefined" && "Segmenter" in Intl
@@ -17,28 +28,114 @@ const segmenter: Intl.Segmenter | null =
 
 function countGraphemes(text: string): number {
   if (!segmenter) return [...text].length;
-  let n = 0;
-  for (const _ of segmenter.segment(text)) n += 1;
-  return n;
+  return Array.from(segmenter.segment(text)).length;
+}
+
+/** 返信先・引用元を小さく出す。 */
+function QuotedPost({ post }: { post: PostInfo }) {
+  return (
+    <div style={{ marginTop: 8, padding: 12, border: "1px solid var(--border)", borderRadius: 16 }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, fontSize: 14 }}>
+        <Avatar name={post.author_name} seed={post.author} avatarRef={post.author_avatar} size={20} />
+        <strong className="truncate">{post.author_name}</strong>
+        <span style={{ color: "var(--text-secondary)", flexShrink: 0 }}>· {reltime(post.at)}</span>
+      </div>
+      <div style={{ fontSize: 15, lineHeight: "20px", whiteSpace: "pre-wrap", overflowWrap: "anywhere", marginTop: 4, maxHeight: 120, overflow: "hidden" }}>
+        {post.body || (post.atts.length > 0 ? "(添付)" : "")}
+      </div>
+    </div>
+  );
+}
+
+/** メンションする相手を選ぶ(連絡先とフォロワーから)。 */
+function MentionPicker({ onPick, onClose, exclude }: { onPick: (u: UserHit) => void; onClose: () => void; exclude: string[] }) {
+  const [people, setPeople] = React.useState<UserHit[]>([]);
+  const [q, setQ] = React.useState("");
+  React.useEffect(() => {
+    let alive = true;
+    Promise.all([listContacts().catch(fallbackOnError("listContacts", [])), listFollowers().catch(fallbackOnError("listFollowers", []))]).then(([cs, fs]) => {
+      if (!alive) return;
+      const out: UserHit[] = cs.map((c) => ({ account: c.account, name: c.name, avatar: c.avatar, following: c.following }));
+      for (const f of fs) if (!out.some((x) => x.account === f.account)) out.push(f);
+      setPeople(out);
+    });
+    return () => {
+      alive = false;
+    };
+  }, []);
+  const ql = q.trim().toLowerCase();
+  const shown = people
+    .filter((p) => !exclude.includes(p.account))
+    .filter((p) => !ql || p.name.toLowerCase().includes(ql) || p.account.startsWith(ql))
+    .slice(0, 20);
+  return (
+    <div style={{ marginTop: 8, border: "1px solid var(--border)", borderRadius: 12, overflow: "hidden" }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 8, padding: "8px 12px", borderBottom: "1px solid var(--border)" }}>
+        <Icon name="at" size={16} />
+        <input
+          autoFocus
+          aria-label="メンションする相手を探す"
+          value={q}
+          onChange={(e) => setQ(e.target.value)}
+          placeholder="名前で探す(連絡先・フォロワー)"
+          style={{ flex: 1, background: "none", border: "none", outline: "none", color: "var(--text-primary)", fontSize: 15, minWidth: 0 }}
+        />
+        <button type="button" aria-label="閉じる" onClick={onClose} style={{ background: "none", border: "none", color: "var(--text-secondary)", cursor: "pointer", display: "flex" }}>
+          <Icon name="close" size={16} />
+        </button>
+      </div>
+      <div style={{ maxHeight: 200, overflowY: "auto" }}>
+        {shown.length === 0 ? (
+          <div style={{ padding: 12, color: "var(--text-secondary)", fontSize: 14 }}>該当する相手がいません</div>
+        ) : (
+          shown.map((p) => (
+            <button
+              key={p.account}
+              type="button"
+              className="row-hover"
+              onClick={() => onPick(p)}
+              style={{ display: "flex", alignItems: "center", gap: 10, width: "100%", padding: "8px 12px", background: "none", border: "none", color: "inherit", cursor: "pointer", textAlign: "left" }}
+            >
+              <Avatar name={p.name} seed={p.account} avatarRef={p.avatar} size={28} />
+              <span className="truncate" style={{ fontWeight: 700 }}>{p.name}</span>
+              <span style={{ color: "var(--text-secondary)", fontSize: 13 }}>@{p.account.slice(0, 8)}</span>
+            </button>
+          ))
+        )}
+      </div>
+    </div>
+  );
 }
 
 // DESIGN.md §4 Modal: overlay rgba(91,112,131,0.4) + 16px 角丸コンテンツ
 export function ComposeModal() {
   const setComposeOpen = useUiStore((s) => s.setComposeOpen);
   const replyTo = useUiStore((s) => s.composeReplyTo);
+  const quote = useUiStore((s) => s.composeQuote);
   const me = useUiStore((s) => s.me);
   const showToast = useUiStore((s) => s.showToast);
   const bumpFeed = useUiStore((s) => s.bumpFeed);
-  const [text, setText] = React.useState("");
-  // 添付する画像(送れる大きさに整えたデータ URL)。投稿時にアップロードする。
-  const [images, setImages] = React.useState<string[]>([]);
+  // スレッド(連投)の本文。先頭が最初の投稿で、以降はそれぞれ直前への返信になる。
+  const [parts, setParts] = React.useState<string[]>([""]);
+  const [focus, setFocus] = React.useState(0);
+  // 添付(送れる大きさに整えたデータ URL)。最初の投稿に付ける。投稿時にアップロードする。
+  const [media, setMedia] = React.useState<string[]>([]);
+  const [mentions, setMentions] = React.useState<UserHit[]>([]);
+  const [picking, setPicking] = React.useState(false);
+  // スレッドの途中で失敗したとき、投稿できた最後の投稿のキー(やり直しはその続きから。
+  // 引用は最初の投稿に付け済みなので、やり直しでは付けない)。
+  const [continueFrom, setContinueFrom] = React.useState<string | null>(null);
   const fileRef = React.useRef<HTMLInputElement>(null);
   // 文字数は書記素(見た目の 1 文字)単位で数える。家族の絵文字や国旗も 1 文字。
   // 投稿されるのは前後の空白を除いた本文なので、文字数もそれで数える。
-  const length = React.useMemo(() => countGraphemes(text.trim()), [text]);
-  const remaining = MAX_CHARS - length;
+  const lengths = React.useMemo(() => parts.map((t) => countGraphemes(t.trim())), [parts]);
   const [posting, setPosting] = React.useState<false | "upload" | "post">(false);
-  const canPost = (text.trim().length > 0 || images.length > 0) && remaining >= 0 && !posting;
+  const hasDraft = parts.some((t) => t.trim().length > 0) || media.length > 0;
+  const canPost =
+    !posting &&
+    lengths.every((n) => n <= MAX_CHARS) &&
+    (parts[0].trim().length > 0 || media.length > 0) &&
+    parts.slice(1).every((t) => t.trim().length > 0);
 
   // 下書きがあるときは、アプリ内の確認を挟む(WebView によっては window.confirm が使えない)。
   const [confirmDiscard, setConfirmDiscard] = React.useState(false);
@@ -50,43 +147,91 @@ export function ComposeModal() {
       setConfirmDiscard(false);
       return;
     }
-    if (text.trim().length > 0 || images.length > 0) {
+    if (hasDraft) {
       setConfirmDiscard(true);
       return;
     }
     setComposeOpen(false);
-  }, [text, images.length, confirmDiscard, posting, setComposeOpen]);
+  }, [hasDraft, confirmDiscard, posting, setComposeOpen]);
 
   const addFiles = async (files: FileList | null) => {
     if (!files) return;
-    const room = MAX_IMAGES - images.length;
+    const room = MAX_MEDIA - media.length;
     const picked = Array.from(files).slice(0, room);
-    if (files.length > room) showToast(`画像は ${MAX_IMAGES} 枚までです`);
+    if (files.length > room) showToast(`添付は ${MAX_MEDIA} 件までです`);
     for (const f of picked) {
       try {
-        const url = await prepareImage(f);
-        setImages((xs) => (xs.length < MAX_IMAGES ? [...xs, url] : xs));
+        const url = await prepareMedia(f);
+        setMedia((xs) => (xs.length < MAX_MEDIA ? [...xs, url] : xs));
       } catch (e) {
-        showToast(e instanceof Error ? e.message : "この画像は添付できません");
+        showToast(friendlyError(e, "このファイルは添付できません"));
       }
     }
+  };
+
+  const pickMention = (u: UserHit) => {
+    setPicking(false);
+    if (mentions.length >= MAX_MENTIONS) {
+      showToast(`メンションは ${MAX_MENTIONS} 人までです`);
+      return;
+    }
+    setMentions((ms) => (ms.some((m) => m.account === u.account) ? ms : [...ms, u]));
+    setParts((ps) => {
+      const next = [...ps];
+      const cur = next[0];
+      next[0] = `${cur}${cur && !/\s$/.test(cur) ? " " : ""}@${u.name} `;
+      return next;
+    });
+    setFocus(0);
   };
 
   const submit = async () => {
     if (!canPost) return;
     // 失敗時は下書きを残したままエラーを伝える。
+    let done = 0;
+    let prev: string | undefined = continueFrom ?? replyTo?.key;
+    // 引用は最初の投稿にだけ付ける(やり直しで続きに付け直さない)。添付・メンションは
+    // 途中で失敗したときに下書きから外しているので、残っていれば次に出す投稿に付ける。
+    const fresh = continueFrom === null;
+    let undelivered = false;
     try {
       setPosting("upload");
       const refs: string[] = [];
-      for (const img of images) {
-        refs.push(await uploadMedia(img));
+      for (const m of media) {
+        refs.push(await uploadMedia(m));
       }
       setPosting("post");
-      await publishPost(text.trim(), refs, replyTo?.key);
+      for (let i = 0; i < parts.length; i++) {
+        const p = await publishPost(parts[i].trim(), i === 0 ? refs : [], {
+          replyTo: prev,
+          quoteOf: fresh && i === 0 ? quote?.key : undefined,
+          // 本文から「@名前」を消した相手はメンションから外す(本文に無い相手に通知しない)。
+          mentions: i === 0 ? mentions.filter((m) => parts[0].includes(`@${m.name}`)).map((m) => m.account) : [],
+        });
+        prev = p.key;
+        undelivered ||= !!p.undelivered;
+        done += 1;
+      }
       setComposeOpen(false);
       bumpFeed();
-      showToast(replyTo ? "返信しました" : "投稿しました");
+      showToast(
+        undelivered
+          ? "保存しました。ノードにつながらなかったので、つながり次第自動で配布します"
+          : replyTo
+            ? "返信しました"
+            : parts.length > 1
+              ? "スレッドを投稿しました"
+              : "投稿しました",
+      );
     } catch (e) {
+      if (done > 0) {
+        // 途中まで投稿できた分は下書きから外し、続きは最後に投稿できたものへの返信にする。
+        setParts((ps) => ps.slice(done));
+        setContinueFrom(prev ?? null);
+        setMedia([]);
+        setMentions([]);
+        bumpFeed();
+      }
       showToast(friendlyError(e));
     } finally {
       setPosting(false);
@@ -103,6 +248,7 @@ export function ComposeModal() {
   }, [close]);
 
   const myName = me?.name || "あなた";
+  const title = replyTo ? "返信を作成" : quote ? "引用を作成" : "投稿を作成";
 
   return (
     <div
@@ -121,7 +267,7 @@ export function ComposeModal() {
       <div
         role="dialog"
         aria-modal="true"
-        aria-label={replyTo ? "返信を作成" : "投稿を作成"}
+        aria-label={title}
         onClick={(e) => e.stopPropagation()}
         style={{
           backgroundColor: "var(--black)",
@@ -155,7 +301,7 @@ export function ComposeModal() {
                 <span style={{ color: "var(--text-secondary)" }}> · {reltime(replyTo.at)}</span>
               </div>
               <div style={{ fontSize: 15, lineHeight: "20px", whiteSpace: "pre-wrap", overflowWrap: "anywhere", color: "var(--text-primary)" }}>
-                {replyTo.body || (replyTo.atts.length > 0 ? "(画像)" : "")}
+                {replyTo.body || (replyTo.atts.length > 0 ? "(添付)" : "")}
               </div>
               <div style={{ color: "var(--text-secondary)", fontSize: 14, marginTop: 8 }}>
                 返信先: <span style={{ color: "var(--blue)" }}>{replyTo.author_name} さん</span>
@@ -163,58 +309,114 @@ export function ComposeModal() {
             </div>
           </div>
         )}
-        <div style={{ display: "flex", gap: 12, marginTop: 8 }}>
-          <Avatar name={myName} seed={me?.account} avatarRef={me?.avatar} size={40} />
-          <div style={{ flex: 1, minWidth: 0 }}>
-            <textarea
-              autoFocus
-              aria-label={replyTo ? "返信の本文" : "投稿の本文"}
-              value={text}
-              onChange={(e) => setText(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && !e.nativeEvent.isComposing && e.keyCode !== 229) {
-                  e.preventDefault();
-                  void submit();
-                }
-              }}
-              placeholder={replyTo ? "返信を書く" : "いまどうしてる?"}
-              rows={4}
-              style={{
-                width: "100%",
-                background: "none",
-                border: "none",
-                outline: "none",
-                resize: "none",
-                color: "var(--text-primary)",
-                fontSize: 20,
-                lineHeight: "24px",
-                fontFamily: "inherit",
-                paddingTop: 8,
-              }}
-            />
-            {images.length > 0 && (
-              <div style={{ display: "grid", gridTemplateColumns: `repeat(${Math.min(images.length, 2)}, minmax(0, 1fr))`, gap: 8, marginTop: 8 }}>
-                {images.map((src, i) => (
-                  <div key={i} style={{ position: "relative", borderRadius: 16, overflow: "hidden", height: images.length === 1 ? 280 : 140 }}>
-                    <img src={src} alt="" style={{ width: "100%", height: "100%", objectFit: "cover", display: "block" }} />
+        {parts.map((text, i) => {
+          const remaining = MAX_CHARS - lengths[i];
+          const last = i === parts.length - 1;
+          return (
+            <div key={i} style={{ display: "flex", gap: 12, marginTop: 8 }}>
+              <div style={{ display: "flex", flexDirection: "column", alignItems: "center" }}>
+                <Avatar name={myName} seed={me?.account} avatarRef={me?.avatar} size={40} />
+                {!last && <div style={{ width: 2, flex: 1, backgroundColor: "var(--border)", marginTop: 4 }} />}
+              </div>
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <div style={{ display: "flex", alignItems: "flex-start", gap: 4 }}>
+                  <textarea
+                    autoFocus={i === focus}
+                    aria-label={i === 0 ? (replyTo ? "返信の本文" : "投稿の本文") : `スレッドの ${i + 1} 件目`}
+                    value={text}
+                    onFocus={() => setFocus(i)}
+                    onChange={(e) => {
+                      const v = e.target.value;
+                      setParts((ps) => ps.map((p, j) => (j === i ? v : p)));
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && !e.nativeEvent.isComposing && e.keyCode !== 229) {
+                        e.preventDefault();
+                        void submit();
+                      }
+                    }}
+                    placeholder={i > 0 ? "続きを書く" : replyTo ? "返信を書く" : quote ? "コメントを付ける" : "いまどうしてる?"}
+                    rows={i === 0 ? 4 : 2}
+                    style={{
+                      flex: 1,
+                      width: "100%",
+                      background: "none",
+                      border: "none",
+                      outline: "none",
+                      resize: "none",
+                      color: "var(--text-primary)",
+                      fontSize: i === 0 ? 20 : 17,
+                      lineHeight: "24px",
+                      fontFamily: "inherit",
+                      paddingTop: 8,
+                    }}
+                  />
+                  {i > 0 && (
                     <button
                       type="button"
-                      aria-label="画像を外す"
+                      aria-label="この投稿を外す"
                       disabled={!!posting}
-                      onClick={() => setImages((xs) => xs.filter((_, j) => j !== i))}
-                      style={{ position: "absolute", top: 6, left: 6, background: "rgba(15,20,25,0.75)", border: "none", borderRadius: 999, padding: 6, color: "#fff", cursor: "pointer", display: "flex" }}
+                      onClick={() => setParts((ps) => ps.filter((_, j) => j !== i))}
+                      style={{ background: "none", border: "none", color: "var(--text-secondary)", cursor: "pointer", padding: 8, display: "flex" }}
                     >
                       <Icon name="close" size={16} />
                     </button>
+                  )}
+                </div>
+                {remaining <= 20 && (
+                  <div aria-live="polite" style={{ color: remaining < 0 ? "var(--red)" : "var(--yellow)", fontSize: 13 }}>
+                    {remaining < 0 ? `${-remaining} 文字オーバー` : `残り ${remaining} 文字`}
                   </div>
-                ))}
+                )}
+                {i === 0 && mentions.length > 0 && (
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 6 }}>
+                    {mentions.map((m) => (
+                      <span
+                        key={m.account}
+                        style={{ display: "inline-flex", alignItems: "center", gap: 4, padding: "2px 4px 2px 10px", borderRadius: 999, backgroundColor: "var(--surface)", fontSize: 13, color: "var(--blue)" }}
+                      >
+                        @{m.name}
+                        <button
+                          type="button"
+                          aria-label={`${m.name} へのメンションを外す`}
+                          onClick={() => setMentions((ms) => ms.filter((x) => x.account !== m.account))}
+                          style={{ background: "none", border: "none", color: "var(--text-secondary)", cursor: "pointer", display: "flex", padding: 2 }}
+                        >
+                          <Icon name="close" size={12} />
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                )}
+                {i === 0 && picking && (
+                  <MentionPicker onPick={pickMention} onClose={() => setPicking(false)} exclude={mentions.map((m) => m.account)} />
+                )}
+                {i === 0 && media.length > 0 && (
+                  <div style={{ display: "grid", gridTemplateColumns: `repeat(${Math.min(media.length, 2)}, minmax(0, 1fr))`, gap: 8, marginTop: 8 }}>
+                    {media.map((src, j) => (
+                      <div key={j} style={{ position: "relative", borderRadius: 16, overflow: "hidden", height: media.length === 1 ? 280 : 140 }}>
+                        <MediaPreview src={src} />
+                        <button
+                          type="button"
+                          aria-label="添付を外す"
+                          disabled={!!posting}
+                          onClick={() => setMedia((xs) => xs.filter((_, k) => k !== j))}
+                          style={{ position: "absolute", top: 6, left: 6, background: "rgba(15,20,25,0.75)", border: "none", borderRadius: 999, padding: 6, color: "#fff", cursor: "pointer", display: "flex" }}
+                        >
+                          <Icon name="close" size={16} />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+                {i === 0 && quote && continueFrom === null && <QuotedPost post={quote} />}
               </div>
-            )}
-          </div>
-        </div>
+            </div>
+          );
+        })}
         <div style={{ display: "flex", alignItems: "center", gap: 6, color: "var(--blue)", fontSize: 13, fontWeight: 700, padding: "8px 0 0 52px" }}>
           <Icon name="shield" size={14} />
-          公開投稿として署名され、誰でも検証できます(画像も公開されます)
+          公開投稿として署名され、誰でも検証できます(添付も公開されます)
         </div>
         {confirmDiscard && (
           <div
@@ -234,11 +436,11 @@ export function ComposeModal() {
           </div>
         )}
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, borderTop: "1px solid var(--border)", paddingTop: 12, marginTop: 12 }}>
-          <div>
+          <div style={{ display: "flex", gap: 2 }}>
             <input
               ref={fileRef}
               type="file"
-              accept="image/png,image/jpeg,image/gif,image/webp"
+              accept="image/png,image/jpeg,image/gif,image/webp,video/mp4,video/webm"
               multiple
               hidden
               onChange={(e) => {
@@ -248,26 +450,52 @@ export function ComposeModal() {
             />
             <button
               type="button"
-              aria-label="画像を添付"
-              title="画像を添付"
-              disabled={images.length >= MAX_IMAGES || !!posting}
+              aria-label="画像・動画を添付"
+              title="画像・動画を添付"
+              disabled={media.length >= MAX_MEDIA || !!posting}
               onClick={() => fileRef.current?.click()}
               className="nav-item"
-              style={{ background: "none", border: "none", color: "var(--blue)", cursor: "pointer", padding: 8, borderRadius: 999, display: "flex", opacity: images.length >= MAX_IMAGES ? 0.4 : 1 }}
+              style={{ background: "none", border: "none", color: "var(--blue)", cursor: "pointer", padding: 8, borderRadius: 999, display: "flex", opacity: media.length >= MAX_MEDIA ? 0.4 : 1 }}
             >
               <Icon name="image" size={20} />
             </button>
+            <button
+              type="button"
+              aria-label="メンション"
+              title="メンション"
+              disabled={!!posting || mentions.length >= MAX_MENTIONS}
+              onClick={() => setPicking((v) => !v)}
+              className="nav-item"
+              style={{ background: "none", border: "none", color: "var(--blue)", cursor: "pointer", padding: 8, borderRadius: 999, display: "flex", opacity: mentions.length >= MAX_MENTIONS ? 0.4 : 1 }}
+            >
+              <Icon name="at" size={20} />
+            </button>
+            <button
+              type="button"
+              aria-label="スレッドに追加"
+              title="スレッドに追加"
+              disabled={!!posting || parts.length >= MAX_THREAD}
+              onClick={() => {
+                setParts((ps) => [...ps, ""]);
+                setFocus(parts.length);
+              }}
+              className="nav-item"
+              style={{ background: "none", border: "none", color: "var(--blue)", cursor: "pointer", padding: 8, borderRadius: 999, display: "flex", opacity: parts.length >= MAX_THREAD ? 0.4 : 1 }}
+            >
+              <Icon name="plus" size={20} />
+            </button>
           </div>
-          <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
-            {remaining <= 20 && (
-              <span aria-live="polite" style={{ color: remaining < 0 ? "var(--red)" : "var(--yellow)", fontSize: 13 }}>
-                {remaining < 0 ? `${-remaining} 文字オーバー` : `残り ${remaining} 文字`}
-              </span>
-            )}
-            <Button disabled={!canPost} onClick={() => void submit()}>
-              {posting === "upload" ? "画像を送信中…" : posting === "post" ? "署名して配布中…" : replyTo ? "返信する" : "投稿する"}
-            </Button>
-          </div>
+          <Button disabled={!canPost} onClick={() => void submit()}>
+            {posting === "upload"
+              ? "添付を送信中…"
+              : posting === "post"
+                ? "署名して配布中…"
+                : replyTo
+                  ? "返信する"
+                  : parts.length > 1
+                    ? "すべて投稿する"
+                    : "投稿する"}
+          </Button>
         </div>
       </div>
     </div>

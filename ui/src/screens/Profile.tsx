@@ -4,11 +4,21 @@ import { ScreenHeader } from "../components/ScreenHeader";
 import { Avatar } from "../components/Avatar";
 import { Icon } from "../components/Icon";
 import { Button } from "../components/Button";
-import { PostCard } from "../components/PostCard";
-import { prepareAvatar } from "../components/Media";
+import { PostCard, usePost } from "../components/PostCard";
+import { ProfileBanner, prepareAvatar, prepareImage } from "../components/Media";
 import { shortId, useUiStore } from "../store";
-import { friendlyError } from "../format";
-import { getInviteLink, likedPosts, listBookmarks, myPosts, updateProfile, uploadMedia, type PostInfo } from "../backend";
+import { friendlyError, reportQuiet } from "../format";
+import {
+  getInviteLink,
+  likedPosts,
+  listBookmarks,
+  myPosts,
+  setProfileHeader,
+  updateProfile,
+  uploadMedia,
+  withNodeCounts,
+  type PostInfo,
+} from "../backend";
 
 type Tab = "posts" | "likes" | "bookmarks";
 
@@ -28,12 +38,22 @@ export function ProfileScreen() {
   const editing = params.get("edit") === "1";
 
   const load = React.useCallback(() => {
+    // タブを素早く切り替えたとき、前のタブの遅れた応答で一覧を上書きしない。
+    let alive = true;
     setList(null);
     const f = tab === "posts" ? myPosts : tab === "likes" ? likedPosts : listBookmarks;
     f()
-      .then(setList)
-      .catch(() => setList([]));
+      .then(withNodeCounts)
+      .then((l) => alive && setList(l))
+      .catch((e) => {
+        reportQuiet("loadProfilePosts", e);
+        if (alive) setList([]);
+      });
+    return () => {
+      alive = false;
+    };
   }, [tab]);
+  const pinned = usePost(tab === "posts" && me?.pinned ? me.pinned : null);
   React.useEffect(load, [load, feedVersion]);
   React.useEffect(() => {
     void refreshMe();
@@ -65,7 +85,7 @@ export function ProfileScreen() {
   return (
     <div>
       <ScreenHeader title={name} subtitle={tab === "posts" && list ? `${list.length} 件の投稿` : undefined} />
-      <div style={{ height: 200, backgroundColor: "#1a2633" }} />
+      <ProfileBanner headerRef={me?.header} />
       <div style={{ padding: "0 16px", borderBottom: "1px solid var(--border)" }}>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 8 }}>
           <div style={{ marginTop: -67, borderRadius: "var(--radius-pill)", border: "4px solid var(--black)", width: "fit-content", flexShrink: 0 }}>
@@ -113,14 +133,18 @@ export function ProfileScreen() {
         <div style={{ display: "flex", gap: 16, margin: "12px 0" }}>
           <button
             type="button"
-            onClick={() => navigate("/messages")}
+            onClick={() => navigate("/follows?tab=following")}
             style={{ background: "none", border: "none", padding: 0, color: "inherit", fontSize: 15, cursor: "pointer" }}
           >
             <strong>{me?.following ?? 0}</strong> <span style={{ color: "var(--text-secondary)" }}>フォロー中</span>
           </button>
-          <span style={{ color: "var(--text-secondary)", fontSize: 13, alignSelf: "center" }}>
-            フォロワー数は分散型のため数えられません
-          </span>
+          <button
+            type="button"
+            onClick={() => navigate("/follows?tab=followers")}
+            style={{ background: "none", border: "none", padding: 0, color: "inherit", fontSize: 15, cursor: "pointer" }}
+          >
+            <strong>{me?.followers ?? 0}</strong> <span style={{ color: "var(--text-secondary)" }}>フォロワー</span>
+          </button>
         </div>
       </div>
       <div role="tablist" style={{ display: "flex", borderBottom: "1px solid var(--border)" }}>
@@ -180,7 +204,12 @@ export function ProfileScreen() {
           )}
         </div>
       ) : (
-        list.map((p) => <PostCard key={p.id} post={p} onChanged={load} />)
+        <>
+          {pinned && <PostCard post={pinned} onChanged={load} pinned />}
+          {list.filter((p) => p.key !== pinned?.key).map((p) => (
+            <PostCard key={p.id} post={p} onChanged={load} />
+          ))}
+        </>
       )}
       {editing && me && <EditProfileModal onClose={() => setParams({})} />}
     </div>
@@ -196,8 +225,11 @@ function EditProfileModal({ onClose }: { onClose: () => void }) {
   const [bio, setBio] = React.useState(me?.bio ?? "");
   // 新しいアイコン(データ URL)。null は据え置き、"" は外す。
   const [avatar, setAvatar] = React.useState<string | null>(null);
+  // 新しいヘッダー画像(同上)。
+  const [header, setHeader] = React.useState<string | null>(null);
   const [busy, setBusy] = React.useState(false);
   const fileRef = React.useRef<HTMLInputElement>(null);
+  const headerRef = React.useRef<HTMLInputElement>(null);
 
   const nameLen = [...name.trim()].length;
   const bioLen = [...bio.trim()].length;
@@ -211,6 +243,8 @@ function EditProfileModal({ onClose }: { onClose: () => void }) {
       if (avatar === "") avatarRef = "";
       else if (avatar) avatarRef = await uploadMedia(avatar);
       await updateProfile(name.trim(), bio.trim(), avatarRef);
+      if (header === "") await setProfileHeader("");
+      else if (header) await setProfileHeader(await uploadMedia(header));
       await refreshMe();
       showToast("プロフィールを公開しました");
       onClose();
@@ -226,7 +260,16 @@ function EditProfileModal({ onClose }: { onClose: () => void }) {
     try {
       setAvatar(await prepareAvatar(f));
     } catch (e) {
-      showToast(e instanceof Error ? e.message : "この画像は使えません");
+      showToast(friendlyError(e, "この画像は使えません"));
+    }
+  };
+
+  const pickHeader = async (f: File | undefined) => {
+    if (!f) return;
+    try {
+      setHeader(await prepareImage(f, 1500));
+    } catch (e) {
+      showToast(friendlyError(e, "この画像は使えません"));
     }
   };
 
@@ -250,6 +293,23 @@ function EditProfileModal({ onClose }: { onClose: () => void }) {
           <Button disabled={!ok} onClick={() => void save()}>
             {busy ? "公開中…" : "保存して公開"}
           </Button>
+        </div>
+        <div style={{ position: "relative", marginBottom: 12, borderRadius: 12, overflow: "hidden" }}>
+          <ProfileBanner headerRef={header === "" ? null : me?.header} src={header || null} />
+          <div style={{ position: "absolute", right: 8, bottom: 8, display: "flex", gap: 8 }}>
+            <input ref={headerRef} type="file" accept="image/png,image/jpeg,image/gif,image/webp" hidden onChange={(e) => {
+              void pickHeader(e.target.files?.[0]);
+              e.target.value = "";
+            }} />
+            <Button variant="secondary" style={{ height: 32, fontSize: 13 }} onClick={() => headerRef.current?.click()} disabled={busy}>
+              ヘッダーを選ぶ
+            </Button>
+            {(me?.header || header) && header !== "" && (
+              <Button variant="secondary" style={{ height: 32, fontSize: 13 }} onClick={() => setHeader("")} disabled={busy}>
+                外す
+              </Button>
+            )}
+          </div>
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: 16, marginBottom: 16 }}>
           {avatar ? (
@@ -287,8 +347,8 @@ function EditProfileModal({ onClose }: { onClose: () => void }) {
           <textarea className="text-input" rows={3} value={bio} onChange={(e) => setBio(e.target.value)} style={{ resize: "none" }} />
         </label>
         <p style={{ color: "var(--text-secondary)", fontSize: 13, lineHeight: "18px", margin: 0 }}>
-          表示名・自己紹介・アイコンはルート鍵で署名してノードに公開され、あなたのアカウント ID を知る人なら誰でも見られます。
-          アイコンは暗号化して置かれますが、復号鍵もプロフィールに載るため公開情報です。
+          表示名・自己紹介・アイコン・ヘッダーはルート鍵で署名してノードに公開され、あなたのアカウント ID を知る人なら誰でも見られます。
+          画像は暗号化して置かれますが、復号鍵もプロフィールに載るため公開情報です。
         </p>
       </div>
     </div>

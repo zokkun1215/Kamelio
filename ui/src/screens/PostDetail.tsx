@@ -4,10 +4,16 @@ import { ScreenHeader } from "../components/ScreenHeader";
 import { PostCard } from "../components/PostCard";
 import { Avatar } from "../components/Avatar";
 import { useUiStore } from "../store";
-import { getPost, getReplies, type PostInfo } from "../backend";
+import { getPost, getReplies, withNodeCounts, type PostInfo } from "../backend";
+import { fallbackOnError, logFailure, reportQuiet } from "../format";
 
-// 投稿の詳細: 返信先(あれば)・投稿・返信の一覧。
-// 返信が見えるのは、フォロー中のアカウントと自分のもの(中央の索引が無いため)。
+/** さかのぼって表示する返信先の数。 */
+const MAX_ANCESTORS = 8;
+
+// 投稿の詳細: 返信先(スレッドをさかのぼって)・投稿・返信の一覧。
+// 返信が見えるのは、フォロー中のアカウント・自分・「みんなの投稿」に載ったもの、それに
+// あなたの投稿へ返信した人のアプリが知らせてきたもの(中央の索引が無いため)。
+// 投稿者自身の続き(スレッド)は返信の先頭に出る。
 export function PostDetailScreen() {
   const { key: raw } = useParams();
   const key = raw ? decodeURIComponent(raw) : "";
@@ -15,7 +21,7 @@ export function PostDetailScreen() {
   const me = useUiStore((s) => s.me);
   const feedVersion = useUiStore((s) => s.feedVersion);
   const [post, setPost] = React.useState<PostInfo | null | undefined>(undefined);
-  const [parent, setParent] = React.useState<PostInfo | null>(null);
+  const [ancestors, setAncestors] = React.useState<PostInfo[]>([]);
   const [replies, setReplies] = React.useState<PostInfo[]>([]);
 
   const load = React.useCallback(() => {
@@ -23,20 +29,39 @@ export function PostDetailScreen() {
       setPost(null);
       return;
     }
+    let alive = true;
     getPost(key)
-      .then((p) => {
-        setPost(p);
-        if (p?.reply_to) {
-          getPost(p.reply_to).then(setParent).catch(() => setParent(null));
-        } else {
-          setParent(null);
+      .then(async (p) => {
+        if (!alive) return;
+        const [counted] = p ? await withNodeCounts([p]) : [null];
+        if (!alive) return;
+        setPost(counted ?? p);
+        // 返信先を順にさかのぼる(見つからないところで止める)。
+        const chain: PostInfo[] = [];
+        let next = p?.reply_to ?? null;
+        while (next && chain.length < MAX_ANCESTORS) {
+          const a = await getPost(next).catch(fallbackOnError("getPost", null));
+          if (!a || !alive) break;
+          chain.unshift(a);
+          next = a.reply_to;
         }
+        if (alive) setAncestors(chain);
       })
-      .catch(() => setPost(null));
-    getReplies(key).then(setReplies).catch(() => {});
+      .catch((e) => {
+        reportQuiet("getPost", e);
+        if (alive) setPost(null);
+      });
+    getReplies(key)
+      .then(withNodeCounts)
+      .then((r) => alive && setReplies(r))
+      .catch(logFailure("getReplies"));
+    return () => {
+      alive = false;
+    };
   }, [key]);
 
   React.useEffect(load, [load, feedVersion]);
+  const reload = React.useCallback(() => void load(), [load]);
 
   return (
     <div>
@@ -54,10 +79,10 @@ export function PostDetailScreen() {
       )}
       {post && (
         <>
-          {parent && <PostCard post={parent} onChanged={load} />}
-          <div style={{ borderLeft: parent ? "3px solid var(--border)" : "none" }}>
-            <PostCard post={post} onChanged={load} />
-          </div>
+          {ancestors.map((a) => (
+            <PostCard key={a.id} post={a} onChanged={reload} threadLine />
+          ))}
+          <PostCard post={post} onChanged={reload} />
           <button
             type="button"
             onClick={() => openCompose(post)}
@@ -80,10 +105,10 @@ export function PostDetailScreen() {
           </button>
           {replies.length === 0 ? (
             <div style={{ padding: "16px", color: "var(--text-secondary)", fontSize: 13, textAlign: "center" }}>
-              返信はまだありません(表示されるのは、あなたとフォロー中のアカウントの返信です)
+              返信はまだありません(届いていない返信は表示されません)
             </div>
           ) : (
-            replies.map((r) => <PostCard key={r.id} post={r} onChanged={load} />)
+            replies.map((r) => <PostCard key={r.id} post={r} onChanged={reload} />)
           )}
         </>
       )}

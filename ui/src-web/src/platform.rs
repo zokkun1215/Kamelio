@@ -59,6 +59,11 @@ pub fn now_secs() -> u64 {
     (js_sys::Date::now() / 1000.0) as u64
 }
 
+/// 経過時間を測るための時刻(ミリ秒。`std::time::Instant` は wasm32 で使えない)。
+pub fn monotonic_ms() -> u64 {
+    js_sys::Date::now().max(0.0) as u64
+}
+
 // ---------------------------------------------------------------------------
 // 仮想ファイルシステム
 // ---------------------------------------------------------------------------
@@ -457,6 +462,9 @@ impl Read for HttpStream {
         Ok(n)
     }
 }
+
+/// 接続が最初の要求まで通信しないか(同期 XHR は要求のたびに送る)。
+pub const CONNECT_IS_LAZY: bool = true;
 
 pub fn connect_clearnet(addr: &str) -> Result<BoxedNodeClient, String> {
     let stream = HttpStream {

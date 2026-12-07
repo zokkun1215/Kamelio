@@ -33,12 +33,16 @@ pub(crate) mod media;
 pub(crate) mod devices;
 #[path = "engine/social.rs"]
 pub(crate) mod social;
+#[path = "engine/extras.rs"]
+pub(crate) mod extras;
+#[path = "engine/nodes.rs"]
+pub(crate) mod nodes;
 // ネイティブのコマンドは engine::hosting::{get,set}_node_hosting(ブラウザ版は engine 直下の代替)。
 #[cfg(not(kamelio_web))]
 #[path = "engine/hosting.rs"]
 pub(crate) mod hosting;
 #[cfg(not(kamelio_web))]
-use hosting::{gossip_own_node, start_node_hosting_in_background};
+use hosting::{gossip_own_node, start_node_hosting_in_background, vouch_hosted_peers};
 #[cfg(all(test, not(kamelio_web)))]
 #[path = "engine/e2e_tests.rs"]
 mod e2e_tests;
@@ -142,6 +146,8 @@ pub struct AppData {
     /// ピア交換で自動発見したノード(到達確認済みのものだけ)。
     /// 手動設定 nodes とは別に保持し、UI で区別できるようにする。
     pub discovered_nodes: Vec<String>,
+    /// ノードごとの接続の記録(順番の決定・落ちたノードを避けるため。`nodes.rs`)。
+    pub node_health: Vec<nodes::NodeHealth>,
     /// このアプリをノードとして公開するか(オニオンサービス)。
     pub node_hosting: bool,
     /// 最後に公開した表示名・自己紹介(自動再公開に使う)。空なら未公開。
@@ -202,6 +208,28 @@ pub struct AppData {
     pub device_revoked: bool,
     /// 自分の投稿を「みんなの投稿」に載せる(既定でオン。投稿の visibility を "listed" にする)。
     pub list_publicly: bool,
+    /// 削除した自分の投稿のキー(期限延長で置き直さない・表示しない)。
+    pub deleted_posts: Vec<String>,
+    /// 自分をフォローしているアカウント(フォローの通知を確かめたもの。手元だけ)。
+    pub followers: Vec<extras::Follower>,
+    /// 自分の投稿への反応・自分へのメンション(相手からの通知で確かめた投稿)。
+    /// フォローしていない相手の反応も数と返信の表示に使う。
+    pub inbound: Vec<CachedPost>,
+    /// 固定した自分の投稿のキー(空 = 無し)とヘッダー画像の参照。プロフィールの拡張で公開する。
+    pub pinned_post: String,
+    pub profile_header: String,
+    /// プロフィールの拡張の公開版(単調増加)。
+    pub profile_ext_version: u64,
+    /// ミュートした語句とアカウント(手元だけ)。
+    pub muted_words: Vec<String>,
+    pub muted_accounts: Vec<String>,
+    /// リスト(手元だけ。メンバーの投稿も同期する)。
+    pub lists: Vec<extras::UserList>,
+    /// まだ確かめていない相手からの通知(フォロー・解除・反応)。受信の ack より前に
+    /// 永続化するので、1 回の受信で確かめきれなかった分も失わない(上限つき)。
+    pub pending_claims: Vec<social::Claim>,
+    /// 配布・通知が済んでいない自分の投稿(extras::PendingPost)。
+    pub pending_posts: Vec<extras::PendingPost>,
 }
 
 /// シード配布の再送状態。重複配布は受信側で no-op(チェーンを巻き戻さ
@@ -238,6 +266,7 @@ impl AppData {
             device_list_version: 0,
             bundle_epoch: 0,
             discovered_nodes: Vec::new(),
+            node_health: Vec::new(),
             node_hosting: false,
             profile_name: String::new(),
             profile_bio: String::new(),
@@ -267,6 +296,17 @@ impl AppData {
             own_dl_published: 0,
             device_revoked: false,
             list_publicly: true,
+            deleted_posts: Vec::new(),
+            followers: Vec::new(),
+            inbound: Vec::new(),
+            pinned_post: String::new(),
+            profile_header: String::new(),
+            profile_ext_version: 0,
+            muted_words: Vec::new(),
+            muted_accounts: Vec::new(),
+            lists: Vec::new(),
+            pending_claims: Vec::new(),
+            pending_posts: Vec::new(),
         }
     }
 }
@@ -324,8 +364,8 @@ pub(crate) const PREKEY_STOCK: usize = 20;
 
 /// 自動発見ノードの保持上限。
 const MAX_DISCOVERED: usize = 32;
-/// タイムライン同期の位置の保持上限(連絡先 × 端末)。
-const MAX_FEED_CURSORS: usize = (MAX_CONTACTS + 1) * MAX_DEVICES_PER_AUTHOR;
+/// タイムライン同期の位置の保持上限((連絡先 + 自分 + リストだけのメンバー) × 端末)。
+const MAX_FEED_CURSORS: usize = (MAX_CONTACTS + 1 + extras::MAX_LIST_ONLY_SYNC) * MAX_DEVICES_PER_AUTHOR;
 /// タイムラインで同期する 1 人あたりの端末数の上限。
 const MAX_DEVICES_PER_AUTHOR: usize = 8;
 /// 手元に保持する投稿の上限(Vault の容量を圧迫しないよう、新しいものから)。
@@ -435,22 +475,25 @@ const MAX_EFFECTIVE: usize = 16;
 /// 分離回路での告知が無意味になる(ノードの稼働時間 = アプリの起動時間 =
 /// 利用者のオンライン時間が、アカウント ID を知る誰からでも観測できる)。
 fn effective_nodes(d: &AppData, own: &[String]) -> Vec<String> {
-    // 優先順位: 手動設定 → 公式シード → 自動発見。
-    // 手動は利用者の明示的な選択なので最優先。公式は運用の保守する
-    // 既知良好なノード、発見は到達確認済みだが無印のピア。
-    let mut out: Vec<String> = Vec::new();
-    for a in d
-        .nodes
-        .iter()
-        .chain(builtin_seeds().iter())
-        .chain(d.discovered_nodes.iter())
-    {
-        if !out.contains(a) && !is_own_node(a, own) {
-            out.push(a.clone());
+    // 優先順位: 手動設定 → 公式シード・自動発見(健康な順)。
+    // 手動は利用者の明示的な選択なので最優先(利用者の順のまま)。公式は運用の保守する
+    // 既知良好なノード、発見は到達確認済みだが無印のピア。どちらも接続の記録で並べ、
+    // 続けてつながらないものは後ろに回す(`nodes::order_effective`)。
+    let mut seen: Vec<String> = Vec::new();
+    let mut pick = |list: &[String]| -> Vec<String> {
+        let mut v = Vec::new();
+        for a in list {
+            if !seen.contains(a) && !is_own_node(a, own) {
+                seen.push(a.clone());
+                v.push(a.clone());
+            }
         }
-    }
-    out.truncate(MAX_EFFECTIVE);
-    out
+        v
+    };
+    let manual = pick(&d.nodes);
+    let seeds = pick(&builtin_seeds());
+    let discovered = pick(&d.discovered_nodes);
+    nodes::order_effective(d, manual, seeds, discovered, MAX_EFFECTIVE)
 }
 
 /// メッセージ履歴の上限(全体)。古いものから落とす。
@@ -554,7 +597,8 @@ pub fn app_data_to_cbor(d: &AppData) -> Vec<u8> {
         CommMode::Onion => "onion",
         CommMode::Strict => "strict",
     };
-    kamelio_cbor::encode(&Value::map(vec![
+    let mut fields: Vec<(&str, Value)> = extras::encode(d);
+    fields.extend(vec![
         ("nodes", nodes),
         (
             "dnodes",
@@ -658,6 +702,7 @@ pub fn app_data_to_cbor(d: &AppData) -> Vec<u8> {
             "lkn",
             Value::Array(d.lookup_nodes.iter().map(|n| Value::text(n.clone())).collect()),
         ),
+        ("nh", nodes::encode(d)),
         (
             "blkvk",
             Value::Array(
@@ -729,14 +774,14 @@ pub fn app_data_to_cbor(d: &AppData) -> Vec<u8> {
         ("odp", Value::Uint(d.own_dl_published)),
         ("drv", Value::Uint(d.device_revoked as u64)),
         ("lpub", Value::Uint(d.list_publicly as u64)),
-    ]))
-    .unwrap_or_default()
+    ]);
+    kamelio_cbor::encode(&Value::map(fields)).unwrap_or_default()
 }
 
 /// アプリデータの CBOR が Vault に収まるよう、収集物を古い方から間引く。
 /// Vault のペイロード(16 MiB)にはクライアントスナップショットも入るので、
 /// アプリデータはその半分までに抑える。再取得できるタイムラインキャッシュを
-/// まず捨て、足りなければグループ・DM の古いものを捨てる。
+/// まず捨て、次に通知で確かめた投稿、足りなければグループ・DM の古いものを捨てる。
 /// (これをしないと、履歴の増えた Vault がデコード上限とシール上限の間で
 /// 読めない・書けない状態に陥る)
 pub fn enforce_cbor_budget(d: &mut AppData) {
@@ -751,6 +796,10 @@ pub fn enforce_cbor_budget(d: &mut AppData) {
             let drop = (d.timeline.len() / 4).max(1);
             let keep = d.timeline.len() - drop;
             d.timeline.truncate(keep);
+        } else if !d.inbound.is_empty() {
+            // 相手からの通知で確かめた投稿(追加順 — 先頭が古い)。
+            let drop = (d.inbound.len() / 4).max(1);
+            d.inbound.drain(..drop);
         } else if !d.group_messages.is_empty() {
             let drop = (d.group_messages.len() / 4).max(1);
             d.group_messages.drain(..drop);
@@ -874,6 +923,7 @@ pub fn app_data_from_cbor(bytes: &[u8]) -> AppData {
     out.lookup_nodes
         .retain(|a| valid_node_addr(a) && kamelio_delivery::routable_discovered_addr(a));
     out.lookup_nodes.truncate(MAX_LOOKUP_NODES);
+    nodes::decode(&v, &mut out);
     if let Some(Value::Array(items)) = v.get("blkvk") {
         for i in items.iter().take(MAX_BLOCKED * 4) {
             if let (Some(a), Some(vk)) = (i.get_text("a"), i.get_text("vk")) {
@@ -984,6 +1034,7 @@ pub fn app_data_from_cbor(bytes: &[u8]) -> AppData {
     out.own_dl_published = v.get_uint("odp").unwrap_or(0);
     out.device_revoked = v.get_uint("drv").unwrap_or(0) != 0;
     out.list_publicly = v.get_uint("lpub").unwrap_or(1) != 0;
+    extras::decode(&v, &mut out);
     if let Some(Value::Array(items)) = v.get("messages") {
         for m in items {
             let id = m.get("id").and_then(|x| x.as_text()).unwrap_or("");
@@ -1089,22 +1140,43 @@ pub(crate) fn tor_runtime(state: &AppState) -> Result<std::sync::Arc<crate::plat
 ///   Tor ランタイムのブートストラップは初回だけ数十秒かかるため、
 ///   AppState に保持して使い回す。Tor 接続に失敗しても clearnet に
 ///   フォールバックしない(§5.3 のフェイルクローズ)。
+///
+/// 続けてつながらなかったノードは、間隔が明けるまで接続せずにすぐ断る(`nodes.rs`。
+/// 落ちたノードで受信・投稿を毎回待たせない)。結果はノードの記録に残す。
 fn connect_node(state: &AppState, addr: &str) -> Result<BoxedNodeClient, String> {
     let parsed = NodeAddr::parse(addr).map_err(|_| "invalid node address".to_string())?;
-    let mode = state
+    let (mode, backed_off) = state
         .app_data
         .lock()
-        .map(|d| d.comm_mode)
-        .unwrap_or(CommMode::Standard);
+        .map(|d| (d.comm_mode, nodes::backed_off(&d, addr, now())))
+        .unwrap_or((CommMode::Standard, false));
+    if backed_off {
+        return Err("node unreachable".into());
+    }
     let policy = CommPolicy::new(mode);
+    let started = crate::platform::monotonic_ms();
+    let elapsed = || crate::platform::monotonic_ms().saturating_sub(started).max(1);
     match policy.decide(&parsed) {
-        Decision::AllowClearnet => crate::platform::connect_clearnet(addr),
+        Decision::AllowClearnet => {
+            let r = crate::platform::connect_clearnet(addr);
+            // ブラウザ版の接続は最初の要求まで通信しないので、成功は要求が通ったときに記録する
+            // (ここで記録すると、つながらないノードの失敗の数が毎回 0 に戻る)。
+            match &r {
+                Ok(_) if !crate::platform::CONNECT_IS_LAZY => nodes::record(state, addr, nodes::Event::Connected(elapsed())),
+                Ok(_) => {}
+                Err(_) => nodes::record(state, addr, nodes::Event::ConnectFailed),
+            }
+            r
+        }
         Decision::AllowTor => {
-            // ランタイムを遅延ブートストラップする。二重起動は mutex で防ぐ。
-            let stream = tor_runtime(state)?
-                .connect(&parsed)
-                .map_err(|_| "tor connect failed".to_string())?;
-            Ok(NodeClient::over_stream(stream).boxed())
+            // ランタイムを遅延ブートストラップする。二重起動は mutex で防ぐ。Tor の準備が
+            // できないのはノードのせいではないので、ノードの記録には残さない。
+            let rt = tor_runtime(state)?;
+            let started = crate::platform::monotonic_ms();
+            let r = rt.connect(&parsed).map_err(|_| "tor connect failed".to_string());
+            let ms = crate::platform::monotonic_ms().saturating_sub(started).max(1);
+            nodes::record(state, addr, if r.is_ok() { nodes::Event::Connected(ms) } else { nodes::Event::ConnectFailed });
+            Ok(NodeClient::over_stream(r?).boxed())
         }
         Decision::Deny(_) => Err("この通信モードでは接続できません".into()),
     }
@@ -1255,6 +1327,12 @@ pub fn set_nodes(nodes: Vec<String>, state: tauri::State<AppState>) -> Result<()
     // メールボックス登録はクライアントの読み取りだけでできる。登録値はロック下で
     // 導き、ネットワーク処理はロックを手放してから行う(受信・送信を止めない)。
     let mut first_err: Option<String> = None;
+    // 利用者が明示的に設定したノードは、記録に関係なくすぐに試す。
+    with_app_data(&state, |d| {
+        for n in &nodes {
+            nodes::forgive(d, n);
+        }
+    })?;
     let regs: Vec<MailboxRegistration> = with_client(&state, |c| {
         nodes.iter().map(|addr| mailbox_registration(c, addr)).collect()
     })?;
@@ -1297,15 +1375,6 @@ fn builtin_seeds() -> Vec<String> {
         .collect()
 }
 
-/// 発見の試行間隔(秒)。ポーリングごとに時刻を見て、この間隔を超えたら走る。
-const DISCOVERY_INTERVAL: u64 = 600;
-/// 1 回の発見でプローブする未知アドレスの上限(ポーリングを長く塞がない)。
-const DISCOVERY_PROBES: usize = 4;
-/// 告知・収集に使う既知ノードの上限。
-const DISCOVERY_FANOUT: usize = 8;
-
-static LAST_DISCOVERY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
 /// seeds.txt(Vault と同じディレクトリ)からブートストラップシードを読む。
 /// 1 行 1 アドレス、空行と '#' で始まる行は無視。手動設定ノードと同じく、
 /// 発見の最初の足がかりになる(BitTorrent のルータノード相当)。
@@ -1329,92 +1398,6 @@ fn read_seed_file(state: &AppState) -> Vec<String> {
     }
     out
 }
-
-/// ノード自動発見(PEX)。既知ノードに自分の一覧を告知しつつ相手の一覧を集め、
-/// 未知のアドレスは実際に接続してプロトコルを話せたものだけを採用する。
-/// 採用したものは Vault に永続化する。間隔内なら何もしない。
-///
-/// 設計上の注意: 内容はベストエフォート(可用性レベル)。悪意あるノードが
-/// 嘘のアドレスを教えることはできるが、オブジェクトの検証はすべて
-/// クライアント側の暗号検証で閉じるため、真正性には影響しない。
-fn discover_nodes_maybe(app: &tauri::AppHandle, state: &AppState) {
-    let now = now();
-    let last = LAST_DISCOVERY.load(std::sync::atomic::Ordering::Relaxed);
-    if now.saturating_sub(last) < DISCOVERY_INTERVAL {
-        return;
-    }
-    // 同時走行を防ぐため先に時刻を進める(失敗しても次は間隔後)。
-    LAST_DISCOVERY.store(now, std::sync::atomic::Ordering::Relaxed);
-
-    let own = own_node_addrs(state);
-    let known = state
-        .app_data
-        .lock()
-        .map(|d| effective_nodes(&d, &own))
-        .unwrap_or_default();
-    let mut candidates: Vec<String> = Vec::new();
-
-    // ノードホスティング: 有効なら起動し、自分のアドレスを
-    // Tor 分離回路で告知する(通常の告知経路とは分離 — clearnet だと
-    // ホスト IP と onion アドレスが結びついて匿名性が崩れる)。
-    start_node_hosting_in_background(app, state);
-    gossip_own_node(state, &known);
-
-    // 1. 既知ノードに告知し、相手の一覧を集める。
-    for addr in known.iter().take(DISCOVERY_FANOUT) {
-        if let Ok(mut conn) = connect_node(state, addr) {
-            let _ = conn.announce_nodes(&known);
-            if let Ok(theirs) = conn.list_nodes() {
-                candidates.extend(theirs);
-            }
-        }
-    }
-    // 2. シードも候補に加える(初期状態ではこれが唯一の手がかり)。
-    //    公式シードはプローブなしで既知扱いだが、PEX で他ノードへ
-    //    伝播させるために候補には含める。
-    candidates.extend(read_seed_file(state));
-    candidates.extend(builtin_seeds());
-
-    // 3. 未知の候補をプローブする。接続して list_nodes を話せたものだけ採用。
-    let mut live: Vec<String> = Vec::new();
-    let mut probed = 0usize;
-    for cand in candidates {
-        if probed >= DISCOVERY_PROBES {
-            break;
-        }
-        if !kamelio_delivery::routable_discovered_addr(&cand)
-            || known.contains(&cand)
-            || live.contains(&cand)
-            || is_own_node(&cand, &own)
-        {
-            continue;
-        }
-        probed += 1;
-        if let Ok(mut conn) = connect_node(state, &cand) {
-            if conn.list_nodes().is_ok() {
-                live.push(cand);
-            }
-        }
-    }
-    if live.is_empty() {
-        return;
-    }
-    let changed = with_app_data(state, |d| {
-        let mut added = false;
-        for a in &live {
-            if !d.discovered_nodes.contains(a) && !d.nodes.contains(a) {
-                d.discovered_nodes.push(a.clone());
-                added = true;
-            }
-        }
-        d.discovered_nodes.truncate(MAX_DISCOVERED);
-        added
-    });
-    if let Ok(true) = changed {
-        let _ = persist_vault(state);
-    }
-}
-
 
 // ---------------------------------------------------------------------------
 // ノードホスティング(デスクトップ・Android のみ。ブラウザ版はノードになれない)
@@ -1467,6 +1450,9 @@ fn start_node_hosting_in_background(_app: &tauri::AppHandle, _state: &AppState) 
 fn gossip_own_node(_state: &AppState, _targets: &[String]) {}
 
 #[cfg(kamelio_web)]
+fn vouch_hosted_peers(_state: &AppState, _own: &[String]) {}
+
+#[cfg(kamelio_web)]
 #[tauri::command]
 pub fn get_node_hosting(_state: tauri::State<AppState>) -> NodeHostingInfo {
     NodeHostingInfo {
@@ -1494,9 +1480,12 @@ pub fn set_node_hosting(enabled: bool, _app: tauri::AppHandle, _state: tauri::St
 pub fn publish_identity(
     display_name: String,
     bio: String,
+    app: tauri::AppHandle,
     state: tauri::State<AppState>,
 ) -> Result<(), String> {
-    publish_identity_core(&state, Some(ProfileInput { name: display_name, bio, avatar: None }))
+    publish_identity_core(&state, Some(ProfileInput { name: display_name, bio, avatar: None }))?;
+    extras::publish_profile_ext_if_set(&state, Some(&app));
+    Ok(())
 }
 
 /// 利用者が入力したプロフィール。`avatar` が None なら保存済みのアバターを使う
@@ -1870,6 +1859,7 @@ fn run_republish(state: &AppState) {
             .unwrap_or(false);
         if has_name {
             let _ = publish_identity_core(state, None);
+            let _ = extras::publish_profile_ext_core(state);
         }
     }
     if now.saturating_sub(last_posts) >= POST_REFRESH_SECS
@@ -1960,15 +1950,15 @@ fn refresh_own_posts(state: &AppState) -> Result<bool, String> {
     // 世代と接続先は、アカウント差し替えと同じ persist_lock の下で一緒に読む
     // (別アカウントのノードへ投稿を置かないように)。
     let own = own_node_addrs(state);
-    let (gen, nodes, cursor) = {
+    let (gen, nodes, cursor, deleted) = {
         let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
         let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
-        let (nodes, cursor) = state
+        let (nodes, cursor, deleted) = state
             .app_data
             .lock()
             .map_err(|_| "lock poisoned")
-            .map(|d| (effective_nodes(&d, &own), d.post_refresh_cursor))?;
-        (gen, nodes, cursor)
+            .map(|d| (effective_nodes(&d, &own), d.post_refresh_cursor, extras::own_deleted_keys(&d)))?;
+        (gen, nodes, cursor, deleted)
     };
     if nodes.is_empty() {
         return Err("no nodes configured".into());
@@ -2046,6 +2036,14 @@ fn refresh_own_posts(state: &AppState) -> Result<bool, String> {
     let top = if cursor == 0 || cursor > next_seq { next_seq } else { cursor };
     let lowest = top.saturating_sub(MAX_REFRESH_POSTS.saturating_sub(1));
     let expires = now() + 30 * 86400;
+    // 削除した投稿のキー連番(投稿は置き直さない。代わりに削除の印を置き直す — 削除の
+    // 時点でつながらなかったノードにも、元の投稿の代わりに印が届くように)。
+    let deleted_seqs: std::collections::HashSet<u64> = deleted
+        .iter()
+        .filter_map(|k| social::parse_post_key(k))
+        .filter(|k| k.author == account && k.device == device_id)
+        .map(|k| k.key_seq)
+        .collect();
     // 置き直せなかった投稿: (拒否したノード, 通信の失敗があったか)。
     let mut unstored: Vec<(Vec<usize>, bool)> = Vec::new();
     for key_seq in (lowest..=top).rev() {
@@ -2057,6 +2055,20 @@ fn refresh_own_posts(state: &AppState) -> Result<bool, String> {
             return Err("no node reachable".into());
         }
         let key = kamelio_client::social::post_key(&account, &device_id, key_seq);
+        if deleted_seqs.contains(&key_seq) {
+            for slot in slots.iter_mut() {
+                let _ = call(state, slot, |c| {
+                    c.put_object(
+                        kamelio_net::protocol::objkind::POST,
+                        &key,
+                        extras::DELETED_MARKER_VERSION,
+                        extras::DELETED_MARKER,
+                        expires,
+                    )
+                });
+            }
+            continue;
+        }
         // どれかのノードから、検証できる本物を 1 つ得る。
         let mut bytes: Option<Vec<u8>> = None;
         let mut source: Option<usize> = None;
@@ -2229,7 +2241,7 @@ pub(crate) fn add_contact_core(state: &AppState, account_hex: &str) -> Result<()
                     .unwrap_or_default();
                 let avatar = prof
                     .and_then(|p| p.avatar_ref)
-                    .filter(|r| media::parse_ref(r).is_some())
+                    .filter(|r| media::is_image_ref(r))
                     .unwrap_or_default();
                 Ok(Some((name, bio, avatar, devices)))
             })
@@ -3008,8 +3020,7 @@ pub(crate) fn send_dm_core(state: &AppState, account_hex: String, body: String, 
     let sync_meta = social::AppMeta {
         atts: atts.clone(),
         sync_peer: Some(hex_encode(&account)),
-        group_leave: None,
-        follow: None,
+        ..Default::default()
     }
     .encode();
 
@@ -3087,10 +3098,19 @@ pub fn poll_messages(
 ) -> Result<PollResult, String> {
     // ピア交換によるノード自動発見(間隔は内部で制限)。失敗しても
     // ポーリング本体には影響させない。
-    discover_nodes_maybe(&app, &state);
+    nodes::discover_nodes_maybe(&app, &state);
     // 期限切れ前の自動再公開(間隔は内部で制限。失敗してもポーリングは続ける)。
     republish_maybe(&app, &state);
-    poll_messages_core(&state)
+    let r = poll_messages_core(&state);
+    // 配布できていない自分の投稿を配り直し、置けたものの反応の通知を送る。Tor 経由の
+    // ノードの接続待ちで受信を止めないよう裏で行う(同時に 1 つだけ動く)。
+    let app2 = app.clone();
+    crate::platform::spawn("kamelio-flush-posts", move || {
+        use tauri::Manager;
+        let state = app2.state::<AppState>();
+        social::flush_pending_posts(&state);
+    });
+    r
 }
 
 pub(crate) fn poll_messages_core(state: &AppState) -> Result<PollResult, String> {
@@ -3114,44 +3134,81 @@ pub(crate) fn poll_messages_core(state: &AppState) -> Result<PollResult, String>
         ids: Vec<[u8; 32]>,
         blobs: Vec<Vec<u8>>,
     }
-    let mut fetched: Vec<Fetched> = Vec::new();
-    {
-        let c = state.client.lock().map_err(|_| "lock poisoned")?;
-        let client = c.as_ref().ok_or("locked")?;
+    // 読み取りの鍵はクライアントのロック下で導き、接続はロックを手放してから全ノードへ
+    // 並行して行う(以前はロックを持ったまま 1 つずつ接続していたため、落ちたノードが
+    // あると受信のたびに他の操作まで長く待たされた)。
+    struct ReadTarget {
+        addr: String,
+        mbox: Vec<u8>,
+        cap: zeroize::Zeroizing<[u8; 32]>,
+    }
+    // 世代はクライアントのロックの下で読む(読み取りの鍵と同じアカウントのもの)。
+    let mut gen = 0u64;
+    let targets: Vec<ReadTarget> = with_client(state, |client| {
+        gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
         let master = client.account().device().mailbox_master();
-        for addr in &nodes {
-            let r = (|| -> Result<Fetched, String> {
+        nodes
+            .iter()
+            .map(|addr| {
                 let node_id = addr.as_bytes();
                 let mbox = mailbox_id_for(master, node_id).to_vec();
-                let mut conn = connect_node(state, addr)?;
-                let read_cap = mailbox::derive_capability(master, node_id, &mbox, MailboxOp::Read)
+                let cap = mailbox::derive_capability(master, node_id, &mbox, MailboxOp::Read)
                     .map_err(|_| "capability".to_string())?;
-                let (ch, exp) = conn.challenge().map_err(|_| "challenge failed".to_string())?;
-                let proof = mailbox::prove(&read_cap, &mbox, &mailbox::ProofRequest::Read, &ch, exp);
-                let envs = conn
-                    .fetch(&mbox, &proof, &ch, exp)
-                    .map_err(|_| "fetch failed".to_string())?;
-                let mut ids = Vec::new();
-                let mut blobs = Vec::new();
-                for (id, blob) in envs {
-                    if id.len() == 32 {
-                        let mut a = [0u8; 32];
-                        a.copy_from_slice(&id);
-                        ids.push(a);
-                        blobs.push(blob);
-                    }
+                Ok(ReadTarget { addr: addr.clone(), mbox, cap })
+            })
+            .collect()
+    })?;
+    let same_session = || state.session_gen.load(std::sync::atomic::Ordering::SeqCst) == gen;
+    let fetched: Vec<Fetched> = nodes::par_map(&targets, |t| -> Option<Fetched> {
+        let mut conn = connect_node(state, &t.addr).ok()?;
+        let r = (|| -> Result<Fetched, kamelio_net::client::NetError> {
+            let (ch, exp) = conn.challenge()?;
+            let proof = mailbox::prove(&t.cap, &t.mbox, &mailbox::ProofRequest::Read, &ch, exp);
+            let envs = conn.fetch(&t.mbox, &proof, &ch, exp)?;
+            let mut ids = Vec::new();
+            let mut blobs = Vec::new();
+            for (id, blob) in envs {
+                if id.len() == 32 {
+                    let mut a = [0u8; 32];
+                    a.copy_from_slice(&id);
+                    ids.push(a);
+                    blobs.push(blob);
                 }
-                Ok(Fetched {
-                    addr: addr.clone(),
-                    mbox,
-                    ids,
-                    blobs,
-                })
-            })();
-            if let Ok(f) = r {
-                fetched.push(f);
             }
+            Ok(Fetched {
+                addr: t.addr.clone(),
+                mbox: t.mbox.clone(),
+                ids,
+                blobs,
+            })
+        })();
+        // 応答の有無を記録する。ノードのエラー応答(まだ登録していないメールボックスなど)は
+        // 応答として扱う(落ちているとみなすと、登録のための接続まで間隔待ちで断られる)。
+        // つながった後に応答しないノードは失敗として記録する(ブラウザ版は接続が通信を
+        // 伴わないので、これが唯一の記録)。
+        let ev = match &r {
+            Ok(_) | Err(kamelio_net::client::NetError::NodeError(_)) => nodes::Event::Answered,
+            Err(_) => nodes::Event::NoAnswer,
+        };
+        // 途中でアカウントが切り替わったら、前のアカウントのノードの記録を次のアカウントの
+        // データに書かない。
+        if same_session() {
+            nodes::record(state, &t.addr, ev);
         }
+        r.ok()
+    })
+    .into_iter()
+    .flatten()
+    .collect();
+    drop(targets);
+    // 取得の間(Tor 経由では長くかかる)にアカウントが切り替わったら、前のアカウントの
+    // エンベロープを次のアカウントで復号・処理・ack しない(ack していないので、前の
+    // アカウントに戻ったときにまた取得できる)。
+    if !same_session() {
+        return Ok(PollResult {
+            received: 0,
+            errors: 0,
+        });
     }
 
     // 2. 復号して記録する。重複・リプレイは冗長配送では正常なので読み飛ばす。
@@ -3161,7 +3218,7 @@ pub(crate) fn poll_messages_core(state: &AppState) -> Result<PollResult, String>
     // 退出の通知(グループ, 退出したアカウント)。ack の後で名簿から外す。
     let mut leave_requests: Vec<([u8; 32], AccountId)> = Vec::new();
     // フォローの通知(名乗ったアカウント, 送信端末の検証鍵)。ack の後で確かめる。
-    let mut follow_claims: Vec<(String, String)> = Vec::new();
+    let mut claims: Vec<social::Claim> = Vec::new();
     for f in &fetched {
         for blob in &f.blobs {
             let outcome = with_client(state, |c| {
@@ -3303,14 +3360,14 @@ pub(crate) fn poll_messages_core(state: &AppState) -> Result<PollResult, String>
                                 leave_requests.push((g, a));
                             }
                         }
-                        if let (Some(fo), Some(vk), false, false) =
-                            (meta.follow.clone(), sender_vk.clone(), ev.message.duplicate, from_own_device)
-                        {
-                            if follow_claims.len() < social::MAX_FOLLOW_CHECKS
-                                && !follow_claims.iter().any(|(a, _)| *a == fo)
-                            {
-                                follow_claims.push((fo, vk));
-                            }
+                        // フォロー・解除・反応の通知(名乗りは後でノードの情報で確かめる)。
+                        if let (Some(vk), false, false) = (sender_vk.clone(), ev.message.duplicate, from_own_device) {
+                            let found = [
+                                meta.follow.clone().map(|a| social::Claim::Follow(a, vk.clone())),
+                                meta.unfollow.clone().map(|a| social::Claim::Unfollow(a, vk.clone())),
+                                meta.notice.clone().map(|k| social::Claim::Notice(k, vk.clone())),
+                            ];
+                            claims.extend(found.into_iter().flatten());
                         }
                         if ev.message.duplicate || (ev.message.content.body.is_empty() && meta.atts.is_empty()) {
                             continue;
@@ -3377,43 +3434,58 @@ pub(crate) fn poll_messages_core(state: &AppState) -> Result<PollResult, String>
         }
     }
 
+    // 確かめる前の通知は待ち行列に入れて、受信内容と一緒に永続化する。
+    if !claims.is_empty() {
+        with_app_data(state, |d| extras::queue_claims(d, claims))?;
+    }
+
     // 3. 復号後の状態を永続化する。ここで失敗したら ack しない
     //    (メッセージはノードに残り、次回また取得できる。重複は検出される)。
     persist_vault(state)?;
 
-    // 4. 永続化できたので ack してノードから消す。
-    for f in &fetched {
-        if f.ids.is_empty() {
-            continue;
+    // 4. 永続化できたので ack してノードから消す(鍵はロック下で導き、接続は並行して)。
+    let pending_acks = fetched.iter().filter(|f| !f.ids.is_empty()).count();
+    let acks: Vec<(&Fetched, zeroize::Zeroizing<[u8; 32]>)> = match with_client(state, |client| {
+        let master = client.account().device().mailbox_master();
+        fetched
+            .iter()
+            .filter(|f| !f.ids.is_empty())
+            .map(|f| {
+                mailbox::derive_capability(master, f.addr.as_bytes(), &f.mbox, MailboxOp::Ack)
+                    .map(|cap| (f, cap))
+                    .map_err(|_| "capability".to_string())
+            })
+            .collect()
+    }) {
+        Ok(a) => a,
+        Err(_) => {
+            // 鍵を導けなかった(ロック中など)。次の受信でまた取り、重複は読み飛ばされる。
+            err_count += pending_acks;
+            Vec::new()
         }
-        let r = (|| -> Result<(), String> {
-            let c = state.client.lock().map_err(|_| "lock poisoned")?;
-            let client = c.as_ref().ok_or("locked")?;
-            let master = client.account().device().mailbox_master();
-            let node_id = f.addr.as_bytes();
-            let ack_cap = mailbox::derive_capability(master, node_id, &f.mbox, MailboxOp::Ack)
-                .map_err(|_| "capability".to_string())?;
+    };
+    let acked = nodes::par_map(&acks, |(f, ack_cap)| -> bool {
+        (|| -> Result<(), String> {
             let mut conn = connect_node(state, &f.addr)?;
             let (ch, exp) = conn.challenge().map_err(|_| "challenge failed".to_string())?;
-            let proof = mailbox::prove(&ack_cap, &f.mbox, &mailbox::ProofRequest::Ack(&f.ids), &ch, exp);
+            let proof = mailbox::prove(ack_cap, &f.mbox, &mailbox::ProofRequest::Ack(&f.ids), &ch, exp);
             conn.ack(&f.mbox, &f.ids, &proof, &ch, exp)
                 .map_err(|_| "ack failed".to_string())?;
             Ok(())
-        })();
-        if r.is_err() {
-            err_count += 1;
-        }
-    }
+        })()
+        .is_ok()
+    });
+    err_count += acked.iter().filter(|ok| !**ok).count();
+    drop(acks);
 
     // 5. グループからの退出の通知を処理する(自分が作成者のグループだけ)。
     for (g, a) in &leave_requests {
         let _ = groups::remove_member_core(state, g, a);
     }
 
-    // フォローの通知を確かめて通知にする(ノードへの問い合わせを伴う)。
-    if !follow_claims.is_empty() {
-        social::process_follow_claims(state, &follow_claims);
-    }
+    // フォロー・反応の通知を確かめて反映する(ノードへの問い合わせを伴う。待ち行列から
+    // 1 回 MAX_FOLLOW_CHECKS 件ずつ)。
+    social::process_claims(state);
 
     // 6. 招待されたグループへの自分のシード配布(重い発見を伴うので末尾で)。
     process_pending_seed_distributions(state);
@@ -3585,6 +3657,7 @@ pub(crate) fn fetch_timeline_core(state: &AppState) -> Result<Vec<PostInfo>, Str
             .iter()
             .filter(|c| c.follow)
             .map(|c| c.account_hex.clone())
+            .chain(extras::list_members(&d))
             .filter(|h| !d.blocked.contains(h))
             .collect();
         a.sort();
@@ -3732,6 +3805,8 @@ pub(crate) fn fetch_timeline_core(state: &AppState) -> Result<Vec<PostInfo>, Str
             }
             // 自分の投稿への反応(いいね・返信・リポスト)を通知にする。
             social::notify_from_posts(d, &self_hex, &new_posts);
+            // 別の端末で削除した自分の投稿を、手元の削除の記録にも入れる。
+            changed |= extras::record_own_deletions(d, &self_hex, &new_posts);
             if changed {
                 // 表示しない著者(ブロック・フォローしていない)の分で枠を使わない。
                 let keep: std::collections::HashSet<String> = d
@@ -3739,6 +3814,7 @@ pub(crate) fn fetch_timeline_core(state: &AppState) -> Result<Vec<PostInfo>, Str
                     .iter()
                     .filter(|c| c.follow)
                     .map(|c| c.account_hex.clone())
+                    .chain(extras::list_members(d))
                     .chain(std::iter::once(self_hex.clone()))
                     .filter(|h| !d.blocked.contains(h))
                     .collect();
@@ -3921,7 +3997,7 @@ fn advance_feed(
 }
 
 /// ノードごとの接続(必要になったときに張り、失敗したらその回は使わない)。
-struct NodeConns<'a> {
+pub(crate) struct NodeConns<'a> {
     state: &'a AppState,
     addrs: &'a [String],
     conns: Vec<Option<BoxedNodeClient>>,
@@ -3957,6 +4033,11 @@ impl<'a> NodeConns<'a> {
             }
         }
         self.conns[i].as_mut()
+    }
+
+    /// この回の途中で切れたノードがあるか(以後の取得はそのノードを当たれない)。
+    fn interrupted(&self) -> bool {
+        self.dropped.iter().any(|d| *d)
     }
 
     fn mark_failed(&mut self, i: usize) {
@@ -4112,7 +4193,7 @@ fn sync_author(
                     out.profile = Some((
                         p.display_name.chars().take(MAX_PROFILE_CHARS).collect(),
                         p.bio.chars().take(MAX_PROFILE_CHARS).collect(),
-                        p.avatar_ref.filter(|r| media::parse_ref(r).is_some()).unwrap_or_default(),
+                        p.avatar_ref.filter(|r| media::is_image_ref(r)).unwrap_or_default(),
                     ));
                 }
             }

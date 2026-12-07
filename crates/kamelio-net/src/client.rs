@@ -72,10 +72,15 @@ impl NodeClient<TcpStream> {
     /// TCP で直接接続する(clearnet。スタンダード/リレーモード用)。
     /// 悪意あるノードによる無期限ハングを防ぐため接続・読み書きタイムアウトを設定する。
     pub fn connect(addr: &str) -> NetResult<Self> {
+        Self::connect_timeout(addr, CLIENT_CONNECT_TIMEOUT)
+    }
+
+    /// 接続の待ち時間を指定して接続する(アプリは短くして、落ちたノードで長く待たない)。
+    pub fn connect_timeout(addr: &str, timeout: Duration) -> NetResult<Self> {
         let mut last_err = None;
         let mut stream = None;
         for sa in addr.to_socket_addrs()? {
-            match TcpStream::connect_timeout(&sa, CLIENT_CONNECT_TIMEOUT) {
+            match TcpStream::connect_timeout(&sa, timeout) {
                 Ok(s) => {
                     stream = Some(s);
                     break;
@@ -437,6 +442,27 @@ impl<S: Read + Write> NodeClient<S> {
     /// 古いノードは `NodeError` を返す。
     pub fn list_recent(&mut self, before: Option<(u64, Vec<u8>)>) -> NetResult<Vec<(Vec<u8>, u64)>> {
         match self.roundtrip(&crate::protocol::Request::ListRecent { before })? {
+            Response::Keys { keys } => Ok(keys),
+            Response::Error(e) => Err(NetError::NodeError(e)),
+            _ => Err(NetError::BadResponse),
+        }
+    }
+
+    /// 「みんなの投稿」の検索(本文に `query` を含むもの。形は `list_recent` と同じ)。
+    pub fn search_recent(&mut self, query: &str, before: Option<(u64, Vec<u8>)>) -> NetResult<Vec<(Vec<u8>, u64)>> {
+        match self.roundtrip(&crate::protocol::Request::SearchRecent {
+            query: query.to_string(),
+            before,
+        })? {
+            Response::Keys { keys } => Ok(keys),
+            Response::Error(e) => Err(NetError::NodeError(e)),
+            _ => Err(NetError::BadResponse),
+        }
+    }
+
+    /// 投稿への反応の数((キー, 詰めた数))。対応していない古いノードは `NodeError`。
+    pub fn reaction_counts(&mut self, keys: &[Vec<u8>]) -> NetResult<Vec<(Vec<u8>, u64)>> {
+        match self.roundtrip(&crate::protocol::Request::ReactionCounts { keys: keys.to_vec() })? {
             Response::Keys { keys } => Ok(keys),
             Response::Error(e) => Err(NetError::NodeError(e)),
             _ => Err(NetError::BadResponse),

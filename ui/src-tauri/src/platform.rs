@@ -25,6 +25,13 @@ pub fn extra_seeds() -> Vec<String> {
     Vec::new()
 }
 
+/// 経過時間を測るための単調な時刻(ミリ秒。起点は任意)。
+pub fn monotonic_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let start = START.get_or_init(std::time::Instant::now);
+    u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
 /// 現在時刻(UNIX 秒)。
 pub fn now_secs() -> u64 {
     std::time::SystemTime::now()
@@ -92,9 +99,16 @@ pub fn spawn(name: &str, f: impl FnOnce() + Send + 'static) -> bool {
         .is_ok()
 }
 
+/// 接続が最初の要求まで通信しないか(ブラウザ版だけ true)。
+pub const CONNECT_IS_LAZY: bool = false;
+
+/// 直通ノードへの接続の待ち時間。落ちたノードで受信・投稿を長く止めない(以前は 30 秒で、
+/// 落ちたノードが 1 つ混ざるだけで操作のたびに待たされた)。
+const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6);
+
 /// clearnet(TCP 直通)でノードに接続する。
 pub fn connect_clearnet(addr: &str) -> Result<BoxedNodeClient, String> {
-    kamelio_net::NodeClient::connect(addr)
+    kamelio_net::NodeClient::connect_timeout(addr, CONNECT_TIMEOUT)
         .map_err(|_| "node unreachable".to_string())
         .map(|c| c.boxed())
 }

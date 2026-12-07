@@ -65,6 +65,10 @@ fn create_account(d: &Dev, node: &str, name: &str) -> String {
     account_hex(d)
 }
 
+fn gen_of(state: &AppState) -> u64 {
+    state.session_gen.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 fn account_hex(d: &Dev) -> String {
     with_client(&d.state, |c| Ok(hex_encode(&c.account().account_id()))).unwrap()
 }
@@ -251,7 +255,7 @@ fn e2e_follow_notifies_the_followed_account() {
     let b_hex = create_account(&b, &node, "Bob");
     let _c_hex = create_account(&c, &node, "Carol");
     add_contact_core(&a.state, &b_hex).unwrap();
-    social::send_follow_notice(&a.state, &hex_to_account(&b_hex).unwrap()).unwrap();
+    social::send_follow_notice(&a.state, gen_of(&a.state), &hex_to_account(&b_hex).unwrap()).unwrap();
     poll_messages_core(&b.state).unwrap();
     let follows: Vec<Notif> = b
         .state
@@ -368,4 +372,193 @@ fn e2e_public_timeline() {
     with_app_data(&b.state, |d| d.blocked.push(a_hex.clone())).unwrap();
     let page = social::public_timeline_core(&b.state, None).unwrap();
     assert!(page.posts.iter().all(|p| p.author != a_hex));
+}
+
+/// フォローしていない相手の反応(いいね・返信・メンション・引用)が通知で届き、数にも入る。
+/// フォロー・解除はフォロワー一覧に反映される。投稿を削除するとフォロワーの手元からも消え、
+/// 「みんなの投稿」からも外れる。プロフィールの拡張(固定投稿)も公開される。
+#[test]
+fn e2e_notices_followers_delete_and_pin() {
+    let (node, handle) = start_node_with_handle();
+    let a = device("na", &node);
+    let b = device("nb", &node);
+    let a_hex = create_account(&a, &node, "Alice");
+    let b_hex = create_account(&b, &node, "Bob");
+
+    // A の投稿を、A をフォローしていない B が「みんなの投稿」で見つけて反応する。
+    let post = social::publish_post_core(&a.state, "元の投稿", Vec::new()).unwrap();
+    let key = social::cached_key(&post);
+    social::public_timeline_core(&b.state, None).unwrap();
+    social::react_post_core(&b.state, key.clone(), "like".into()).unwrap();
+    social::publish_post_core(&b.state, "返信", vec![format!("{}{key}", social::REF_REPLY)]).unwrap();
+    social::publish_post_core(&b.state, "引用", vec![format!("{}{key}", social::REF_REPOST)]).unwrap();
+    social::publish_post_core(&b.state, "やあ", vec![format!("{}{a_hex}", social::REF_MENTION)]).unwrap();
+    poll_messages_core(&a.state).unwrap();
+    {
+        let d = a.state.app_data.lock().unwrap();
+        let kinds: Vec<&str> = d.notifications.iter().map(|n| n.kind.as_str()).collect();
+        for k in ["like", "reply", "quote", "mention"] {
+            assert!(kinds.contains(&k), "{k} がない: {kinds:?}");
+        }
+        assert!(d.notifications.iter().all(|n| n.actor_hex == b_hex));
+        let agg = social::aggregate(&d, &a_hex);
+        let info = social::post_info(&d, &post, &a_hex, &agg);
+        assert_eq!(info.like_count, 1);
+        assert_eq!(info.reply_count, 1);
+        // 連絡先でない相手の名前も出る(通知で確かめたときにプロフィールを読む)。
+        assert_eq!(social::identity_of(&d, &b_hex, &a_hex).0, "Bob");
+    }
+    // ノードの反応の数(誰の手元にも無い反応も数える)と、本文の検索。
+    let counts = social::reaction_counts_core(&b.state, std::slice::from_ref(&key)).unwrap();
+    assert_eq!((counts[0].likes, counts[0].reposts, counts[0].replies), (1, 1, 1));
+    social::publish_post_core(&a.state, "今日の #kamelio テスト", Vec::new()).unwrap();
+    let hits = social::search_public_core(&b.state, "#KAMELIO", None).unwrap();
+    assert_eq!(hits.posts.len(), 1);
+    assert!(social::search_public_core(&b.state, "#ない", None).unwrap().posts.is_empty());
+
+    // つながらないときに確定した返信は待ち行列に残り、つながってから配られて通知も届く。
+    let saved_nodes = std::mem::replace(&mut b.state.app_data.lock().unwrap().nodes, vec!["127.0.0.1:1".into()]);
+    let late = social::publish_post_with(&b.state, "あとで届く返信", vec![format!("{}{key}", social::REF_REPLY)], None, None, &[])
+        .unwrap();
+    assert!(!late.distributed);
+    assert_eq!(b.state.app_data.lock().unwrap().pending_posts.len(), 1);
+    b.state.app_data.lock().unwrap().nodes = saved_nodes;
+    social::flush_pending_posts(&b.state);
+    assert!(b.state.app_data.lock().unwrap().pending_posts.is_empty());
+    poll_messages_core(&a.state).unwrap();
+    assert!(
+        a.state.app_data.lock().unwrap().notifications.iter().any(|n| n.kind == "reply" && n.text == "あとで届く返信"),
+        "後から配った返信の通知が届く"
+    );
+    // 通知を送れなかった相手(端末情報が見つからない)は待ち行列に残り、間隔を空けて試し直す。
+    let ghost = "77".repeat(32);
+    let m = social::publish_post_core(&b.state, "@ghost", vec![format!("{}{ghost}", social::REF_MENTION)]).unwrap();
+    {
+        let d = b.state.app_data.lock().unwrap();
+        assert_eq!(d.pending_posts.len(), 1);
+        let p = &d.pending_posts[0];
+        assert_eq!((p.key.as_str(), p.placed, p.targets.clone()), (social::cached_key(&m).as_str(), true, vec![ghost.clone()]));
+    }
+    social::flush_pending_posts(&b.state); // まだ試し直しの時刻ではない
+    assert_eq!(b.state.app_data.lock().unwrap().pending_posts.len(), 1);
+    b.state.app_data.lock().unwrap().pending_posts.clear();
+
+    // フォローとその解除。
+    add_contact_core(&b.state, &a_hex).unwrap();
+    social::send_follow_notice(&b.state, gen_of(&b.state), &hex_to_account(&a_hex).unwrap()).unwrap();
+    poll_messages_core(&a.state).unwrap();
+    assert_eq!(a.state.app_data.lock().unwrap().followers.len(), 1);
+    social::send_unfollow_notice(&b.state, gen_of(&b.state), &hex_to_account(&a_hex).unwrap()).unwrap();
+    poll_messages_core(&a.state).unwrap();
+    assert!(a.state.app_data.lock().unwrap().followers.is_empty());
+    // 前に置かれた確かめられない名乗り(B の端末でない鍵)は、本物のフォローを待たせない。
+    // 本物を確かめて反映したら、同じアカウントの前の名乗りは置き換えられて外れる。
+    a.state
+        .app_data
+        .lock()
+        .unwrap()
+        .pending_claims
+        .push(social::Claim::Follow(b_hex.clone(), "ab".repeat(32)));
+    social::send_follow_notice(&b.state, gen_of(&b.state), &hex_to_account(&a_hex).unwrap()).unwrap();
+    poll_messages_core(&a.state).unwrap();
+    {
+        let d = a.state.app_data.lock().unwrap();
+        assert_eq!(d.followers.len(), 1, "偽の名乗りが本物のフォローを止めない");
+        assert!(d.pending_claims.is_empty(), "置き換えられた名乗りは外れる: {:?}", d.pending_claims.len());
+    }
+    social::send_unfollow_notice(&b.state, gen_of(&b.state), &hex_to_account(&a_hex).unwrap()).unwrap();
+    poll_messages_core(&a.state).unwrap();
+    assert!(a.state.app_data.lock().unwrap().followers.is_empty());
+
+    // 削除: B(フォロー中)のタイムラインから消え、ノードの中身も置き換わる。
+    fetch_timeline_core(&b.state).unwrap();
+    assert!(social::timeline_view(&b.state, &b_hex).unwrap().iter().any(|p| p.key == key));
+    // 削除の時点でつながっていないノードが持つ元の投稿(後で印に置き換わることを確かめる)。
+    let original = {
+        let k = social::parse_post_key(&key).unwrap();
+        let nk = kamelio_client::social::post_key(&k.author, &k.device, k.key_seq);
+        let (_, bytes) = handle.lock().unwrap().objects.get(kamelio_net::protocol::objkind::POST, &nk, now()).unwrap();
+        (nk, bytes)
+    };
+    extras::delete_post_core(&a.state, key.clone()).unwrap();
+    fetch_timeline_core(&b.state).unwrap();
+    assert!(!social::timeline_view(&b.state, &b_hex).unwrap().iter().any(|p| p.key == key));
+    assert!(!social::timeline_view(&a.state, &a_hex).unwrap().iter().any(|p| p.key == key));
+    let page = social::public_timeline_core(&b.state, None).unwrap();
+    assert!(page.posts.iter().all(|p| p.key != key), "削除した投稿は一覧に出ない");
+    {
+        let k = social::parse_post_key(&key).unwrap();
+        let nk = kamelio_client::social::post_key(&k.author, &k.device, k.key_seq);
+        let mut n = handle.lock().unwrap();
+        let (ver, obj) = n.objects.get(kamelio_net::protocol::objkind::POST, &nk, now()).unwrap();
+        assert_eq!((ver, obj.as_slice()), (2, extras::DELETED_MARKER));
+    }
+    // 削除した投稿は期限延長で置き直さない(置き直そうとして失敗にもならない)。
+    // 削除の時点でつながらなかったノードにも、延長の機会に削除の印が届く。
+    let (node2, handle2) = start_node_with_handle();
+    handle2
+        .lock()
+        .unwrap()
+        .objects
+        .put(kamelio_net::protocol::objkind::POST, &original.0, 1, original.1.clone(), now() + 86400, now())
+        .unwrap();
+    // 身元(ルート鍵・端末リスト)は識別情報の定期的な出し直しで届いている(ノードは削除の投稿を
+    // 確かめてからでないと削除の印を受け付けない)。
+    {
+        let acc = hex_to_account(&a_hex).unwrap();
+        let mut n1 = handle.lock().unwrap();
+        let mut n2 = handle2.lock().unwrap();
+        for kind in [kamelio_net::protocol::objkind::ROOT_KEY, kamelio_net::protocol::objkind::DEVICE_LIST] {
+            let (v, b) = n1.objects.get(kind, &acc, now()).unwrap();
+            n2.objects.put(kind, &acc, v, b, now() + 86400, now()).unwrap();
+        }
+    }
+    a.state.app_data.lock().unwrap().nodes.push(node2.clone());
+    refresh_own_posts(&a.state).unwrap();
+    {
+        let mut n2 = handle2.lock().unwrap();
+        let (ver, obj) = n2.objects.get(kamelio_net::protocol::objkind::POST, &original.0, now()).unwrap();
+        assert_eq!((ver, obj.as_slice()), (2, extras::DELETED_MARKER));
+    }
+
+    // 固定投稿(プロフィールの拡張)。
+    let pinned = social::publish_post_core(&a.state, "固定する投稿", Vec::new()).unwrap();
+    let pkey = social::cached_key(&pinned);
+    extras::pin_post_core(&a.state, &pkey, None).unwrap();
+    let acc = hex_to_account(&a_hex).unwrap();
+    let node_pin = || {
+        let mut conn = NodeClient::connect(&node).unwrap();
+        let root = Client::fetch_root_key(&mut conn, &acc).unwrap().unwrap();
+        let ext = Client::fetch_profile_ext(&mut conn, &acc, &root).unwrap().unwrap();
+        // 他人の投稿は固定として扱わない。
+        assert!(extras::sanitize_ext(&b_hex, &ext.header_ref, &ext.pinned).1.is_empty());
+        extras::sanitize_ext(&a_hex, &ext.header_ref, &ext.pinned).1
+    };
+    assert_eq!(node_pin(), pkey);
+    // 削除した投稿は固定できない。
+    assert_eq!(
+        extras::pin_post_core(&a.state, &key, None),
+        Err("削除した投稿は固定できません".to_string())
+    );
+    // 固定が別の投稿なら、削除した投稿の「固定を外す」はそのまま残す。
+    extras::publish_profile_ext_with(&a.state, Some(extras::ExtChange::Unpin(key.clone())), None, None).unwrap();
+    // 操作を始めた後にアカウントが切り替わっていたら、拡張も投稿も出さない(別のアカウントの
+    // 署名で元のアカウントの投稿キーを出すと結びつきが分かる)。
+    let stale = gen_of(&a.state).wrapping_sub(1);
+    assert_eq!(
+        extras::publish_profile_ext_with(&a.state, Some(extras::ExtChange::Unpin(key.clone())), None, Some(stale)),
+        Err(social::ACCOUNT_SWITCHED.to_string())
+    );
+    let seq_before = a.state.client.lock().unwrap().as_ref().unwrap().feed_sequence().0;
+    assert_eq!(
+        social::publish_post_with(&a.state, "x", vec![], None, Some(stale), &[]).err(),
+        Some(social::ACCOUNT_SWITCHED.to_string())
+    );
+    assert_eq!(a.state.client.lock().unwrap().as_ref().unwrap().feed_sequence().0, seq_before);
+    assert_eq!(node_pin(), pkey);
+    assert_eq!(a.state.app_data.lock().unwrap().pinned_post, pkey);
+    // 固定中の投稿を削除すると、手元とノードの両方で固定が外れる。
+    extras::delete_post_core(&a.state, pkey.clone()).unwrap();
+    assert!(a.state.app_data.lock().unwrap().pinned_post.is_empty());
+    assert!(node_pin().is_empty());
 }

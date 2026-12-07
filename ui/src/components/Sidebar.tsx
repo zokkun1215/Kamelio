@@ -1,6 +1,6 @@
-import React from "react";
 import { NavLink, useNavigate } from "react-router-dom";
 import { Icon, type IconName } from "./Icon";
+import { Logo } from "./Logo";
 import { Avatar } from "./Avatar";
 import { Button } from "./Button";
 import { shortId, useUiStore } from "../store";
@@ -12,6 +12,7 @@ export const NAV_ITEMS: { to: string; icon: IconName; label: string }[] = [
   { to: "/notifications", icon: "notifications", label: "通知" },
   { to: "/messages", icon: "messages", label: "メッセージ" },
   { to: "/groups", icon: "groups", label: "グループ" },
+  { to: "/lists", icon: "list", label: "リスト" },
   { to: "/profile", icon: "profile", label: "プロフィール" },
   { to: "/settings", icon: "settings", label: "設定" },
 ];
@@ -43,7 +44,7 @@ export function Sidebar({ collapsed }: { collapsed: boolean }) {
           aria-label="kamelio"
           style={{ padding: 12, display: "inline-flex", color: "var(--text-primary)" }}
         >
-          <Icon name="logo" size={30} />
+          <Logo size={30} />
         </div>
         <nav aria-label="メインメニュー">
           {NAV_ITEMS.map((item) => (

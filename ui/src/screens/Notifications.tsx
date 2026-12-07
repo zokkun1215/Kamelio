@@ -3,19 +3,22 @@ import { useNavigate } from "react-router-dom";
 import { ScreenHeader } from "../components/ScreenHeader";
 import { Avatar } from "../components/Avatar";
 import { Icon, type IconName } from "../components/Icon";
-import { ago, fullDateTime } from "../format";
+import { ago, fullDateTime, logFailure, reportQuiet } from "../format";
 import { postPath } from "../components/PostCard";
 import { useUiStore } from "../store";
 import { listNotifications, markNotificationsRead, type NotifInfo } from "../backend";
 
-// 通知は手元で導出する(フォロー中のアカウントの投稿に含まれる、あなたの投稿への
-// いいね・返信・リポスト、グループの招待、端末のリンクなど)。ノードは通知の存在を知らない。
+// 通知は手元で導出する(あなたの投稿へのいいね・返信・リポスト・引用、メンション、フォロー、
+// グループの招待、端末のリンクなど)。反応した相手のアプリが E2EE で知らせ、届いた知らせは
+// 相手の端末リストと投稿の署名で確かめる。ノードは通知の存在を知らない。
 
 const KIND_META: Record<string, { icon: IconName; color: string }> = {
   like: { icon: "like-filled", color: "var(--pink)" },
   follow: { icon: "profile", color: "var(--blue)" },
   reply: { icon: "reply", color: "var(--blue)" },
   repost: { icon: "repost", color: "var(--green)" },
+  quote: { icon: "quote", color: "var(--green)" },
+  mention: { icon: "at", color: "var(--blue)" },
   group_invite: { icon: "groups", color: "var(--blue)" },
   group_removed: { icon: "groups", color: "var(--text-secondary)" },
   device_linked: { icon: "devices", color: "var(--green)" },
@@ -34,6 +37,10 @@ function describe(n: NotifInfo): React.ReactNode {
       return <>{name} さんがあなたの投稿に返信しました</>;
     case "repost":
       return <>{name} さんがあなたの投稿をリポストしました</>;
+    case "quote":
+      return <>{name} さんがあなたの投稿を引用しました</>;
+    case "mention":
+      return <>{name} さんがあなたをメンションしました</>;
     case "group_invite":
       return <>{name} さんがあなたをグループに招待しました</>;
     case "group_removed":
@@ -57,8 +64,11 @@ export function NotificationsScreen() {
     const load = () =>
       listNotifications()
         .then((n) => alive && setItems(n))
-        .catch(() => alive && setItems((x) => x ?? []));
-    void load().then(() => markNotificationsRead().then(refreshBadges).catch(() => {}));
+        .catch((e) => {
+          reportQuiet("listNotifications", e);
+          if (alive) setItems((x) => x ?? []);
+        });
+    void load().then(() => markNotificationsRead().then(refreshBadges).catch(logFailure("markNotificationsRead")));
     const t = setInterval(() => void load(), 30000);
     return () => {
       alive = false;
@@ -79,7 +89,7 @@ export function NotificationsScreen() {
       {items !== null && items.length === 0 && (
         <div className="empty-state">
           <strong>通知はまだありません</strong>
-          新しいフォロワーや、フォロー中のアカウントからのいいね・返信・リポスト、グループへの招待がここに表示されます。
+          新しいフォロワー、あなたの投稿へのいいね・返信・リポスト・引用、メンション、グループへの招待がここに表示されます。
         </div>
       )}
       {(items ?? []).map((n) => {
@@ -109,7 +119,7 @@ export function NotificationsScreen() {
             <div style={{ flex: 1, minWidth: 0 }}>
               {n.actor && <Avatar name={n.actor_name || "?"} seed={n.actor} avatarRef={n.actor_avatar} size={32} />}
               <div style={{ marginTop: n.actor ? 8 : 0, fontSize: 15, lineHeight: "20px" }}>{describe(n)}</div>
-              {n.kind === "reply" && n.text && (
+              {(n.kind === "reply" || n.kind === "quote" || n.kind === "mention") && n.text && (
                 <div style={{ color: "var(--text-secondary)", fontSize: 15, marginTop: 4, overflowWrap: "anywhere" }}>{n.text}</div>
               )}
               <time

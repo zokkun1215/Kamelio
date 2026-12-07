@@ -15,6 +15,7 @@ pub mod journal;
 pub mod node;
 pub mod objects;
 pub mod pow;
+pub mod reactions;
 pub mod recent;
 
 pub use node::{

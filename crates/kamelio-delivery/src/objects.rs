@@ -210,7 +210,9 @@ impl ObjectStore {
     /// 既に同じ内容が保管されていれば、版に関係なく期限だけを延ばす
     /// (`max(既存, 新)`)。内容が変わり得ないので版の単調性は意味を持たず、
     /// 第三者が最大の版・短い期限で置き直しても、正当な所有者の延長を
-    /// 締め出せないようにする。内容が異なる・未保管なら通常の [`Self::put`] と同じ。
+    /// 締め出せないようにする。**版は上げない**(無認証の再 put で版を上げられると、
+    /// 投稿を版 1 として扱う索引から外され、著者の削除の印(版 2)も拒否される)。
+    /// 内容が異なる・未保管なら通常の [`Self::put`] と同じ。
     /// 内容とキーの対応の検査は呼び出し側の責任。
     pub fn put_immutable(
         &mut self,
@@ -228,7 +230,6 @@ impl ObjectStore {
         if let Some(existing) = self.objects.get_mut(&k) {
             if existing.expires_at > now && existing.object == object {
                 existing.expires_at = existing.expires_at.max(expires_at);
-                existing.version = existing.version.max(version);
                 return Ok(());
             }
         }
@@ -571,6 +572,11 @@ mod tests {
         store.put_immutable(5, b"k", 1, b"v".to_vec(), 5000, 1000).unwrap();
         store.put_immutable(5, b"k", 1, b"v".to_vec(), 1020, 1000).unwrap();
         assert!(store.get(5, b"k", 4999).is_some());
+        // 同じ内容の再 put で版は上がらない。
+        store.put_immutable(6, b"k", 1, b"v".to_vec(), 1010, 1000).unwrap();
+        store.put_immutable(6, b"k", 99, b"v".to_vec(), 1020, 1000).unwrap();
+        assert_eq!(store.get(6, b"k", 1001).map(|(v, _)| v), Some(1));
+        store.put(6, b"k", 2, b"m".to_vec(), 1020, 1000).unwrap();
         // 異なる内容は通常の版規則に従う。
         assert!(store.put_immutable(5, b"k", 2, b"w".to_vec(), 2000, 1000).is_err());
         // 期限の上限は同じく適用する。

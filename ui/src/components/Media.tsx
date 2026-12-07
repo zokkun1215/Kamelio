@@ -1,5 +1,6 @@
 import React from "react";
 import { getMedia } from "../backend";
+import { reportQuiet } from "../format";
 import { Icon } from "./Icon";
 
 // 暗号化添付(画像)の表示。参照からホストが取得・復号したデータ URL を
@@ -54,7 +55,10 @@ export function useMedia(ref?: string | null): { url: string | null; failed: boo
     setState({ url: null, failed: false });
     load(ref)
       .then((url) => alive && setState({ url, failed: false }))
-      .catch(() => alive && setState({ url: null, failed: true }));
+      .catch((e) => {
+        reportQuiet("getMedia", e);
+        if (alive) setState({ url: null, failed: true });
+      });
     return () => {
       alive = false;
     };
@@ -93,14 +97,37 @@ function Lightbox({ url, onClose }: { url: string; onClose: () => void }) {
       >
         <Icon name="close" size={20} />
       </button>
+      {/* 動画はタイルでその場で再生するので、拡大表示は画像だけ。 */}
       <img src={url} alt="" style={{ maxWidth: "100%", maxHeight: "100%", objectFit: "contain" }} onClick={(e) => e.stopPropagation()} />
     </div>
+  );
+}
+
+/** データ URL が動画か。 */
+export function isVideo(url: string): boolean {
+  return url.startsWith("data:video/");
+}
+
+/** 添付の中身(画像・動画)をそのまま出す。 */
+export function MediaPreview({ src, style }: { src: string; style?: React.CSSProperties }) {
+  return isVideo(src) ? (
+    <video src={src} muted playsInline controls style={{ width: "100%", height: "100%", objectFit: "cover", display: "block", ...style }} />
+  ) : (
+    <img src={src} alt="" style={{ width: "100%", height: "100%", objectFit: "cover", display: "block", ...style }} />
   );
 }
 
 function MediaTile({ refStr, height }: { refStr: string; height: number }) {
   const { url, failed } = useMedia(refStr);
   const [open, setOpen] = React.useState(false);
+  if (url && isVideo(url)) {
+    // 動画はその場で再生する(拡大表示はしない)。
+    return (
+      <div onClick={(e) => e.stopPropagation()} style={{ width: "100%", height, background: "#000" }}>
+        <video src={url} controls playsInline preload="metadata" style={{ width: "100%", height: "100%", objectFit: "contain", display: "block" }} />
+      </div>
+    );
+  }
   return (
     <>
       <button
@@ -136,6 +163,17 @@ function MediaTile({ refStr, height }: { refStr: string; height: number }) {
       </button>
       {open && url && <Lightbox url={url} onClose={() => setOpen(false)} />}
     </>
+  );
+}
+
+/** プロフィールのヘッダー画像(無ければ単色)。 */
+export function ProfileBanner({ headerRef, src }: { headerRef?: string | null; src?: string | null }) {
+  const { url } = useMedia(src ? null : headerRef || null);
+  const shown = src || url;
+  return (
+    <div style={{ height: 200, backgroundColor: "#1a2633", overflow: "hidden" }}>
+      {shown && !isVideo(shown) && <img src={shown} alt="" style={{ width: "100%", height: "100%", objectFit: "cover", display: "block" }} />}
+    </div>
   );
 }
 
@@ -201,6 +239,31 @@ export async function prepareImage(file: File, maxDim = 2048): Promise<string> {
   if (!ctx) throw new Error("画像を変換できませんでした");
   ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
   return canvas.toDataURL("image/jpeg", 0.85);
+}
+
+/** 動画の上限(エンジンの添付の上限と同じ)。 */
+export const MAX_VIDEO_BYTES = 12 * 1024 * 1024;
+/** GIF をそのまま送る上限(アニメーションを保つ)。 */
+const MAX_GIF_BYTES = 5 * 1024 * 1024;
+
+/**
+ * 選んだファイル(画像・動画)を送れるデータ URL にする。動画(MP4・WebM)と GIF は
+ * そのまま、ほかの画像は `prepareImage` で整える。
+ */
+export async function prepareMedia(file: File): Promise<string> {
+  const read = () =>
+    new Promise<string>((resolve, reject) => {
+      const r = new FileReader();
+      r.onload = () => resolve(String(r.result));
+      r.onerror = () => reject(new Error("read failed"));
+      r.readAsDataURL(file);
+    });
+  if (file.type === "video/mp4" || file.type === "video/webm") {
+    if (file.size > MAX_VIDEO_BYTES) throw new Error("動画は 12 MB までです");
+    return read();
+  }
+  if (file.type === "image/gif" && file.size <= MAX_GIF_BYTES) return read();
+  return prepareImage(file);
 }
 
 /** アバター用: 中央を正方形に切り抜いて縮める。 */

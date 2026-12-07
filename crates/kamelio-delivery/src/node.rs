@@ -213,11 +213,15 @@ pub struct MailboxNode {
     /// 公開オブジェクトストア(§7.2/§19.1)。
     pub objects: crate::objects::ObjectStore,
 
-    /// ピア交換で知ったノードアドレスと最終確認時刻。
+    /// ピア交換で知ったノードアドレス。
     ///
-    /// 認証なしで誰でも告知できるため、内容は可用性レベルの
-    /// ベストエフォート。件数は有界で、溢れたら最も古いものから追い出す。
-    peers: std::collections::HashMap<String, u64>,
+    /// 告知は認証なしで誰でもできるため、告知されたアドレスはまず「未確認」として
+    /// 保留し、このノード自身がつながることを確かめてから一覧(`list_peers`)に載せる
+    /// (偽のアドレスを流し続けて、クライアントの探索を偽物で使い切らせない)。
+    peers: std::collections::HashMap<String, PeerInfo>,
+    /// 未確認の .onion アドレスも一覧の後ろに載せるか(Tor を使えず自分では確かめられない
+    /// ノード。載せないと .onion のノードがこのノードを通って広まらない)。
+    list_unverified_onions: bool,
 
     /// 永続化ジャーナル(`journal::open_node` で開いた場合のみ)。
     journal: Option<crate::journal::Journal>,
@@ -225,19 +229,53 @@ pub struct MailboxNode {
     sync_ticket: Option<crate::journal::SyncTicket>,
     /// ピア表に入れないアドレス(小文字)。
     excluded_peers: std::collections::HashSet<String>,
+    /// 確かめられずに外したアドレス(小文字)→ 受け付けない期限。
+    rejected_peers: HashMap<String, u64>,
     /// 運用者が配信を拒否する公開オブジェクトのキー接頭辞(§23.4)。
     denied_prefixes: Vec<Vec<u8>>,
     /// 新規登録に要求する計算証明のビット数(0 = 要求しない)。
     register_pow_bits: u8,
     /// 「みんなの投稿」の索引(メモリ上のみ。起動時に `rebuild_recent` で作り直す)。
     recent: crate::recent::RecentIndex,
+    /// 反応の数の索引(メモリ上のみ。起動時に `rebuild_reactions` で作り直す)。
+    reactions: crate::reactions::ReactionIndex,
     /// 著者ごとの直近の取り込み直し(端末リストの中身の指紋, 時刻)。同じ端末リストでの
     /// 繰り返し(版だけ変えた再 put)で検証をやり直させない。
-    backlog_checked: HashMap<[u8; 32], (u64, u64)>,
+    backlog_checked: HashMap<[u8; 32], BacklogCheck>,
+    /// 著者ごとの、取り込み直しで確かめられなかった投稿のキー(端末リストの指紋つき)。同じ
+    /// 端末リストでは確かめ直さない(第三者が著者の接頭辞に置いた偽の投稿で、取り込み直しの
+    /// 枠を毎回使わせない)。
+    backlog_rejected: HashMap<[u8; 32], (u64, std::collections::HashSet<Vec<u8>>)>,
 }
 
-/// `MailboxNode::listed_backlog` の結果(ルート鍵, 端末リスト, [(キー, 投稿)])。
-pub type ListedBacklog = (Vec<u8>, Vec<u8>, Vec<(Vec<u8>, Vec<u8>)>);
+/// 著者ごとの、最後に取り込み直した時の記録。
+#[derive(Clone, Copy)]
+struct BacklogCheck {
+    /// 端末リストの中身の指紋。
+    fingerprint: u64,
+    /// 間隔の起点(この時刻から `MIN_INTERVAL_SECS` の間に指紋が変わった回数を数える)。
+    window_at: u64,
+    /// 起点の後に指紋が変わって取り込み直した回数。
+    changes: u8,
+    /// 最後に取り込み直した時刻。
+    at: u64,
+    /// 反応の投稿が 1 回の上限を超えて残っている(間隔を待たずに続きを取り込む)。
+    more: bool,
+}
+
+/// `MailboxNode::listed_backlog` の結果。
+pub struct ListedBacklog {
+    pub root: Vec<u8>,
+    pub devices: Vec<u8>,
+    /// 端末リストの中身の指紋(確かめられなかった投稿を `backlog_rejected` で知らせるとき用)。
+    pub fingerprint: u64,
+    /// 「みんなの投稿」にまだ載っていない掲載希望の投稿(新しい順)[(キー, 投稿)]。
+    pub listed: Vec<(Vec<u8>, Vec<u8>)>,
+    /// 反応の数にまだ入っていない、反応を含む投稿(古い順 — 取り消しが後の操作として効く)。
+    pub reactions: Vec<(Vec<u8>, Vec<u8>)>,
+    /// 反応の投稿がまだ残っている(続けて `listed_backlog` を呼べば次の分を返す)。
+    pub more: bool,
+}
 
 impl Default for MailboxNode {
     fn default() -> Self {
@@ -245,10 +283,60 @@ impl Default for MailboxNode {
     }
 }
 
+/// 削除の印(投稿を置き換える中身)。投稿のキーに版 2 以上で置けるのはこれだけ。
+pub const DELETED_MARKER: &[u8] = b"kamelio-deleted";
+/// 削除の印の版(保管中の版が上がっていた投稿は、ノードがその次の版で置き換える)。
+pub const DELETED_MARKER_VERSION: u64 = 2;
+
 /// ピアテーブルの上限件数。
 pub const MAX_PEERS: usize = 2048;
 /// 1 回の告知で受け付けるアドレスの上限。
 pub const MAX_ANNOUNCE_BATCH: usize = 64;
+/// 1 回の告知で新しく保留に入れるアドレスの上限(既知のアドレスの告知は数えない)。
+pub const MAX_NEW_PER_ANNOUNCE: usize = 16;
+/// 未確認(保留中)のアドレスの上限。溢れたら無作為に追い出す(古い順だと、偽のアドレスを
+/// 流し続けるだけで確かめる前の本物を必ず押し出せる)。
+pub const MAX_UNVERIFIED_PEERS: usize = 256;
+/// 自分で確かめられない未確認の .onion を一覧に載せる上限。
+pub const MAX_UNVERIFIED_LISTED: usize = 32;
+/// 未確認のアドレスを諦めるまでの失敗回数。
+const PEER_FAILS_UNVERIFIED: u8 = 2;
+/// 確認済みのアドレスを外すまでの連続失敗回数(一時的な障害では外さない)。
+const PEER_FAILS_VERIFIED: u8 = 6;
+/// 未確認のアドレスを保留しておく期間(最初に告知されてから)。Tor を使えないノードは .onion を
+/// 確かめられず、失敗でも外れないので、期間で入れ替える(本物は告知し直されて戻る)。
+const UNVERIFIED_TTL_SECS: u64 = 24 * 3600;
+/// 確かめられずに外したアドレスを、告知されても受け付けない期間(告知し直すだけで任意の
+/// ホストへ接続を繰り返させない)。
+const REJECTED_PEER_TTL_SECS: u64 = 6 * 3600;
+/// 外したアドレスの記録の上限。
+const MAX_REJECTED_PEERS: usize = 4096;
+
+/// ピア表の 1 件。
+#[derive(Clone, Copy, Debug, Default)]
+struct PeerInfo {
+    /// 最後につながることを確かめた時刻(0 = まだ確かめていない)。
+    verified_at: u64,
+    /// 最後に告知された時刻(未確認のものの目安)。
+    seen_at: u64,
+    /// 最初に告知された時刻(未確認のものを保留しておく期間の起点。告知し直しでは延びない)。
+    added_at: u64,
+    /// 続けて確かめられなかった回数。
+    fails: u8,
+    /// 運用者の指定(シード・自分の公開アドレス)。確かめずに載せ、失敗でも外さない。
+    trusted: bool,
+}
+
+impl PeerInfo {
+    fn listed(&self) -> bool {
+        self.trusted || self.verified_at > 0
+    }
+}
+
+fn is_onion_addr(addr: &str) -> bool {
+    addr.rsplit_once(':')
+        .is_some_and(|(h, _)| h.to_ascii_lowercase().ends_with(".onion"))
+}
 
 /// 自動発見(ピア交換)で受け取ったアドレスに接続してよいか。
 ///
@@ -381,13 +469,17 @@ impl MailboxNode {
             last_consumed_sweep: None,
             objects: crate::objects::ObjectStore::new(),
             peers: HashMap::new(),
+            list_unverified_onions: false,
             journal: None,
             sync_ticket: None,
             excluded_peers: std::collections::HashSet::new(),
+            rejected_peers: HashMap::new(),
             denied_prefixes: Vec::new(),
             register_pow_bits: 0,
             recent: crate::recent::RecentIndex::new(),
+            reactions: crate::reactions::ReactionIndex::new(),
             backlog_checked: HashMap::new(),
+            backlog_rejected: HashMap::new(),
         }
     }
 
@@ -473,36 +565,178 @@ impl MailboxNode {
         self.excluded_peers.insert(addr.to_ascii_lowercase());
     }
 
+    /// 告知されたアドレスを未確認として保留する(一覧にはまだ載せない)。外から到達できない
+    /// アドレス(ループバック・プライベート・`localhost` など)は、このノードが確かめに行けない
+    /// (行ってはいけない)ので受け付けない。
     pub fn announce_peers<I: IntoIterator<Item = String>>(&mut self, addrs: I, now: u64) {
+        // 保留の期間を過ぎた未確認のものを外す(確かめられないまま居座らせない)。
+        self.peers
+            .retain(|_, p| p.listed() || now < p.added_at.saturating_add(UNVERIFIED_TTL_SECS));
+        self.rejected_peers.retain(|_, until| now < *until);
+        let mut added = 0usize;
         for a in addrs.into_iter().take(MAX_ANNOUNCE_BATCH) {
+            let lower = a.to_ascii_lowercase();
+            if !routable_discovered_addr(&a)
+                || self.excluded_peers.contains(&lower)
+                || self.rejected_peers.contains_key(&lower)
+            {
+                continue;
+            }
+            if let Some(p) = self.peers.get_mut(&a) {
+                p.seen_at = now;
+                continue;
+            }
+            if added >= MAX_NEW_PER_ANNOUNCE {
+                continue;
+            }
+            added += 1;
+            self.peers.insert(a, PeerInfo { seen_at: now, added_at: now, ..PeerInfo::default() });
+        }
+        self.bound_peers();
+    }
+
+    /// 運用者が指定したアドレス(シード・自分の公開アドレス)を確認済みとして載せる。
+    pub fn add_trusted_peers<I: IntoIterator<Item = String>>(&mut self, addrs: I, now: u64) {
+        for a in addrs {
             if !valid_node_addr(&a) || self.excluded_peers.contains(&a.to_ascii_lowercase()) {
                 continue;
             }
-            self.peers.insert(a, now);
+            self.rejected_peers.remove(&a.to_ascii_lowercase());
+            let p = self.peers.entry(a).or_default();
+            p.trusted = true;
+            p.verified_at = p.verified_at.max(now);
+            p.seen_at = p.seen_at.max(now);
         }
-        // 上限を超えたら古い順に間引く。
-        while self.peers.len() > MAX_PEERS {
-            if let Some(oldest) = self
+        self.bound_peers();
+    }
+
+    /// このノードがつながることを確かめた(一覧に載せる)。
+    pub fn peer_reachable(&mut self, addr: &str, now: u64) {
+        if !valid_node_addr(addr) || self.excluded_peers.contains(&addr.to_ascii_lowercase()) {
+            return;
+        }
+        self.rejected_peers.remove(&addr.to_ascii_lowercase());
+        let p = self.peers.entry(addr.to_string()).or_default();
+        p.verified_at = now;
+        p.seen_at = p.seen_at.max(now);
+        p.fails = 0;
+        self.bound_peers();
+    }
+
+    /// つながらなかった。未確認のものは 2 回、確認済みのものは続けて 6 回で外す
+    /// (運用者の指定は外さない)。外したものはしばらく告知されても受け付けない。
+    pub fn peer_unreachable(&mut self, addr: &str, now: u64) {
+        let Some(p) = self.peers.get_mut(addr) else { return };
+        p.fails = p.fails.saturating_add(1);
+        let limit = if p.verified_at > 0 { PEER_FAILS_VERIFIED } else { PEER_FAILS_UNVERIFIED };
+        if !p.trusted && p.fails >= limit {
+            self.peers.remove(addr);
+            if self.rejected_peers.len() >= MAX_REJECTED_PEERS {
+                self.rejected_peers.retain(|_, until| now < *until);
+                if self.rejected_peers.len() >= MAX_REJECTED_PEERS {
+                    self.rejected_peers.clear();
+                }
+            }
+            self.rejected_peers
+                .insert(addr.to_ascii_lowercase(), now.saturating_add(REJECTED_PEER_TTL_SECS));
+        }
+    }
+
+    /// 自分では確かめられない未確認の .onion も一覧に載せるか(Tor を使えないノード)。
+    pub fn set_list_unverified_onions(&mut self, on: bool) {
+        self.list_unverified_onions = on;
+    }
+
+    /// 件数の上限を保つ。未確認のものは無作為に、全体は確かめた時刻の古いものから外す
+    /// (運用者の指定は外さない)。
+    fn bound_peers(&mut self) {
+        let unverified: Vec<String> = self
+            .peers
+            .iter()
+            .filter(|(_, p)| !p.listed())
+            .map(|(a, _)| a.clone())
+            .collect();
+        if unverified.len() > MAX_UNVERIFIED_PEERS {
+            let mut keyed: Vec<(u64, String)> = unverified
+                .into_iter()
+                .map(|a| (u64::from_le_bytes(kamelio_crypto::rng::random_bytes::<8>()), a))
+                .collect();
+            keyed.sort_unstable();
+            for (_, a) in keyed.into_iter().skip(MAX_UNVERIFIED_PEERS) {
+                self.peers.remove(&a);
+            }
+        }
+        if self.peers.len() > MAX_PEERS {
+            let mut order: Vec<(u64, String)> = self
                 .peers
                 .iter()
-                .min_by_key(|(_, t)| *t)
-                .map(|(a, _)| a.clone())
-            {
-                self.peers.remove(&oldest);
-            } else {
-                break;
+                .filter(|(_, p)| !p.trusted)
+                .map(|(a, p)| (p.verified_at.max(p.seen_at), a.clone()))
+                .collect();
+            order.sort_unstable();
+            let excess = self.peers.len() - MAX_PEERS;
+            for (_, a) in order.into_iter().take(excess) {
+                self.peers.remove(&a);
             }
         }
     }
 
-    /// 既知のピアアドレス一覧(新しい順)。
+    /// クライアントに返すピアアドレスの一覧: 確かめたもの(確かめた時刻の新しい順)。
+    /// Tor を使えないノードは、その後ろに未確認の .onion を少しだけ足す。
     pub fn list_peers(&self) -> Vec<String> {
-        let mut v: Vec<(&String, &u64)> = self.peers.iter().collect();
-        v.sort_by_key(|(_, t)| std::cmp::Reverse(*t));
-        v.into_iter().map(|(a, _)| a.clone()).collect()
+        let mut v: Vec<(u64, &String)> = self
+            .peers
+            .iter()
+            .filter(|(_, p)| p.listed())
+            .map(|(a, p)| (p.verified_at, a))
+            .collect();
+        v.sort_by(|a, b| b.cmp(a));
+        let mut out: Vec<String> = v.into_iter().map(|(_, a)| a.clone()).collect();
+        if self.list_unverified_onions {
+            // 無作為に選ぶ(告知の新しい順だと、偽のアドレスを告知し続けるだけで枠を占められる)。
+            let mut onions: Vec<(u64, &String)> = self
+                .peers
+                .iter()
+                .filter(|(a, p)| !p.listed() && is_onion_addr(a))
+                .map(|(a, _)| (u64::from_le_bytes(kamelio_crypto::rng::random_bytes::<8>()), a))
+                .collect();
+            onions.sort_unstable();
+            out.extend(onions.into_iter().take(MAX_UNVERIFIED_LISTED).map(|(_, a)| a.clone()));
+        }
+        out
     }
 
-    /// ピアを 1 件除去する(ゴシップで到達不能だったものの掃除用)。
+    /// ゴシップの相手: 確かめたものを確かめた時刻の古い順に `verified` 件(順に巡回する)と、
+    /// 未確認のものを無作為に `unverified` 件。`usable` で接続しないもの(自分自身・Tor を
+    /// 使えないノードの .onion など)を件数に数える前に除く(除かないと、確かめ直されずに
+    /// 古いままのそれらが毎回の枠を占め続ける)。
+    pub fn gossip_targets(
+        &self,
+        verified: usize,
+        unverified: usize,
+        usable: impl Fn(&str) -> bool,
+    ) -> (Vec<String>, Vec<String>) {
+        let mut v: Vec<(u64, &String)> = self
+            .peers
+            .iter()
+            .filter(|(a, p)| p.listed() && usable(a))
+            .map(|(a, p)| (p.verified_at, a))
+            .collect();
+        v.sort();
+        let mut u: Vec<(u64, &String)> = self
+            .peers
+            .iter()
+            .filter(|(a, p)| !p.listed() && usable(a))
+            .map(|(a, _)| (u64::from_le_bytes(kamelio_crypto::rng::random_bytes::<8>()), a))
+            .collect();
+        u.sort();
+        (
+            v.into_iter().take(verified).map(|(_, a)| a.clone()).collect(),
+            u.into_iter().take(unverified).map(|(_, a)| a.clone()).collect(),
+        )
+    }
+
+    /// ピアを 1 件除去する。
     pub fn remove_peer(&mut self, addr: &str) {
         self.peers.remove(addr);
     }
@@ -922,6 +1156,53 @@ impl MailboxNode {
         if self.is_denied(key) {
             return Err(DeliveryError::Denied);
         }
+        // 投稿は不変(版 1)。版 2 以上(削除の印)は、著者が署名した削除の投稿をこのノードが
+        // 確かめた投稿にだけ受け付ける。put は無認証なので、これが無いと第三者が他人の投稿を
+        // 印で置き換えて「みんなの投稿」・検索・反応の数から消し、版 1 の置き直しも拒否させられる。
+        let is_post = kind == crate::recent::kinds::POST;
+        let mut version = version;
+        // put が失敗したときに戻す保管中の版・期限(下の版の付け替えはジャーナルに残らないので、
+        // 失敗したままメモリだけ変えておくと再起動の前後で食い違う)。
+        let mut revert: Option<(u64, u64)> = None;
+        // 版 0 の投稿は受け付けない(版 1 だけを扱う「みんなの投稿」・検索・反応の数から外れる。
+        // 他人の投稿を同じ中身の版 0 で先に置かれると、著者の版 1 の put は同じ内容の再 put として
+        // 期限の延長になり、版 0 のまま載らなくなる)。
+        if is_post && version == 0 {
+            return Err(DeliveryError::ProofInvalid);
+        }
+        if is_post && version > 1 {
+            // 版 2 以上に置けるのは削除の印だけ(任意の中身を大きな版で置かれると、著者の印が
+            // 版の巻き戻しとして拒否され、そのキーを乗っ取られる)。版はノードが決める。
+            if object.as_slice() != DELETED_MARKER {
+                return Err(DeliveryError::ProofInvalid);
+            }
+            let stored = self
+                .objects
+                .stored(kind, key)
+                .map(|o| (o.version, o.object.as_slice() == DELETED_MARKER, o.expires_at));
+            match stored {
+                // 既に保管中の印の再 put(期限の延長だけ)は確かめ直さない(再起動で削除の索引から
+                // 外れても、著者が印を延長できるように)。
+                Some((v, true, _)) => version = v,
+                _ => {
+                    if !self.reactions.author_deleted(key) {
+                        return Err(DeliveryError::ProofInvalid);
+                    }
+                    // 著者の削除を確かめた投稿は、保管中の版に関係なく印で置き換える(以前の
+                    // `put_immutable` は同じ内容の無認証の再 put で版を上げていたので、版 2 では
+                    // 置き換えられない投稿が残っている)。
+                    version = match stored {
+                        Some((v, _, e)) if v == u64::MAX => {
+                            self.objects.restore_meta(kind, key, 1, e);
+                            revert = Some((v, e));
+                            DELETED_MARKER_VERSION
+                        }
+                        Some((v, _, _)) => (v + 1).max(DELETED_MARKER_VERSION),
+                        None => DELETED_MARKER_VERSION,
+                    };
+                }
+            }
+        }
         // 同一内容の再公開(版・期限だけの更新)なら、本体ではなくそれだけを記録する。
         let before = self.journal.is_some().then(|| {
             self.objects
@@ -930,9 +1211,30 @@ impl MailboxNode {
                 .map(|o| (o.version, o.expires_at))
         });
         if immutable {
-            self.objects.put_immutable(kind, key, version, object, expires_at, now)?;
-        } else {
-            self.objects.put(kind, key, version, object, expires_at, now)?;
+            // 以前の `put_immutable` が版を上げてしまった投稿・以前は受け付けていた版 0 の投稿は、
+            // 同じ内容の版 1 の再 put で版 1 に戻す(版 1 だけを扱う「みんなの投稿」・検索・反応の数から
+            // 外れたままにしない)。削除の印や著者が削除した投稿は戻さない。
+            let normalize = is_post
+                && version == 1
+                && !self.reactions.author_deleted(key)
+                && self.objects.stored(kind, key).is_some_and(|o| o.version != 1 && o.object == object)
+                && kamelio_core::objects::SignedObject::<kamelio_core::objects::PublicPost>::decode_envelope(&object).is_ok();
+            if let Err(e) = self.objects.put_immutable(kind, key, version, object, expires_at, now) {
+                if let Some((v, exp)) = revert {
+                    self.objects.restore_meta(kind, key, v, exp);
+                }
+                return Err(e);
+            }
+            if normalize {
+                if let Some(e) = self.objects.stored(kind, key).map(|o| o.expires_at) {
+                    self.objects.restore_meta(kind, key, 1, e);
+                }
+            }
+        } else if let Err(e) = self.objects.put(kind, key, version, object, expires_at, now) {
+            if let Some((v, exp)) = revert {
+                self.objects.restore_meta(kind, key, v, exp);
+            }
+            return Err(e);
         }
         if let (Some(j), Some(o)) = (self.journal.as_mut(), self.objects.stored(kind, key)) {
             let _ = match before.flatten() {
@@ -1087,20 +1389,27 @@ impl MailboxNode {
             .stored(crate::recent::kinds::POST, key)
             .is_some_and(|s| s.expires_at > now && s.object == object);
         if stored && !self.is_denied(key) {
-            self.recent.insert(key, author, created_at);
+            self.recent
+                .insert_with_text(key, author, created_at, crate::recent::search_text(object));
         }
     }
 
     /// 「みんなの投稿」を新しい順に 1 ページ返す((キー, 投稿時刻))。消えた・拒否された
     /// 投稿は飛ばす。
     pub fn list_recent(&mut self, before: Option<&(u64, Vec<u8>)>, now: u64) -> Vec<(Vec<u8>, u64)> {
+        self.search_recent(before, "", now)
+    }
+
+    /// 「みんなの投稿」のうち、本文に `query` を含むもの(新しい順に 1 ページ)。
+    pub fn search_recent(&mut self, before: Option<&(u64, Vec<u8>)>, query: &str, now: u64) -> Vec<(Vec<u8>, u64)> {
         let objects = &self.objects;
         let denied = &self.denied_prefixes;
-        self.recent.page(before, |k| {
+        self.recent.search(before, query, |k| {
             !denied.iter().any(|p| k.starts_with(p))
                 && objects
                     .stored(crate::recent::kinds::POST, k)
-                    .is_some_and(|s| s.expires_at > now)
+                    // 投稿は常に版 1。それより上は削除の印などで置き換えられたもの。
+                    .is_some_and(|s| s.expires_at > now && s.version == 1)
         })
     }
 
@@ -1114,46 +1423,142 @@ impl MailboxNode {
         use crate::recent::{listed_candidate, MAX_FUTURE_SECS, PER_AUTHOR_CAP};
         use std::hash::{Hash, Hasher};
         const RECHECK_SECS: u64 = 600;
+        // 端末リストの中身を変えた put(無認証。前に出た本物のリストを交互に置くこともできる)で
+        // 署名検証を繰り返させない。著者ごとに、この間隔の中で指紋が変わって取り込み直すのは
+        // `MAX_CHANGES_PER_INTERVAL` 回まで(ルート鍵と端末リストを続けて出す正規の公開は通す)。
+        const MIN_INTERVAL_SECS: u64 = 60;
+        const MAX_CHANGES_PER_INTERVAL: u8 = 2;
         const SCAN_LIMIT: usize = 256;
+        // 1 回に確かめる反応の投稿の数(新しいものから。残りは次の機会に)。
+        const REACTION_BACKLOG_CAP: usize = 16;
         let author: [u8; 32] = author.try_into().ok()?;
         let (root, devices) = self.listed_verification_inputs(&author, now)?;
         let mut h = std::collections::hash_map::DefaultHasher::new();
         devices.hash(&mut h);
         let fp = h.finish();
-        if let Some((f, at)) = self.backlog_checked.get(&author) {
-            if *f == fp && now < at.saturating_add(RECHECK_SECS) {
-                return None;
+        let check = match self.backlog_checked.get(&author) {
+            Some(c) if c.fingerprint == fp => {
+                // 反応が残っていれば間隔を待たずに続きを取り込む(取り込んだもの・確かめられなかった
+                // ものは次の候補に入らないので、続きは保管中の投稿の数で終わる)。
+                if !c.more && now < c.at.saturating_add(RECHECK_SECS) {
+                    return None;
+                }
+                BacklogCheck { at: now, more: false, ..*c }
             }
-        }
-        if self.backlog_checked.len() >= 4096 {
+            Some(c) if now < c.window_at.saturating_add(MIN_INTERVAL_SECS) => {
+                if c.changes >= MAX_CHANGES_PER_INTERVAL {
+                    return None;
+                }
+                BacklogCheck { fingerprint: fp, changes: c.changes + 1, at: now, more: false, ..*c }
+            }
+            _ => BacklogCheck { fingerprint: fp, window_at: now, changes: 0, at: now, more: false },
+        };
+        if self.backlog_checked.len() >= 4096 && !self.backlog_checked.contains_key(&author) {
             self.backlog_checked.clear();
         }
-        self.backlog_checked.insert(author, (fp, now));
-        let mut cands: Vec<(u64, Vec<u8>, Vec<u8>)> = self
+        self.backlog_checked.insert(author, check);
+        // 別の端末リストで確かめられなかったものは、今の端末リストで確かめ直す。
+        if self.backlog_rejected.get(&author).is_some_and(|(f, _)| *f != fp) {
+            self.backlog_rejected.remove(&author);
+        }
+        let rejected = self.backlog_rejected.get(&author).map(|(_, s)| s);
+        let scanned: Vec<(Vec<u8>, Vec<u8>)> = self
             .objects
             .last_with_prefix(crate::recent::kinds::POST, &author, SCAN_LIMIT, now)
             .into_iter()
-            .filter(|(k, _)| !self.is_denied(k))
-            .filter_map(|(k, p)| listed_candidate(&k, &p).map(|(_, at)| (at, k, p)))
+            // 版 1 の投稿だけ(「みんなの投稿」・反応の数は版 1 だけを扱う。版の上がった投稿で
+            // 著者の枠と検証を使わない)。
+            .filter(|(k, _)| {
+                !self.is_denied(k)
+                    && !rejected.is_some_and(|s| s.contains(k))
+                    && self.objects.stored(crate::recent::kinds::POST, k).is_some_and(|s| s.version == 1)
+            })
+            .collect();
+        let mut cands: Vec<(u64, Vec<u8>, Vec<u8>)> = scanned
+            .iter()
+            .filter_map(|(k, p)| listed_candidate(k, p).map(|(_, at)| (at, k.clone(), p.clone())))
             .filter(|(at, k, _)| *at <= now.saturating_add(MAX_FUTURE_SECS) && !self.recent.contains(k, *at))
             .collect();
         cands.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
         cands.truncate(PER_AUTHOR_CAP);
-        if cands.is_empty() {
+        let mut reactions: Vec<(u64, Vec<u8>, Vec<u8>)> = scanned
+            .into_iter()
+            .filter(|(k, _)| !self.reactions.seen(k))
+            .filter_map(|(k, p)| {
+                let o = kamelio_core::objects::SignedObject::<kamelio_core::objects::PublicPost>::decode_envelope(&p)
+                    .ok()?;
+                crate::reactions::has_reactions(&o.payload).then_some((o.payload.created_at, k, p))
+            })
+            // 未来の時刻のものは確かめても通らない(確かめられなかった記録に入って、時刻が来ても
+            // 同じ端末リストでは確かめ直されなくなる)。時刻が来るまで候補にしない。
+            .filter(|(at, _, _)| *at <= now.saturating_add(MAX_FUTURE_SECS))
+            .collect();
+        // 新しいものから上限まで選び、古い順(同じ秒はキー = 端末と連番の順)に取り込む。
+        // 順序を決まったものにする。
+        reactions.sort_unstable_by(|a, b| (b.0, &b.1).cmp(&(a.0, &a.1)));
+        let more = reactions.len() > REACTION_BACKLOG_CAP;
+        reactions.truncate(REACTION_BACKLOG_CAP);
+        reactions.reverse();
+        if let Some(c) = self.backlog_checked.get_mut(&author) {
+            c.more = more;
+        }
+        if cands.is_empty() && reactions.is_empty() {
             return None;
         }
-        Some((root, devices, cands.into_iter().map(|(_, k, p)| (k, p)).collect()))
+        Some(ListedBacklog {
+            root,
+            devices,
+            fingerprint: fp,
+            listed: cands.into_iter().map(|(_, k, p)| (k, p)).collect(),
+            reactions: reactions.into_iter().map(|(_, k, p)| (k, p)).collect(),
+            more,
+        })
+    }
+
+    /// その著者の反応の投稿の取り込みが途中か(次の put で続きを取り込む)。
+    pub fn backlog_more(&self, author: &[u8]) -> bool {
+        let Ok(author): Result<[u8; 32], _> = author.try_into() else { return false };
+        self.backlog_checked.get(&author).is_some_and(|c| c.more)
+    }
+
+    /// 取り込み直しで確かめられなかった投稿を記録する(同じ端末リストでは確かめ直さない)。
+    pub fn backlog_rejected(&mut self, author: &[u8], fingerprint: u64, keys: Vec<Vec<u8>>) {
+        let Ok(author): Result<[u8; 32], _> = author.try_into() else { return };
+        if keys.is_empty() {
+            return;
+        }
+        if self.backlog_rejected.len() >= 4096 && !self.backlog_rejected.contains_key(&author) {
+            self.backlog_rejected.clear();
+        }
+        let e = self
+            .backlog_rejected
+            .entry(author)
+            .or_insert_with(|| (fingerprint, std::collections::HashSet::new()));
+        if e.0 != fingerprint {
+            *e = (fingerprint, std::collections::HashSet::new());
+        }
+        for k in keys {
+            // 走査の上限ぶんあれば足りる(それより古いものは走査に入らない)。
+            if e.1.len() >= 256 {
+                break;
+            }
+            e.1.insert(k);
+        }
     }
 
     /// 保管中の投稿から「みんなの投稿」を作り直す(起動時)。新しいものから確かめ、
     /// 上限まで載ったら(または確かめる件数の上限で)止める。
     pub fn rebuild_recent(&mut self, now: u64) {
-        use crate::recent::{kinds, listed_candidate, verify_listed, MAX_FUTURE_SECS, PER_AUTHOR_CAP, RECENT_CAP};
+        use crate::recent::{
+            kinds, listed_candidate, verify_devices, verify_listed_with, VerifiedDevices, MAX_FUTURE_SECS, PER_AUTHOR_CAP,
+            RECENT_CAP,
+        };
         let mut cands: Vec<(u64, Vec<u8>, [u8; 32])> = self
             .objects
             .iter()
+            // 版 1 の投稿だけ(一覧に出せるのは版 1 だけ。版の上がった投稿で著者の枠を使わない)。
             .filter(|((kind, key), s)| {
-                *kind == kinds::POST && s.expires_at > now && !self.is_denied(key)
+                *kind == kinds::POST && s.version == 1 && s.expires_at > now && !self.is_denied(key)
             })
             .filter_map(|((_, key), s)| {
                 listed_candidate(key, &s.object).map(|(author, at)| (at, key.clone(), author))
@@ -1170,19 +1575,126 @@ impl MailboxNode {
             *n <= PER_AUTHOR_CAP
         });
         self.recent = crate::recent::RecentIndex::new();
-        // 検証は重い(ハイブリッド署名 2 回)ので、確かめる件数にも上限を置く。
-        for (_, key, _) in cands.into_iter().take(RECENT_CAP * 4) {
+        // 検証は重い(ハイブリッド署名 2 回)ので、確かめる件数にも上限を置く。端末リストは
+        // 著者ごとに 1 回だけ確かめる。
+        let mut verified: HashMap<[u8; 32], Option<VerifiedDevices>> = HashMap::new();
+        for (_, key, author) in cands.into_iter().take(RECENT_CAP * 4) {
             if self.recent.len() >= RECENT_CAP {
                 break;
             }
             let Some(post) = self.objects.stored(kinds::POST, &key).map(|s| s.object.clone()) else {
                 continue;
             };
-            let Some((root, devices)) = self.listed_verification_inputs(&key, now) else {
+            let devices = verified.entry(author).or_insert_with(|| {
+                self.listed_verification_inputs(&key, now)
+                    .and_then(|(root, devices)| verify_devices(&root, &devices, now))
+            });
+            let Some(devices) = devices.as_ref() else {
                 continue;
             };
-            if let Some((author, at)) = verify_listed(&key, &post, &root, &devices, now) {
-                self.recent.insert(&key, author, at);
+            if let Some((author, at)) = verify_listed_with(&key, &post, devices, now) {
+                self.recent
+                    .insert_with_text(&key, author, at, crate::recent::search_text(&post));
+            }
+        }
+    }
+
+    /// 反応の索引に取り込み済みの投稿か(期限延長の再 put で検証し直さない)。
+    pub fn reaction_seen(&self, key: &[u8]) -> bool {
+        self.reactions.seen(key)
+    }
+
+    /// 署名を確かめた投稿の反応を数に入れる。保管中の中身が確かめたものと同じときだけ。
+    pub fn reaction_apply(
+        &mut self,
+        key: &[u8],
+        object: &[u8],
+        post: &kamelio_core::objects::PublicPost,
+        now: u64,
+    ) {
+        let stored = self
+            .objects
+            .stored(crate::recent::kinds::POST, key)
+            .is_some_and(|s| s.expires_at > now && s.object == object);
+        if stored {
+            self.reactions.apply(key, post);
+        }
+    }
+
+    /// 投稿ごとの反応の数((キー, `reactions::pack` した数))。拒否したものは 0。反応を書いた
+    /// 投稿が今は無い(期限切れ・配信拒否・削除の印などで置き換え)ものは数えない。
+    pub fn reaction_counts(&self, keys: &[Vec<u8>], now: u64) -> Vec<(Vec<u8>, u64)> {
+        let alive = |k: &[u8]| {
+            !self.is_denied(k)
+                && self
+                    .objects
+                    .stored(crate::recent::kinds::POST, k)
+                    .is_some_and(|s| s.expires_at > now && s.version == 1)
+        };
+        // 同じキーの繰り返しで走査を重ねさせない(重複は 1 回だけ答える)。見るキーの数も
+        // 区切る(フレームいっぱいの重複キーでノードのロックを長く持たせない)。
+        let mut seen: std::collections::HashSet<&[u8]> = std::collections::HashSet::new();
+        let mut uniq: Vec<&Vec<u8>> = Vec::new();
+        for k in keys.iter().take(crate::reactions::MAX_QUERY_KEYS * 4) {
+            if uniq.len() >= crate::reactions::MAX_QUERY_KEYS {
+                break;
+            }
+            if seen.insert(k.as_slice()) {
+                uniq.push(k);
+            }
+        }
+        let mut budget = crate::reactions::MAX_ALIVE_CHECKS;
+        uniq.into_iter()
+            .map(|k| {
+                let v = if self.is_denied(k) {
+                    0
+                } else {
+                    let (l, r, p) = self.reactions.counts_budgeted(k, alive, &mut budget);
+                    crate::reactions::pack(l, r, p)
+                };
+                (k.clone(), v)
+            })
+            .collect()
+    }
+
+    /// 反応の索引を保管中の投稿から作り直す(起動時)。新しいものから、確かめる件数に
+    /// 上限を置き、古い順に取り込む(取り消し・削除が後の操作として効くように)。
+    pub fn rebuild_reactions(&mut self, now: u64) {
+        use crate::recent::{kinds, verify_devices, verify_post_with, VerifiedDevices};
+        const REBUILD_LIMIT: usize = 50_000;
+        // 候補はキーと時刻だけを集める(中身の写しは上限で絞った後に、1 件ずつ)。
+        let mut cands: Vec<(u64, Vec<u8>)> = self
+            .objects
+            .iter()
+            .filter(|((kind, key), s)| *kind == kinds::POST && s.version == 1 && s.expires_at > now && !self.is_denied(key))
+            .filter_map(|((_, key), s)| {
+                let o = kamelio_core::objects::SignedObject::<kamelio_core::objects::PublicPost>::decode_envelope(&s.object)
+                    .ok()?;
+                crate::reactions::has_reactions(&o.payload).then(|| (o.payload.created_at, key.clone()))
+            })
+            .collect();
+        // 古い順(同じ秒はキー = 端末と連番の順)。再起動のたびに同じ結果になるようにする。
+        cands.sort_unstable();
+        let skip = cands.len().saturating_sub(REBUILD_LIMIT);
+        cands.drain(..skip);
+        self.reactions = crate::reactions::ReactionIndex::new();
+        // 端末リストは著者ごとに 1 回だけ確かめる(投稿ごとに繰り返すと起動が遅くなる)。
+        let mut inputs: HashMap<Vec<u8>, Option<VerifiedDevices>> = HashMap::new();
+        for (_, key) in cands {
+            let Some(author) = key.get(..32) else { continue };
+            let devices = inputs.entry(author.to_vec()).or_insert_with(|| {
+                self.listed_verification_inputs(&key, now)
+                    .and_then(|(root, devices)| verify_devices(&root, &devices, now))
+            });
+            let Some(devices) = devices.as_ref() else {
+                continue;
+            };
+            let verified = self
+                .objects
+                .stored(kinds::POST, &key)
+                .and_then(|s| verify_post_with(&key, &s.object, devices, now));
+            if let Some(obj) = verified {
+                self.reactions.apply(&key, &obj.payload);
             }
         }
     }
@@ -1479,33 +1991,79 @@ mod tests {
         assert!(!valid_node_addr("a:notaport"));
         assert!(!valid_node_addr(":9393"));
         assert!(!valid_node_addr(""));
-        // 取り込みと一覧
+        // 告知されたものは確かめるまで一覧に載らない。
         node.announce_peers(
             vec!["a.example.com:1".to_string(), "b.example.com:2".to_string()],
             100,
         );
-        assert_eq!(node.list_peers().len(), 2);
-        // 不正なものは入らない
-        node.announce_peers(vec!["garbage".to_string()], 100);
-        assert_eq!(node.list_peers().len(), 2);
-        // 上限を超えると古いものから落ちる。
-        // (1 回の告知バッチは MAX_ANNOUNCE_BATCH に絞られるので分割して入れる)
-        let mut batch = 0usize;
-        let mut inserted = 0usize;
-        while inserted < MAX_PEERS + 10 {
-            let v: Vec<String> = (0..MAX_ANNOUNCE_BATCH)
-                .map(|i| format!("n{batch}x{i}.example.com:9000"))
-                .collect();
-            inserted += v.len();
-            batch += 1;
-            node.announce_peers(v, 200);
+        assert!(node.list_peers().is_empty());
+        node.peer_reachable("a.example.com:1", 101);
+        node.peer_reachable("b.example.com:2", 102);
+        assert_eq!(node.list_peers(), vec!["b.example.com:2".to_string(), "a.example.com:1".to_string()]);
+        // 不正なもの・手元のネットワークを指すものは入らない
+        node.announce_peers(vec!["garbage".to_string(), "127.0.0.1:9393".to_string(), "10.0.0.1:22".to_string()], 100);
+        assert_eq!(node.gossip_targets(10, 10, |_| true).1.len(), 0);
+        // 1 回の告知で新しく保留に入るのは MAX_NEW_PER_ANNOUNCE 件まで、保留全体は
+        // MAX_UNVERIFIED_PEERS 件まで。偽のアドレスを流し続けても確かめたものは押し出されない。
+        let v: Vec<String> = (0..MAX_ANNOUNCE_BATCH).map(|i| format!("x{i}.example.com:9000")).collect();
+        node.announce_peers(v, 200);
+        assert_eq!(node.gossip_targets(0, 1000, |_| true).1.len(), MAX_NEW_PER_ANNOUNCE);
+        for batch in 0..(MAX_PEERS / MAX_NEW_PER_ANNOUNCE + 4) {
+            let v: Vec<String> = (0..MAX_NEW_PER_ANNOUNCE).map(|i| format!("n{batch}x{i}.example.com:9000")).collect();
+            node.announce_peers(v, 300);
         }
-        assert!(node.list_peers().len() <= MAX_PEERS);
-        // 古い時刻の a.example.com は追い出されているはず
+        assert_eq!(node.gossip_targets(0, 10_000, |_| true).1.len(), MAX_UNVERIFIED_PEERS);
+        assert_eq!(node.list_peers().len(), 2);
+        // 未確認は 2 回、確認済みは続けて 6 回つながらなければ外す。運用者の指定は外さない。
+        node.add_trusted_peers(vec!["seed.example.com:1".to_string()], 400);
+        for _ in 0..PEER_FAILS_VERIFIED {
+            node.peer_unreachable("a.example.com:1", 400);
+            node.peer_unreachable("seed.example.com:1", 400);
+        }
         assert!(!node.list_peers().contains(&"a.example.com:1".to_string()));
+        assert!(node.list_peers().contains(&"seed.example.com:1".to_string()));
+        let pending = node.gossip_targets(0, 1, |_| true).1[0].clone();
+        node.peer_unreachable(&pending, 400);
+        node.peer_unreachable(&pending, 400);
+        assert!(!node.gossip_targets(0, 10_000, |_| true).1.contains(&pending));
+        // 外したものは、しばらく告知し直されても受け付けない(任意のホストへ接続を繰り返させない)。
+        node.announce_peers(vec![pending.clone()], 401);
+        assert!(!node.gossip_targets(0, 10_000, |_| true).1.contains(&pending));
+        node.announce_peers(vec![pending.clone()], 400 + REJECTED_PEER_TTL_SECS);
+        assert!(node.gossip_targets(0, 10_000, |_| true).1.contains(&pending));
+        // 確かめたものは確かめた時刻の古い順に巡回する。接続しないものは枠に数えない。
+        assert_eq!(node.gossip_targets(1, 0, |_| true).0, vec!["b.example.com:2".to_string()]);
+        assert_eq!(
+            node.gossip_targets(1, 0, |a| a != "b.example.com:2").0,
+            vec!["seed.example.com:1".to_string()]
+        );
         // 除去
         node.remove_peer("b.example.com:2");
         assert!(!node.list_peers().contains(&"b.example.com:2".to_string()));
+    }
+
+    #[test]
+    fn unverified_onions_are_listed_only_when_the_node_cannot_check_them() {
+        let mut node = MailboxNode::new();
+        node.announce_peers(vec!["abcdef.onion:9393".to_string(), "c.example.com:1".to_string()], 10);
+        assert!(node.list_peers().is_empty());
+        node.set_list_unverified_onions(true);
+        assert_eq!(node.list_peers(), vec!["abcdef.onion:9393".to_string()]);
+        node.peer_reachable("c.example.com:1", 11);
+        assert_eq!(node.list_peers(), vec!["c.example.com:1".to_string(), "abcdef.onion:9393".to_string()]);
+        // 告知し直しても保留の期間は延びない(期間を過ぎたら外れ、告知されれば入り直す)。
+        node.announce_peers(vec!["abcdef.onion:9393".to_string()], 10 + UNVERIFIED_TTL_SECS - 1);
+        assert!(node.list_peers().contains(&"abcdef.onion:9393".to_string()));
+        node.announce_peers(vec!["other.onion:9393".to_string()], 10 + UNVERIFIED_TTL_SECS);
+        assert!(!node.list_peers().contains(&"abcdef.onion:9393".to_string()));
+        assert!(node.list_peers().contains(&"other.onion:9393".to_string()));
+        // 一覧に載せる未確認の .onion は上限まで。
+        let many: Vec<String> = (0..MAX_NEW_PER_ANNOUNCE).map(|i| format!("o{i}.onion:9393")).collect();
+        for t in 0..4u64 {
+            let batch: Vec<String> = many.iter().map(|a| format!("{t}{a}")).collect();
+            node.announce_peers(batch, 10 + UNVERIFIED_TTL_SECS + t);
+        }
+        assert_eq!(node.list_peers().len(), 1 + MAX_UNVERIFIED_LISTED);
     }
 
     use super::*;

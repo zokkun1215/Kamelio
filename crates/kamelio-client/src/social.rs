@@ -231,6 +231,53 @@ impl Client {
         Ok(())
     }
 
+    /// プロフィールの拡張(ヘッダー画像・固定投稿)を公開する。version はノードの単調増加の
+    /// 規則に従う(時刻を使えばよい)。
+    pub fn publish_profile_ext<S: Read + Write>(
+        &self,
+        client: &mut NodeClient<S>,
+        header_ref: &str,
+        pinned: &str,
+        version: u64,
+        now: u64,
+        expires_at: u64,
+    ) -> ClientResult<()> {
+        let ext = kamelio_core::objects::ProfileExt {
+            account: self.account().account_id(),
+            version,
+            created_at: now,
+            header_ref: header_ref.to_string(),
+            pinned: pinned.to_string(),
+        };
+        let signed = SignedObject::sign(ext, self.account().root().signing_key()).map_err(ClientError::Core)?;
+        let object = signed.encode_envelope().map_err(ClientError::Core)?;
+        client
+            .put_object(kinds::PROFILE_EXT, &self.account().account_id(), version, &object, expires_at)
+            .map_err(|_| ClientError::Network)?;
+        Ok(())
+    }
+
+    /// 他アカウントのプロフィールの拡張を取得してルート鍵で検証する(無ければ None)。
+    pub fn fetch_profile_ext<S: Read + Write>(
+        client: &mut NodeClient<S>,
+        account: &AccountId,
+        root_vk: &kamelio_core::hybrid::HybridVerifyingKey,
+    ) -> ClientResult<Option<kamelio_core::objects::ProfileExt>> {
+        let Some((_ver, bytes)) = client
+            .get_object(kinds::PROFILE_EXT, account)
+            .map_err(|_| ClientError::Network)?
+        else {
+            return Ok(None);
+        };
+        let signed: SignedObject<kamelio_core::objects::ProfileExt> =
+            SignedObject::decode_envelope(&bytes).map_err(ClientError::Core)?;
+        signed.verify(root_vk).map_err(ClientError::Core)?;
+        if &signed.payload.account != account {
+            return Err(ClientError::Verification);
+        }
+        Ok(Some(signed.payload))
+    }
+
     /// 他アカウントのプロフィールを取得して署名検証する。
     ///
     /// 戻り値は (version, display_name, bio)。署名不正・取得失敗は Err。

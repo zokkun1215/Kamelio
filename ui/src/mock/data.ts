@@ -23,6 +23,9 @@ export const me: MyProfile = {
   bio: "kamelio を試している。E2EE で守られた分散 SNS。",
   avatar: "",
   following: 2,
+  followers: 2,
+  header: "",
+  pinned: "",
   published: true,
   device_revoked: false,
 };
@@ -71,6 +74,7 @@ function post(author: string, name: string, body: string, ago: number, extra: Pa
     reposted: false,
     bookmarked: false,
     verified: false,
+    mentions: [],
     ...extra,
   };
 }
@@ -87,12 +91,26 @@ export function isReaction(p: PostInfo): boolean {
   return p.body.trim() === "" && p.atts.length === 0 && !p.repost_of && !p.reply_to;
 }
 
-export function addPost(body: string, atts: string[], replyTo?: string): PostInfo {
-  const p = post(ME, me.name, body, 0, { atts, reply_to: replyTo ?? null });
+export function addPost(
+  body: string,
+  atts: string[],
+  opts: { replyTo?: string; quoteOf?: string; mentions?: string[] } = {},
+): PostInfo {
+  const replyTo = opts.replyTo;
+  const mentions = (opts.mentions ?? []).map((a) => ({
+    account: a,
+    name: contacts.find((c) => c.account === a)?.name ?? `${a.slice(0, 8)}…`,
+  }));
+  const p = post(ME, me.name, body, 0, { atts, reply_to: replyTo ?? null, repost_of: opts.quoteOf ?? null, mentions });
   posts.unshift(p);
   const parent = replyTo ? posts.find((x) => x.key === replyTo) : undefined;
   if (parent) parent.reply_count += 1;
   return p;
+}
+
+export function deletePost(key: string) {
+  const i = posts.findIndex((x) => x.key === key);
+  if (i >= 0) posts.splice(i, 1);
 }
 
 export function react(key: string, action: string) {

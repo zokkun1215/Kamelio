@@ -2,23 +2,43 @@ import React from "react";
 import { useNavigate } from "react-router-dom";
 import { Icon } from "./Icon";
 import { Avatar } from "./Avatar";
-import { listContacts, type ContactInfo } from "../backend";
+import { followAccount, listContacts, suggestAccounts, type ContactInfo, type UserHit } from "../backend";
+import { friendlyError, logFailure } from "../format";
 import { shortId, useUiStore } from "../store";
 
 const ACCOUNT_HEX = /^[0-9a-f]{64}$/;
 
-// DESIGN.md §5 Right Sidebar: 検索・フォロー中のアカウント。
-// kamelio にはおすすめのアルゴリズムも中央の索引もないので、「見つける」は
-// アカウント ID・招待リンクで直接たどる。
+// DESIGN.md §5 Right Sidebar: 検索・おすすめ・フォロー中のアカウント。
+// kamelio には中央の索引がないので、おすすめは手元の情報だけから作る(あなたのフォロワー、
+// フォロー中の人が返信・引用・メンションした相手、「みんなの投稿」で見かけた相手)。
+// おすすめのために誰かへ問い合わせることはない。
 export function RightSidebar() {
   const navigate = useNavigate();
   const [q, setQ] = React.useState("");
   const [contacts, setContacts] = React.useState<ContactInfo[]>([]);
+  const [suggested, setSuggested] = React.useState<UserHit[]>([]);
+  const [following, setFollowingNow] = React.useState<string | null>(null);
   const feedVersion = useUiStore((s) => s.feedVersion);
+  const bumpFeed = useUiStore((s) => s.bumpFeed);
+  const showToast = useUiStore((s) => s.showToast);
 
   React.useEffect(() => {
-    listContacts().then(setContacts).catch(() => {});
+    listContacts().then(setContacts).catch(logFailure("listContacts"));
+    suggestAccounts().then(setSuggested).catch(logFailure("suggestAccounts"));
   }, [feedVersion]);
+
+  const follow = async (u: UserHit) => {
+    setFollowingNow(u.account);
+    try {
+      await followAccount(u.account);
+      showToast(`${u.name} さんをフォローしました`);
+      bumpFeed();
+    } catch (e) {
+      showToast(friendlyError(e));
+    } finally {
+      setFollowingNow(null);
+    }
+  };
 
   const submit = () => {
     const v = q.trim();
@@ -34,7 +54,7 @@ export function RightSidebar() {
     setQ("");
   };
 
-  const following = contacts.filter((c) => c.following);
+  const followed = contacts.filter((c) => c.following);
 
   return (
     <div style={{ width: "var(--rightbar-width)", padding: "12px 24px", flexShrink: 0 }}>
@@ -70,15 +90,44 @@ export function RightSidebar() {
         />
       </form>
 
+      {suggested.length > 0 && (
+        <section style={{ backgroundColor: "var(--surface)", borderRadius: "var(--radius-card)", marginTop: 16, padding: "12px 16px" }}>
+          <h2 style={{ fontSize: 20, fontWeight: 800, margin: "4px 0 4px" }}>おすすめ</h2>
+          {suggested.slice(0, 5).map((u) => (
+            <div key={u.account} style={{ display: "flex", alignItems: "center", gap: 12, padding: "8px 0" }}>
+              <button
+                type="button"
+                onClick={() => navigate(`/u/${u.account}`)}
+                style={{ display: "flex", alignItems: "center", gap: 12, flex: 1, minWidth: 0, background: "none", border: "none", padding: 0, color: "inherit", cursor: "pointer", textAlign: "left" }}
+              >
+                <Avatar name={u.name} seed={u.account} avatarRef={u.avatar} size={40} />
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <div className="truncate" style={{ fontWeight: 700, fontSize: 15 }}>{u.name}</div>
+                  <div className="truncate" style={{ color: "var(--text-secondary)", fontSize: 15 }}>@{shortId(u.account)}</div>
+                </div>
+              </button>
+              <button
+                type="button"
+                disabled={following === u.account}
+                onClick={() => void follow(u)}
+                style={{ background: "var(--text-primary)", color: "var(--black)", border: "none", borderRadius: 999, padding: "6px 14px", fontWeight: 700, fontSize: 14, cursor: "pointer", flexShrink: 0 }}
+              >
+                {following === u.account ? "…" : "フォロー"}
+              </button>
+            </div>
+          ))}
+        </section>
+      )}
+
       <section style={{ backgroundColor: "var(--surface)", borderRadius: "var(--radius-card)", marginTop: 16, padding: "12px 16px" }}>
         <h2 style={{ fontSize: 20, fontWeight: 800, margin: "4px 0 4px" }}>フォロー中</h2>
-        {following.length === 0 ? (
+        {followed.length === 0 ? (
           <p style={{ color: "var(--text-secondary)", fontSize: 13, margin: "0 0 8px", lineHeight: "18px" }}>
-            まだ誰もフォローしていません。相手のアカウント ID か招待リンクを上の欄に貼り付けると、
-            プロフィールを開いてフォローできます。おすすめのアルゴリズムはありません。
+            まだ誰もフォローしていません。「みんなの投稿」で気になる人を見つけるか、相手のアカウント ID・招待リンクを
+            上の欄に貼り付けると、プロフィールを開いてフォローできます。
           </p>
         ) : (
-          following.slice(0, 8).map((c) => (
+          followed.slice(0, 8).map((c) => (
             <button
               key={c.account}
               type="button"
