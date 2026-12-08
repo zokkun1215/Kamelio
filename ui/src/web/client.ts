@@ -9,6 +9,7 @@ type Pending = { resolve: (v: unknown) => void; reject: (e: unknown) => void };
 let worker: Worker | null = null;
 let seq = 0;
 const pending = new Map<number, Pending>();
+const eventListeners = new Map<string, Set<(payload: unknown) => void>>();
 let fatal: string | null = null;
 let markReady: () => void = () => {};
 const ready = new Promise<void>((r) => {
@@ -70,6 +71,10 @@ function start() {
       fail(String(m.error));
       return;
     }
+    if (m?.type === "event" && typeof m.event === "string") {
+      for (const cb of eventListeners.get(m.event) ?? []) cb(m.payload);
+      return;
+    }
     const p = pending.get(m?.id);
     if (!p) return;
     pending.delete(m.id);
@@ -100,6 +105,22 @@ export async function webInvoke(cmd: string, args?: Record<string, unknown>): Pr
   });
 }
 
+
+/** Worker のエンジンからのイベントを購読する。戻り値で解除する。 */
+export function webListen(event: string, cb: (payload: unknown) => void): () => void {
+  start();
+  let set = eventListeners.get(event);
+  if (!set) {
+    set = new Set();
+    eventListeners.set(event, set);
+  }
+  set.add(cb);
+  return () => {
+    set.delete(cb);
+    if (set.size === 0) eventListeners.delete(event);
+  };
+}
+
 // 不具合の調査用: localStorage の kamelio-debug を "1" にすると、コンソールから
 // `__kamelioDebug.invoke("poll_messages")` のようにコマンドを直接呼べる。
 // (同じページのスクリプトはもともと Worker に何でも頼めるので、権限は増えない。)
@@ -109,13 +130,4 @@ try {
   }
 } catch {
   // localStorage が使えない環境
-}
-
-export function webEngineError(): string | null {
-  return fatal;
-}
-
-export function webEngineReady(): Promise<void> {
-  start();
-  return ready;
 }

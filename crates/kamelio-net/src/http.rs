@@ -435,7 +435,14 @@ fn static_file(path: &str, opts: &HttpOptions) -> HttpResponse {
         return HttpResponse::text(404, "Not Found", "not found");
     };
     let content_type = content_type_of(rel);
-    let mut extra = vec![("Cache-Control", "no-cache".to_string())];
+    // Vite ビルドの assets/ 配下は内容ハッシュ付きファイル名なので長期キャッシュ可。
+    // index.html 等のルートファイルは更新反映のため毎回再検証する。
+    let cache = if rel.starts_with("assets/") {
+        "public, max-age=31536000, immutable"
+    } else {
+        "no-cache"
+    };
+    let mut extra = vec![("Cache-Control", cache.to_string())];
     if content_type.starts_with("text/html") {
         extra.push(("Content-Security-Policy", CSP.to_string()));
         extra.push(("Referrer-Policy", "no-referrer".to_string()));
@@ -526,7 +533,10 @@ mod tests {
         let r = static_file("/", &opts);
         assert_eq!(r.status, 200);
         assert!(r.extra.iter().any(|(k, _)| *k == "Content-Security-Policy"));
-        assert_eq!(static_file("/assets/a.js", &opts).content_type, "text/javascript; charset=utf-8");
+        assert!(r.extra.iter().any(|(k, v)| *k == "Cache-Control" && v == "no-cache"));
+        let asset = static_file("/assets/a.js", &opts);
+        assert_eq!(asset.content_type, "text/javascript; charset=utf-8");
+        assert!(asset.extra.iter().any(|(k, v)| *k == "Cache-Control" && v.contains("immutable")));
         for bad in ["/../x", "/assets/../index.html", "/.git/config", "//etc/passwd", "/a%2e%2e"] {
             assert_eq!(static_file(bad, &opts).status, 404, "{bad}");
         }

@@ -7,7 +7,7 @@
 // どの経路もコマンド名と引数(camelCase)・戻り値の形は同じ。
 
 import { invoke as tauriInvoke } from "@tauri-apps/api/core";
-import { webInvoke } from "kamelio:web-engine";
+import { webInvoke, webListen } from "kamelio:web-engine";
 
 export type Runtime = "desktop" | "android" | "web" | "mock";
 
@@ -26,4 +26,14 @@ export const hasEngine = (): boolean => runtime() !== "mock";
 export function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
   if (runtime() === "web") return webInvoke(cmd, args) as Promise<T>;
   return tauriInvoke<T>(cmd, args);
+}
+
+/** エンジンからのイベントを購読する(デスクトップ/Android は Tauri、ブラウザ版は Worker)。 */
+export async function listenEngineEvent<T>(event: string, cb: (payload: T) => void): Promise<() => void> {
+  if (runtime() === "web") {
+    return webListen(event, (payload) => cb(payload as T));
+  }
+  if (runtime() === "mock") return () => {};
+  const { listen } = await import("@tauri-apps/api/event");
+  return listen<T>(event, (e) => cb(e.payload));
 }

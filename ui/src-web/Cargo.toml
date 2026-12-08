@@ -27,6 +27,7 @@ kamelio-delivery = { path = "../../crates/kamelio-delivery" }
 # Tor(arti)は使わない: ブラウザは Tor に接続できない。通信モードの判定だけを使う。
 kamelio-tor = { path = "../../crates/kamelio-tor" }
 zeroize = { version = "1", features = ["derive", "serde"] }
+unicode-segmentation = "=1.13.3"
 wasm-bindgen = "=0.2.130"
 js-sys = "0.3.107"
 

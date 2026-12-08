@@ -1,4 +1,4 @@
-import { useMedia } from "./Media";
+import { hasCachedMedia, useInView, useMedia } from "./Media";
 
 // DESIGN.md §4 Avatar: 完全な円、40px 基準
 // アバター画像は暗号化添付(プロフィールの avatar_ref)。無い・読み込めないときは
@@ -18,11 +18,13 @@ export function Avatar({
   /** プロフィールのアバター参照。 */
   avatarRef?: string;
 }) {
-  const { url } = useMedia(src ? null : avatarRef || null);
+  const { ref, inView } = useInView(!avatarRef || !!src || hasCachedMedia(avatarRef));
+  const { url } = useMedia(src || !inView ? null : avatarRef || null);
   const image = src || url;
   if (image) {
     return (
       <img
+        ref={ref}
         src={image}
         alt=""
         aria-hidden="true"
@@ -47,6 +49,7 @@ export function Avatar({
   const initial = [...name.trim()][0] || "?";
   return (
     <div
+      ref={ref}
       aria-hidden="true"
       style={{
         width: size,

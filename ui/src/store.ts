@@ -1,9 +1,19 @@
 import { create } from "zustand";
-import { getBadges, getMyProfile, type MyProfile, type PostInfo } from "./backend";
+import {
+  clearOwnToggles,
+  getBadges,
+  getMyProfile,
+  type ConversationSummary,
+  type MyProfile,
+  type NotifInfo,
+  type PostInfo,
+  type PublicPage,
+} from "./backend";
 import { reportQuiet } from "./format";
 
 // UI 全体の状態。投稿・メッセージなどの内容はホスト(Tauri)が正本で、
-// 画面は都度 backend.ts から読み直す。ここに置くのは画面をまたぐ状態だけ。
+// 画面は都度 backend.ts から読み直す。ここに置くのは画面をまたぐ状態と、
+// 画面遷移を即座に見せるための短期キャッシュ(ロック・アカウント切り替え時に全破棄)。
 
 interface UiState {
   composeOpen: boolean;
@@ -23,6 +33,18 @@ interface UiState {
   setUnlocked: (v: boolean) => void;
   setAddingAccount: (v: boolean) => void;
 
+  /** アカウント切り替えのたびに増える世代番号(Web でリロードなしに画面を再初期化するため)。 */
+  sessionEpoch: number;
+  bumpSessionEpoch: () => void;
+
+  /** 自動ロックまでの分数(Settings から更新、App のタイマーが参照)。 */
+  lockMins: number;
+  setLockMinsState: (mins: number) => void;
+
+  /** グループ会話が開いているか(モバイルで FAB と送信欄の重なりを防ぐ)。 */
+  groupChatOpen: boolean;
+  setGroupChatOpen: (open: boolean) => void;
+
   /** 自分のプロフィール(ロック解除中だけ)。 */
   me: MyProfile | null;
   refreshMe: () => Promise<void>;
@@ -35,6 +57,28 @@ interface UiState {
   feedVersion: number;
   bumpFeed: () => void;
 
+  /** 新着 DM/グループメッセージ受信のたびに増える(会話画面の再読込の合図)。 */
+  dmVersion: number;
+  bumpDm: () => void;
+
+  /** ホームで選んでいるタブ(詳細画面から戻っても保持する。ロック・切り替えで初期化)。 */
+  homeTab: "following" | "public";
+  setHomeTab: (tab: "following" | "public") => void;
+
+  /** 未読のある DM・グループ会話の数。 */
+  unreadDm: number;
+  unreadGroups: number;
+
+  /** 画面遷移の初回表示を即座に出すためのメモリ内キャッシュ(ロック時に破棄)。 */
+  cachedTimeline: PostInfo[] | null;
+  setCachedTimeline: (posts: PostInfo[] | null) => void;
+  cachedPublic: PublicPage | null;
+  setCachedPublic: (page: PublicPage | null) => void;
+  cachedConversations: ConversationSummary[] | null;
+  setCachedConversations: (items: ConversationSummary[] | null) => void;
+  cachedNotifications: NotifInfo[] | null;
+  setCachedNotifications: (items: NotifInfo[] | null) => void;
+
   toast: string | null;
   showToast: (message: string) => void;
 
@@ -43,6 +87,7 @@ interface UiState {
 }
 
 let toastTimer: ReturnType<typeof setTimeout> | undefined;
+let sessionGen = 0;
 
 export const useUiStore = create<UiState>((set) => ({
   composeOpen: false,
@@ -61,10 +106,21 @@ export const useUiStore = create<UiState>((set) => ({
   setUnlocked: (v) => set({ unlocked: v }),
   setAddingAccount: (v) => set({ addingAccount: v }),
 
+  sessionEpoch: 0,
+  bumpSessionEpoch: () => set((s) => ({ sessionEpoch: s.sessionEpoch + 1 })),
+
+  lockMins: 15,
+  setLockMinsState: (mins) => set({ lockMins: mins }),
+
+  groupChatOpen: false,
+  setGroupChatOpen: (open) => set({ groupChatOpen: open }),
+
   me: null,
   refreshMe: async () => {
+    const gen = sessionGen;
     try {
-      set({ me: await getMyProfile() });
+      const me = await getMyProfile();
+      if (gen === sessionGen) set({ me });
     } catch (e) {
       // ロック中など。表示は前の値のまま(ロック時は resetSession で消す)。
       reportQuiet("getMyProfile", e, "debug");
@@ -73,9 +129,12 @@ export const useUiStore = create<UiState>((set) => ({
 
   unreadNotifications: 0,
   refreshBadges: async () => {
+    const gen = sessionGen;
     try {
       const b = await getBadges();
-      set({ unreadNotifications: b.notifications });
+      if (gen === sessionGen) {
+        set({ unreadNotifications: b.notifications, unreadDm: b.dm, unreadGroups: b.groups });
+      }
     } catch (e) {
       // 取得できなければ前の値のまま。
       reportQuiet("getBadges", e, "debug");
@@ -85,6 +144,23 @@ export const useUiStore = create<UiState>((set) => ({
   feedVersion: 0,
   bumpFeed: () => set((s) => ({ feedVersion: s.feedVersion + 1 })),
 
+  dmVersion: 0,
+  bumpDm: () => set((s) => ({ dmVersion: s.dmVersion + 1 })),
+
+  homeTab: "following",
+  setHomeTab: (tab) => set({ homeTab: tab }),
+  unreadDm: 0,
+  unreadGroups: 0,
+
+  cachedTimeline: null,
+  setCachedTimeline: (posts) => set({ cachedTimeline: posts }),
+  cachedPublic: null,
+  setCachedPublic: (page) => set({ cachedPublic: page }),
+  cachedConversations: null,
+  setCachedConversations: (items) => set({ cachedConversations: items }),
+  cachedNotifications: null,
+  setCachedNotifications: (items) => set({ cachedNotifications: items }),
+
   toast: null,
   showToast: (message) => {
     if (toastTimer) clearTimeout(toastTimer);
@@ -92,15 +168,32 @@ export const useUiStore = create<UiState>((set) => ({
     toastTimer = setTimeout(() => set({ toast: null }), 2600);
   },
 
-  resetSession: () =>
+  resetSession: () => {
+    sessionGen += 1;
+    if (toastTimer) {
+      clearTimeout(toastTimer);
+      toastTimer = undefined;
+    }
+    clearOwnToggles();
     set({
       composeOpen: false,
       composeReplyTo: null,
       composeQuote: null,
+      addingAccount: false,
+      groupChatOpen: false,
+      lockMins: 15,
+      homeTab: "following",
+      unreadDm: 0,
+      unreadGroups: 0,
       me: null,
       unreadNotifications: 0,
+      cachedTimeline: null,
+      cachedPublic: null,
+      cachedConversations: null,
+      cachedNotifications: null,
       toast: null,
-    }),
+    });
+  },
 }));
 
 /** 表示用の短い ID(先頭 4 バイト … 末尾 2 バイト)。 */

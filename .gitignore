@@ -13,3 +13,8 @@ ui/src-web/target
 
 # デプロイ用の手元の設定(SSH の鍵のパスなど)
 ui/scripts/deploy.local.json
+# Tauri updater の署名鍵とリリース生成物(リポジトリに入れない)
+*.updater.key
+*.updater.key.pub
+ui/release-dist/
+ui/release-input/

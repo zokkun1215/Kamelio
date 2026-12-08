@@ -13,8 +13,50 @@ use tauri::Manager;
 
 include!("app.rs");
 
-/// アプリを起動する(デスクトップは main.rs から、Android はモバイルの入口から)。
-#[cfg_attr(mobile, tauri::mobile_entry_point)]
+/// 自動ロックの世代。窓を隠すたび・再表示するたびに進め、世代の変わった
+/// タイマは何もせずに終わる(隠し直しや再表示で古いタイマが残らない)。
+#[cfg(not(mobile))]
+static LOCK_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(not(mobile))]
+fn cancel_autolock() {
+    LOCK_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// 閉じるボタンで窓を隠したとき、設定の時間がたったら鍵をメモリから消す。
+/// その前に開き直せばパスワードは要らない(鍵が残っている)。0 分はロックしない。
+#[cfg(not(mobile))]
+fn schedule_autolock(app: &tauri::AppHandle) {
+    use std::sync::atomic::Ordering::SeqCst;
+    let mins = {
+        let state = app.state::<AppState>();
+        state.app_data.lock().map(|d| d.lock_mins).unwrap_or(15)
+    };
+    if mins == 0 {
+        return;
+    }
+    let gen = LOCK_GEN.fetch_add(1, SeqCst) + 1;
+    let deadline = std::time::SystemTime::now()
+        .checked_add(std::time::Duration::from_secs(mins.saturating_mul(60)))
+        .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+    let app = app.clone();
+    platform::spawn("kamelio-autolock", move || {
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(5));
+            if LOCK_GEN.load(SeqCst) != gen {
+                return; // 開き直した・隠し直したのでこのタイマは無効
+            }
+            if std::time::SystemTime::now() >= deadline {
+                break;
+            }
+        }
+        let state = app.state::<AppState>();
+        lock_app_core(&state);
+        use tauri::Emitter;
+        let _ = app.emit("session_locked", ());
+    });
+}
+
 /// panic の内容をデータディレクトリの `crash.log` に追記する(既定の出力も残す)。
 ///
 /// リリースは panic=abort で、GUI アプリの標準エラーはどこにも残らないため、これが無いと
@@ -36,7 +78,9 @@ fn install_crash_log(path: std::path::PathBuf) {
             thread.name().unwrap_or("?"),
             std::backtrace::Backtrace::force_capture(),
         );
-        let truncate = std::fs::metadata(&path).map(|m| m.len() > 1024 * 1024).unwrap_or(false);
+        let truncate = std::fs::metadata(&path)
+            .map(|m| m.len() > 1024 * 1024)
+            .unwrap_or(false);
         let file = std::fs::OpenOptions::new()
             .create(true)
             .append(!truncate)
@@ -51,9 +95,27 @@ fn install_crash_log(path: std::path::PathBuf) {
     }));
 }
 
+/// アプリを起動する(デスクトップは main.rs から、Android はモバイルの入口から)。
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    #[allow(unused_mut)]
+    let builder = tauri::Builder::default();
+    // 2 つ目の起動は新しい窓を作らず、隠れている既存の窓を開き直す
+    // (閉じるボタンでトレイに隠れるので、アイコンからの起動がこれにあたる)。
+    #[cfg(not(mobile))]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+        cancel_autolock();
+        if let Some(w) = app.get_webview_window("main") {
+            let _ = w.show();
+            let _ = w.set_focus();
+        }
+    }));
+    #[cfg(desktop)]
+    let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+    builder
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             let dir = match std::env::var_os("KAMELIO_DATA_DIR").filter(|v| !v.is_empty()) {
                 Some(d) => std::path::PathBuf::from(d),
@@ -74,6 +136,61 @@ pub fn run() {
             }
             // アクティブな Vault の初期値: 前回のアクティブ → レジストリ先頭 → 既定名。
             app.manage(initial_app_state(dir, instance_lock));
+            // 閉じるボタンは終了ではなくトレイに隠す(ノードのホスティングを維持するため)。
+            // 終了はトレイのメニューから行う。
+            #[cfg(not(mobile))]
+            {
+                use tauri::menu::{MenuBuilder, MenuItemBuilder};
+                use tauri::tray::TrayIconBuilder;
+                let open = MenuItemBuilder::with_id("open", "開く").build(app)?;
+                let quit = MenuItemBuilder::with_id("quit", "終了").build(app)?;
+                let menu = MenuBuilder::new(app).items(&[&open, &quit]).build()?;
+                let mut tray = TrayIconBuilder::new()
+                    .menu(&menu)
+                    .tooltip("kamelio")
+                    .on_menu_event(|app, ev| match ev.id().as_ref() {
+                        "open" => {
+                            cancel_autolock();
+                            if let Some(w) = app.get_webview_window("main") {
+                                let _ = w.show();
+                                let _ = w.set_focus();
+                            }
+                        }
+                        "quit" => app.exit(0),
+                        _ => {}
+                    });
+                if let Some(icon) = app.default_window_icon() {
+                    tray = tray.icon(icon.clone());
+                }
+                let _tray = tray.build(app)?;
+                if let Some(w) = app.get_webview_window("main") {
+                    let win = w.clone();
+                    w.on_window_event(move |event| {
+                        if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                            api.prevent_close();
+                            let _ = win.hide();
+                            let state = win.state::<AppState>();
+                            if state
+                                .app_data
+                                .lock()
+                                .map(|d| d.lock_on_close)
+                                .unwrap_or(false)
+                            {
+                                cancel_autolock();
+                                let app = win.app_handle().clone();
+                                platform::spawn("kamelio-lock-on-close", move || {
+                                    let state = app.state::<AppState>();
+                                    lock_app_core(&state);
+                                    use tauri::Emitter;
+                                    let _ = app.emit("session_locked", ());
+                                });
+                            } else {
+                                schedule_autolock(win.app_handle());
+                            }
+                        }
+                    });
+                }
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -103,12 +220,28 @@ pub fn run() {
             engine::list_conversations,
             engine::social::publish_post_cmd,
             engine::fetch_timeline,
+            engine::get_cached_timeline,
             engine::set_contact_verified,
             engine::social::my_posts,
             engine::social::liked_posts,
             engine::social::fetch_public_timeline,
             engine::social::get_list_publicly,
             engine::social::set_list_publicly,
+            engine::social::get_public_hide_replies,
+            engine::social::set_public_hide_replies,
+            engine::social::get_dm_open,
+            engine::social::set_dm_open,
+            engine::social::get_read_receipts,
+            engine::social::set_read_receipts,
+            engine::social::get_notify_os,
+            engine::social::set_notify_os,
+            engine::social::get_notify_body,
+            engine::social::set_notify_body,
+            engine::get_tor_status,
+            engine::social::get_lock_mins,
+            engine::social::set_lock_mins,
+            engine::social::get_lock_on_close,
+            engine::social::set_lock_on_close,
             engine::social::search_public,
             engine::social::reaction_counts,
             engine::extras::delete_post,
@@ -146,6 +279,9 @@ pub fn run() {
             engine::groups::group_members,
             engine::groups::remove_group_member,
             engine::groups::leave_group,
+            engine::groups::list_group_invites,
+            engine::groups::accept_group_invite,
+            engine::groups::decline_group_invite,
             engine::devices::list_devices,
             engine::devices::revoke_device,
             engine::devices::link_join_start,
@@ -168,6 +304,8 @@ pub fn run() {
             engine::invite_to_group,
             engine::send_group_message,
             engine::get_group_messages,
+            engine::mark_group_read,
+            engine::mark_dm_read,
             engine::hosting::set_node_hosting,
             engine::hosting::get_node_hosting,
         ])
@@ -179,7 +317,8 @@ pub fn run() {
 mod handler_list_tests {
     /// `generate_handler![...]` に並べたコマンド名(パスの最後の部分)。
     fn command_names(src: &str) -> std::collections::BTreeSet<String> {
-        let start = src.find("generate_handler![").expect("handler list") + "generate_handler![".len();
+        let start =
+            src.find("generate_handler![").expect("handler list") + "generate_handler![".len();
         let end = start + src[start..].find(']').expect("handler list end");
         src[start..end]
             .split(',')

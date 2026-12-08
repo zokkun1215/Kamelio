@@ -234,6 +234,20 @@ impl Client {
                 Value::Array(std::mem::take(&mut *groups)),
             ),
             (
+                "unassociated_groups",
+                Value::Array(
+                    self.unassociated_groups
+                        .iter()
+                        .map(|(id, tag)| {
+                            Value::map(vec![
+                                ("id", Value::bytes(id.to_vec())),
+                                ("tag", Value::bytes(tag.to_vec())),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+            (
                 "follows",
                 Value::Array(
                     self.follows()
@@ -513,6 +527,25 @@ impl Client {
                 // グループを含め、保存されたものはすべて読み込む(黙って捨てない)。
                 if let Ok(gs) = kamelio_group::GroupSession::import(data) {
                     client.groups.insert(id, gs);
+                }
+            }
+        }
+        if let Some(arr) = v.get("unassociated_groups").and_then(|x| x.as_array()) {
+            for item in arr.iter().take(Client::MAX_UNASSOCIATED_GROUPS) {
+                let Some(id_b) = item.get_bytes("id") else {
+                    continue;
+                };
+                let Some(tag_b) = item.get_bytes("tag") else {
+                    continue;
+                };
+                if id_b.len() == 32 && tag_b.len() == 32 {
+                    let mut id = [0u8; 32];
+                    id.copy_from_slice(id_b);
+                    if client.groups.contains_key(&id) {
+                        let mut tag = [0u8; 32];
+                        tag.copy_from_slice(tag_b);
+                        client.unassociated_groups.insert(id, tag);
+                    }
                 }
             }
         }

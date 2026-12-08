@@ -10,7 +10,7 @@
 use kamelio_client::Client;
 use kamelio_core::account::{Account, NewAccount};
 use kamelio_core::recovery::RecoveryPhrase;
-use kamelio_core::vault::Vault;
+use kamelio_core::vault::{Vault, VaultKey};
 use serde::Serialize;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -24,6 +24,10 @@ struct AppState {
     entropy: Mutex<Option<Zeroizing<[u8; 32]>>>,
     /// Vault シール用パスワード(ロック中は破棄)。
     password: Mutex<Option<Zeroizing<String>>>,
+    /// Argon2id で導出済みの Vault マスター鍵(ロック中は破棄)。
+    /// 書き込みごとに新しい write_salt と HKDF で独立した暗号鍵を導出するため、
+    /// 保存のたびに Argon2id を再実行せずに §12.4 の鍵一意性を保てる。
+    vault_key: Mutex<Option<VaultKey>>,
     /// オンボーディング途中の新規アカウント(パスワード確定前)。
     pending: Mutex<Option<NewAccount>>,
     /// アプリデータ(ノード設定・連絡先・メッセージ履歴)。
@@ -73,6 +77,17 @@ struct AppState {
     link_join: Mutex<Option<engine::devices::JoinState>>,
     /// 端末リンク(既存の端末の側)の進行中の状態。
     link_accept: Mutex<Option<engine::devices::AcceptState>>,
+    /// ルート検証鍵の一時キャッシュ(アカウント ID → 鍵。SHA-256 自己証明で不変)。
+    root_vk_cache: Mutex<std::collections::HashMap<[u8; 32], kamelio_core::hybrid::HybridVerifyingKey>>,
+    /// 端末リストの短期キャッシュ(アカウント ID → (取得時刻, DeviceList))。
+    device_list_cache: Mutex<std::collections::HashMap<[u8; 32], (u64, kamelio_core::objects::DeviceList)>>,
+    /// 自ノードアドレスのファイル読み込みキャッシュ(`own-node.txt`)。
+    own_node_cache: Mutex<Option<Vec<String>>>,
+    /// まだフロントへ渡していない OS 通知の元になるアプリ内通知。
+    /// 表示文は取り出す時点の設定で組み立てる。
+    os_notifs: Mutex<Vec<engine::Notif>>,
+    /// OS 通知化済みのアプリ内通知(同じ通知の更新は id・時刻・本文の組で区別する)。
+    os_notif_seen: Mutex<Vec<(String, u64, String)>>,
 }
 
 /// 検証用の分離モード(デスクトップ: 環境変数 `KAMELIO_DATA_DIR`、ブラウザ版: 配信元
@@ -89,6 +104,7 @@ impl AppState {
             client: Mutex::new(None),
             entropy: Mutex::new(None),
             password: Mutex::new(None),
+            vault_key: Mutex::new(None),
             pending: Mutex::new(None),
             persist_lock: Mutex::new(()),
             tor: Mutex::new(None),
@@ -106,6 +122,11 @@ impl AppState {
             foreign_posts: Mutex::new(std::collections::VecDeque::new()),
             link_join: Mutex::new(None),
             link_accept: Mutex::new(None),
+            root_vk_cache: Mutex::new(std::collections::HashMap::new()),
+            device_list_cache: Mutex::new(std::collections::HashMap::new()),
+            own_node_cache: Mutex::new(None),
+            os_notifs: Mutex::new(Vec::new()),
+            os_notif_seen: Mutex::new(Vec::new()),
         }
     }
 }
@@ -134,6 +155,12 @@ fn clear_session_caches(state: &AppState) {
     if let Ok(mut a) = state.link_accept.lock() {
         *a = None;
     }
+    if let Ok(mut r) = state.root_vk_cache.lock() {
+        r.clear();
+    }
+    if let Ok(mut dl) = state.device_list_cache.lock() {
+        dl.clear();
+    }
     engine::extras::forget_identities();
 }
 
@@ -158,6 +185,9 @@ struct AccountEntry {
     file: String,
     #[serde(default)]
     account: String,
+    /// 表示名(公開プロフィール由来。あくまで一覧の見出しで、公開情報なので平文でよい)。
+    #[serde(default)]
+    name: String,
 }
 
 fn registry_path(dir: &std::path::Path) -> PathBuf {
@@ -185,6 +215,11 @@ fn read_registry(dir: &std::path::Path) -> Vec<AccountEntry> {
                                 .and_then(|a| a.as_str())
                                 .unwrap_or("")
                                 .to_string(),
+                            name: e
+                                .get("name")
+                                .and_then(|a| a.as_str())
+                                .unwrap_or("")
+                                .to_string(),
                         })
                     })
                     .collect();
@@ -201,6 +236,7 @@ fn read_registry(dir: &std::path::Path) -> Vec<AccountEntry> {
             out.push(AccountEntry {
                 file: name,
                 account: String::new(),
+                name: String::new(),
             });
         }
     }
@@ -211,7 +247,7 @@ fn read_registry(dir: &std::path::Path) -> Vec<AccountEntry> {
 fn write_registry(dir: &std::path::Path, entries: &[AccountEntry]) {
     let arr: Vec<serde_json::Value> = entries
         .iter()
-        .map(|e| serde_json::json!({"file": e.file, "account": e.account}))
+        .map(|e| serde_json::json!({"file": e.file, "account": e.account, "name": e.name}))
         .collect();
     let body = serde_json::json!({"accounts": arr}).to_string();
     // 秘密ではないので原子性は簡易でよい(壊れても走査で復旧できる)。
@@ -232,20 +268,41 @@ fn read_active_file(dir: &std::path::Path) -> Option<String> {
     Some(f)
 }
 
-/// レジストリに登録する(既存なら account を埋める)。
-fn register_account(dir: &std::path::Path, file: &str, account: &str) {
+/// レジストリに登録する(既存なら account を埋める)。name は Vault から確かめた
+/// 表示名で、変わっていれば更新する(開けたときの実態がつねに正しい)。
+fn register_account(dir: &std::path::Path, file: &str, account: &str, name: &str) {
     let mut entries = read_registry(dir);
     if let Some(e) = entries.iter_mut().find(|e| e.file == file) {
         if !account.is_empty() {
             e.account = account.to_string();
         }
+        if e.name != name {
+            e.name = name.to_string();
+        }
     } else {
         entries.push(AccountEntry {
             file: file.to_string(),
             account: account.to_string(),
+            name: name.to_string(),
         });
     }
     write_registry(dir, &entries);
+}
+
+/// アクティブな Vault の表示名をレジストリに反映する(プロフィール更新時に呼ぶ)。
+/// ロックの成否に関わらず見出しを実態に合わせる。公開情報で秘密ではない。
+pub(crate) fn sync_registry_name(state: &AppState, name: &str) {
+    let file = match active_vault_path(state).file_name().and_then(|f| f.to_str()) {
+        Some(f) => f.to_string(),
+        None => return,
+    };
+    let mut entries = read_registry(&state.vault_dir);
+    if let Some(e) = entries.iter_mut().find(|e| e.file == file) {
+        if e.name != name {
+            e.name = name.to_string();
+            write_registry(&state.vault_dir, &entries);
+        }
+    }
 }
 
 /// Vault を専有していることを確認する。まだ専有していなければ(起動時に別
@@ -274,17 +331,16 @@ pub(crate) fn now() -> u64 {
     platform::now_secs()
 }
 
-/// Vault に封をする。テストでは Argon2id のメモリを小さくする(本番は既定のパラメータ)。
-fn seal_vault(password: &[u8], payload: &[u8]) -> Result<Vec<u8>, String> {
+/// Vault マスター鍵を導出する。テストでは Argon2id のメモリを小さくする(本番は既定のパラメータ)。
+fn derive_vault_key(password: &[u8]) -> Result<VaultKey, String> {
     #[cfg(test)]
-    let sealed = Vault::seal_with_params(
+    let key = VaultKey::derive(
         password,
-        payload,
         &kamelio_crypto::password::Argon2idParams { m_cost_kib: 1024, t_cost: 1, p_cost: 1 },
     );
     #[cfg(not(test))]
-    let sealed = Vault::seal(password, payload);
-    sealed.map_err(|_| "seal failed".to_string())
+    let key = VaultKey::derive_default(password);
+    key.map_err(|_| "seal failed".to_string())
 }
 
 /// 現在のクライアント状態を Vault に書き出す(§24.4)。
@@ -306,17 +362,19 @@ pub(crate) fn bump_session(state: &AppState) {
 
 /// `persist_vault` の本体。呼び出し側が persist_lock を保持していること。
 pub(crate) fn persist_vault_locked(state: &AppState) -> Result<(), String> {
-    // スナップショットの取得だけを client ロック下で行い、重いシール(Argon2id)と
-    // 書き出しの間は client ロックを手放す(他のコマンドを待たせない)。
+    // スナップショットの取得だけを client ロック下で行い、シール(cached VaultKey +
+    // HKDF/AEAD、未キャッシュ時のみ Argon2id)と書き出しの間は client ロックを手放す。
     // 書き出し順は persist_lock が保証する。
-    let (snapshot, password) = {
+    let (snapshot, password, cached_key) = {
         let c = state.client.lock().map_err(|_| "lock poisoned")?;
         let e = state.entropy.lock().map_err(|_| "lock poisoned")?;
         let p = state.password.lock().map_err(|_| "lock poisoned")?;
+        let k = state.vault_key.lock().map_err(|_| "lock poisoned")?;
         match (c.as_ref(), e.as_ref(), p.as_ref()) {
             (Some(client), Some(entropy), Some(password)) => (
                 client.export_state(entropy).map_err(|_| "export failed")?,
                 password.clone(),
+                k.clone(),
             ),
             _ => return Err("locked".into()),
         }
@@ -326,14 +384,26 @@ pub(crate) fn persist_vault_locked(state: &AppState) -> Result<(), String> {
         .lock()
         .map(|mut d| {
             // 履歴が増えて Vault に収まらなくなる前に、古いものから間引く
-            // (書けない・読めない Vault に陥らないように)。
-            engine::enforce_cbor_budget(&mut d);
-            engine::app_data_to_cbor(&d)
+            // (書けない・読めない Vault に陥らないように)。エンコード結果も再利用する。
+            engine::enforce_cbor_budget(&mut d)
         })
         .unwrap_or_default();
     let envelope = engine::wrap_envelope(&snapshot, &app_bytes);
-    let data = seal_vault(password.as_bytes(), &envelope)?;
-    platform::write_durable(&active_vault_path(state), &data)
+    let key = match cached_key {
+        Some(k) => k,
+        None => {
+            let k = derive_vault_key(password.as_bytes())?;
+            if let Ok(mut slot) = state.vault_key.lock() {
+                *slot = Some(k.clone());
+            }
+            k
+        }
+    };
+    let data = Vault::seal_with_key(&key, &envelope).map_err(|_| "seal failed".to_string())?;
+    let started = now();
+    platform::write_durable(&active_vault_path(state), &data)?;
+    engine::collect_os_notifications(state, started.saturating_sub(30));
+    Ok(())
 }
 
 /// クライアント状態を export → シール → 原子的に書き出す。
@@ -344,11 +414,13 @@ fn seal_and_write(
     password: &str,
     app_data: &engine::AppData,
     path: &std::path::Path,
-) -> Result<(), String> {
+) -> Result<VaultKey, String> {
     let snapshot = client.export_state(entropy).map_err(|_| "export failed")?;
     let envelope = engine::wrap_envelope(&snapshot, &engine::app_data_to_cbor(app_data));
-    let data = seal_vault(password.as_bytes(), &envelope)?;
-    platform::write_durable(path, &data)
+    let key = derive_vault_key(password.as_bytes())?;
+    let data = Vault::seal_with_key(&key, &envelope).map_err(|_| "seal failed".to_string())?;
+    platform::write_durable(path, &data)?;
+    Ok(key)
 }
 
 /// スナップショット内の entropy を取り出す(export に再利用)。
@@ -374,7 +446,7 @@ fn extract_entropy(snapshot: &[u8]) -> Result<Zeroizing<[u8; 32]>, String> {
 
 // --- Tauri コマンド ---
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_status(state: tauri::State<AppState>) -> Result<Status, String> {
     ensure_single_instance(&state)?;
     let unlocked = state.client.lock().map(|c| c.is_some()).unwrap_or(false);
@@ -416,6 +488,11 @@ fn create_account(state: tauri::State<AppState>) -> Result<Zeroizing<String>, St
 /// パスワードを確かめてから、ロック解除中のアカウントのリカバリーフレーズを作り直す。
 /// フレーズは Vault に保管したエントロピー(フレーズと等価)から再構成する。
 fn phrase_with_password(state: &AppState, password: &str) -> Result<RecoveryPhrase, String> {
+    // switch_account / persist_vault と直列化し、ロック順序も persist_vault_locked
+    // (entropy -> password) と一致させて AB-BA デッドロックとクロスアカウント TOCTOU を防ぐ。
+    let _guard = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
+    let entropy = state.entropy.lock().map_err(|_| "lock poisoned")?;
+    let entropy = entropy.as_ref().ok_or("locked")?;
     let stored = state.password.lock().map_err(|_| "lock poisoned")?;
     let stored = stored.as_ref().ok_or("locked")?;
     // 長さ以外は定数時間で比べる(画面の前の第三者による総当たりの手掛かりを減らす)。
@@ -427,8 +504,6 @@ fn phrase_with_password(state: &AppState, password: &str) -> Result<RecoveryPhra
     if diff != 0 {
         return Err("wrong password".into());
     }
-    let entropy = state.entropy.lock().map_err(|_| "lock poisoned")?;
-    let entropy = entropy.as_ref().ok_or("locked")?;
     Ok(RecoveryPhrase::from_entropy(entropy))
 }
 
@@ -447,14 +522,15 @@ fn reveal_recovery_phrase(password: String, state: tauri::State<AppState>) -> Re
 #[tauri::command(async)]
 fn export_recovery_phrase(path: String, password: Option<String>, state: tauri::State<AppState>) -> Result<(), String> {
     ensure_single_instance(&state)?;
-    let guard = state.pending.lock().map_err(|_| "lock poisoned")?;
-    let unlocked_phrase;
-    let phrase: &RecoveryPhrase = match guard.as_ref() {
-        Some(p) => &p.recovery_phrase,
-        None => {
+    let phrase_str: Zeroizing<String> = {
+        let guard = state.pending.lock().map_err(|_| "lock poisoned")?;
+        if let Some(p) = guard.as_ref() {
+            Zeroizing::new(p.recovery_phrase.as_str().to_owned())
+        } else {
+            drop(guard);
             let pw = Zeroizing::new(password.ok_or("password required")?);
-            unlocked_phrase = phrase_with_password(&state, &pw)?;
-            &unlocked_phrase
+            let phrase = phrase_with_password(&state, &pw)?;
+            Zeroizing::new(phrase.as_str().to_owned())
         }
     };
     if path.trim().is_empty() {
@@ -463,7 +539,7 @@ fn export_recovery_phrase(path: String, password: Option<String>, state: tauri::
     // パストラバーサルの心配はない(利用者自身がダイアログで選んだ保存先)が、
     // 既存ファイルの silent な上書きは避ける(platform::write_user_file が拒否する)。
     let out = std::path::Path::new(path.trim());
-    let body = format!(
+    let body = Zeroizing::new(format!(
         "kamelio リカバリーフレーズ
          ========================
          
@@ -473,8 +549,8 @@ fn export_recovery_phrase(path: String, password: Option<String>, state: tauri::
          
          {}
 ",
-        phrase.as_str()
-    );
+        phrase_str.as_str()
+    ));
     platform::write_user_file(out, body.as_bytes())
 }
 
@@ -487,7 +563,7 @@ fn abandon_onboarding(state: tauri::State<AppState>) {
 }
 
 /// 自分のアカウント ID(16 進)。ロック中はエラー。
-#[tauri::command]
+#[tauri::command(async)]
 fn get_account_id(state: tauri::State<AppState>) -> Result<String, String> {
     let c = state.client.lock().map_err(|_| "lock poisoned")?;
     let client = c.as_ref().ok_or("locked")?;
@@ -523,15 +599,15 @@ fn install_new_account(
     if platform::exists(&path) {
         return Err("account exists".into());
     }
-    match seal_and_write(&client, &entropy, &password, &app_data, &path) {
-        Ok(()) => {}
+    let vault_key = match seal_and_write(&client, &entropy, &password, &app_data, &path) {
+        Ok(k) => Some(k),
         // 新しい Vault は既に置かれている。ここで失敗扱いにすると、ディスク上には
         // アカウントがあるのに画面は先へ進めず、再試行も "account exists" になる。
         // まだ何も送信していないので、耐久性の未確定で巻き戻りの危険は生じない。
-        Err(e) if e == platform::DIR_SYNC_FAILED => {}
+        Err(e) if e == platform::DIR_SYNC_FAILED => None,
         Err(e) => return Err(e),
-    }
-    register_account(&state.vault_dir, &file, &hex);
+    };
+    register_account(&state.vault_dir, &file, &hex, &app_data.profile_name);
     write_active_file(&state.vault_dir, &file);
     // 作成したアカウントがアクティブになる(サブアカウント追加は切り替えを兼ねる)。
     // それまでのアカウントの状態は永続化済みで、メモリ上の秘密は上書きでゼロ化される。
@@ -542,6 +618,7 @@ fn install_new_account(
     *state.client.lock().map_err(|_| "lock poisoned")? = Some(client);
     *state.entropy.lock().map_err(|_| "lock poisoned")? = Some(entropy);
     *state.password.lock().map_err(|_| "lock poisoned")? = Some(password);
+    *state.vault_key.lock().map_err(|_| "lock poisoned")? = vault_key;
     Ok(())
 }
 
@@ -630,33 +707,53 @@ fn install_linked_account(
     install_new_account(state, client, entropy, password, app_data)
 }
 
-#[tauri::command(async)]
-fn unlock(password: String, state: tauri::State<AppState>) -> Result<bool, String> {
-    let password = Zeroizing::new(password);
-    ensure_single_instance(&state)?;
-    let _guard = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
-    let path = active_vault_path(&state);
-    let data = platform::read(&path).map_err(|_| "vault not found")?;
-    let payload = Vault::open(password.as_bytes(), &data).map_err(|_| "wrong password")?;
+/// Vault を開いて検証し、メモリ上の状態へ反映する。呼び出し側は `persist_lock` を保持していること。
+fn open_and_install_locked(
+    state: &AppState,
+    path: &std::path::Path,
+    file: Option<&str>,
+    password: Zeroizing<String>,
+    update_active: bool,
+) -> Result<(), String> {
+    let data = platform::read(path).map_err(|_| "vault not found")?;
+    let (payload, vault_key) =
+        Vault::open_with_key(password.as_bytes(), &data).map_err(|_| "wrong password")?;
     let (snapshot, app_data) = engine::unwrap_envelope(&payload)?;
     let entropy = extract_entropy(&snapshot)?;
     let (client, _next_root) = Client::import_state(&snapshot).map_err(|_| "bad snapshot")?;
-    // レジストリに account ID を登録(走査フォールバックで空になっている場合に埋まる)。
     let hex: String = client
         .account()
         .account_id()
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
-    if let Some(file) = path.file_name().and_then(|f| f.to_str()) {
-        register_account(&state.vault_dir, file, &hex);
+    let file_name = file.or_else(|| path.file_name().and_then(|f| f.to_str()));
+    if let Some(f) = file_name {
+        register_account(&state.vault_dir, f, &hex, &app_data.profile_name);
+        if update_active {
+            write_active_file(&state.vault_dir, f);
+        }
     }
-    bump_session(&state);
-    clear_session_caches(&state);
+    if update_active {
+        *state.vault_path.lock().map_err(|_| "lock poisoned")? = path.to_path_buf();
+    }
+    bump_session(state);
+    clear_session_caches(state);
     *state.client.lock().map_err(|_| "lock poisoned")? = Some(client);
     *state.entropy.lock().map_err(|_| "lock poisoned")? = Some(entropy);
     *state.password.lock().map_err(|_| "lock poisoned")? = Some(password);
+    *state.vault_key.lock().map_err(|_| "lock poisoned")? = Some(vault_key);
     *state.app_data.lock().map_err(|_| "lock poisoned")? = app_data;
+    Ok(())
+}
+
+#[tauri::command(async)]
+fn unlock(password: String, state: tauri::State<AppState>) -> Result<bool, String> {
+    let password = Zeroizing::new(password);
+    ensure_single_instance(&state)?;
+    let _guard = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
+    let path = active_vault_path(&state);
+    open_and_install_locked(&state, &path, None, password, false)?;
     Ok(true)
 }
 
@@ -667,6 +764,8 @@ fn unlock(password: String, state: tauri::State<AppState>) -> Result<bool, Strin
 pub struct AccountInfo {
     file: String,
     account: String,
+    /// 表示名(Vault を開けたときに記録される。未設定・未確認なら空)。
+    name: String,
     active: bool,
 }
 
@@ -683,6 +782,7 @@ fn list_accounts(state: tauri::State<AppState>) -> Vec<AccountInfo> {
             active: e.file == active_file,
             file: e.file,
             account: e.account,
+            name: e.name,
         })
         .collect()
 }
@@ -694,6 +794,9 @@ fn list_accounts(state: tauri::State<AppState>) -> Vec<AccountInfo> {
 fn switch_account(file: String, password: String, state: tauri::State<AppState>) -> Result<(), String> {
     let password = Zeroizing::new(password);
     ensure_single_instance(&state)?;
+    // レジストリ検査・Vault 読み込み・切り替え全体を persist_lock で直列化する
+    // (同時 switch_account によるラチェット巻き戻り、reset_device との競合を防ぐ)。
+    let _guard = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
     // 指定されたファイルはレジストリに登録済みのものだけ(パストラバーサル防止)。
     let entries = read_registry(&state.vault_dir);
     if !entries.iter().any(|e| e.file == file) {
@@ -701,65 +804,58 @@ fn switch_account(file: String, password: String, state: tauri::State<AppState>)
     }
     let path = state.vault_dir.join(&file);
     let current = active_vault_path(&state);
-    if path == current {
-        // 同じアカウント: ロック中なら普通にアンロック、開いていれば何もしない。
-        if state.client.lock().map_err(|_| "lock poisoned")?.is_some() {
-            return Ok(());
-        }
-        return unlock(password.to_string(), state).map(|_| ());
+    if path == current && state.client.lock().map_err(|_| "lock poisoned")?.is_some() {
+        return Ok(());
     }
-
-    // 1. 先に対象を開いて検証する(ここで失敗する限り現状は変わらない)。
-    let data = platform::read(&path).map_err(|_| "vault not found")?;
-    let payload = Vault::open(password.as_bytes(), &data).map_err(|_| "wrong password")?;
-    let (snapshot, app_data) = engine::unwrap_envelope(&payload)?;
-    let entropy = extract_entropy(&snapshot)?;
-    let (client, _next_root) = Client::import_state(&snapshot).map_err(|_| "bad snapshot")?;
-
-    // 2. 状態を入れ替える。現在のアカウントは永続化済み(規律上つねに
-    //    最新が書かれている)なので、そのまま手放せる。
-    let _guard = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
-    let hex: String = client
-        .account()
-        .account_id()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    register_account(&state.vault_dir, &file, &hex);
-    write_active_file(&state.vault_dir, &file);
-    *state.vault_path.lock().map_err(|_| "lock poisoned")? = path;
-    bump_session(&state);
-    clear_session_caches(&state);
-    *state.client.lock().map_err(|_| "lock poisoned")? = Some(client);
-    *state.entropy.lock().map_err(|_| "lock poisoned")? = Some(entropy);
-    *state.password.lock().map_err(|_| "lock poisoned")? = Some(password);
-    *state.app_data.lock().map_err(|_| "lock poisoned")? = app_data;
-    Ok(())
+    open_and_install_locked(&state, &path, Some(&file), password, path != current)
 }
 
 /// パスワードを忘れたときのやり直し: ロック中に限り、この端末の Vault を削除する。
 /// 削除後はリカバリーフレーズからの復元(または新規作成)に進む。端末にしか無い
 /// 会話の状態は失われるため、UI 側で明示的な確認を取ってから呼ぶこと。
 #[tauri::command(async)]
-fn reset_device(state: tauri::State<AppState>) -> Result<(), String> {
+fn reset_device(vault_file: Option<String>, state: tauri::State<AppState>) -> Result<(), String> {
     ensure_single_instance(&state)?;
     let _guard = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
     if state.client.lock().map_err(|_| "lock poisoned")?.is_some() {
         return Err("unlocked".into());
     }
-    let path = active_vault_path(&state);
+    let entries = read_registry(&state.vault_dir);
+    let path = match vault_file.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(f) => {
+            if !entries.iter().any(|e| e.file == f) {
+                return Err("unknown account".into());
+            }
+            state.vault_dir.join(f)
+        }
+        None => active_vault_path(&state),
+    };
     match platform::remove(&path) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(_) => return Err("reset failed".into()),
     }
-    // レジストリからも除去する。
+    // レジストリからも除去し、削除対象がアクティブだった場合は次のアカウントへ切り替える。
     if let Some(file) = path.file_name().and_then(|f| f.to_str()) {
-        let entries: Vec<AccountEntry> = read_registry(&state.vault_dir)
+        let remaining: Vec<AccountEntry> = entries
             .into_iter()
             .filter(|e| e.file != file)
             .collect();
-        write_registry(&state.vault_dir, &entries);
+        write_registry(&state.vault_dir, &remaining);
+        let next_file = remaining
+            .first()
+            .map(|e| e.file.clone())
+            .unwrap_or_else(|| "kamelio-vault.bin".to_string());
+        if active_vault_path(&state) == path {
+            if remaining.is_empty() {
+                let _ = platform::remove(&state.vault_dir.join("active-account"));
+            } else {
+                write_active_file(&state.vault_dir, &next_file);
+            }
+            if let Ok(mut vp) = state.vault_path.lock() {
+                *vp = state.vault_dir.join(next_file);
+            }
+        }
     }
     platform::remove_stale_temp_files(&state.vault_dir, std::time::Duration::ZERO);
     if let Ok(mut p) = state.pending.lock() {
@@ -773,9 +869,14 @@ fn reset_device(state: tauri::State<AppState>) -> Result<(), String> {
 /// 待つ可能性があるため、メインスレッド外で実行する。
 #[tauri::command(async)]
 fn lock_app(state: tauri::State<AppState>) {
+    lock_app_core(&state);
+}
+
+/// ロックの本体(自動ロックのタイマからも呼ぶ)。
+pub(crate) fn lock_app_core(state: &AppState) {
     let _guard = state.persist_lock.lock();
-    bump_session(&state);
-    clear_session_caches(&state);
+    bump_session(state);
+    clear_session_caches(state);
     if let Ok(mut c) = state.client.lock() {
         *c = None;
     }
@@ -784,6 +885,9 @@ fn lock_app(state: tauri::State<AppState>) {
     }
     if let Ok(mut p) = state.password.lock() {
         *p = None;
+    }
+    if let Ok(mut k) = state.vault_key.lock() {
+        *k = None;
     }
     if let Ok(mut p) = state.pending.lock() {
         *p = None;

@@ -20,6 +20,8 @@ const KIND_META: Record<string, { icon: IconName; color: string }> = {
   quote: { icon: "quote", color: "var(--green)" },
   mention: { icon: "at", color: "var(--blue)" },
   group_invite: { icon: "groups", color: "var(--blue)" },
+  dm: { icon: "messages", color: "var(--blue)" },
+  group_message: { icon: "groups", color: "var(--green)" },
   group_removed: { icon: "groups", color: "var(--text-secondary)" },
   device_linked: { icon: "devices", color: "var(--green)" },
   device_revoked: { icon: "devices", color: "var(--red)" },
@@ -27,22 +29,35 @@ const KIND_META: Record<string, { icon: IconName; color: string }> = {
 const FALLBACK_META = { icon: "notifications" as IconName, color: "var(--text-secondary)" };
 
 function describe(n: NotifInfo): React.ReactNode {
-  const name = <strong>{n.actor_name || "相手"}</strong>;
+  const named = n.actor_name.trim();
+  const who = named ? <><strong>{named}</strong> さん</> : null;
   switch (n.kind) {
     case "follow":
-      return <>{name} さんがあなたをフォローしました</>;
+      return who ? <>{who}があなたをフォローしました</> : <>新しいフォロワーがいます</>;
     case "like":
-      return <>{name} さんがあなたの投稿にいいねしました</>;
+      return who ? <>{who}があなたの投稿にいいねしました</> : <>あなたの投稿にいいねがつきました</>;
     case "reply":
-      return <>{name} さんがあなたの投稿に返信しました</>;
+      return who ? <>{who}があなたの投稿に返信しました</> : <>あなたの投稿に返信がありました</>;
     case "repost":
-      return <>{name} さんがあなたの投稿をリポストしました</>;
+      return who ? <>{who}があなたの投稿をリポストしました</> : <>あなたの投稿がリポストされました</>;
     case "quote":
-      return <>{name} さんがあなたの投稿を引用しました</>;
+      return who ? <>{who}があなたの投稿を引用しました</> : <>あなたの投稿が引用されました</>;
     case "mention":
-      return <>{name} さんがあなたをメンションしました</>;
+      return who ? <>{who}があなたをメンションしました</> : <>あなたへのメンションがあります</>;
     case "group_invite":
-      return <>{name} さんがあなたをグループに招待しました</>;
+      return who ? <>{who}があなたをグループに招待しました</> : <>グループへの招待が届いています(未確認の相手)</>;
+    case "dm":
+      return who ? (
+        <>{who}からメッセージが届いています{n.text ? `:「${n.text}」` : ""}</>
+      ) : (
+        <>新しいメッセージが届いています{n.text ? `:「${n.text}」` : ""}</>
+      );
+    case "group_message":
+      return who ? (
+        <>{who}からグループにメッセージがあります{n.text ? `:「${n.text}」` : ""}</>
+      ) : (
+        <>グループに新しいメッセージがあります{n.text ? `:「${n.text}」` : ""}</>
+      );
     case "group_removed":
       return <>グループ {n.text.slice(0, 8)} から外れました</>;
     case "device_linked":
@@ -57,27 +72,36 @@ function describe(n: NotifInfo): React.ReactNode {
 export function NotificationsScreen() {
   const navigate = useNavigate();
   const refreshBadges = useUiStore((s) => s.refreshBadges);
-  const [items, setItems] = React.useState<NotifInfo[] | null>(null);
+  const setCachedNotifications = useUiStore((s) => s.setCachedNotifications);
+  const [items, setItems] = React.useState<NotifInfo[] | null>(() => useUiStore.getState().cachedNotifications);
 
   React.useEffect(() => {
     let alive = true;
     const load = () =>
       listNotifications()
-        .then((n) => alive && setItems(n))
+        .then((n) => {
+          if (!alive) return;
+          setItems(n);
+          setCachedNotifications(n);
+        })
         .catch((e) => {
           reportQuiet("listNotifications", e);
           if (alive) setItems((x) => x ?? []);
         });
-    void load().then(() => markNotificationsRead().then(refreshBadges).catch(logFailure("markNotificationsRead")));
+    void load().then(() => {
+      if (!alive) return;
+      void markNotificationsRead().then(refreshBadges).catch(logFailure("markNotificationsRead"));
+    });
     const t = setInterval(() => void load(), 30000);
     return () => {
       alive = false;
       clearInterval(t);
     };
-  }, [refreshBadges]);
+  }, [refreshBadges, setCachedNotifications]);
 
   const open = (n: NotifInfo) => {
     if (n.post_key) navigate(postPath(n.post_key));
+    else if (n.kind === "dm") navigate("/messages");
     else if (n.kind.startsWith("group")) navigate("/groups");
     else if (n.kind.startsWith("device")) navigate("/settings");
     else if (n.actor) navigate(`/u/${n.actor}`);
@@ -118,7 +142,7 @@ export function NotificationsScreen() {
             </div>
             <div style={{ flex: 1, minWidth: 0 }}>
               {n.actor && <Avatar name={n.actor_name || "?"} seed={n.actor} avatarRef={n.actor_avatar} size={32} />}
-              <div style={{ marginTop: n.actor ? 8 : 0, fontSize: 15, lineHeight: "20px" }}>{describe(n)}</div>
+              <div style={{ marginTop: n.actor ? 8 : 0, fontSize: 15, lineHeight: "20px", overflowWrap: "anywhere" }}>{describe(n)}</div>
               {(n.kind === "reply" || n.kind === "quote" || n.kind === "mention") && n.text && (
                 <div style={{ color: "var(--text-secondary)", fontSize: 15, marginTop: 4, overflowWrap: "anywhere" }}>{n.text}</div>
               )}

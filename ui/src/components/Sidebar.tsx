@@ -22,6 +22,8 @@ export function Sidebar({ collapsed }: { collapsed: boolean }) {
   const setComposeOpen = useUiStore((s) => s.setComposeOpen);
   const me = useUiStore((s) => s.me);
   const unread = useUiStore((s) => s.unreadNotifications);
+  const unreadDm = useUiStore((s) => s.unreadDm);
+  const unreadGroups = useUiStore((s) => s.unreadGroups);
   const name = me?.name || "プロフィール未設定";
   const handle = me ? shortId(me.account) : "";
   return (
@@ -62,7 +64,7 @@ export function Sidebar({ collapsed }: { collapsed: boolean }) {
                   label={item.label}
                   active={isActive}
                   collapsed={collapsed}
-                  badge={item.to === "/notifications" ? unread : 0}
+                  badge={item.to === "/notifications" ? unread : item.to === "/messages" ? unreadDm : item.to === "/groups" ? unreadGroups : 0}
                 />
               )}
             </NavLink>

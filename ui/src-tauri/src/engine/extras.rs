@@ -115,20 +115,41 @@ fn dec_post(p: &Value) -> Option<CachedPost> {
 }
 
 fn enc_claim(c: &social::Claim) -> Value {
-    let (t, a, vk) = match c {
-        social::Claim::Follow(a, vk) => ("f", a, vk),
-        social::Claim::Unfollow(a, vk) => ("u", a, vk),
-        social::Claim::Notice(a, vk) => ("n", a, vk),
-    };
-    Value::map(vec![("t", Value::text(t)), ("a", Value::text(a.clone())), ("v", Value::text(vk.clone()))])
+    match c {
+        social::Claim::GroupInviter(g, a, vk) => Value::map(vec![
+            ("t", Value::text("g")),
+            ("g", Value::text(g.clone())),
+            ("a", Value::text(a.clone())),
+            ("v", Value::text(vk.clone())),
+        ]),
+        _ => {
+            let (t, a, vk) = match c {
+                social::Claim::Follow(a, vk) => ("f", a, vk),
+                social::Claim::Unfollow(a, vk) => ("u", a, vk),
+                social::Claim::Notice(a, vk) => ("n", a, vk),
+                social::Claim::DmSender(a, vk) => ("d", a, vk),
+                social::Claim::GroupInviter(..) => unreachable!(),
+            };
+            Value::map(vec![("t", Value::text(t)), ("a", Value::text(a.clone())), ("v", Value::text(vk.clone()))])
+        }
+    }
 }
 
 fn dec_claim(v: &Value) -> Option<social::Claim> {
+    if v.get_text("t")? == "g" {
+        let c = social::Claim::GroupInviter(
+            v.get_text("g")?.to_string(),
+            v.get_text("a")?.to_string(),
+            v.get_text("v")?.to_string(),
+        );
+        return claim_in_bounds(&c).then_some(c);
+    }
     let (a, vk) = (v.get_text("a")?.to_string(), v.get_text("v")?.to_string());
     let c = match v.get_text("t")? {
         "f" => social::Claim::Follow(a, vk),
         "u" => social::Claim::Unfollow(a, vk),
         "n" => social::Claim::Notice(a, vk),
+        "d" => social::Claim::DmSender(a, vk),
         _ => return None,
     };
     claim_in_bounds(&c).then_some(c)
@@ -136,8 +157,15 @@ fn dec_claim(v: &Value) -> Option<social::Claim> {
 
 /// 相手由来の名乗りの長さの上限(検証鍵の 16 進は数 KB、名乗りはアカウント ID か投稿キー)。
 fn claim_in_bounds(c: &social::Claim) -> bool {
-    let (social::Claim::Follow(a, vk) | social::Claim::Unfollow(a, vk) | social::Claim::Notice(a, vk)) = c;
-    a.len() <= social::MAX_REF_LEN && vk.len() <= 8192
+    match c {
+        social::Claim::Follow(a, vk)
+        | social::Claim::Unfollow(a, vk)
+        | social::Claim::Notice(a, vk)
+        | social::Claim::DmSender(a, vk) => a.len() <= social::MAX_REF_LEN && vk.len() <= 8192,
+        social::Claim::GroupInviter(g, a, vk) => {
+            g.len() <= social::MAX_REF_LEN && a.len() <= social::MAX_REF_LEN && vk.len() <= 8192
+        }
+    }
 }
 
 /// 受け取った通知を待ち行列に入れる(重複は入れない。上限を超えたら古いものから捨てる)。
@@ -556,7 +584,7 @@ pub struct MuteSettings {
     pub accounts: Vec<UserHit>,
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_mutes(state: tauri::State<AppState>) -> Result<MuteSettings, String> {
     let self_hex = with_client(&state, |c| Ok(hex_encode(&c.account().account_id())))?;
     let d = state.app_data.lock().map_err(|_| "lock poisoned")?;
@@ -822,7 +850,7 @@ fn user_hit(d: &AppData, hex: &str, self_hex: &str) -> UserHit {
 }
 
 /// 自分をフォローしているアカウント(フォローの通知を確かめたもの。新しい順)。
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_followers(state: tauri::State<AppState>) -> Result<Vec<UserHit>, String> {
     let self_hex = with_client(&state, |c| Ok(hex_encode(&c.account().account_id())))?;
     let d = state.app_data.lock().map_err(|_| "lock poisoned")?;
@@ -834,7 +862,7 @@ pub fn list_followers(state: tauri::State<AppState>) -> Result<Vec<UserHit>, Str
 }
 
 /// フォロー中のアカウント。
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_following(state: tauri::State<AppState>) -> Result<Vec<UserHit>, String> {
     let self_hex = with_client(&state, |c| Ok(hex_encode(&c.account().account_id())))?;
     let d = state.app_data.lock().map_err(|_| "lock poisoned")?;
@@ -990,15 +1018,34 @@ pub(crate) fn publish_profile_ext_with(
         return Ok(());
     }
     let expires = now + 30 * 86400;
+    let ext_obj = with_same_client(state, gen, |c| {
+        let ext = kamelio_core::objects::ProfileExt {
+            account: acc,
+            version,
+            created_at: now,
+            header_ref: header.clone(),
+            pinned: pinned.clone(),
+        };
+        kamelio_core::objects::SignedObject::sign(ext, c.account().root().signing_key())
+            .and_then(|s| s.encode_envelope())
+            .map_err(|_| "publish failed".to_string())
+    })?;
     let put = move |state: &AppState, nodes: &[String]| -> usize {
         let mut ok = 0usize;
         for addr in nodes {
+            if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
+                break;
+            }
             if let Ok(mut conn) = connect_node(state, addr) {
-                if with_same_client(state, gen, |c| {
-                    c.publish_profile_ext(&mut conn, &header, &pinned, version, now, expires)
-                        .map_err(|_| "publish failed".to_string())
-                })
-                .is_ok()
+                if conn
+                    .put_object(
+                        kamelio_net::protocol::objkind::PROFILE_EXT,
+                        &acc,
+                        version,
+                        &ext_obj,
+                        expires,
+                    )
+                    .is_ok()
                 {
                     ok += 1;
                 }
@@ -1114,7 +1161,7 @@ pub struct ListInfo {
     pub members: Vec<UserHit>,
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_lists(state: tauri::State<AppState>) -> Result<Vec<ListInfo>, String> {
     let self_hex = with_client(&state, |c| Ok(hex_encode(&c.account().account_id())))?;
     let d = state.app_data.lock().map_err(|_| "lock poisoned")?;
@@ -1217,7 +1264,7 @@ pub fn set_list_member(
                 .map_err(|_| "lock poisoned")
                 .map(|d| search_nodes(&d, &own))?;
             let mut conns = NodeConns::new(&state, &nodes);
-            name = social::fetch_display(&mut conns, &acc).map(|(n, _)| n).unwrap_or_default();
+            name = social::fetch_display(&state, &mut conns, &acc).map(|(n, _)| n).unwrap_or_default();
         } else {
             name = known;
         }
@@ -1266,7 +1313,7 @@ pub fn list_timeline(id: String, state: tauri::State<AppState>) -> Result<Vec<Po
 
 /// フォローしていないアカウントのうち、フォロワー(フォローバック)、フォロー中の人が
 /// 返信・引用・リポスト・メンションした相手、「みんなの投稿」で見かけた相手を数えて並べる。
-#[tauri::command]
+#[tauri::command(async)]
 pub fn suggest_accounts(state: tauri::State<AppState>) -> Result<Vec<UserHit>, String> {
     let self_hex = with_client(&state, |c| Ok(hex_encode(&c.account().account_id())))?;
     let d = state.app_data.lock().map_err(|_| "lock poisoned")?;

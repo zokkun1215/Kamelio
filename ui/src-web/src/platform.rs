@@ -498,7 +498,7 @@ impl Write for NoStream {
 }
 
 impl TorRuntime {
-    pub fn bootstrap() -> Result<Self, &'static str> {
+    pub fn bootstrap_with_progress<F: Fn(u8) + Send + 'static>(_on_progress: F) -> Result<Self, &'static str> {
         Err("ブラウザ版では Tor を使えません")
     }
     pub fn connect(&self, _addr: &kamelio_tor::addr::NodeAddr) -> Result<NoStream, &'static str> {

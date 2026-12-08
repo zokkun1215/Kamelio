@@ -4,7 +4,7 @@ import { ScreenHeader } from "../components/ScreenHeader";
 import { PostCard } from "../components/PostCard";
 import { Avatar } from "../components/Avatar";
 import { useUiStore } from "../store";
-import { getPost, getReplies, withNodeCounts, type PostInfo } from "../backend";
+import { getPost, getReplies, patchNodeCountsAsync, type PostInfo } from "../backend";
 import { fallbackOnError, logFailure, reportQuiet } from "../format";
 
 /** さかのぼって表示する返信先の数。 */
@@ -16,48 +16,75 @@ const MAX_ANCESTORS = 8;
 // 投稿者自身の続き(スレッド)は返信の先頭に出る。
 export function PostDetailScreen() {
   const { key: raw } = useParams();
-  const key = raw ? decodeURIComponent(raw) : "";
+  // React Router v6 の useParams はデコード済み。
+  const key = raw ?? "";
   const openCompose = useUiStore((s) => s.openCompose);
   const me = useUiStore((s) => s.me);
   const feedVersion = useUiStore((s) => s.feedVersion);
   const [post, setPost] = React.useState<PostInfo | null | undefined>(undefined);
   const [ancestors, setAncestors] = React.useState<PostInfo[]>([]);
   const [replies, setReplies] = React.useState<PostInfo[]>([]);
+  const reqRef = React.useRef(0);
 
   const load = React.useCallback(() => {
+    const req = ++reqRef.current;
+    const alive = () => reqRef.current === req;
     if (!key) {
       setPost(null);
-      return;
+      setAncestors([]);
+      setReplies([]);
+      return () => {
+        reqRef.current += 1;
+      };
     }
-    let alive = true;
     getPost(key)
       .then(async (p) => {
-        if (!alive) return;
-        const [counted] = p ? await withNodeCounts([p]) : [null];
-        if (!alive) return;
-        setPost(counted ?? p);
-        // 返信先を順にさかのぼる(見つからないところで止める)。
+        if (!alive()) return;
+        setPost(p);
+        if (p) {
+          patchNodeCountsAsync([p], alive, (updater) =>
+            setPost((cur) => (cur ? (updater([cur])[0] ?? cur) : cur)),
+          );
+        }
+        // 返信先を順にさかのぼる(見つからないところ・循環で止める)。
         const chain: PostInfo[] = [];
+        const seen = new Set<string>(p ? [p.key] : []);
         let next = p?.reply_to ?? null;
-        while (next && chain.length < MAX_ANCESTORS) {
+        while (next && chain.length < MAX_ANCESTORS && !seen.has(next)) {
+          seen.add(next);
           const a = await getPost(next).catch(fallbackOnError("getPost", null));
-          if (!a || !alive) break;
+          if (!a || !alive()) break;
           chain.unshift(a);
           next = a.reply_to;
         }
-        if (alive) setAncestors(chain);
+        if (alive()) setAncestors(chain);
       })
       .catch((e) => {
         reportQuiet("getPost", e);
-        if (alive) setPost(null);
+        if (alive()) {
+          setPost(null);
+          setAncestors([]);
+        }
       });
     getReplies(key)
-      .then(withNodeCounts)
-      .then((r) => alive && setReplies(r))
-      .catch(logFailure("getReplies"));
+      .then((r) => {
+        if (!alive()) return;
+        setReplies(r);
+        patchNodeCountsAsync(r, alive, setReplies);
+      })
+      .catch((e) => {
+        logFailure("getReplies")(e);
+        if (alive()) setReplies([]);
+      });
     return () => {
-      alive = false;
+      reqRef.current += 1;
     };
+  }, [key]);
+
+  React.useEffect(() => {
+    setPost(undefined);
+    setAncestors([]);
+    setReplies([]);
   }, [key]);
 
   React.useEffect(load, [load, feedVersion]);

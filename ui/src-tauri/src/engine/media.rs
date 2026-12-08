@@ -278,6 +278,86 @@ fn get_verified(
     None
 }
 
+/// バッチ 1 回に載せる断片数。ノードの応答バジェット(1.5 MiB)を断片サイズ
+/// (200 KiB)で割って 1 を引いた量 — この件数なら 1 応答に必ず収まる。
+const PIECES_PER_BATCH: usize = 6;
+
+/// 内容アドレスの断片群を一括取得する。戻り値はハッシュと同じ順。
+///
+/// ノードごとに: バッチ取得(`get_objects`)を試し、バッチ非対応の古いノード
+/// (エラー応答)では従来の 1 件ずつの取得に落とす。バジェットで省略された・
+/// そのノードに無い断片は、次のノードで埋める。すべての断片がハッシュ照合つきで
+/// 集まらなければ None。
+fn get_pieces_verified(
+    conns: &mut [(String, Option<BoxedNodeClient>)],
+    state: &AppState,
+    hashes: &[[u8; 32]],
+) -> Option<Vec<Vec<u8>>> {
+    let mut pieces: Vec<Option<Vec<u8>>> = hashes.iter().map(|_| None).collect();
+    // バッチ非対応と分かったノードの番号(この取得の間だけ覚える)。
+    let mut legacy: Vec<bool> = conns.iter().map(|_| false).collect();
+    for (done, chunk) in hashes.chunks(PIECES_PER_BATCH).enumerate() {
+        let start = done * PIECES_PER_BATCH;
+        for (i, (addr, conn)) in conns.iter_mut().enumerate() {
+            // このチャンクでまだ取れていない番号。
+            let want: Vec<usize> = (0..chunk.len())
+                .filter(|j| pieces[start + j].is_none())
+                .collect();
+            if want.is_empty() {
+                break;
+            }
+            if conn.is_none() {
+                *conn = connect_node(state, addr).ok();
+            }
+            let Some(c) = conn.as_mut() else { continue };
+            if !legacy[i] {
+                let keys: Vec<Vec<u8>> = want.iter().map(|&j| chunk[j].to_vec()).collect();
+                match c.get_objects(kamelio_net::protocol::objkind::ATTACHMENT, &keys) {
+                    Ok(items) => {
+                        for (key, _ver, object) in items {
+                            let Ok(key32) = <[u8; 32]>::try_from(key.as_slice()) else {
+                                continue;
+                            };
+                            if kamelio_crypto::hash::sha256(&object) != key32 {
+                                continue;
+                            }
+                            if let Some(&j) = want.iter().find(|&&j| chunk[j] == key32) {
+                                pieces[start + j] = Some(object);
+                            }
+                        }
+                        continue;
+                    }
+                    Err(kamelio_net::client::NetError::NodeError(_)) => {
+                        // バッチを知らない古いノード。以後は 1 件ずつに落とす。
+                        legacy[i] = true;
+                    }
+                    Err(_) => {
+                        *conn = None;
+                        continue;
+                    }
+                }
+            }
+            // 従来の 1 件ずつの取得(バッチ非対応ノード用)。
+            for &j in &want {
+                if pieces[start + j].is_some() {
+                    continue;
+                }
+                match c.get_object(kamelio_net::protocol::objkind::ATTACHMENT, &chunk[j]) {
+                    Ok(Some((_v, b))) if kamelio_crypto::hash::sha256(&b) == chunk[j] => {
+                        pieces[start + j] = Some(b);
+                    }
+                    Ok(_) | Err(kamelio_net::client::NetError::NodeError(_)) => {}
+                    Err(_) => {
+                        *conn = None;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    pieces.into_iter().collect::<Option<Vec<_>>>()
+}
+
 /// 参照の画像を取得・復号し、データ URL で返す(手元のメモリにだけ一時保持する)。
 #[tauri::command(async)]
 pub fn get_media(r: String, state: tauri::State<AppState>) -> Result<String, String> {
@@ -303,11 +383,13 @@ pub(crate) fn get_media_core(state: &AppState, r: String) -> Result<String, Stri
     if index.is_empty() || index.len() % 32 != 0 || index.len() / 32 > MAX_PIECES {
         return Err("bad media index".into());
     }
+    let hashes: Vec<[u8; 32]> = index
+        .chunks(32)
+        .map(|h| <[u8; 32]>::try_from(h).unwrap_or([0u8; 32]))
+        .collect();
+    let pieces = get_pieces_verified(&mut conns, state, &hashes).ok_or("media not found")?;
     let mut blob = Vec::new();
-    for h in index.chunks(32) {
-        let mut hash = [0u8; 32];
-        hash.copy_from_slice(h);
-        let piece = get_verified(&mut conns, state, &hash).ok_or("media not found")?;
+    for piece in pieces {
         if blob.len() + piece.len() > MAX_MEDIA_BYTES * 2 {
             return Err("bad media".into());
         }
@@ -367,22 +449,15 @@ pub(crate) fn refresh_own_media(state: &AppState, gen: u64) -> Result<(), String
         if index.is_empty() || index.len() % 32 != 0 || index.len() / 32 > MAX_PIECES {
             continue;
         }
-        let mut objects: Vec<([u8; 32], Vec<u8>)> = Vec::new();
-        let mut complete = true;
-        for h in index.chunks(32) {
-            let mut hash = [0u8; 32];
-            hash.copy_from_slice(h);
-            match get_verified(&mut conns, state, &hash) {
-                Some(b) => objects.push((hash, b)),
-                None => {
-                    complete = false;
-                    break;
-                }
-            }
-        }
-        if !complete {
+        let hashes: Vec<[u8; 32]> = index
+            .chunks(32)
+            .map(|h| <[u8; 32]>::try_from(h).unwrap_or([0u8; 32]))
+            .collect();
+        let Some(pieces) = get_pieces_verified(&mut conns, state, &hashes) else {
             continue;
-        }
+        };
+        let mut objects: Vec<([u8; 32], Vec<u8>)> =
+            hashes.iter().copied().zip(pieces).collect();
         objects.push((m.index, index));
         let borrowed: Vec<([u8; 32], &[u8])> =
             objects.iter().map(|(h, b)| (*h, b.as_slice())).collect();

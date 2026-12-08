@@ -207,9 +207,11 @@ pub(crate) fn order_effective(d: &AppData, manual: Vec<String>, seeds: Vec<Strin
     out.extend(discovered);
     out.truncate(max);
     let seed_set = builtin_seeds();
+    let prefer_direct = matches!(d.comm_mode, CommMode::Standard | CommMode::Relay);
     out[m..].sort_by_key(|a| {
         let (class, rtt) = rank(d, a);
-        (class, !seed_set.contains(a), rtt)
+        let onion_penalty = prefer_direct && a.to_ascii_lowercase().contains(".onion:");
+        (class, onion_penalty, !seed_set.contains(a), rtt)
     });
     out
 }
@@ -306,6 +308,7 @@ const PROBE_FAIL_TTL: u64 = 6 * 3600;
 const MAX_PROBE_FAILS: usize = 1024;
 
 static LAST_DISCOVERY: AtomicU64 = AtomicU64::new(0);
+static DISCOVERY_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn probe_failures() -> &'static std::sync::Mutex<HashMap<String, u64>> {
     static M: std::sync::OnceLock<std::sync::Mutex<HashMap<String, u64>>> = std::sync::OnceLock::new();
@@ -411,11 +414,40 @@ pub(crate) fn discover_nodes_maybe(app: &tauri::AppHandle, state: &AppState) {
     if now.saturating_sub(last) < DISCOVERY_INTERVAL {
         return;
     }
+    if DISCOVERY_RUNNING.swap(true, Ordering::SeqCst) {
+        return;
+    }
     // 同時走行を防ぐため先に時刻を進める(失敗しても次は間隔後)。
     LAST_DISCOVERY.store(now, Ordering::Relaxed);
+    // ホスティング起動は軽量判定なので先に裏で開始しておく。
+    start_node_hosting_in_background(app, state);
+    let app_bg = app.clone();
+    let spawned = crate::platform::spawn("kamelio-discover-nodes", move || {
+        use tauri::Manager;
+        struct DiscoveryGuard;
+        impl Drop for DiscoveryGuard {
+            fn drop(&mut self) {
+                DISCOVERY_RUNNING.store(false, Ordering::SeqCst);
+            }
+        }
+        let _guard = DiscoveryGuard;
+        let state = app_bg.state::<AppState>();
+        discover_nodes_run(&state, now);
+    });
+    if !spawned {
+        DISCOVERY_RUNNING.store(false, Ordering::SeqCst);
+    }
+}
 
+fn discover_nodes_run(state: &AppState, now: u64) {
     let own = own_node_addrs(state);
-    let Ok((known, announce, all_known)) = state.app_data.lock().map(|d| {
+    let Some((gen, known, announce, all_known, mode, hosting)) = (|| {
+        let _persist = state.persist_lock.lock().ok()?;
+        if !state.client.lock().map(|c| c.is_some()).unwrap_or(false) {
+            return None;
+        }
+        let gen = state.session_gen.load(Ordering::SeqCst);
+        let d = state.app_data.lock().ok()?;
         let known = effective_nodes(&d, &own);
         // 告知するのは公式と、発見して最近つながったノードだけ。手動で設定したノードは
         // 出さない(利用者の私的なノードを全ノードに配らない)。
@@ -429,28 +461,55 @@ pub(crate) fn discover_nodes_maybe(app: &tauri::AppHandle, state: &AppState) {
         all.extend(d.discovered_nodes.iter().cloned());
         all.extend(d.lookup_nodes.iter().cloned());
         all.extend(known.iter().cloned());
-        (known, announce, all)
-    }) else {
+        Some((gen, known, announce, all, d.comm_mode, d.node_hosting))
+    })() else {
         return;
     };
+    let same_session = || state.session_gen.load(Ordering::SeqCst) == gen;
     vouch_hosted_peers(state, &own);
-
-    // ノードホスティング: 有効なら起動し、自分のアドレスを Tor 分離回路で告知する
-    // (通常の告知経路とは分離 — clearnet だとホスト IP と onion アドレスが結びついて
-    // 匿名性が崩れる)。
-    start_node_hosting_in_background(app, state);
     gossip_own_node(state, &known);
+    if !same_session() {
+        return;
+    }
 
-    // 1. 既知ノードに告知し、相手の一覧を集める(並行。間隔を空けているノードは
-    //    connect_node がすぐ断る)。
-    let fanout: Vec<String> = known.iter().take(DISCOVERY_FANOUT).cloned().collect();
-    let lists: Vec<Vec<String>> = par_map(&fanout, |addr| {
-        let Ok(mut conn) = connect_node(state, addr) else { return Vec::new() };
-        if !announce.is_empty() {
-            let _ = conn.announce_nodes(&announce);
+    // Standard/Relay かつ Tor 未接続時は、まず clearnet ノードだけで PEX を行い、
+    // 不要な Tor ブートストラップを避ける(clearnet が全滅したときだけ .onion にフォールバック)。
+    let defer_tor = matches!(mode, CommMode::Standard | CommMode::Relay)
+        && !hosting
+        && TOR_PHASE.load(Ordering::SeqCst) == 0;
+    let fanout_all: Vec<String> = known.iter().take(DISCOVERY_FANOUT).cloned().collect();
+    let (tor_fanout, direct_fanout): (Vec<String>, Vec<String>) =
+        fanout_all.into_iter().partition(|a| routes_via_tor(state, a));
+    let query = |targets: &[String]| -> Vec<Vec<String>> {
+        par_map(targets, |addr| {
+            if !same_session() {
+                return Vec::new();
+            }
+            let Ok(mut conn) = connect_node(state, addr) else { return Vec::new() };
+            if !announce.is_empty() {
+                let _ = conn.announce_nodes(&announce);
+            }
+            conn.list_nodes().unwrap_or_default()
+        })
+    };
+    let (mut lists, direct_answered) = if defer_tor && !direct_fanout.is_empty() {
+        let l = query(&direct_fanout);
+        if l.iter().all(|v| v.is_empty()) && !tor_fanout.is_empty() {
+            if !same_session() {
+                return;
+            }
+            (query(&tor_fanout), false)
+        } else {
+            let answered = l.iter().any(|v| !v.is_empty());
+            (l, answered)
         }
-        conn.list_nodes().unwrap_or_default()
-    });
+    } else {
+        let all: Vec<String> = direct_fanout.into_iter().chain(tor_fanout).collect();
+        (query(&all), false)
+    };
+    if !same_session() {
+        return;
+    }
 
     // 2. 候補を選ぶ。利用者のシード(seeds.txt)は最優先、それ以外は複数のノードが教えた
     //    ものを優先し、最近確かめられなかったものは除く。
@@ -458,20 +517,32 @@ pub(crate) fn discover_nodes_maybe(app: &tauri::AppHandle, state: &AppState) {
     let cands = rank_candidates(
         &lists,
         &seeds,
-        |a| all_known.iter().any(|k| k == a) || is_own_node(a, &own) || recently_failed(a, now),
+        |a| {
+            all_known.iter().any(|k| k == a)
+                || is_own_node(a, &own)
+                || recently_failed(a, now)
+                || (defer_tor && direct_answered && routes_via_tor(state, a))
+        },
         DISCOVERY_PROBES,
     );
+    lists.clear();
     if cands.is_empty() {
-        prune_only(state, now);
+        prune_only(state, gen, now);
         return;
     }
 
     // 3. 並行して確かめる。接続して list_nodes を話せたものだけ採用。
     let ok: Vec<bool> = par_map(&cands, |c| {
+        if !same_session() {
+            return false;
+        }
         connect_node(state, c)
             .ok()
             .is_some_and(|mut conn| conn.list_nodes().is_ok())
     });
+    if !same_session() {
+        return;
+    }
     let mut live: Vec<String> = Vec::new();
     for (c, ok) in cands.iter().zip(ok) {
         if ok {
@@ -480,16 +551,25 @@ pub(crate) fn discover_nodes_maybe(app: &tauri::AppHandle, state: &AppState) {
             remember_probe_failure(c, now);
         }
     }
-    let changed = with_app_data(state, |d| adopt_discovered(d, &live, now));
-    if let Ok(true) = changed {
-        let _ = persist_vault(state);
+    let Ok(_persist) = state.persist_lock.lock() else { return };
+    if !same_session() || !state.client.lock().map(|c| c.is_some()).unwrap_or(false) {
+        return;
+    }
+    if let Ok(true) = with_app_data(state, |d| adopt_discovered(d, &live, now)) {
+        let _ = crate::persist_vault_locked(state);
     }
 }
 
 /// 候補が無い回も、長く死んでいる発見ノードは外す。
-fn prune_only(state: &AppState, now: u64) {
+fn prune_only(state: &AppState, gen: u64, now: u64) {
+    let Ok(_persist) = state.persist_lock.lock() else { return };
+    if state.session_gen.load(Ordering::SeqCst) != gen
+        || !state.client.lock().map(|c| c.is_some()).unwrap_or(false)
+    {
+        return;
+    }
     if let Ok(true) = with_app_data(state, |d| adopt_discovered(d, &[], now)) {
-        let _ = persist_vault(state);
+        let _ = crate::persist_vault_locked(state);
     }
 }
 

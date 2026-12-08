@@ -35,6 +35,12 @@ echo "$before -> $after"
 git log --oneline -1
 
 echo "== 3. ビルド(1 OCPU だと十数分かかることがあります)"
+# rustup の cargo は ~/.profile/~/.bashrc 経由で PATH に乗るが、ssh の非対話実行では
+# 読まれないか途中で抜ける(Ubuntu 既定の .bashrc は非対話だと先頭で return する)。
+# 見つからないときだけ rustup の環境を読む。
+if ! command -v cargo >/dev/null 2>&1 && [[ -f "$HOME/.cargo/env" ]]; then
+  . "$HOME/.cargo/env"
+fi
 cargo build --release -p kamelio-node
 
 echo "== 4. 入れ替えと再起動"

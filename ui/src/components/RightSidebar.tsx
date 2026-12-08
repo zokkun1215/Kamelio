@@ -2,7 +2,7 @@ import React from "react";
 import { useNavigate } from "react-router-dom";
 import { Icon } from "./Icon";
 import { Avatar } from "./Avatar";
-import { followAccount, listContacts, suggestAccounts, type ContactInfo, type UserHit } from "../backend";
+import { followAccount, isInviteLink, listContacts, suggestAccounts, type ContactInfo, type UserHit } from "../backend";
 import { friendlyError, logFailure } from "../format";
 import { shortId, useUiStore } from "../store";
 
@@ -17,36 +17,47 @@ export function RightSidebar() {
   const [q, setQ] = React.useState("");
   const [contacts, setContacts] = React.useState<ContactInfo[]>([]);
   const [suggested, setSuggested] = React.useState<UserHit[]>([]);
-  const [following, setFollowingNow] = React.useState<string | null>(null);
+  const [followingSet, setFollowingSet] = React.useState<Set<string>>(() => new Set());
   const feedVersion = useUiStore((s) => s.feedVersion);
   const bumpFeed = useUiStore((s) => s.bumpFeed);
+  const refreshMe = useUiStore((s) => s.refreshMe);
   const showToast = useUiStore((s) => s.showToast);
 
   React.useEffect(() => {
-    listContacts().then(setContacts).catch(logFailure("listContacts"));
-    suggestAccounts().then(setSuggested).catch(logFailure("suggestAccounts"));
+    let alive = true;
+    listContacts().then((xs) => alive && setContacts(xs)).catch(logFailure("listContacts"));
+    suggestAccounts().then((xs) => alive && setSuggested(xs)).catch(logFailure("suggestAccounts"));
+    return () => {
+      alive = false;
+    };
   }, [feedVersion]);
 
   const follow = async (u: UserHit) => {
-    setFollowingNow(u.account);
+    if (followingSet.has(u.account)) return;
+    setFollowingSet((prev) => new Set(prev).add(u.account));
     try {
       await followAccount(u.account);
       showToast(`${u.name} さんをフォローしました`);
+      void refreshMe();
       bumpFeed();
     } catch (e) {
       showToast(friendlyError(e));
     } finally {
-      setFollowingNow(null);
+      setFollowingSet((prev) => {
+        const next = new Set(prev);
+        next.delete(u.account);
+        return next;
+      });
     }
   };
 
   const submit = () => {
     const v = q.trim();
     if (!v) return;
-    // アカウント ID・招待リンクはユーザーページへ、それ以外は手元の検索へ。
+    // アカウント ID・招待リンク(kamelio:// / https://)はユーザーページへ、それ以外は検索へ。
     if (ACCOUNT_HEX.test(v.toLowerCase())) {
       navigate(`/u/${v.toLowerCase()}`);
-    } else if (v.startsWith("kamelio://add?")) {
+    } else if (isInviteLink(v)) {
       navigate(`/u/${encodeURIComponent(v)}`);
     } else {
       navigate(`/explore?q=${encodeURIComponent(v)}`);
@@ -108,11 +119,11 @@ export function RightSidebar() {
               </button>
               <button
                 type="button"
-                disabled={following === u.account}
+                disabled={followingSet.has(u.account)}
                 onClick={() => void follow(u)}
                 style={{ background: "var(--text-primary)", color: "var(--black)", border: "none", borderRadius: 999, padding: "6px 14px", fontWeight: 700, fontSize: 14, cursor: "pointer", flexShrink: 0 }}
               >
-                {following === u.account ? "…" : "フォロー"}
+                {followingSet.has(u.account) ? "…" : "フォロー"}
               </button>
             </div>
           ))}

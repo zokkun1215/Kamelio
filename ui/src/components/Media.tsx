@@ -1,21 +1,53 @@
 import React from "react";
-import { getMedia } from "../backend";
+import { getMedia, runtime } from "../backend";
 import { reportQuiet } from "../format";
 import { Icon } from "./Icon";
 
 // 暗号化添付(画像)の表示。参照からホストが取得・復号したデータ URL を
 // 画面の寿命の間だけメモリに持つ(ロックで画面ごと破棄される)。
+// 同時取得数を制限してタイムライン描画時の帯域・Worker キュー詰まりを防ぐ。
 
 const cache = new Map<string, string>();
 const inflight = new Map<string, Promise<string>>();
+let cacheGen = 0;
+let activeFetches = 0;
+const fetchQueue: Array<{ run: () => void; cancel: () => void }> = [];
+
+function maxConcurrentMedia(): number {
+  return runtime() === "web" ? 2 : 4;
+}
+
+function scheduleMedia<T>(fn: () => Promise<T>, gen: number): Promise<T> {
+  if (gen !== cacheGen) return Promise.reject(new Error("media cache cleared"));
+  return new Promise<T>((resolve, reject) => {
+    const run = () => {
+      if (gen !== cacheGen) {
+        reject(new Error("media cache cleared"));
+        return;
+      }
+      activeFetches += 1;
+      fn()
+        .then(resolve, reject)
+        .finally(() => {
+          activeFetches -= 1;
+          const next = fetchQueue.shift();
+          if (next) next.run();
+        });
+    };
+    if (activeFetches < maxConcurrentMedia()) run();
+    else fetchQueue.push({ run, cancel: () => reject(new Error("media cache cleared")) });
+  });
+}
 
 function load(ref: string): Promise<string> {
   const hit = cache.get(ref);
   if (hit) return Promise.resolve(hit);
   let p = inflight.get(ref);
   if (!p) {
-    p = getMedia(ref)
+    const gen = cacheGen;
+    p = scheduleMedia(() => getMedia(ref), gen)
       .then((url) => {
+        if (gen !== cacheGen) throw new Error("media cache cleared");
         cache.set(ref, url);
         // 上限を超えたら古いものから捨てる(Map は挿入順)。
         while (cache.size > 200) {
@@ -25,15 +57,55 @@ function load(ref: string): Promise<string> {
         }
         return url;
       })
-      .finally(() => inflight.delete(ref));
+      .finally(() => {
+        if (inflight.get(ref) === p) inflight.delete(ref);
+      });
     inflight.set(ref, p);
   }
   return p;
 }
 
-/** ロック時に復号済みの画像を捨てる。 */
+/** 要素が画面内(前後 300px 以内)に入ったかを監視する(遅延取得用)。 */
+export function useInView(alreadyCached = false): { ref: React.RefCallback<Element>; inView: boolean } {
+  const [inView, setInView] = React.useState(alreadyCached || typeof IntersectionObserver === "undefined");
+  const observerRef = React.useRef<IntersectionObserver | null>(null);
+  const ref = React.useCallback(
+    (node: Element | null) => {
+      if (observerRef.current) {
+        observerRef.current.disconnect();
+        observerRef.current = null;
+      }
+      if (!node || inView || typeof IntersectionObserver === "undefined") return;
+      const obs = new IntersectionObserver(
+        (entries) => {
+          if (entries.some((e) => e.isIntersecting)) {
+            setInView(true);
+            obs.disconnect();
+          }
+        },
+        { rootMargin: "300px" },
+      );
+      obs.observe(node);
+      observerRef.current = obs;
+    },
+    [inView],
+  );
+  React.useEffect(() => () => observerRef.current?.disconnect(), []);
+  return { ref, inView };
+}
+
+/** 参照が既にメモリキャッシュにあるか。 */
+export function hasCachedMedia(ref?: string | null): boolean {
+  return !!ref && cache.has(ref);
+}
+
+/** ロック時に復号済みの画像と進行中の取得を捨てる。 */
 export function clearMediaCache() {
+  cacheGen += 1;
   cache.clear();
+  inflight.clear();
+  const pending = fetchQueue.splice(0);
+  for (const job of pending) job.cancel();
 }
 
 export function useMedia(ref?: string | null): { url: string | null; failed: boolean } {
@@ -118,12 +190,13 @@ export function MediaPreview({ src, style }: { src: string; style?: React.CSSPro
 }
 
 function MediaTile({ refStr, height }: { refStr: string; height: number }) {
-  const { url, failed } = useMedia(refStr);
+  const { ref, inView } = useInView(hasCachedMedia(refStr));
+  const { url, failed } = useMedia(inView ? refStr : null);
   const [open, setOpen] = React.useState(false);
   if (url && isVideo(url)) {
     // 動画はその場で再生する(拡大表示はしない)。
     return (
-      <div onClick={(e) => e.stopPropagation()} style={{ width: "100%", height, background: "#000" }}>
+      <div ref={ref} onClick={(e) => e.stopPropagation()} style={{ width: "100%", height, background: "#000" }}>
         <video src={url} controls playsInline preload="metadata" style={{ width: "100%", height: "100%", objectFit: "contain", display: "block" }} />
       </div>
     );
@@ -131,6 +204,7 @@ function MediaTile({ refStr, height }: { refStr: string; height: number }) {
   return (
     <>
       <button
+        ref={ref}
         type="button"
         aria-label="画像を拡大"
         disabled={!url}
@@ -197,7 +271,7 @@ export function MediaGrid({ atts, maxHeight = 290 }: { atts: string[]; maxHeight
       }}
     >
       {atts.slice(0, 4).map((a, i) => (
-        <div key={a} style={{ gridColumn: n === 3 && i === 0 ? "span 2" : undefined }}>
+        <div key={`${a}-${i}`} style={{ gridColumn: n === 3 && i === 0 ? "span 2" : undefined }}>
           <MediaTile refStr={a} height={h} />
         </div>
       ))}
@@ -205,82 +279,4 @@ export function MediaGrid({ atts, maxHeight = 290 }: { atts: string[]; maxHeight
   );
 }
 
-/**
- * 選んだ画像ファイルを、送れる大きさのデータ URL にする。
- * 小さな PNG/JPEG/GIF/WebP はそのまま(GIF のアニメーションを保つ)、
- * それ以外は長辺 `maxDim` 以下の JPEG に縮める(位置情報などのメタデータも落ちる)。
- */
-export async function prepareImage(file: File, maxDim = 2048): Promise<string> {
-  const allowed = ["image/png", "image/jpeg", "image/gif", "image/webp"];
-  const readAsDataUrl = () =>
-    new Promise<string>((resolve, reject) => {
-      const r = new FileReader();
-      r.onload = () => resolve(String(r.result));
-      r.onerror = () => reject(new Error("read failed"));
-      r.readAsDataURL(file);
-    });
-  const raw = await readAsDataUrl();
-  const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-    const i = new Image();
-    i.onload = () => resolve(i);
-    i.onerror = () => reject(new Error("この画像は読み込めません"));
-    i.src = raw;
-  });
-  const fits = img.naturalWidth <= maxDim && img.naturalHeight <= maxDim;
-  // JPEG は撮影位置などの EXIF を含みうるので、常に描き直して落とす。
-  if (allowed.includes(file.type) && file.type !== "image/jpeg" && fits && file.size <= 1.5 * 1024 * 1024) {
-    return raw;
-  }
-  const scale = Math.min(1, maxDim / Math.max(img.naturalWidth, img.naturalHeight));
-  const canvas = document.createElement("canvas");
-  canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
-  canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
-  const ctx = canvas.getContext("2d");
-  if (!ctx) throw new Error("画像を変換できませんでした");
-  ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-  return canvas.toDataURL("image/jpeg", 0.85);
-}
-
-/** 動画の上限(エンジンの添付の上限と同じ)。 */
-export const MAX_VIDEO_BYTES = 12 * 1024 * 1024;
-/** GIF をそのまま送る上限(アニメーションを保つ)。 */
-const MAX_GIF_BYTES = 5 * 1024 * 1024;
-
-/**
- * 選んだファイル(画像・動画)を送れるデータ URL にする。動画(MP4・WebM)と GIF は
- * そのまま、ほかの画像は `prepareImage` で整える。
- */
-export async function prepareMedia(file: File): Promise<string> {
-  const read = () =>
-    new Promise<string>((resolve, reject) => {
-      const r = new FileReader();
-      r.onload = () => resolve(String(r.result));
-      r.onerror = () => reject(new Error("read failed"));
-      r.readAsDataURL(file);
-    });
-  if (file.type === "video/mp4" || file.type === "video/webm") {
-    if (file.size > MAX_VIDEO_BYTES) throw new Error("動画は 12 MB までです");
-    return read();
-  }
-  if (file.type === "image/gif" && file.size <= MAX_GIF_BYTES) return read();
-  return prepareImage(file);
-}
-
-/** アバター用: 中央を正方形に切り抜いて縮める。 */
-export async function prepareAvatar(file: File, size = 400): Promise<string> {
-  const src = await prepareImage(file, 2048);
-  const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-    const i = new Image();
-    i.onload = () => resolve(i);
-    i.onerror = () => reject(new Error("この画像は読み込めません"));
-    i.src = src;
-  });
-  const side = Math.min(img.naturalWidth, img.naturalHeight);
-  const canvas = document.createElement("canvas");
-  canvas.width = size;
-  canvas.height = size;
-  const ctx = canvas.getContext("2d");
-  if (!ctx) throw new Error("画像を変換できませんでした");
-  ctx.drawImage(img, (img.naturalWidth - side) / 2, (img.naturalHeight - side) / 2, side, side, 0, 0, size, size);
-  return canvas.toDataURL("image/jpeg", 0.88);
-}
+export { prepareAvatar, prepareImage, prepareMedia } from "../image-prepare";

@@ -1,0 +1,628 @@
+// タイムライン同期のフェーズ化実装(2026-12 高速化)。
+//
+// 従来は著者ごと・投稿 1 件ごとにノードとの往復が必要で、ブラウザ版(全ての往復が
+// シリアルな HTTP)では新着確認 1 回に十数秒かかりうる状態だった。ここでは往復を
+// 著者・端末をまたいで束ねる:
+//
+//   フェーズ A: 全著者のルート鍵・端末リスト(・プロフィール)をバッチ取得
+//   フェーズ B: 全端末分のキー一覧をマルチ列挙で一括取得
+//   フェーズ C: 検証候補の投稿オブジェクトをバッチ取得(検証は取得時にローカルで)
+//   フェーズ D: カーソル遷移・連鎖検証は従来の純粋ロジック(advance_feed 等)を
+//               そのまま使い、取得オラクルだけを差し替えて駆動する
+//
+// バッチを知らない古いノードには fetch_objects_verified / 列挙の中で従来の
+// 1 件ずつの経路に落ちる。ごみキー耐性・巻き戻しゲート・署名検証の不変条件は
+// 変えない(検証は全てローカルで、バッチは往復を束ねるだけ)。
+
+use super::*;
+use kamelio_core::objects::{DeviceList, PublicPost, SignedObject};
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+/// フェーズ A の結果(著者 1 人分の準備)。
+struct AuthorSetup {
+    account: AccountId,
+    list: DeviceList,
+    /// (端末の項目, 検証鍵) — 検証可能な端末だけ、MAX_DEVICES_PER_AUTHOR まで。
+    devices: Vec<(kamelio_core::objects::DeviceListEntry, HybridVerifyingKey)>,
+}
+
+/// フェーズ B の問い合わせ 1 件分(1 端末)。
+struct DevQuery {
+    author_hex: String,
+    device_hex: String,
+    device_id: [u8; 16],
+    prefix: Vec<u8>,
+    start: Vec<u8>,
+    max_pages: usize,
+}
+
+/// 1 回分のタイムライン同期をフェーズ化して行い、著者ごとの結果を返す。
+pub(crate) fn sync_round(
+    state: &AppState,
+    nodes: &[String],
+    authors: &[String],
+    cursors: &[FeedCursor],
+    now: u64,
+    want_profiles: bool,
+    self_hex: &str,
+) -> Vec<AuthorSync> {
+    let mut conns = NodeConns::new(state, nodes);
+
+    // ---- フェーズ A: 端末リスト(とプロフィール)の一括取得 ----
+    let setups = prefetch_device_lists(state, &mut conns, authors, now);
+    let profiles = if want_profiles {
+        prefetch_profiles(state, &mut conns, authors, self_hex, &setups)
+    } else {
+        HashMap::new()
+    };
+
+    // ---- フェーズ B の問い合わせを組み立てる ----
+    let cursor_of = |author_hex: &str, device_hex: &str| -> FeedCursor {
+        cursors
+            .iter()
+            .find(|c| c.author_hex == author_hex && c.device_hex == device_hex)
+            .cloned()
+            .unwrap_or_else(|| FeedCursor {
+                author_hex: author_hex.to_string(),
+                device_hex: device_hex.to_string(),
+                next_key: 0,
+                last_hash: [0u8; 32],
+                next_seq: 0,
+                unanchored: true,
+                broken: false,
+                search_below: u64::MAX,
+            })
+    };
+    let mut devs: Vec<DevQuery> = Vec::new();
+    for author_hex in authors {
+        let Some(setup) = setups.get(author_hex) else { continue };
+        for (entry, _vk) in &setup.devices {
+            let device_id = entry.device_id;
+            let device_hex = hex_encode(&device_id);
+            let existing = cursor_of(author_hex, &device_hex);
+            if existing.broken {
+                continue;
+            }
+            let prefix = [&setup.account[..], &device_id[..]].concat();
+            // 前回の続きは同期位置から、起点探しは最初から(従来と同じ)。
+            let (start, max_pages) = if existing.search_below == 0 {
+                ([&prefix[..], &existing.next_key.to_be_bytes()[..]].concat(), 2)
+            } else {
+                ([&prefix[..], &0u64.to_be_bytes()[..]].concat(), MAX_LIST_PAGES)
+            };
+            devs.push(DevQuery {
+                author_hex: author_hex.clone(),
+                device_hex,
+                device_id,
+                prefix,
+                start,
+                max_pages,
+            });
+        }
+    }
+    let listings = prefetch_listings(state, &mut conns, &devs);
+
+    // ---- フェーズ C: 投稿オブジェクトの一括取得 ----
+    // 端末ごとに「この回に検証しうるキー」の窓を決めてバッチ取得する。
+    // 窓の外にあるキーにオラクルが出会ったら、従来の 1 件ずつの経路で取り直す
+    // (起点探しの長い尾だけなので稀)。
+    let mut want_keys: Vec<Vec<u8>> = Vec::new();
+    let mut windows: HashMap<(String, String), HashSet<u64>> = HashMap::new();
+    for dq in &devs {
+        let lkey = (dq.author_hex.clone(), dq.device_hex.clone());
+        let Some(seqs) = listings.get(&lkey) else {
+            windows.insert(lkey, HashSet::new());
+            continue;
+        };
+        let existing = cursor_of(&dq.author_hex, &dq.device_hex);
+        let mut window: HashSet<u64> = HashSet::new();
+        if existing.search_below == 0 {
+            // 前回の続き: 消費の上限(受理 100 + 失敗 16)を余裕で覆う分だけ。
+            for &k in seqs.iter().filter(|&&k| k >= existing.next_key).take(128) {
+                window.insert(k);
+            }
+        } else {
+            // 起点探し: 新しい方からスキャンの上限を余裕で覆う分だけ。
+            for &k in seqs
+                .iter()
+                .rev()
+                .filter(|&&k| k < existing.search_below)
+                .take(MAX_VERIFY_ATTEMPTS + 32)
+            {
+                window.insert(k);
+            }
+        }
+        if let Some(setup) = setups.get(&dq.author_hex) {
+            for &k in &window {
+                want_keys.push(kamelio_client::social::post_key(&setup.account, &dq.device_id, k));
+            }
+        }
+        windows.insert((dq.author_hex.clone(), dq.device_hex.clone()), window);
+    }
+    // 検証はキーごとに(著者・端末・署名)。端末リストに載らない端末のものは通らない。
+    let key_verify = |key: &[u8], bytes: &[u8]| -> Option<SignedObject<PublicPost>> {
+        if key.len() != 56 {
+            return None;
+        }
+        let mut author = [0u8; 32];
+        author.copy_from_slice(&key[..32]);
+        let mut device = [0u8; 16];
+        device.copy_from_slice(&key[32..48]);
+        let author_hex = hex_encode(&author);
+        let setup = setups.get(&author_hex)?;
+        let (_entry, vk) = setup.devices.iter().find(|(e, _)| e.device_id == device)?;
+        let obj = SignedObject::<PublicPost>::decode_envelope(bytes).ok()?;
+        obj.verify(vk).ok()?;
+        (obj.payload.author_id == author && obj.payload.device_id == device).then_some(obj)
+    };
+    let (posts, posts_incomplete) =
+        conns.fetch_objects_verified(kamelio_net::protocol::objkind::POST, &want_keys, &key_verify);
+
+    // ---- フェーズ D: カーソル遷移(従来のロジックをオラクル差し替えで駆動) ----
+    let mut out: Vec<AuthorSync> = Vec::new();
+    for author_hex in authors {
+        let mut sync = AuthorSync {
+            author_hex: author_hex.clone(),
+            cursors: Vec::new(),
+            posts: Vec::new(),
+            valid_devices: None,
+            profile: None,
+            entries: Vec::new(),
+        };
+        let Some(setup) = setups.get(author_hex) else {
+            out.push(sync);
+            continue;
+        };
+        if let Some(p) = profiles.get(author_hex) {
+            sync.profile = Some(p.clone());
+        }
+        sync.valid_devices = Some(setup.list.devices.iter().map(|d| hex_encode(&d.device_id)).collect());
+        sync.entries = setup.list.devices.clone();
+        for (entry, vk) in &setup.devices {
+            let device_id = entry.device_id;
+            let device_hex = hex_encode(&device_id);
+            // 署名・著者・端末の検査に通るものだけを候補にする(従来と同じ)。
+            let account = setup.account;
+            let check = |b: &[u8]| -> Option<SignedObject<PublicPost>> {
+                let obj = SignedObject::<PublicPost>::decode_envelope(b).ok()?;
+                obj.verify(vk).ok()?;
+                (obj.payload.author_id == account && obj.payload.device_id == device_id).then_some(obj)
+            };
+            let lkey = (author_hex.clone(), device_hex.clone());
+            let window = windows.get(&lkey).cloned().unwrap_or_default();
+            let mut memo: HashMap<u64, Result<Option<SignedObject<PublicPost>>, ()>> = HashMap::new();
+            let posts_ref = &posts;
+            let mut fetch = move |conns: &mut NodeConns, k: u64| -> Result<Option<SignedObject<PublicPost>>, ()> {
+                memo.entry(k)
+                    .or_insert_with(|| {
+                        if window.contains(&k) {
+                            // 事前取得の対象だったキー。検証済みならそれ、無ければ
+                            // 在なかった(確かめられなかったときは次回に回す)。
+                            let key = kamelio_client::social::post_key(&account, &device_id, k);
+                            if let Some(obj) = posts_ref.get(&key) {
+                                return Ok(Some(obj.clone()));
+                            }
+                            return if posts_incomplete { Err(()) } else { Ok(None) };
+                        }
+                        // 窓の外(起点探しの長い尾)。従来の経路で取り直す。
+                        let key = kamelio_client::social::post_key(&account, &device_id, k);
+                        conns.fetch_post(&key, &check)
+                    })
+                    .clone()
+            };
+            let existing = cursor_of(author_hex, &device_hex);
+            if existing.broken {
+                continue;
+            }
+            let (mut cur, candidates) = if existing.search_below == 0 {
+                // 前回の続き。
+                let Some(seqs) = listings.get(&lkey) else {
+                    sync.cursors.push(existing);
+                    continue;
+                };
+                let seqs: Vec<u64> = seqs.iter().copied().filter(|&k| k >= existing.next_key).collect();
+                (existing, seqs)
+            } else {
+                // 起点探し(ロジックは従来と同じ)。
+                let Some(seqs) = listings.get(&lkey) else {
+                    continue;
+                };
+                let mut cur = existing;
+                let mut verified = 0usize;
+                let mut start_key = None;
+                let mut last_scanned = None;
+                let mut exhausted = false;
+                for (attempts, &k) in seqs.iter().rev().filter(|&&k| k < cur.search_below).enumerate() {
+                    if verified >= INITIAL_BACKFILL {
+                        break;
+                    }
+                    if attempts >= MAX_VERIFY_ATTEMPTS {
+                        exhausted = true;
+                        break;
+                    }
+                    last_scanned = Some(k);
+                    if fetch(&mut conns, k)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|o| key_matches(k, &o.payload))
+                    {
+                        verified += 1;
+                        start_key = Some(k);
+                    }
+                }
+                match start_key {
+                    Some(k) => {
+                        cur.next_key = k;
+                        cur.search_below = 0;
+                    }
+                    None if exhausted => {
+                        cur.search_below = last_scanned.unwrap_or(0).max(1);
+                        sync.cursors.push(cur);
+                        continue;
+                    }
+                    None => continue,
+                }
+                let cands: Vec<u64> = seqs.iter().copied().filter(|&k| k >= cur.next_key).collect();
+                (cur, cands)
+            };
+            let accepted = advance_feed(&mut cur, &candidates, MAX_SYNC_PER_DEVICE, |k| fetch(&mut conns, k));
+            for (key, p) in accepted {
+                sync.posts.push(CachedPost {
+                    id: hex_encode(&p.post_id),
+                    author_hex: author_hex.clone(),
+                    device_hex: device_hex.clone(),
+                    body: p.content.chars().take(4096).collect(),
+                    at: p.created_at,
+                    key_seq: key,
+                    refs: social::sanitize_refs(&p.attachment_refs),
+                });
+            }
+            sync.cursors.push(cur);
+        }
+        out.push(sync);
+    }
+    out
+}
+
+/// フェーズ A: 端末リストの一括取得。
+///
+/// キャッシュに載っていない著者について、ルート鍵・端末リストをバッチ取得し、
+/// 自己証明・署名・巻き戻しゲートの検査は従来と同じものをローカルで行う。
+/// 返り値は 著者 hex → 準備(期限内で検証に通った端末リストのあるものだけ)。
+fn prefetch_device_lists(
+    state: &AppState,
+    conns: &mut NodeConns,
+    authors: &[String],
+    now: u64,
+) -> HashMap<String, AuthorSetup> {
+    let mut out: HashMap<String, AuthorSetup> = HashMap::new();
+    let mut missing: Vec<(String, AccountId)> = Vec::new();
+    for author_hex in authors {
+        let Some(account) = hex_to_account(author_hex) else { continue };
+        if let Some((list, rv)) = device_list_cache_hit(state, &account) {
+            if now < list.expires_at {
+                insert_setup(&mut out, author_hex, account, list, rv);
+            }
+        } else {
+            missing.push((author_hex.clone(), account));
+        }
+    }
+    if missing.is_empty() {
+        return out;
+    }
+    let keys: Vec<Vec<u8>> = missing.iter().map(|(_, a)| a.to_vec()).collect();
+    // ルート鍵(自己証明: key_id がアカウント ID に一致するものだけ)。
+    let (roots, _inc) = conns.fetch_objects_verified(
+        kamelio_net::protocol::objkind::ROOT_KEY,
+        &keys,
+        &|key, bytes| {
+            let account = <[u8; 32]>::try_from(key).ok()?;
+            match HybridVerifyingKey::from_bytes(bytes) {
+                Ok(vk) if vk.key_id() == account => Some(vk),
+                _ => None,
+            }
+        },
+    );
+    // キャッシュにも入れておく(端末リスト以外の経路でも使う)。
+    if let Ok(mut cache) = state.root_vk_cache.lock() {
+        for (k, vk) in &roots {
+            let Ok(acc) = <[u8; 32]>::try_from(k.as_slice()) else { continue };
+            if cache.len() >= ROOT_VK_CACHE_CAP && !cache.contains_key(&acc) {
+                cache.clear();
+            }
+            cache.insert(acc, vk.clone());
+        }
+    }
+    // 端末リスト(ルート鍵で署名検証)。
+    let root_of = |key: &[u8]| -> Option<HybridVerifyingKey> {
+        if let Some(vk) = roots.get(key) {
+            return Some(vk.clone());
+        }
+        let acc = <[u8; 32]>::try_from(key).ok()?;
+        state.root_vk_cache.lock().ok()?.get(&acc).cloned()
+    };
+    let (lists, _inc2) = conns.fetch_objects_verified(
+        kamelio_net::protocol::objkind::DEVICE_LIST,
+        &keys,
+        &|key, bytes| {
+            let account = <[u8; 32]>::try_from(key).ok()?;
+            let root_vk = root_of(key)?;
+            let signed: SignedObject<DeviceList> = SignedObject::decode_envelope(bytes).ok()?;
+            signed.verify(&root_vk).ok()?;
+            if signed.payload.account != account {
+                return None;
+            }
+            let hash = kamelio_crypto::hash::sha256(bytes);
+            Some((signed.payload, hash))
+        },
+    );
+    for (author_hex, account) in &missing {
+        let key = account.to_vec();
+        let Some((list, hash)) = lists.get(&key) else { continue };
+        // 巻き戻しゲート(クライアントのロック下。通らないものは採用しない)。
+        if with_client(state, |c| {
+            c.accept_device_list_gate(account, list.version, *hash)
+                .map_err(|_| "gate".to_string())
+        })
+        .is_err()
+        {
+            continue;
+        }
+        let Some(root_vk) = roots.get(&key).cloned().or_else(|| root_of(&key)) else {
+            continue;
+        };
+        // 期限切れの端末リストの端末の新しい投稿は受け付けない(FeedVerifier と同じ方針。
+        // キャッシュ経由と同じく、取り直した場合もここで落とす)。
+        if now >= list.expires_at {
+            continue;
+        }
+        // キャッシュに入れる(従来の取得経路と同じ条件で)。
+        if !cfg!(test) {
+            if let Ok(mut cache) = state.device_list_cache.lock() {
+                if cache.len() >= DEVICE_LIST_CACHE_CAP && !cache.contains_key(account) {
+                    let t = now;
+                    cache.retain(|_, (at, _)| t.saturating_sub(*at) < DEVICE_LIST_CACHE_TTL_SECS);
+                    if cache.len() >= DEVICE_LIST_CACHE_CAP {
+                        cache.clear();
+                    }
+                }
+                cache.insert(*account, (now, list.clone()));
+            }
+        }
+        insert_setup(&mut out, author_hex, *account, list.clone(), root_vk);
+    }
+    out
+}
+
+fn insert_setup(
+    out: &mut HashMap<String, AuthorSetup>,
+    author_hex: &str,
+    account: AccountId,
+    list: DeviceList,
+    rv: HybridVerifyingKey,
+) {
+    let devices = list
+        .devices
+        .iter()
+        .take(MAX_DEVICES_PER_AUTHOR)
+        .filter_map(|d| {
+            HybridVerifyingKey::from_bytes(&d.verify_key)
+                .ok()
+                .map(|vk| (d.clone(), vk))
+        })
+        .collect();
+    let _ = rv;
+    out.insert(author_hex.to_string(), AuthorSetup { account, list, devices });
+}
+
+/// フェーズ A 補助: プロフィールの一括取得(表示名・アバター用)。
+/// 返り値は 著者 hex → (表示名, 自己紹介, アバター参照)。
+fn prefetch_profiles(
+    state: &AppState,
+    conns: &mut NodeConns,
+    authors: &[String],
+    self_hex: &str,
+    setups: &HashMap<String, AuthorSetup>,
+) -> HashMap<String, (String, String, String)> {
+    use kamelio_core::objects::Profile;
+    let targets: Vec<(String, AccountId)> = authors
+        .iter()
+        .filter(|a| *a != self_hex && setups.contains_key(*a))
+        .filter_map(|a| hex_to_account(a).map(|acc| (a.clone(), acc)))
+        .collect();
+    if targets.is_empty() {
+        return HashMap::new();
+    }
+    let keys: Vec<Vec<u8>> = targets.iter().map(|(_, a)| a.to_vec()).collect();
+    let root_of = |key: &[u8]| -> Option<HybridVerifyingKey> {
+        let acc = <[u8; 32]>::try_from(key).ok()?;
+        // フェーズ A で検証・キャッシュ済みのはず。無ければ検証できないので落とす。
+        state.root_vk_cache.lock().ok()?.get(&acc).cloned()
+    };
+    let (profiles, _inc) = conns.fetch_objects_verified(
+        kamelio_net::protocol::objkind::PROFILE,
+        &keys,
+        &|key, bytes| {
+            let account = <[u8; 32]>::try_from(key).ok()?;
+            let root_vk = root_of(key)?;
+            let signed: SignedObject<Profile> = SignedObject::decode_envelope(bytes).ok()?;
+            signed.verify(&root_vk).ok()?;
+            if signed.payload.account != account {
+                return None;
+            }
+            Some(signed.payload)
+        },
+    );
+    let mut out = HashMap::new();
+    for (author_hex, account) in targets {
+        let Some(p) = profiles.get(account.as_slice()) else { continue };
+        out.insert(
+            author_hex,
+            (
+                p.display_name.chars().take(MAX_PROFILE_CHARS).collect(),
+                p.bio.chars().take(MAX_PROFILE_CHARS).collect(),
+                p.avatar_ref.clone().filter(|r| media::is_image_ref(r)).unwrap_or_default(),
+            ),
+        );
+    }
+    out
+}
+
+/// フェーズ B: キー一覧の一括取得。
+/// 返り値は (著者hex, 端末hex) → 連番の昇順一覧(重複なし)。応答した最大 2 ノードの
+/// 和集合(従来の単発列挙と同じ冗長性)。バッチを知らないノードは従来の単発列挙に
+/// 落とす。どのノードからも応答が無かった端末は結果に載らない(従来の None と同じ)。
+fn prefetch_listings(
+    state: &AppState,
+    conns: &mut NodeConns,
+    devs: &[DevQuery],
+) -> HashMap<(String, String), Vec<u64>> {
+    use kamelio_net::protocol::{MAX_MULTI_PER_PREFIX, MAX_MULTI_PREFIXES};
+    // 端末ごとの和集合(キーの重複はここで潰れる)。
+    let mut merged: HashMap<(String, String), BTreeSet<u64>> = HashMap::new();
+    let mut answered = 0usize;
+    let prefer_direct = state
+        .app_data
+        .lock()
+        .map(|d| matches!(d.comm_mode, CommMode::Standard | CommMode::Relay))
+        .unwrap_or(true);
+    for i in 0..conns.addrs.len() {
+        if answered >= 2 {
+            break;
+        }
+        // Standard/Relay で既に直通ノードから応答を得ているときは、2 軒目のために
+        // .onion 接続(Tor ブートストラップ)を待たない(従来と同じ)。
+        if answered >= 1 && prefer_direct && routes_via_tor(state, &conns.addrs[i]) {
+            break;
+        }
+        let mut node_answered = false;
+        let mut use_legacy = conns.legacy[i];
+        if !use_legacy {
+            // バッチ版: ページングの状態機械。各端末は (次の開始キー, 済みページ数) を
+            // 持ち、ちょうど上限件数返ったものだけ開始キーを進めて取り直す。
+            // ページをめくる往復は、めくる必要のある全端末ぶんが 1 つのマルチ列挙に
+            // 束ねられる(深いページングは端末の数だけ掛からない)。
+            let mut pending: Vec<(usize, Vec<u8>, usize)> = devs
+                .iter()
+                .enumerate()
+                .map(|(idx, dq)| (idx, dq.start.clone(), 0usize))
+                .collect();
+            let mut restart_legacy = false;
+            let mut conn_dead = false;
+            while !pending.is_empty() && !restart_legacy && !conn_dead {
+                let batch: Vec<(usize, Vec<u8>, usize)> =
+                    pending.iter().take(MAX_MULTI_PREFIXES).cloned().collect();
+                let items: Vec<(Vec<u8>, Option<Vec<u8>>)> = batch
+                    .iter()
+                    .map(|(idx, start, _)| (devs[*idx].prefix.clone(), Some(start.clone())))
+                    .collect();
+                let Some(c) = conns.get(i) else {
+                    conn_dead = true;
+                    break;
+                };
+                let results = match c.list_objects_multi(kamelio_net::protocol::objkind::POST, &items) {
+                    Ok(r) => r,
+                    Err(kamelio_net::client::NetError::NodeError(_)) => {
+                        // マルチ列挙を知らない古いノード。従来の単発列挙に切り替える
+                        // (集めた分はマージ済みで、重複は集合が潰す)。
+                        restart_legacy = true;
+                        break;
+                    }
+                    Err(_) => {
+                        conns.mark_failed(i);
+                        conn_dead = true;
+                        break;
+                    }
+                };
+                node_answered = true;
+                if results.len() != batch.len() {
+                    // 形の合わない応答は信用しない。
+                    break;
+                }
+                // このバッチに入らなかった分は残しておく。
+                let mut next: Vec<(usize, Vec<u8>, usize)> =
+                    pending.iter().skip(batch.len()).cloned().collect();
+                for ((idx, _start, pages), keys) in batch.iter().zip(results.iter()) {
+                    let dq = &devs[*idx];
+                    let entry = merged
+                        .entry((dq.author_hex.clone(), dq.device_hex.clone()))
+                        .or_default();
+                    let mut last_raw: Option<Vec<u8>> = None;
+                    for (k, _ver) in keys {
+                        if k.len() == 56 && k.starts_with(&dq.prefix) {
+                            let mut seq = [0u8; 8];
+                            seq.copy_from_slice(&k[48..]);
+                            entry.insert(u64::from_be_bytes(seq));
+                        }
+                        if last_raw.as_ref().is_none_or(|l: &Vec<u8>| k > l) {
+                            last_raw = Some(k.clone());
+                        }
+                    }
+                    // ちょうど上限件数返ったものは続きがあるかもしれない
+                    // (ページの上限までは開始キーを進めて取り直す)。
+                    if keys.len() >= MAX_MULTI_PER_PREFIX && pages + 1 < dq.max_pages {
+                        if let Some(last) = last_raw {
+                            next.push((*idx, last, pages + 1));
+                        }
+                    }
+                }
+                pending = next;
+            }
+            if restart_legacy {
+                use_legacy = true;
+            }
+            if conn_dead {
+                continue;
+            }
+        }
+        if use_legacy {
+            // 従来版(バッチ非対応ノード): 端末ごとに単発で列挙する(従来の list_seqs
+            // と同じ経路。結果は同じ集合にマージする)。
+            conns.legacy[i] = true;
+            for dq in devs {
+                let mut start_key = dq.start.clone();
+                for _ in 0..dq.max_pages {
+                    let Some(c) = conns.get(i) else { break };
+                    let keys = match c.list_objects_from(
+                        kamelio_net::protocol::objkind::POST,
+                        &dq.prefix,
+                        Some(&start_key),
+                    ) {
+                        Ok(k) => k,
+                        Err(kamelio_net::client::NetError::NodeError(_)) => break,
+                        Err(_) => {
+                            conns.mark_failed(i);
+                            break;
+                        }
+                    };
+                    node_answered = true;
+                    let full = keys.len() >= LIST_PAGE;
+                    let Some(last_raw) = keys.iter().map(|(k, _)| k).max().cloned() else {
+                        break;
+                    };
+                    let entry = merged
+                        .entry((dq.author_hex.clone(), dq.device_hex.clone()))
+                        .or_default();
+                    for (k, _) in &keys {
+                        if k.len() == 56 && k.starts_with(&dq.prefix) {
+                            let mut seq = [0u8; 8];
+                            seq.copy_from_slice(&k[48..]);
+                            entry.insert(u64::from_be_bytes(seq));
+                        }
+                    }
+                    if !full {
+                        break;
+                    }
+                    start_key = last_raw;
+                }
+            }
+        }
+        if node_answered {
+            answered += 1;
+        }
+    }
+    merged
+        .into_iter()
+        .map(|(k, set)| (k, set.into_iter().collect()))
+        .collect()
+}

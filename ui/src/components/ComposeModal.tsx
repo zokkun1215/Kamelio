@@ -5,6 +5,7 @@ import { Icon } from "./Icon";
 import { MediaPreview, prepareMedia } from "./Media";
 import { useUiStore } from "../store";
 import { fallbackOnError, friendlyError, reltime } from "../format";
+import { countGraphemes } from "../graphemes";
 import {
   listContacts,
   listFollowers,
@@ -20,16 +21,6 @@ const MAX_MEDIA = 4;
 const MAX_MENTIONS = 5;
 /** 1 回で投稿できるスレッドの数。 */
 const MAX_THREAD = 10;
-
-const segmenter: Intl.Segmenter | null =
-  typeof Intl !== "undefined" && "Segmenter" in Intl
-    ? new Intl.Segmenter("ja", { granularity: "grapheme" })
-    : null;
-
-function countGraphemes(text: string): number {
-  if (!segmenter) return [...text].length;
-  return Array.from(segmenter.segment(text)).length;
-}
 
 /** 返信先・引用元を小さく出す。 */
 function QuotedPost({ post }: { post: PostInfo }) {
@@ -158,7 +149,13 @@ export function ComposeModal() {
     if (!files) return;
     const room = MAX_MEDIA - media.length;
     const picked = Array.from(files).slice(0, room);
-    if (files.length > room) showToast(`添付は ${MAX_MEDIA} 件までです`);
+    if (files.length > room) {
+      showToast(
+        room > 0
+          ? `添付は ${MAX_MEDIA} 件までです。${files.length - room} 件は追加されませんでした`
+          : `添付は ${MAX_MEDIA} 件までです`,
+      );
+    }
     for (const f of picked) {
       try {
         const url = await prepareMedia(f);
@@ -440,7 +437,7 @@ export function ComposeModal() {
             <input
               ref={fileRef}
               type="file"
-              accept="image/png,image/jpeg,image/gif,image/webp,video/mp4,video/webm"
+              accept="image/png,image/jpeg,image/gif,image/webp"
               multiple
               hidden
               onChange={(e) => {
@@ -450,8 +447,8 @@ export function ComposeModal() {
             />
             <button
               type="button"
-              aria-label="画像・動画を添付"
-              title="画像・動画を添付"
+              aria-label="画像を添付"
+              title="画像を添付"
               disabled={media.length >= MAX_MEDIA || !!posting}
               onClick={() => fileRef.current?.click()}
               className="nav-item"

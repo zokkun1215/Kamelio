@@ -73,13 +73,24 @@ fn ensure_node_hosting(state: &crate::AppState) {
     };
     if guard.is_none() {
         // 進捗のコールバックは 'static なので、静的な器に書く(起動は同時に 1 つだけ)。
+        // 共通の TOR_PHASE / TOR_PROGRESS も更新し、設定画面の Tor 状態表示と揃える。
+        use std::sync::atomic::Ordering::SeqCst;
         HOSTING_PROGRESS.store(0, std::sync::atomic::Ordering::Relaxed);
+        TOR_PROGRESS.store(0, SeqCst);
+        TOR_PHASE.store(1, SeqCst);
         let r = kamelio_tor::tor::TorRuntime::bootstrap_with_progress(|pct| {
-            HOSTING_PROGRESS.store(pct, std::sync::atomic::Ordering::Relaxed);
+            let p = pct.min(100);
+            HOSTING_PROGRESS.store(p, std::sync::atomic::Ordering::Relaxed);
+            TOR_PROGRESS.store(p, SeqCst);
         });
         match r {
-            Ok(rt) => *guard = Some(std::sync::Arc::new(rt)),
+            Ok(rt) => {
+                TOR_PROGRESS.store(100, SeqCst);
+                TOR_PHASE.store(2, SeqCst);
+                *guard = Some(std::sync::Arc::new(rt));
+            }
             Err(_) => {
+                TOR_PHASE.store(3, SeqCst);
                 set_hosting_status(state, HostingPhase::Failed, Some("tor_bootstrap"));
                 return;
             }

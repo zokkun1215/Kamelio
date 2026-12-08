@@ -40,7 +40,7 @@ pub struct MemberInfo {
     pub is_self: bool,
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn group_members(
     group_hex: String,
     state: tauri::State<AppState>,
@@ -75,6 +75,7 @@ pub(crate) fn remove_member_core(
     gid: &[u8; 32],
     account: &AccountId,
 ) -> Result<(), String> {
+    let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
     let own = own_node_addrs(state);
     let nodes = state
         .app_data
@@ -86,7 +87,7 @@ pub(crate) fn remove_member_core(
     }
     let now = now();
     // 1. 名簿から外す(まだネットワークには出さない)。
-    let remaining: Vec<AccountId> = with_client(state, |c| {
+    let remaining: Vec<AccountId> = with_same_client(state, gen, |c| {
         if !c.is_group_creator(gid) {
             return Err("グループの作成者だけがメンバーを外せます".to_string());
         }
@@ -126,25 +127,35 @@ pub(crate) fn remove_member_core(
     }
     let removed_jobs = discover_peer_devices(state, &nodes, account, now).unwrap_or_default();
     let mut prepared: Vec<(Vec<Destination>, Vec<u8>)> = Vec::new();
-    with_client(state, |c| {
-        bind_job_session_vks(c, &jobs);
-        bind_job_session_vks(c, &removed_jobs);
-        for job in &jobs {
-            let blob = c
-                .send_group_distribution(&job.peer, gid, false, now)
-                .map_err(|_| "distribution failed".to_string())?;
-            prepared.push((job.dests.clone(), blob));
-        }
-        for job in &removed_jobs {
-            let blob = c
-                .send_group_distribution(&job.peer, gid, true, now)
-                .map_err(|_| "distribution failed".to_string())?;
-            prepared.push((job.dests.clone(), blob));
-        }
-        Ok(())
-    })?;
-    // 3. 名簿とセッションの状態を永続化してから配送する。
-    persist_vault(state)?;
+    {
+        let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
+        with_same_client(state, gen, |c| {
+            bind_job_session_vks(c, &jobs);
+            bind_job_session_vks(c, &removed_jobs);
+            for job in &jobs {
+                let blob = c
+                    .send_group_distribution(&job.peer, gid, false, now)
+                    .map_err(|_| "distribution failed".to_string())?;
+                prepared.push((job.dests.clone(), blob));
+            }
+            for job in &removed_jobs {
+                let blob = c
+                    .send_group_distribution(&job.peer, gid, true, now)
+                    .map_err(|_| "distribution failed".to_string())?;
+                prepared.push((job.dests.clone(), blob));
+            }
+            Ok(())
+        })?;
+        // 3. 名簿とセッションの状態を永続化してから配送する。
+        //    既読水位は新しい名簿全体に揃える(外した相手だけでなく、
+        //    過去の不整合で残った非メンバーの分も落とす)。
+        let roster_hex: Vec<String> = remaining.iter().map(|a| hex_encode(a)).collect();
+        let group_hex = hex_encode(gid);
+        with_app_data(state, |d| {
+            prune_group_read_to_roster(d, &group_hex, &roster_hex)
+        })?;
+        crate::persist_vault_locked(state)?;
+    }
     let expires = now + 30 * 86400;
     for (dests, blob) in &prepared {
         deposit_to_dests(state, dests, blob, expires);
@@ -167,78 +178,214 @@ pub fn remove_group_member(
 /// グループから抜ける。作成者なら全員を外して解散する。
 #[tauri::command(async)]
 pub fn leave_group(group_hex: String, state: tauri::State<AppState>) -> Result<(), String> {
+    leave_group_core(&state, &group_hex)
+}
+
+/// 退出の本体(招待の拒否からも呼ぶ)。
+pub(crate) fn leave_group_core(state: &AppState, group_hex: &str) -> Result<(), String> {
+    leave_group_core_with(state, group_hex, true)
+}
+
+/// 退出の本体。`notify_network` が false のときは通信を一切行わず手元だけで破棄する
+/// (未検証の偽招待を拒否するときに、名簿に並んだ無関係な相手へ接続・セッション確立しないため)。
+fn leave_group_core_with(
+    state: &AppState,
+    group_hex: &str,
+    notify_network: bool,
+) -> Result<(), String> {
+    let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
     let gid = hex_to_32(group_hex.trim()).ok_or("invalid group id")?;
     let ghex = hex_encode(&gid);
-    let own = own_node_addrs(&state);
+    let own = own_node_addrs(state);
     let nodes = state
         .app_data
         .lock()
         .map_err(|_| "lock poisoned")
         .map(|d| effective_nodes(&d, &own))?;
     let now = now();
-    let (creator, others) = with_client(&state, |c| {
+    let (is_creator, notify_targets) = with_same_client(state, gen, |c| {
         let mine = c.account().account_id();
-        let mut others: Vec<AccountId> = c
-            .group_members(&gid)
-            .iter()
-            .map(|m| m.account)
-            .filter(|a| *a != mine)
-            .collect();
-        others.sort();
-        others.dedup();
-        Ok((c.is_group_creator(&gid), others))
+        let is_creator = c.is_group_creator(&gid);
+        let targets: Vec<AccountId> = if !notify_network {
+            Vec::new()
+        } else if is_creator {
+            // 作成者の退出は解散: 自分以外の全メンバーに名簿更新(追放)を送る。
+            let mut others: Vec<AccountId> = c
+                .group_members(&gid)
+                .iter()
+                .map(|m| m.account)
+                .filter(|a| *a != mine)
+                .collect();
+            others.sort();
+            others.dedup();
+            others
+        } else {
+            // 非作成者の退出は作成者だけに通知する(名簿を変更できるのは作成者のみ)。
+            c.group_creator(&gid)
+                .filter(|a| *a != mine)
+                .into_iter()
+                .collect()
+        };
+        Ok((is_creator, targets))
     })?;
     let mut prepared: Vec<(Vec<Destination>, Vec<u8>)> = Vec::new();
-    if !nodes.is_empty() && !others.is_empty() {
-        let mut jobs: Vec<PeerJob> = Vec::new();
-        for acc in &others {
-            if let Ok(found) = discover_peer_devices(&state, &nodes, acc, now) {
-                jobs.extend(found);
+    let jobs: Vec<PeerJob> = if !nodes.is_empty() && !notify_targets.is_empty() {
+        let mut js = Vec::new();
+        for acc in &notify_targets {
+            if let Ok(found) = discover_peer_devices(state, &nodes, acc, now) {
+                js.extend(found);
             }
         }
-        with_client(&state, |c| {
-            bind_job_session_vks(c, &jobs);
-            if creator {
-                // 解散: 全員を名簿から外し、外れたことを伝える(名簿だけの配布)。
-                for m in c.group_members(&gid) {
-                    if m.account != c.account().account_id() {
-                        let _ = c.group_remove_member(&gid, &m.account, &m.device);
+        js
+    } else {
+        Vec::new()
+    };
+    {
+        let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
+        with_same_client(state, gen, |c| {
+            if !jobs.is_empty() {
+                bind_job_session_vks(c, &jobs);
+                if is_creator {
+                    // 解散: 全員を名簿から外し、外れたことを伝える(名簿だけの配布)。
+                    for m in c.group_members(&gid) {
+                        if m.account != c.account().account_id() {
+                            let _ = c.group_remove_member(&gid, &m.account, &m.device);
+                        }
                     }
-                }
-                for job in &jobs {
-                    if let Ok(blob) = c.send_group_distribution(&job.peer, &gid, true, now) {
-                        prepared.push((job.dests.clone(), blob));
+                    for job in &jobs {
+                        if let Ok(blob) = c.send_group_distribution(&job.peer, &gid, true, now) {
+                            prepared.push((job.dests.clone(), blob));
+                        }
                     }
-                }
-            } else {
-                // 退出の通知(作成者だけが名簿から外せる。他のメンバーは無視する)。
-                let meta = social::AppMeta {
-                    group_leave: Some(ghex.clone()),
-                    ..Default::default()
-                }
-                .encode();
-                for job in &jobs {
-                    if let Ok(blob) = c.send_text_with_app(&job.peer, "", meta.clone(), now) {
-                        prepared.push((job.dests.clone(), blob));
+                } else {
+                    // 退出の通知(作成者だけへ送る)。
+                    let meta = social::AppMeta {
+                        group_leave: Some(ghex.clone()),
+                        ..Default::default()
+                    }
+                    .encode();
+                    for job in &jobs {
+                        if let Ok(blob) = c.send_text_with_app(&job.peer, "", meta.clone(), now) {
+                            prepared.push((job.dests.clone(), blob));
+                        }
                     }
                 }
             }
+            // 手元の状態を捨てる(墓標を残すので、古い配布が遅れて届いても再参加しない)。
+            c.leave_group(&gid);
             Ok(())
         })?;
+        with_app_data(state, |d| {
+            d.group_messages.retain(|m| m.group_hex != ghex);
+            d.group_read.retain(|(g, _)| *g != ghex);
+            d.pending_seed_groups.retain(|p| p.group_hex != ghex);
+            d.pending_group_invites.retain(|p| p.group_hex != ghex);
+        })?;
+        crate::persist_vault_locked(state)?;
     }
-    // 手元の状態を捨てる(墓標を残すので、古い配布が遅れて届いても再参加しない)。
-    with_client(&state, |c| {
-        c.leave_group(&gid);
-        Ok(())
-    })?;
-    with_app_data(&state, |d| {
-        d.group_messages.retain(|m| m.group_hex != ghex);
-        d.pending_seed_groups.retain(|p| p.group_hex != ghex);
-    })?;
-    persist_vault(&state)?;
     let expires = now + 30 * 86400;
     for (dests, blob) in &prepared {
-        deposit_to_dests(&state, dests, blob, expires);
+        deposit_to_dests(state, dests, blob, expires);
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 招待の承認・拒否
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize)]
+pub struct GroupInviteInfo {
+    pub group_hex: String,
+    pub inviter: String,
+    pub inviter_name: String,
+    pub inviter_avatar: String,
+    /// 招待者が確かめ済みか。偽なら UI は成り済ましの可能性を警告する。
+    pub verified: bool,
+    pub at: u64,
+}
+
+/// 承認待ちのグループ招待の一覧。
+#[tauri::command(async)]
+pub fn list_group_invites(state: tauri::State<AppState>) -> Result<Vec<GroupInviteInfo>, String> {
+    let self_hex = with_client(&state, |c| Ok(hex_encode(&c.account().account_id())))?;
+    let d = state.app_data.lock().map_err(|_| "lock poisoned")?;
+    Ok(d.pending_group_invites
+        .iter()
+        .map(|p| {
+            let (name, avatar, _) = social::identity_of(&d, &p.inviter_hex, &self_hex);
+            GroupInviteInfo {
+                group_hex: p.group_hex.clone(),
+                inviter: p.inviter_hex.clone(),
+                inviter_name: name,
+                inviter_avatar: avatar,
+                verified: p.verified,
+                at: p.at,
+            }
+        })
+        .collect())
+}
+
+/// グループ招待を承認する。自分のシード配布(=参加の意思表示)を始め、
+/// グループが一覧に出るようになる。
+#[tauri::command(async)]
+pub fn accept_group_invite(group_hex: String, state: tauri::State<AppState>) -> Result<(), String> {
+    accept_group_invite_core(&state, &group_hex)
+}
+
+/// 承認の本体(e2e テストからも呼ぶ)。
+pub(crate) fn accept_group_invite_core(state: &AppState, group_hex: &str) -> Result<(), String> {
+    let gid = hex_to_32(group_hex.trim()).ok_or("invalid group id")?;
+    let ghex = hex_encode(&gid);
+    let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
+    let is_pending = state
+        .app_data
+        .lock()
+        .map_err(|_| "lock poisoned")?
+        .pending_group_invites
+        .iter()
+        .any(|p| p.group_hex == ghex);
+    if !is_pending {
+        return Err("承認待ちの招待ではありません".into());
+    }
+    // 暗号状態として参加していなければ承認できない(配布がまだ届いていない等)。
+    with_client(state, |c| {
+        if c.group_members(&gid).is_empty() {
+            return Err("招待のデータがまだ届いていません".to_string());
+        }
+        c.promote_group_invite(&gid);
+        Ok(())
+    })?;
+    let now = now();
+    with_app_data(state, |d| {
+        d.pending_group_invites.retain(|p| p.group_hex != ghex);
+        mark_seed_pending(d, &ghex, now);
+    })?;
+    crate::persist_vault_locked(state)?;
+    Ok(())
+}
+
+/// グループ招待を拒否する。退出と同じ片付け(作成者への通知・墓標・履歴の破棄)を行う。
+/// 通知を受けた作成者が名簿から外せば、以後のメッセージは読めなくなる。
+#[tauri::command(async)]
+pub fn decline_group_invite(
+    group_hex: String,
+    state: tauri::State<AppState>,
+) -> Result<(), String> {
+    // 承認待ちにあることが前提(一覧に出ている参加済みのものは退出で扱う)。
+    let gid = hex_to_32(group_hex.trim()).ok_or("invalid group id")?;
+    let ghex = hex_encode(&gid);
+    let verified = state
+        .app_data
+        .lock()
+        .map_err(|_| "lock poisoned")?
+        .pending_group_invites
+        .iter()
+        .find(|p| p.group_hex == ghex)
+        .map(|p| p.verified);
+    let Some(verified) = verified else {
+        return Err("承認待ちの招待ではありません".into());
+    };
+    // 未検証の招待(成り済ましの可能性)を拒否するときは一切ネットワーク通信を行わない。
+    leave_group_core_with(&state, &ghex, verified)
 }

@@ -204,13 +204,13 @@ fn three_person_group_over_tcp() {
     let bob_in = bob.poll(now + 1);
     let ev = process(&bob_in, &mut bob, &[&alice]);
     assert!(
-        ev.iter().any(|e| matches!(e, GroupEvent::Invited { group_id } if *group_id == gid)),
+        ev.iter().any(|e| matches!(e, GroupEvent::Invited { group_id, .. } if *group_id == gid)),
         "bob invited: {ev:?}"
     );
     let carol_in = carol.poll(now + 1);
     let ev = process(&carol_in, &mut carol, &[&alice]);
     assert!(
-        ev.iter().any(|e| matches!(e, GroupEvent::Invited { group_id } if *group_id == gid)),
+        ev.iter().any(|e| matches!(e, GroupEvent::Invited { group_id, .. } if *group_id == gid)),
         "carol invited: {ev:?}"
     );
 

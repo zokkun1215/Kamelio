@@ -37,6 +37,54 @@ const FORMAT_VERSION: u64 = 1;
 /// メディア本体は別の仕組み(§21)で扱う。
 pub const MAX_PAYLOAD_LEN: usize = 16 * 1024 * 1024;
 
+/// パスワードとソルト・KDF パラメータから Argon2id で導出したマスター鍵。
+///
+/// Vault の書き込みは毎回ランダムな `write_salt` と HKDF で一意な暗号鍵を
+/// 導出する(§12.4)ため、ロック解除中はこのマスター鍵を保持して再利用する
+/// ことで、毎回の保存で Argon2id を再実行せずに済む。破棄時にゼロ化される。
+#[derive(Clone)]
+pub struct VaultKey {
+    master: Zeroizing<[u8; 32]>,
+    salt: [u8; SALT_LEN],
+    params: Argon2idParams,
+}
+
+impl VaultKey {
+    /// パスワードと新しいランダムソルトからマスター鍵を導出する(新規 Vault 作成時)。
+    pub fn derive(password: &[u8], params: &Argon2idParams) -> CoreResult<Self> {
+        let salt = password::generate_salt();
+        Self::derive_with_salt(password, salt, params)
+    }
+
+    /// 既定の Argon2id パラメータでマスター鍵を導出する。
+    pub fn derive_default(password: &[u8]) -> CoreResult<Self> {
+        Self::derive(password, &Argon2idParams::default())
+    }
+
+    fn derive_with_salt(
+        password: &[u8],
+        salt: [u8; SALT_LEN],
+        params: &Argon2idParams,
+    ) -> CoreResult<Self> {
+        let mut master = Zeroizing::new([0u8; 32]);
+        password::derive_key(password, &salt, params, &mut master[..])?;
+        Ok(Self {
+            master,
+            salt,
+            params: *params,
+        })
+    }
+
+    fn enc_key(&self, write_salt: &[u8; WRITE_SALT_LEN]) -> CoreResult<Zeroizing<[u8; 32]>> {
+        Ok(derive_key32(
+            None,
+            &self.master[..],
+            labels::KDF_VAULT_WRITE_KEY,
+            write_salt,
+        )?)
+    }
+}
+
 /// Vault のシール(暗号化)とオープン(復号)。
 pub struct Vault;
 
@@ -55,7 +103,19 @@ impl Vault {
         if plaintext.len() > MAX_PAYLOAD_LEN {
             return Err(CoreError::VaultFormat);
         }
-        let salt = password::generate_salt();
+        let key = VaultKey::derive(password, params)?;
+        Self::seal_with_key(&key, plaintext)
+    }
+
+    /// 導出済みの `VaultKey` で平文を暗号化する。
+    ///
+    /// 書き込みごとに新しいランダム `write_salt` と `nonce` を生成して HKDF で
+    /// 独立した暗号鍵を導出するため、同一 `VaultKey` の再利用でも §12.4 の
+    /// 鍵一意性不変条件が保たれる。
+    pub fn seal_with_key(key: &VaultKey, plaintext: &[u8]) -> CoreResult<Vec<u8>> {
+        if plaintext.len() > MAX_PAYLOAD_LEN {
+            return Err(CoreError::VaultFormat);
+        }
         let write_salt: [u8; WRITE_SALT_LEN] = kamelio_crypto::rng::random_bytes();
         let nonce: aead::Nonce = kamelio_crypto::rng::random_bytes();
 
@@ -66,10 +126,10 @@ impl Vault {
                 "kdf",
                 Value::map(vec![
                     ("algo", Value::text("argon2id")),
-                    ("m", Value::Uint(params.m_cost_kib as u64)),
-                    ("t", Value::Uint(params.t_cost as u64)),
-                    ("p", Value::Uint(params.p_cost as u64)),
-                    ("salt", Value::bytes(salt.to_vec())),
+                    ("m", Value::Uint(key.params.m_cost_kib as u64)),
+                    ("t", Value::Uint(key.params.t_cost as u64)),
+                    ("p", Value::Uint(key.params.p_cost as u64)),
+                    ("salt", Value::bytes(key.salt.to_vec())),
                 ]),
             ),
             ("write_salt", Value::bytes(write_salt.to_vec())),
@@ -77,7 +137,7 @@ impl Vault {
         ]);
         let header_bytes = kamelio_cbor::encode(&header)?;
 
-        let enc_key = derive_enc_key(password, &salt, params, &write_salt)?;
+        let enc_key = key.enc_key(&write_salt)?;
         let ct = aead::encrypt(&enc_key, &nonce, &header_bytes, plaintext)?;
 
         let mut out = Vec::with_capacity(8 + 4 + header_bytes.len() + ct.len());
@@ -93,6 +153,14 @@ impl Vault {
     /// パスワード誤り・改ざんはいずれも `CoreError::VaultAuth` で、
     /// 攻撃者に区別を教えない。
     pub fn open(password: &[u8], data: &[u8]) -> CoreResult<Zeroizing<Vec<u8>>> {
+        Self::open_with_key(password, data).map(|(pt, _)| pt)
+    }
+
+    /// Vault ファイルを復号し、以後の `seal_with_key` に再利用できる `VaultKey` も返す。
+    pub fn open_with_key(
+        password: &[u8],
+        data: &[u8],
+    ) -> CoreResult<(Zeroizing<Vec<u8>>, VaultKey)> {
         if data.len() < 12 || &data[..8] != MAGIC {
             return Err(CoreError::VaultFormat);
         }
@@ -148,10 +216,12 @@ impl Vault {
         {
             return Err(CoreError::VaultFormat);
         }
-        let salt = kdf.get_bytes("salt").ok_or(CoreError::VaultFormat)?;
-        if salt.len() != SALT_LEN {
+        let salt_bytes = kdf.get_bytes("salt").ok_or(CoreError::VaultFormat)?;
+        if salt_bytes.len() != SALT_LEN {
             return Err(CoreError::VaultFormat);
         }
+        let mut salt = [0u8; SALT_LEN];
+        salt.copy_from_slice(salt_bytes);
         let write_salt_bytes = header
             .get_bytes("write_salt")
             .ok_or(CoreError::VaultFormat)?;
@@ -167,32 +237,16 @@ impl Vault {
         let mut nonce = [0u8; aead::NONCE_LEN];
         nonce.copy_from_slice(nonce_bytes);
 
-        let enc_key = derive_enc_key(password, salt, &params, &write_salt)?;
+        let key = VaultKey::derive_with_salt(password, salt, &params)?;
+        let enc_key = key.enc_key(&write_salt)?;
         let pt = Zeroizing::new(
             aead::decrypt(&enc_key, &nonce, header_bytes, ct).map_err(|_| CoreError::VaultAuth)?,
         );
         if pt.len() > MAX_PAYLOAD_LEN {
             return Err(CoreError::VaultFormat);
         }
-        Ok(pt)
+        Ok((pt, key))
     }
-}
-
-/// パスワード → マスター鍵(Argon2id)→ 書き込みごとの暗号鍵(HKDF)。
-fn derive_enc_key(
-    password: &[u8],
-    salt: &[u8],
-    params: &Argon2idParams,
-    write_salt: &[u8; WRITE_SALT_LEN],
-) -> CoreResult<Zeroizing<[u8; 32]>> {
-    let mut master = Zeroizing::new([0u8; 32]);
-    password::derive_key(password, salt, params, &mut master[..])?;
-    Ok(derive_key32(
-        None,
-        &master[..],
-        labels::KDF_VAULT_WRITE_KEY,
-        write_salt,
-    )?)
 }
 
 #[cfg(test)]
@@ -355,6 +409,24 @@ mod tests {
         assert!(matches!(
             Vault::open(b"password", truncated),
             Err(CoreError::VaultFormat)
+        ));
+    }
+
+    #[test]
+    fn seal_with_key_roundtrip_and_unique_ciphertext() {
+        let key = VaultKey::derive(b"password", &fast_params()).unwrap();
+        let a = Vault::seal_with_key(&key, b"payload-1").unwrap();
+        let b = Vault::seal_with_key(&key, b"payload-1").unwrap();
+        // 同じ VaultKey でも write_salt と nonce が毎回異なり暗号文は一意。
+        assert_ne!(a, b);
+        let (pt, opened_key) = Vault::open_with_key(b"password", &a).unwrap();
+        assert_eq!(&pt[..], b"payload-1");
+        // open_with_key で得た鍵で再シールしても通常の Vault::open で復号できる。
+        let c = Vault::seal_with_key(&opened_key, b"payload-2").unwrap();
+        assert_eq!(&Vault::open(b"password", &c).unwrap()[..], b"payload-2");
+        assert!(matches!(
+            Vault::open(b"wrong", &c),
+            Err(CoreError::VaultAuth)
         ));
     }
 }

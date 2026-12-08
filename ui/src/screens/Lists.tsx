@@ -12,9 +12,9 @@ import {
   deleteList,
   getLists,
   listTimeline,
+  patchNodeCountsAsync,
   renameList,
   setListMember,
-  withNodeCounts,
   type ListInfo,
   type PostInfo,
 } from "../backend";
@@ -26,25 +26,34 @@ export function ListsScreen() {
   const showToast = useUiStore((s) => s.showToast);
   const [lists, setLists] = React.useState<ListInfo[] | null>(null);
   const [name, setName] = React.useState("");
+  const [busy, setBusy] = React.useState(false);
   const load = React.useCallback(() => {
+    let alive = true;
     getLists()
-      .then(setLists)
+      .then((xs) => alive && setLists(xs))
       .catch((e) => {
+        if (!alive) return;
         setLists([]);
         showToast(friendlyError(e));
       });
+    return () => {
+      alive = false;
+    };
   }, [showToast]);
   React.useEffect(load, [load]);
 
   const create = async () => {
     const n = name.trim();
-    if (!n) return;
+    if (!n || busy) return;
+    setBusy(true);
     try {
       const id = await createList(n);
       setName("");
       navigate(`/lists/${id}`);
     } catch (e) {
       showToast(friendlyError(e));
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -68,8 +77,8 @@ export function ListsScreen() {
             if (e.key === "Enter" && (e.nativeEvent.isComposing || e.keyCode === 229)) e.preventDefault();
           }}
         />
-        <Button type="submit" disabled={!name.trim()} style={{ flexShrink: 0 }}>
-          作成
+        <Button type="submit" disabled={!name.trim() || busy} style={{ flexShrink: 0 }}>
+          {busy ? "作成中…" : "作成"}
         </Button>
       </form>
       {lists === null ? (
@@ -115,27 +124,33 @@ export function ListScreen() {
   const [tab, setTab] = React.useState<"posts" | "members">("posts");
   const [renaming, setRenaming] = React.useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = React.useState(false);
+  const [busy, setBusy] = React.useState(false);
+  const reqRef = React.useRef(0);
 
   const load = React.useCallback(() => {
     // 別のリストへ移ったあとに前のリストの遅れた応答で上書きしない。
-    let alive = true;
+    const req = ++reqRef.current;
+    const alive = () => reqRef.current === req;
     getLists()
-      .then((ls) => alive && setList(ls.find((l) => l.id === id) ?? null))
+      .then((ls) => alive() && setList(ls.find((l) => l.id === id) ?? null))
       .catch((e) => {
-        if (!alive) return;
+        if (!alive()) return;
         setList(null);
         showToast(friendlyError(e));
       });
     listTimeline(id)
-      .then(withNodeCounts)
-      .then((p) => alive && setPosts(p))
+      .then((p) => {
+        if (!alive()) return;
+        setPosts(p);
+        patchNodeCountsAsync(p, alive, (updater) => setPosts((cur) => (cur ? updater(cur) : cur)));
+      })
       .catch((e) => {
-        if (!alive) return;
+        if (!alive()) return;
         setPosts([]);
         showToast(friendlyError(e));
       });
     return () => {
-      alive = false;
+      reqRef.current += 1;
     };
   }, [id, showToast]);
   React.useEffect(load, [load, feedVersion]);
@@ -148,30 +163,40 @@ export function ListScreen() {
 
   const rename = async () => {
     const n = renaming?.trim();
-    if (!n) return;
+    if (!n || busy) return;
+    setBusy(true);
     try {
       await renameList(id, n);
       setRenaming(null);
       load();
     } catch (e) {
       showToast(friendlyError(e));
+    } finally {
+      setBusy(false);
     }
   };
   const remove = async () => {
+    if (busy) return;
+    setBusy(true);
     try {
       await deleteList(id);
       showToast("リストを削除しました");
       navigate("/lists", { replace: true });
     } catch (e) {
       showToast(friendlyError(e));
+      setBusy(false);
     }
   };
   const removeMember = async (account: string) => {
+    if (busy) return;
+    setBusy(true);
     try {
       await setListMember(id, account, false);
       load();
     } catch (e) {
       showToast(friendlyError(e));
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -198,9 +223,22 @@ export function ListScreen() {
             }}
             style={{ display: "flex", gap: 8, flex: 1 }}
           >
-            <input className="text-input" aria-label="リストの名前" value={renaming} onChange={(e) => setRenaming(e.target.value)} autoFocus />
-            <Button type="submit" disabled={!renaming.trim()} style={{ flexShrink: 0 }}>
+            <input
+              className="text-input"
+              aria-label="リストの名前"
+              value={renaming}
+              onChange={(e) => setRenaming(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && (e.nativeEvent.isComposing || e.keyCode === 229)) e.preventDefault();
+                if (e.key === "Escape") setRenaming(null);
+              }}
+              autoFocus
+            />
+            <Button type="submit" disabled={!renaming.trim() || busy} style={{ flexShrink: 0 }}>
               保存
+            </Button>
+            <Button type="button" variant="secondary" disabled={busy} onClick={() => setRenaming(null)} style={{ flexShrink: 0 }}>
+              キャンセル
             </Button>
           </form>
         ) : (
@@ -214,7 +252,7 @@ export function ListScreen() {
                 <Button variant="secondary" style={{ height: 32, fontSize: 13 }} onClick={() => setConfirmDelete(false)}>
                   やめる
                 </Button>
-                <Button variant="danger" style={{ height: 32, fontSize: 13 }} onClick={() => void remove()}>
+                <Button variant="danger" style={{ height: 32, fontSize: 13 }} disabled={busy} onClick={() => void remove()}>
                   削除
                 </Button>
               </>

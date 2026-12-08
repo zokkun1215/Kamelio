@@ -136,8 +136,8 @@ export function react(key: string, action: string) {
 
 export const messages: Record<string, MessageInfo[]> = {
   [contacts[0].account]: [
-    { id: "m1", peer: contacts[0].account, from_me: false, body: "こんにちは!kamelio つながった?", at: now() - 4000, atts: [] },
-    { id: "m2", peer: contacts[0].account, from_me: true, body: "つながったよ。E2EE できてる", at: now() - 3900, atts: [] },
+    { id: "m1", peer: contacts[0].account, from_me: false, body: "こんにちは!kamelio つながった?", at: now() - 4000, atts: [], read: false },
+    { id: "m2", peer: contacts[0].account, from_me: true, body: "つながったよ。E2EE できてる", at: now() - 3900, atts: [], read: false },
   ],
 };
 

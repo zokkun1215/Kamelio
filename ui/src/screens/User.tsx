@@ -13,11 +13,12 @@ import {
   fetchUser,
   followAccount,
   getLists,
+  isInviteLink,
   muteAccount,
+  patchNodeCountsAsync,
   setListMember,
   unblockAccount,
   unfollowAccount,
-  withNodeCounts,
   type ListInfo,
   type UserView,
 } from "../backend";
@@ -27,13 +28,21 @@ function ListPicker({ account, onClose }: { account: string; onClose: () => void
   const showToast = useUiStore((s) => s.showToast);
   const navigate = useNavigate();
   const [lists, setLists] = React.useState<ListInfo[] | null>(null);
+  const reqRef = React.useRef(0);
   const load = React.useCallback(() => {
+    const req = ++reqRef.current;
     getLists()
-      .then(setLists)
+      .then((xs) => {
+        if (reqRef.current === req) setLists(xs);
+      })
       .catch((e) => {
+        if (reqRef.current !== req) return;
         setLists([]);
         showToast(friendlyError(e));
       });
+    return () => {
+      reqRef.current += 1;
+    };
   }, [showToast]);
   React.useEffect(load, [load]);
   const toggle = async (l: ListInfo, on: boolean) => {
@@ -82,7 +91,8 @@ function ListPicker({ account, onClose }: { account: string; onClose: () => void
 // (連絡先でなくても見られる)。フォローすると連絡先に入り、DM もできる。
 export function UserScreen() {
   const { id: raw } = useParams();
-  const input = raw ? decodeURIComponent(raw) : "";
+  // React Router v6 の useParams はデコード済みのため、二重デコードで URIError を起こさない。
+  const input = raw ?? "";
   const navigate = useNavigate();
   const showToast = useUiStore((s) => s.showToast);
   const bumpFeed = useUiStore((s) => s.bumpFeed);
@@ -92,32 +102,50 @@ export function UserScreen() {
   const [busy, setBusy] = React.useState(false);
   const [confirmBlock, setConfirmBlock] = React.useState(false);
   const [listing, setListing] = React.useState(false);
+  const [tab, setTab] = React.useState<"posts" | "replies">("posts");
+  const reqRef = React.useRef(0);
 
   const load = React.useCallback(() => {
-    let alive = true;
+    const req = ++reqRef.current;
+    const alive = () => reqRef.current === req;
     setError("");
     fetchUser(input)
-      .then(async (u) => ({ ...u, posts: await withNodeCounts(u.posts) }))
-      .then((u) => alive && setUser(u))
-      .catch((e) => alive && setError(friendlyError(e)));
+      .then((u) => {
+        if (!alive()) return;
+        setUser(u);
+        patchNodeCountsAsync(u.posts, alive, (updater) =>
+          setUser((cur) => (cur ? { ...cur, posts: updater(cur.posts) } : cur)),
+        );
+      })
+      .catch((e) => alive() && setError(friendlyError(e)));
     return () => {
-      alive = false;
+      reqRef.current += 1;
     };
   }, [input]);
-  // 別のアカウントへ移ったら前の相手の表示を残さない(古い応答も捨てる)。
+  // 別のアカウントへ移ったら前の相手の表示とモーダルを残さない(古い応答も捨てる)。
   React.useEffect(() => {
     setUser(null);
+    setConfirmBlock(false);
+    setListing(false);
     return load();
   }, [load]);
-  const pinned = usePost(user?.pinned || null);
+  const shownPosts = React.useMemo(
+    () => (user ? user.posts.filter((p) => (tab === "posts" ? !p.reply_to : p.reply_to !== null)) : []),
+    [user, tab],
+  );
+  const pinnedInPosts = user?.pinned && tab === "posts" ? user.posts.find((p) => p.key === user.pinned) : undefined;
+  const pinnedFallback = usePost(user?.pinned && tab === "posts" && !pinnedInPosts ? user.pinned : null);
+  const pinned = pinnedInPosts ?? pinnedFallback;
 
   const toggleMute = async () => {
     if (!user) return;
+    const target = user.account;
+    const nextMuted = !user.muted;
     try {
-      await muteAccount(user.account, !user.muted);
-      showToast(user.muted ? "ミュートを解除しました" : "ミュートしました。投稿と通知を表示しません");
+      await muteAccount(target, nextMuted);
+      setUser((u) => (u && u.account === target ? { ...u, muted: nextMuted } : u));
+      showToast(nextMuted ? "ミュートしました。投稿と通知を表示しません" : "ミュートを解除しました");
       bumpFeed();
-      load();
     } catch (e) {
       showToast(friendlyError(e));
     }
@@ -130,19 +158,21 @@ export function UserScreen() {
 
   const follow = async (on: boolean) => {
     if (!user || busy) return;
+    const target = user.account;
     setBusy(true);
     try {
       if (on) {
-        // 招待リンクで開いたときは、リンクのノードを使って探せるようリンクごと渡す。
-        await followAccount(input.startsWith("kamelio://") ? input : user.account);
+        // 招待リンク(kamelio:// / https://)で開いたときは、リンクのノードを使って探せるようリンクごと渡す。
+        await followAccount(isInviteLink(input) ? input : target);
+        setUser((u) => (u && u.account === target ? { ...u, following: true, is_contact: true } : u));
         showToast("フォローしました。投稿がホームに表示されます");
       } else {
-        await unfollowAccount(user.account);
+        await unfollowAccount(target);
+        setUser((u) => (u && u.account === target ? { ...u, following: false } : u));
         showToast("フォローを外しました(連絡先には残ります)");
       }
       bumpFeed();
       void refreshMe();
-      load();
     } catch (e) {
       showToast(friendlyError(e));
     } finally {
@@ -152,17 +182,25 @@ export function UserScreen() {
 
   const toggleBlock = async () => {
     if (!user) return;
+    const target = user.account;
+    const nextBlocked = !user.blocked;
     try {
       if (user.blocked) {
-        await unblockAccount(user.account);
+        await unblockAccount(target);
         showToast("ブロックを解除しました");
       } else {
-        await blockAccount(user.account);
+        await blockAccount(target);
         showToast("ブロックしました。この相手のメッセージと投稿は表示されません");
       }
       setConfirmBlock(false);
+      let matched = false;
+      setUser((u) => {
+        if (!u || u.account !== target) return u;
+        matched = true;
+        return { ...u, blocked: nextBlocked };
+      });
       bumpFeed();
-      load();
+      if (!nextBlocked && matched) load();
     } catch (e) {
       showToast(friendlyError(e));
     }
@@ -314,17 +352,62 @@ export function UserScreen() {
           <strong>ブロック中のアカウントです</strong>
           投稿とメッセージは表示されません。
         </div>
-      ) : user.posts.length === 0 ? (
-        <div className="empty-state">
-          <strong>投稿はまだありません</strong>
-          {user.found ? "このアカウントの公開投稿はノードに見つかりませんでした。" : ""}
-        </div>
       ) : (
         <>
-          {pinned && <PostCard post={pinned} onChanged={load} pinned />}
-          {user.posts.filter((p) => p.key !== pinned?.key).map((p) => (
-            <PostCard key={p.id} post={p} onChanged={load} />
-          ))}
+          <div role="tablist" style={{ display: "flex", borderBottom: "1px solid var(--border)" }}>
+            {(
+              [
+                ["posts", "投稿"],
+                ["replies", "返信"],
+              ] as const
+            ).map(([key, label]) => (
+              <button
+                key={key}
+                role="tab"
+                aria-selected={tab === key}
+                onClick={() => setTab(key)}
+                className="row-hover"
+                style={{
+                  flex: 1,
+                  background: "none",
+                  border: "none",
+                  padding: "16px 0",
+                  fontSize: 15,
+                  fontWeight: tab === key ? 700 : 500,
+                  color: tab === key ? "var(--text-primary)" : "var(--text-secondary)",
+                  cursor: "pointer",
+                  position: "relative",
+                }}
+              >
+                {label}
+                {tab === key && (
+                  <span style={{ position: "absolute", bottom: 0, left: "50%", transform: "translateX(-50%)", width: 56, height: 4, borderRadius: 2, backgroundColor: "var(--blue)" }} />
+                )}
+              </button>
+            ))}
+          </div>
+          {shownPosts.length === 0 ? (
+            <div className="empty-state">
+              {tab === "posts" ? (
+                <>
+                  <strong>投稿はまだありません</strong>
+                  {user.found ? "このアカウントの公開投稿はノードに見つかりませんでした。" : ""}
+                </>
+              ) : (
+                <>
+                  <strong>返信はありません</strong>
+                  このアカウントの返信がここに表示されます。
+                </>
+              )}
+            </div>
+          ) : (
+            <>
+              {pinned && <PostCard post={pinned} onChanged={load} pinned />}
+              {shownPosts.filter((p) => p.key !== pinned?.key).map((p) => (
+                <PostCard key={p.id} post={p} onChanged={load} />
+              ))}
+            </>
+          )}
         </>
       )}
     </div>

@@ -4,10 +4,6 @@ export function webInvoke(): Promise<unknown> {
   return Promise.reject("web engine is not available in this build");
 }
 
-export function webEngineError(): string | null {
-  return null;
-}
-
-export function webEngineReady(): Promise<void> {
-  return Promise.resolve();
+export function webListen(): () => void {
+  return () => {};
 }

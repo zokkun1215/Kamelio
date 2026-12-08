@@ -33,7 +33,8 @@ export type IconName =
   | "mute"
   | "at"
   | "plus"
-  | "quote";
+  | "quote"
+  | "refresh";
 
 const paths: Record<IconName, React.ReactNode> = {
   home: (
@@ -198,6 +199,12 @@ const paths: Record<IconName, React.ReactNode> = {
     </>
   ),
   send: <path d="M22 2 11 13M22 2l-7 20-4-9-9-4 20-7Z" />,
+  refresh: (
+    <>
+      <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+      <path d="M21 3v6h-6" />
+    </>
+  ),
   image: (
     <>
       <rect x="3" y="4" width="18" height="16" rx="2" />

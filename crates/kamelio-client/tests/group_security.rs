@@ -58,7 +58,7 @@ fn honest_invitation_accepted() {
         &alice.device().verifying_key(),
     );
     assert!(
-        matches!(ev, GroupEvent::Invited { group_id } if group_id == gid),
+        matches!(ev, GroupEvent::Invited { group_id, .. } if group_id == gid),
         "honest invitation must be accepted: {ev:?}"
     );
 }
@@ -220,15 +220,17 @@ fn invitation_auto_resolved_via_session_binding() {
     // ヒントなしで内部解決により受理されること。
     let ev = bob.handle_group_control_for_session(&peer_key, &signed);
     assert!(
-        matches!(ev, GroupEvent::Invited { group_id } if group_id == gid),
+        matches!(ev, GroupEvent::Invited { group_id, .. } if group_id == gid),
         "auto-resolved invitation must be accepted: {ev:?}"
     );
 }
 
 #[test]
-fn auto_resolution_fails_closed_without_association() {
-    // アカウント未関連付けのセッションでは解決できず Error になる
-    // (ヒントなしで処理しない = fail-closed)。
+fn unassociated_invitation_is_processed_with_channel_binding() {
+    // アカウント未関連付けのセッション(返信前の相手)でも招待は処理される。
+    // 署名検証と作成者鍵の束縛は KIKA で認証済みのチャネル鍵に対して行うため
+    // 確かさは変わらず、関連付けはチャネル相手のアカウントとの一致を確かめる
+    // だけだった。名乗ったアカウントの真正はアプリ側が端末リストで照合する。
     use kamelio_client::PeerDevice;
     let mut alice_c = fresh_client();
     let mut bob = fresh_client();
@@ -242,12 +244,41 @@ fn auto_resolution_fails_closed_without_association() {
     let events = bob.receive(&blob, 1501).unwrap();
     let peer_key = events[0].peer_key;
     // associate しない。
-    let (signed, _gid) = make_invitation(alice_c.account(), &client_entry(&bob));
+    let alice_account = alice_c.account().account_id();
+    let (signed, gid) = make_invitation(alice_c.account(), &client_entry(&bob));
+    let ev = bob.handle_group_control_for_session(&peer_key, &signed);
+    assert!(
+        matches!(ev, GroupEvent::Invited { group_id, inviter } if group_id == gid && inviter == alice_account),
+        "unassociated invitation must be processed with inviter surfaced: {ev:?}"
+    );
+}
+
+#[test]
+fn unassociated_forged_invitation_still_fails_closed() {
+    // 未関連付けでも、チャネル鍵と異なる鍵で署名した配布(成り済まし)は拒否する。
+    // チャネルは Alice なのに、配布は Mallory の鍵で署名されている場合。
+    use kamelio_client::PeerDevice;
+    let mut alice_c = fresh_client();
+    let mut bob = fresh_client();
+    let mallory = Account::create(1000).unwrap().account;
+    let bob_peer = PeerDevice {
+        account: bob.account().account_id(),
+        device_id: bob.account().device().device_id(),
+        ikx_public: bob.account().device().ikx_secret().public_key(),
+        bundle: bob.issue_bundle(1, 1000, 99999).unwrap(),
+    };
+    let blob = alice_c.send_text(&bob_peer, "hi", 1500).unwrap();
+    let events = bob.receive(&blob, 1501).unwrap();
+    let peer_key = events[0].peer_key;
+    // Mallory が作った配布(Mallory の鍵で署名)を、Alice とのチャネルに流す。
+    let (signed, _gid) = make_invitation(&mallory, &client_entry(&bob));
     let ev = bob.handle_group_control_for_session(&peer_key, &signed);
     assert!(
         matches!(ev, GroupEvent::Error { .. }),
-        "must fail closed: {ev:?}"
+        "forgery must fail closed even without association: {ev:?}"
     );
+    // Bob のグループ状態はできていない。
+    assert!(bob.group_ids().is_empty());
 }
 
 #[test]
@@ -426,5 +457,90 @@ fn removed_tombstone_flood_cannot_evict_left_group() {
     assert!(matches!(
         bob.handle_group_control(&inv_h, &honest.account_id(), &honest.device().verifying_key()),
         GroupEvent::Error { .. }
+    ));
+}
+
+#[test]
+fn unassociated_invites_cannot_exhaust_regular_slots_or_spoof_creator_quota() {
+    use kamelio_client::PeerDevice;
+    let mut alice = fresh_client();
+    let bob_acc = Account::create(1000).unwrap().account;
+    let mut bob = Client::new(bob_acc, 20, 20);
+    let bob_peer_of = |bob: &Client| PeerDevice {
+        account: bob.account().account_id(),
+        device_id: bob.account().device().device_id(),
+        ikx_public: bob.account().device().ikx_secret().public_key(),
+        bundle: bob.issue_bundle(1, 1000, 99999).unwrap(),
+    };
+
+    // 1. 見知らぬ攻撃者 1 人が Alice の AccountId を詐称して大量招待を送っても
+    //    MAX_UNASSOCIATED_GROUPS_PER_VK 件で止まる。
+    let mut eve = fresh_client();
+    let blob = eve.send_text(&bob_peer_of(&bob), "hi", 1500).unwrap();
+    let eve_peer_key = bob.receive(&blob, 1501).unwrap()[0].peer_key;
+    let mut eve_accepted = 0;
+    let mut eve_gids = Vec::new();
+    for _ in 0..(Client::MAX_UNASSOCIATED_GROUPS_PER_VK + 3) {
+        let mut gs = GroupSession::create(
+            alice.account().account_id(),
+            eve.account().device().device_id(),
+            &eve.account().device().verifying_key().to_bytes(),
+        );
+        gs.add_member(client_entry(&bob)).unwrap();
+        let inv = gs
+            .distribution_for_self()
+            .encode_signed(eve.account().device().signing_key())
+            .unwrap();
+        if let GroupEvent::Invited { group_id, .. } =
+            bob.handle_group_control_for_session(&eve_peer_key, &inv)
+        {
+            eve_accepted += 1;
+            eve_gids.push(group_id);
+        }
+    }
+    assert_eq!(eve_accepted, Client::MAX_UNASSOCIATED_GROUPS_PER_VK);
+
+    // 2. 別の見知らぬ攻撃者複数が未関連付け枠をすべて埋めても、
+    //    MAX_UNASSOCIATED_GROUPS 以上は増えない。
+    let mut total_unassoc = eve_accepted;
+    for _ in 0..Client::MAX_UNASSOCIATED_GROUPS {
+        let mut stranger = fresh_client();
+        let b = stranger.send_text(&bob_peer_of(&bob), "hi", 1500).unwrap();
+        let pk = bob.receive(&b, 1501).unwrap()[0].peer_key;
+        for _ in 0..Client::MAX_UNASSOCIATED_GROUPS_PER_VK {
+            let (inv, _) = make_invitation(stranger.account(), &client_entry(&bob));
+            if matches!(
+                bob.handle_group_control_for_session(&pk, &inv),
+                GroupEvent::Invited { .. }
+            ) {
+                total_unassoc += 1;
+            }
+        }
+    }
+    assert_eq!(total_unassoc, Client::MAX_UNASSOCIATED_GROUPS);
+
+    // 3. 未関連付け枠が満杯かつ Alice 名義の偽招待がある状態でも、
+    //    本物の関連付け済み Alice からの招待は通常枠(MAX_GROUPS_PER_CREATOR)まで通る。
+    let alice_blob = alice.send_text(&bob_peer_of(&bob), "hello", 1502).unwrap();
+    let alice_pk = bob.receive(&alice_blob, 1503).unwrap()[0].peer_key;
+    bob.associate_session_account(alice_pk, alice.account().account_id());
+    let mut alice_joined = 0;
+    for _ in 0..Client::MAX_GROUPS_PER_CREATOR {
+        let (inv, _) = make_invitation(alice.account(), &client_entry(&bob));
+        if matches!(
+            bob.handle_group_control_for_session(&alice_pk, &inv),
+            GroupEvent::Invited { .. }
+        ) {
+            alice_joined += 1;
+        }
+    }
+    assert_eq!(alice_joined, Client::MAX_GROUPS_PER_CREATOR);
+
+    // 4. 未関連付け招待を辞退(leave_group)すると未関連付け枠が解放される。
+    assert!(bob.leave_group(&eve_gids[0]));
+    let (inv_new, _) = make_invitation(eve.account(), &client_entry(&bob));
+    assert!(matches!(
+        bob.handle_group_control_for_session(&eve_peer_key, &inv_new),
+        GroupEvent::Invited { .. }
     ));
 }

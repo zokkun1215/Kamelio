@@ -28,8 +28,12 @@ use kamelio_group::{DistributionMessage, GroupSession, MemberEntry};
 /// 受信したグループイベント。
 #[derive(Debug)]
 pub enum GroupEvent {
-    /// グループに招待された(初期配布を受信)。
-    Invited { group_id: [u8; 32] },
+    /// グループに招待された(初期配布を受信)。inviter は配布を送った
+    /// アカウント(名簿の作成者。検証はチャネル鍵への束縛まで)。
+    Invited {
+        group_id: [u8; 32],
+        inviter: AccountId,
+    },
     /// 名簿が更新された。
     RosterUpdated { group_id: [u8; 32], epoch: u64 },
     /// グループから外された。
@@ -58,6 +62,11 @@ impl Client {
     pub const MAX_REMOVED_TOMBSTONES_PER_CREATOR: usize = 64;
     /// 1 人の作成者からの招待で参加できるグループ数の上限。
     pub const MAX_GROUPS_PER_CREATOR: usize = 4;
+    /// 未関連付けセッション(未検証の相手)からの招待グループの上限。
+    /// 通常の参加枠(`MAX_GROUPS`)と分離し、見知らぬ相手が正規の枠を枯渇させられないようにする。
+    pub const MAX_UNASSOCIATED_GROUPS: usize = 8;
+    /// 同一の未関連付けセッション検証鍵から保持できる招待グループの上限。
+    pub const MAX_UNASSOCIATED_GROUPS_PER_VK: usize = 2;
 
     /// 墓標が存在するか(退出済み・追放済みのいずれか)。
     pub(crate) fn is_group_tombstoned(&self, group: &[u8; 32]) -> bool {
@@ -87,10 +96,26 @@ impl Client {
     pub fn leave_group(&mut self, group: &[u8; 32]) -> bool {
         match self.groups.remove(group) {
             Some(gs) => {
-                self.add_left_group_tombstone(*group, gs.creator, gs.epoch);
+                let owner = self.unassociated_groups.remove(group).unwrap_or(gs.creator);
+                self.add_left_group_tombstone(*group, owner, gs.epoch);
                 true
             }
             None => false,
+        }
+    }
+
+    /// 未関連付け招待グループを通常の参加枠へ昇格させる(承認時に呼ぶ)。
+    pub fn promote_group_invite(&mut self, group: &[u8; 32]) -> bool {
+        self.unassociated_groups.remove(group).is_some()
+    }
+
+    /// 未関連付け招待グループを墓標を残さずに破棄する(dm_open=false で拒否したとき用)。
+    pub fn drop_unassociated_group(&mut self, group: &[u8; 32]) -> bool {
+        if self.unassociated_groups.remove(group).is_some() {
+            self.groups.remove(group);
+            true
+        } else {
+            false
         }
     }
 
@@ -212,12 +237,20 @@ impl Client {
         out
     }
 
+    /// グループの作成者アカウント ID(未参加なら None)。
+    pub fn group_creator(&self, group: &[u8; 32]) -> Option<AccountId> {
+        self.groups.get(group).map(|g| g.creator)
+    }
+
     /// グループの作成者か(招待/除去の権限を持つ)。
+    /// 未関連付けセッション由来の未承認招待は作成者扱いしない。
     pub fn is_group_creator(&self, group: &[u8; 32]) -> bool {
-        self.groups
-            .get(group)
-            .map(|g| g.creator == self.account().account_id())
-            .unwrap_or(false)
+        !self.unassociated_groups.contains_key(group)
+            && self
+                .groups
+                .get(group)
+                .map(|g| g.creator == self.account().account_id())
+                .unwrap_or(false)
     }
 
     /// グループのメンバー一覧。
@@ -330,12 +363,24 @@ impl Client {
         peer_key: &[u8; 32],
         signed_distribution: &[u8],
     ) -> GroupEvent {
-        let account = match self.session_account(peer_key) {
-            Some(a) => a,
+        let (account, unassociated) = match self.session_account(peer_key) {
+            Some(a) => (a, false),
             None => {
-                return GroupEvent::Error {
-                    group_id: None,
-                    reason: "session account not yet associated".into(),
+                // 未関連付けのセッション(まだ返信していない相手)でも配布を処理する。
+                // 関連付けは「チャネル相手のアカウント」との一致を確かめるだけで、
+                // 新規招待の署名検証と作成者鍵の束縛は KIKA で認証済みのチャネル鍵に
+                // 対して行うため、この経路で署名の確かさは変わらない。既知グループでは
+                // 名簿登録の鍵だけを受理するので、成り済ましの配布はいずれにせよ効かない。
+                // 名乗ったアカウントが本物かどうか(端末リストとの照合)はアプリ側の
+                // 検証に委ね、枠は通常枠と隔離した未関連付け枠で制限する。
+                match DistributionMessage::peek_sender(signed_distribution) {
+                    Ok((sender, _, _)) => (sender, true),
+                    Err(_) => {
+                        return GroupEvent::Error {
+                            group_id: None,
+                            reason: "malformed distribution".into(),
+                        }
+                    }
                 }
             }
         };
@@ -357,7 +402,7 @@ impl Client {
                 }
             }
         };
-        self.handle_group_control(signed_distribution, &account, &vk)
+        self.handle_group_control_inner(signed_distribution, &account, &vk, unassociated)
     }
 
     /// 開始側セッションの相手検証鍵を束縛する。
@@ -393,6 +438,16 @@ impl Client {
         signed_distribution: &[u8],
         sender_account: &AccountId,
         sender_vk: &kamelio_core::hybrid::HybridVerifyingKey,
+    ) -> GroupEvent {
+        self.handle_group_control_inner(signed_distribution, sender_account, sender_vk, false)
+    }
+
+    fn handle_group_control_inner(
+        &mut self,
+        signed_distribution: &[u8],
+        sender_account: &AccountId,
+        sender_vk: &kamelio_core::hybrid::HybridVerifyingKey,
+        unassociated: bool,
     ) -> GroupEvent {
         // まず署名を検証せずに送信者情報だけを覗き見し、検証鍵を決める。
         let (sender, device, gid) = match DistributionMessage::peek_sender(signed_distribution) {
@@ -469,7 +524,8 @@ impl Client {
                     // (グループ数上限の枠を解放する)。墓標を残し、追放前の
                     // 配布が遅れて届いても再参加させない。
                     if let Some(gs) = self.groups.remove(&gid) {
-                        self.add_group_tombstone(gid, gs.creator, gs.epoch);
+                        let owner = self.unassociated_groups.remove(&gid).unwrap_or(gs.creator);
+                        self.add_group_tombstone(gid, owner, gs.epoch);
                     }
                     GroupEvent::Removed { group_id: gid }
                 }
@@ -514,25 +570,60 @@ impl Client {
                 reason: "group was left or removed".into(),
             };
         }
-        // 1 人の作成者が招待で占有できる枠を制限する(悪意ある連絡先による枯渇対策)。
-        let from_creator = self.groups.values().filter(|g| g.creator == dist.sender).count();
-        if from_creator >= Self::MAX_GROUPS_PER_CREATOR {
-            return GroupEvent::Error {
-                group_id: Some(gid),
-                reason: "too many groups from this creator".into(),
-            };
-        }
-        // 未知グループ: 招待として参加。参加数は上限つき(関連付け済みの
-        // 相手でも、招待の大量送付で状態を肥大させられないように)。
-        // 上限は招待で参加したグループ(自分が作成者でないもの)だけを数える。
-        let own = self.account().account_id();
-        let joined = self.groups.values().filter(|g| g.creator != own).count();
-        if joined >= Self::MAX_GROUPS {
-            return GroupEvent::Error {
-                group_id: Some(gid),
-                reason: "group capacity reached".into(),
-            };
-        }
+        let unassoc_tag = if unassociated {
+            let tag = unassociated_vk_tag(&sender_vk.to_bytes());
+            // 未関連付けセッションは自称 AccountId を信頼せず、KIKA で束縛した
+            // チャネル検証鍵単位の独立枠で制限する。正規の参加枠や他アカウントの
+            // 作成者枠を枯渇・妨害できないようにする。
+            let from_vk = self
+                .unassociated_groups
+                .values()
+                .filter(|t| **t == tag)
+                .count();
+            if from_vk >= Self::MAX_UNASSOCIATED_GROUPS_PER_VK {
+                return GroupEvent::Error {
+                    group_id: Some(gid),
+                    reason: "too many unassociated groups from this sender".into(),
+                };
+            }
+            if self.unassociated_groups.len() >= Self::MAX_UNASSOCIATED_GROUPS {
+                return GroupEvent::Error {
+                    group_id: Some(gid),
+                    reason: "unassociated group capacity reached".into(),
+                };
+            }
+            Some(tag)
+        } else {
+            // 1 人の作成者が招待で占有できる枠を制限する(悪意ある連絡先による枯渇対策)。
+            // 未関連付け枠のグループは通常枠に数えない(見知らぬ相手の偽装で正規の招待を塞がない)。
+            let from_creator = self
+                .groups
+                .iter()
+                .filter(|(id, g)| !self.unassociated_groups.contains_key(*id) && g.creator == dist.sender)
+                .count();
+            if from_creator >= Self::MAX_GROUPS_PER_CREATOR {
+                return GroupEvent::Error {
+                    group_id: Some(gid),
+                    reason: "too many groups from this creator".into(),
+                };
+            }
+            // 未知グループ: 招待として参加。参加数は上限つき(関連付け済みの
+            // 相手でも、招待の大量送付で状態を肥大させられないように)。
+            // 上限は招待で参加したグループ(自分が作成者でないもの)だけを数える。
+            let own = self.account().account_id();
+            let joined = self
+                .groups
+                .iter()
+                .filter(|(id, g)| !self.unassociated_groups.contains_key(*id) && g.creator != own)
+                .count();
+            if joined >= Self::MAX_GROUPS {
+                return GroupEvent::Error {
+                    group_id: Some(gid),
+                    reason: "group capacity reached".into(),
+                };
+            }
+            None
+        };
         match GroupSession::join(
             &dist,
             self.account().account_id(),
@@ -540,7 +631,13 @@ impl Client {
         ) {
             Ok(gs) => {
                 self.groups.insert(gid, gs);
-                GroupEvent::Invited { group_id: gid }
+                if let Some(tag) = unassoc_tag {
+                    self.unassociated_groups.insert(gid, tag);
+                }
+                GroupEvent::Invited {
+                    group_id: gid,
+                    inviter: dist.sender,
+                }
             }
             Err(e) => GroupEvent::Error {
                 group_id: Some(gid),
@@ -581,4 +678,12 @@ impl Client {
             },
         }
     }
+}
+
+/// 未関連付けセッションの検証鍵を、アカウント ID 空間と絶対に衝突しない 32B タグに変換する。
+fn unassociated_vk_tag(vk_bytes: &[u8]) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(22 + vk_bytes.len());
+    buf.extend_from_slice(b"kamelio-unassoc-group:");
+    buf.extend_from_slice(vk_bytes);
+    kamelio_crypto::hash::sha256(&buf)
 }

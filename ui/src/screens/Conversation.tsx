@@ -6,12 +6,13 @@ import { Avatar } from "../components/Avatar";
 import { Button } from "../components/Button";
 import { MediaGrid, MediaPreview, prepareMedia } from "../components/Media";
 import { useUiStore } from "../store";
-import { friendlyError, fullDateTime, logFailure, messageTime, reportQuiet } from "../format";
+import { friendlyError, fullDateTime, logFailure, messageTime } from "../format";
+import { countGraphemes, MESSAGE_MAX_GRAPHEMES } from "../graphemes";
 import {
   blockAccount,
   getConversation,
   listContacts,
-  pollMessages,
+  markDmRead,
   sendDm,
   setContactVerified,
   uploadMedia,
@@ -50,6 +51,8 @@ function RealConversation({ account }: { account: string }) {
   const bottomRef = React.useRef<HTMLDivElement>(null);
   const fileRef = React.useRef<HTMLInputElement>(null);
   const showToast = useUiStore((s) => s.showToast);
+  const dmVersion = useUiStore((s) => s.dmVersion);
+  const refreshBadges = useUiStore((s) => s.refreshBadges);
   const navigate = useNavigate();
 
   const loadContact = React.useCallback(() => {
@@ -95,34 +98,41 @@ function RealConversation({ account }: { account: string }) {
     getConversation(account).then(setMsgs).catch(logFailure("getConversation"));
   }, [account]);
 
-  // 初回 + 定期ポーリングで新着を受け取る。
+  // 初回と新着通知(dmVersion: AppLayout の単一ポーラーが更新)で会話を読み直す。
   React.useEffect(() => {
     let alive = true;
-    const poll = async () => {
-      try {
-        const r = await pollMessages();
-        if (alive && r.received > 0) reload();
-      } catch (e) {
-        // ノード未設定・オフライン等。表示は取得分だけにし、繰り返すので debug で残す。
-        reportQuiet("pollMessages", e, "debug");
-      }
-    };
-    reload();
-    void poll();
-    const t = setInterval(() => void poll(), 15000);
+    getConversation(account)
+      .then((xs) => alive && setMsgs(xs))
+      .catch(logFailure("getConversation"));
     return () => {
       alive = false;
-      clearInterval(t);
     };
-  }, [reload]);
+  }, [account, dmVersion]);
 
   React.useEffect(() => {
     bottomRef.current?.scrollIntoView({ block: "end" });
   }, [msgs.length]);
 
+  // 開いた時・開いている間に新着があった時に既読水位を送る。
+  // 送信間隔と設定の可否はエンジン側で制限する。
+  React.useEffect(() => {
+    if (!msgs.some((m) => !m.from_me)) return;
+    markDmRead(account)
+      .then(() => refreshBadges())
+      .catch(logFailure("markDmRead"));
+  }, [account, msgs, refreshBadges]);
+
   const addFiles = async (files: FileList | null) => {
     if (!files) return;
-    for (const f of Array.from(files).slice(0, MAX_IMAGES - images.length)) {
+    const room = MAX_IMAGES - images.length;
+    if (files.length > room) {
+      showToast(
+        room > 0
+          ? `添付は ${MAX_IMAGES} 件までです。${files.length - room} 件は追加されませんでした`
+          : `添付は ${MAX_IMAGES} 件までです`,
+      );
+    }
+    for (const f of Array.from(files).slice(0, room)) {
       try {
         const url = await prepareMedia(f);
         setImages((xs) => (xs.length < MAX_IMAGES ? [...xs, url] : xs));
@@ -132,7 +142,9 @@ function RealConversation({ account }: { account: string }) {
     }
   };
 
-  const canSend = (draft.trim().length > 0 || images.length > 0) && !sending;
+  const draftLen = React.useMemo(() => countGraphemes(draft.trim()), [draft]);
+  const remaining = MESSAGE_MAX_GRAPHEMES - draftLen;
+  const canSend = (draft.trim().length > 0 || images.length > 0) && !sending && remaining >= 0;
   const send = async () => {
     if (!canSend) return;
     setSending(true);
@@ -173,7 +185,7 @@ function RealConversation({ account }: { account: string }) {
           type="button"
           onClick={() => void openVerify()}
           aria-label="相互検証コードを表示"
-          style={{ background: "none", border: "none", cursor: "pointer", color: contact?.verified ? "var(--green)" : "var(--blue)", display: "flex", alignItems: "center", gap: 4, fontSize: 13, fontWeight: 700 }}
+          style={{ background: "none", border: "none", cursor: "pointer", color: contact?.verified ? "var(--green)" : "var(--blue)", display: "flex", alignItems: "center", gap: 4, fontSize: 13, fontWeight: 700, flexShrink: 0, whiteSpace: "nowrap" }}
         >
           <Icon name={contact?.verified ? "verified" : "key"} size={16} />
           相互検証
@@ -182,7 +194,7 @@ function RealConversation({ account }: { account: string }) {
           type="button"
           onClick={() => setConfirmBlock(true)}
           aria-label="この相手をブロック"
-          style={{ background: "none", border: "none", cursor: "pointer", color: "var(--red)", fontSize: 13, fontWeight: 700 }}
+          style={{ background: "none", border: "none", cursor: "pointer", color: "var(--red)", fontSize: 13, fontWeight: 700, flexShrink: 0, whiteSpace: "nowrap" }}
         >
           ブロック
         </button>
@@ -245,7 +257,7 @@ function RealConversation({ account }: { account: string }) {
                 title={fullDateTime(m.at)}
                 style={{ display: "block", fontSize: 11, opacity: 0.75, marginTop: 2, textAlign: "right", padding: m.atts.length > 0 && !m.body ? "0 8px 4px" : 0 }}
               >
-                {messageTime(m.at)}
+                {m.from_me && m.read ? `既読 ${messageTime(m.at)}` : messageTime(m.at)}
               </time>
             </div>
           </div>
@@ -265,8 +277,9 @@ function RealConversation({ account }: { account: string }) {
               <button
                 type="button"
                 aria-label="画像を外す"
+                disabled={sending}
                 onClick={() => setImages((xs) => xs.filter((_, j) => j !== i))}
-                style={{ position: "absolute", top: 2, right: 2, background: "rgba(15,20,25,0.75)", border: "none", borderRadius: 999, padding: 3, color: "#fff", cursor: "pointer", display: "flex" }}
+                style={{ position: "absolute", top: 2, right: 2, background: "rgba(15,20,25,0.75)", border: "none", borderRadius: 999, padding: 3, color: "#fff", cursor: sending ? "default" : "pointer", display: "flex", opacity: sending ? 0.5 : 1 }}
               >
                 <Icon name="close" size={12} />
               </button>
@@ -284,7 +297,7 @@ function RealConversation({ account }: { account: string }) {
         <input
           ref={fileRef}
           type="file"
-          accept="image/png,image/jpeg,image/gif,image/webp,video/mp4,video/webm"
+          accept="image/png,image/jpeg,image/gif,image/webp"
           multiple
           hidden
           onChange={(e) => {
@@ -302,17 +315,24 @@ function RealConversation({ account }: { account: string }) {
         >
           <Icon name="image" size={20} />
         </button>
-        <input
-          aria-label="メッセージ"
-          value={draft}
-          onChange={(e) => setDraft(e.target.value)}
-          onKeyDown={(e) => {
-            // IME の変換確定の Enter でフォームを送信しない(WebKit では確定後に keydown が届く)。
-            if (e.key === "Enter" && (e.nativeEvent.isComposing || e.keyCode === 229)) e.preventDefault();
-          }}
-          placeholder={sending ? "送信中…" : "メッセージを入力"}
-          style={{ flex: 1, minWidth: 0, backgroundColor: "var(--search-bg)", border: "1px solid transparent", borderRadius: "var(--radius-pill)", padding: "10px 16px", color: "var(--text-primary)", fontSize: 15, outline: "none", fontFamily: "inherit" }}
-        />
+        <div style={{ flex: 1, minWidth: 0 }}>
+          <input
+            aria-label="メッセージ"
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+            onKeyDown={(e) => {
+              // IME の変換確定の Enter でフォームを送信しない(WebKit では確定後に keydown が届く)。
+              if (e.key === "Enter" && (e.nativeEvent.isComposing || e.keyCode === 229)) e.preventDefault();
+            }}
+            placeholder={sending ? "送信中…" : "メッセージを入力"}
+            style={{ width: "100%", boxSizing: "border-box", backgroundColor: "var(--search-bg)", border: "1px solid transparent", borderRadius: "var(--radius-pill)", padding: "10px 16px", color: "var(--text-primary)", fontSize: 15, outline: "none", fontFamily: "inherit" }}
+          />
+          {remaining <= 20 && (
+            <div aria-live="polite" style={{ color: remaining < 0 ? "var(--red)" : "var(--yellow)", fontSize: 13, marginTop: 4, textAlign: "right" }}>
+              {remaining < 0 ? `${-remaining} 文字オーバー` : `残り ${remaining} 文字`}
+            </div>
+          )}
+        </div>
         <button type="submit" aria-label="送信" disabled={!canSend} className="fab" style={{ width: 40, height: 40, position: "static", opacity: canSend ? 1 : 0.5 }}>
           <Icon name="send" size={18} color="#fff" />
         </button>
@@ -333,6 +353,13 @@ export function VerifyDialog({
   onClose: () => void;
   onMark: (verified: boolean) => void;
 }) {
+  React.useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
   return (
     <div
       role="dialog"

@@ -2,8 +2,12 @@ import React from "react";
 import { Routes, Route, Navigate } from "react-router-dom";
 import { AppLayout } from "./components/AppLayout";
 import { useUiStore } from "./store";
-import { getStatus, runtime } from "./backend";
-import { friendlyError } from "./format";
+import { getLockMins, getNotifyOs, getStatus, lockApp, runtime } from "./backend";
+import { listenEngineEvent } from "./transport";
+import { friendlyError, logFailure } from "./format";
+import { clearMediaCache } from "./components/Media";
+import { clearPostCache } from "./components/PostCard";
+import { checkForUpdates, UPDATE_CHECK_INTERVAL_MS } from "./updates";
 import { Button } from "./components/Button";
 import { OnboardingScreen } from "./screens/Onboarding";
 import { UnlockScreen } from "./screens/Unlock";
@@ -19,6 +23,56 @@ import { PostDetailScreen } from "./screens/PostDetail";
 import { UserScreen } from "./screens/User";
 import { ListScreen, ListsScreen } from "./screens/Lists";
 import { FollowsScreen } from "./screens/Follows";
+import { AddScreen } from "./screens/Add";
+
+interface OsNotification {
+  id: string;
+  kind: string;
+  title: string;
+  body: string;
+  at: number;
+}
+
+// 同一会話の連投で OS 通知が連発しないよう、同じ通知 id は数秒おさえる。
+const osNotificationShownAt = new Map<string, number>();
+let desktopNotifyPermission: Promise<boolean> | null = null;
+
+async function desktopNotifyAllowed(): Promise<boolean> {
+  if (!desktopNotifyPermission) {
+    desktopNotifyPermission = import("@tauri-apps/plugin-notification").then(async (n) => {
+      if (await n.isPermissionGranted()) return true;
+      return (await n.requestPermission()) === "granted";
+    });
+  }
+  return desktopNotifyPermission;
+}
+
+async function showOsNotifications(items: OsNotification[]): Promise<void> {
+  const nowMs = Date.now();
+  for (const n of items) {
+    const last = osNotificationShownAt.get(n.id) ?? 0;
+    if (nowMs - last < 5000) continue;
+    osNotificationShownAt.set(n.id, nowMs);
+    try {
+      if (runtime() === "web") {
+        if (!("Notification" in window) || Notification.permission !== "granted") continue;
+        const notification = new Notification(n.title, { body: n.body, tag: n.id });
+        notification.onclick = () => window.focus();
+      } else {
+        if (!(await desktopNotifyAllowed())) continue;
+        const nmod = await import("@tauri-apps/plugin-notification");
+        nmod.sendNotification({ title: n.title, body: n.body });
+      }
+    } catch (e) {
+      logFailure("os notification")(e);
+    }
+  }
+  while (osNotificationShownAt.size > 256) {
+    const first = osNotificationShownAt.keys().next().value;
+    if (first === undefined) break;
+    osNotificationShownAt.delete(first);
+  }
+}
 
 export default function App() {
   const onboarded = useUiStore((s) => s.onboarded);
@@ -26,6 +80,9 @@ export default function App() {
   const setOnboarded = useUiStore((s) => s.setOnboarded);
   const setUnlocked = useUiStore((s) => s.setUnlocked);
   const addingAccount = useUiStore((s) => s.addingAccount);
+  const sessionEpoch = useUiStore((s) => s.sessionEpoch);
+  const resetSession = useUiStore((s) => s.resetSession);
+  const setLockMinsState = useUiStore((s) => s.setLockMinsState);
   const [phase, setPhase] = React.useState<"loading" | "ready" | "error">("loading");
   const [loadError, setLoadError] = React.useState("");
 
@@ -54,8 +111,156 @@ export default function App() {
   }, [setOnboarded, setUnlocked]);
   React.useEffect(load, [load]);
 
+  // 自動ロック(デスクトップで窓を閉じて設定時間がたったとき)でロック画面に戻す。
+  React.useEffect(() => {
+    if (runtime() !== "desktop") return;
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+    import("@tauri-apps/api/event")
+      .then(({ listen }) =>
+        listen("session_locked", () => {
+          clearMediaCache();
+          clearPostCache();
+          resetSession();
+          setUnlocked(false);
+        }),
+      )
+      .then((u) => {
+        if (cancelled) u();
+        else unlisten = u;
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [setUnlocked, resetSession]);
+
+  // 自動ロック(全プラットフォーム): ロック解除中かつ操作しない時間が設定時間続いたら鍵を消す。
+  // マウス・キー・タッチの入力を活動とみなし、一定時間なければロックする。
+  // オンボーディング中・ロック中は動かさない(作成中の pending を消さないため)。
+  React.useEffect(() => {
+    if (runtime() === "mock" || !onboarded || !unlocked) return;
+    let alive = true;
+    let lastActivity = Date.now();
+    let firing = false;
+    const fire = () => {
+      if (firing || !alive) return;
+      firing = true;
+      // ロックする時点を新しい活動の起点にする。さもないと、ロック解除後の
+      // 最初の入力が「期限切れ後の操作」と判定されて即座に再ロックされる。
+      lastActivity = Date.now();
+      lockApp()
+        .then(() => {
+          clearMediaCache();
+          clearPostCache();
+          resetSession();
+          setUnlocked(false);
+        })
+        .catch(logFailure("auto-lock"))
+        .finally(() => {
+          firing = false;
+        });
+    };
+    const expired = () => {
+      const mins = useUiStore.getState().lockMins;
+      return mins > 0 && Date.now() - lastActivity >= mins * 60000;
+    };
+    const onActivity = () => {
+      if (expired()) {
+        fire();
+        return;
+      }
+      lastActivity = Date.now();
+    };
+    // 入力を活動とみなす。passive でスクロールの邪魔をしない。
+    const events = ["pointerdown", "pointermove", "keydown", "wheel", "touchstart"] as const;
+    events.forEach((e) => document.addEventListener(e, onActivity, { passive: true }));
+    // ロック解除時に 1 回だけ設定を読み、以降は store の lockMins を参照して 15 秒ごとに期限を確認する。
+    getLockMins()
+      .then((m) => {
+        if (alive) setLockMinsState(m);
+      })
+      .catch(logFailure("getLockMins"));
+    const tick = window.setInterval(() => {
+      if (alive && expired()) fire();
+    }, 15000);
+    return () => {
+      alive = false;
+      events.forEach((e) => document.removeEventListener(e, onActivity));
+      window.clearInterval(tick);
+    };
+  }, [onboarded, unlocked, sessionEpoch, setUnlocked, resetSession, setLockMinsState]);
+
+  React.useEffect(() => {
+    if (runtime() !== "desktop" && runtime() !== "android") return;
+    void checkForUpdates();
+    const timer = window.setInterval(() => void checkForUpdates(), UPDATE_CHECK_INTERVAL_MS);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  // エンジンが集めた新着通知を OS 通知にする(App で 1 箇所)。
+  React.useEffect(() => {
+    if (runtime() === "mock" || !onboarded || !unlocked) return;
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+    listenEngineEvent<OsNotification[]>("os_notifications", (items) => {
+      void showOsNotifications(items);
+    })
+      .then((u) => {
+        if (cancelled) u();
+        else unlisten = u;
+      })
+      .catch(logFailure("listen os_notifications"));
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [onboarded, unlocked, sessionEpoch]);
+
+  // ブラウザの通知許可は利用者の操作の中でしか求められないため、
+  // 通知が有効なら最初の入力のタイミングで 1 回だけ求める。
+  React.useEffect(() => {
+    if (runtime() !== "web" || !onboarded || !unlocked || !("Notification" in window)) return;
+    let enabled = false;
+    const ask = () => {
+      if (!enabled || Notification.permission !== "default") return;
+      void Notification.requestPermission().catch(() => {});
+    };
+    const sync = (ev: Event) => {
+      enabled = (ev as CustomEvent<boolean>).detail;
+    };
+    getNotifyOs()
+      .then((on) => {
+        enabled = on;
+      })
+      .catch(logFailure("getNotifyOs"));
+    window.addEventListener("kamelio:notify-os-changed", sync);
+    window.addEventListener("pointerdown", ask);
+    window.addEventListener("keydown", ask);
+    return () => {
+      window.removeEventListener("kamelio:notify-os-changed", sync);
+      window.removeEventListener("pointerdown", ask);
+      window.removeEventListener("keydown", ask);
+    };
+  }, [onboarded, unlocked, sessionEpoch]);
+
   if (phase === "loading") {
-    return <div style={{ minHeight: "100vh", background: "var(--black)" }} />;
+    return (
+      <div
+        style={{
+          minHeight: "100vh",
+          background: "var(--black)",
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "center",
+          color: "var(--text-secondary)",
+          fontSize: 15,
+        }}
+      >
+        読み込み中…
+      </div>
+    );
   }
   if (phase === "error") {
     return (
@@ -107,7 +312,7 @@ export default function App() {
   }
 
   return (
-    <Routes>
+    <Routes key={sessionEpoch}>
       <Route element={<AppLayout />}>
         <Route path="/" element={<HomeScreen />} />
         <Route path="/explore" element={<ExploreScreen />} />
@@ -122,6 +327,7 @@ export default function App() {
         <Route path="/lists" element={<ListsScreen />} />
         <Route path="/lists/:id" element={<ListScreen />} />
         <Route path="/follows" element={<FollowsScreen />} />
+        <Route path="/add" element={<AddScreen />} />
         <Route path="*" element={<Navigate to="/" replace />} />
       </Route>
     </Routes>

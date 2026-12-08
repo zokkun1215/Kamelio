@@ -1,0 +1,255 @@
+import { create } from "zustand";
+import { runtime } from "./transport";
+import { reportQuiet } from "./format";
+import type { Update } from "@tauri-apps/plugin-updater";
+
+export const UPDATE_PAGE_URL = "https://kamelio.top/updates/";
+export const UPDATE_MANIFEST_URL = `${UPDATE_PAGE_URL}latest.json`;
+export const UPDATE_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
+
+export type UpdatePhase =
+  | "idle"
+  | "checking"
+  | "available"
+  | "downloading"
+  | "ready"
+  | "installing";
+
+export type UpdateCheckResult = "update" | "latest" | "failed" | "unsupported";
+
+interface UpdateState {
+  phase: UpdatePhase;
+  version: string;
+  notes: string;
+  date: string;
+  downloaded: number;
+  total: number | null;
+  error: string;
+  androidUrl: string | null;
+  update: Update | null;
+  dismissed: boolean;
+  lastResult: UpdateCheckResult | null;
+  lastCheckedAt: number | null;
+}
+
+const initialUpdateState: UpdateState = {
+  phase: "idle",
+  version: "",
+  notes: "",
+  date: "",
+  downloaded: 0,
+  total: null,
+  error: "",
+  androidUrl: null,
+  update: null,
+  dismissed: false,
+  lastResult: null,
+  lastCheckedAt: null,
+};
+
+export const useUpdateStore = create<UpdateState>(() => initialUpdateState);
+
+export function dismissUpdate(): void {
+  useUpdateStore.setState({ dismissed: true });
+}
+
+export function showUpdateNotice(): void {
+  useUpdateStore.setState({ dismissed: false });
+}
+
+function numericPart(s: string): number | null {
+  if (!/^\d+$/.test(s)) return null;
+  const n = Number(s);
+  return Number.isSafeInteger(n) ? n : null;
+}
+
+export function compareSemver(a: string, b: string): number {
+  const parse = (v: string) => {
+    const m = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(v.trim());
+    if (!m) throw new Error(`invalid semver: ${v}`);
+    return {
+      core: [Number(m[1]), Number(m[2]), Number(m[3])],
+      pre: m[4] ? m[4].split(".") : null,
+    };
+  };
+  const x = parse(a);
+  const y = parse(b);
+  for (let i = 0; i < 3; i += 1) {
+    if (x.core[i] !== y.core[i]) return x.core[i] < y.core[i] ? -1 : 1;
+  }
+  if (!x.pre && !y.pre) return 0;
+  if (!x.pre) return 1;
+  if (!y.pre) return -1;
+  const len = Math.max(x.pre.length, y.pre.length);
+  for (let i = 0; i < len; i += 1) {
+    const xp = x.pre[i];
+    const yp = y.pre[i];
+    if (xp === undefined) return -1;
+    if (yp === undefined) return 1;
+    if (xp === yp) continue;
+    const xn = numericPart(xp);
+    const yn = numericPart(yp);
+    if (xn !== null && yn !== null) return xn < yn ? -1 : 1;
+    if (xn !== null) return -1;
+    if (yn !== null) return 1;
+    return xp < yp ? -1 : 1;
+  }
+  return 0;
+}
+
+interface UpdateManifest {
+  version?: unknown;
+  notes?: unknown;
+  pub_date?: unknown;
+  android_url?: unknown;
+}
+
+function manifestUpdate(manifest: UpdateManifest): { version: string; notes: string; date: string; androidUrl: string | null } | null {
+  if (typeof manifest.version !== "string") return null;
+  const androidUrl =
+    typeof manifest.android_url === "string" && manifest.android_url.startsWith(UPDATE_PAGE_URL)
+      ? manifest.android_url
+      : null;
+  return {
+    version: manifest.version,
+    notes: typeof manifest.notes === "string" ? manifest.notes : "",
+    date: typeof manifest.pub_date === "string" ? manifest.pub_date : "",
+    androidUrl,
+  };
+}
+
+let inflight: Promise<UpdateCheckResult> | null = null;
+let downloading = false;
+
+function finishCheck(result: UpdateCheckResult): UpdateCheckResult {
+  useUpdateStore.setState({ lastResult: result, lastCheckedAt: Date.now() });
+  return result;
+}
+
+async function startDesktopDownload(update: Update): Promise<void> {
+  if (downloading) return;
+  downloading = true;
+  useUpdateStore.setState({ phase: "downloading", downloaded: 0, total: null, error: "" });
+  try {
+    await update.download((event) => {
+      if (event.event === "Started") {
+        useUpdateStore.setState({
+          total: typeof event.data.contentLength === "number" ? event.data.contentLength : null,
+        });
+      } else if (event.event === "Progress") {
+        useUpdateStore.setState((s) => ({ downloaded: s.downloaded + event.data.chunkLength }));
+      } else {
+        useUpdateStore.setState({ phase: "ready" });
+      }
+    });
+    useUpdateStore.setState({ phase: "ready" });
+  } catch (e) {
+    reportQuiet("update download", e, "debug");
+    useUpdateStore.setState({ phase: "available", error: "download failed" });
+  } finally {
+    downloading = false;
+  }
+}
+
+async function checkDesktop(): Promise<UpdateCheckResult> {
+  const mod = await import("@tauri-apps/plugin-updater");
+  const update = await mod.check({ timeout: 15000 });
+  if (!update) {
+    useUpdateStore.setState({ ...initialUpdateState, lastResult: "latest", lastCheckedAt: Date.now() });
+    return "latest";
+  }
+  useUpdateStore.setState({
+    ...initialUpdateState,
+    phase: "available",
+    version: update.version,
+    notes: update.body ?? "",
+    date: update.date ?? "",
+    update,
+  });
+  void startDesktopDownload(update);
+  return "update";
+}
+
+async function checkAndroid(): Promise<UpdateCheckResult> {
+  const [{ getVersion }, response] = await Promise.all([
+    import("@tauri-apps/api/app"),
+    fetch(UPDATE_MANIFEST_URL, { cache: "no-store", signal: AbortSignal.timeout(15000) }),
+  ]);
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  const manifest = (await response.json()) as UpdateManifest;
+  const remote = manifestUpdate(manifest);
+  if (!remote) throw new Error("invalid update manifest");
+  const current = await getVersion();
+  if (compareSemver(remote.version, current) <= 0) {
+    useUpdateStore.setState({ ...initialUpdateState, lastResult: "latest", lastCheckedAt: Date.now() });
+    return "latest";
+  }
+  useUpdateStore.setState({
+    ...initialUpdateState,
+    phase: "available",
+    version: remote.version,
+    notes: remote.notes,
+    date: remote.date,
+    androidUrl: remote.androidUrl,
+  });
+  return "update";
+}
+
+export async function checkForUpdates(): Promise<UpdateCheckResult> {
+  const rt = runtime();
+  if (rt !== "desktop" && rt !== "android") return "unsupported";
+  const state = useUpdateStore.getState();
+  if (state.phase === "downloading" || state.phase === "ready" || state.phase === "installing") {
+    return "update";
+  }
+  if (inflight) return inflight;
+  useUpdateStore.setState({ phase: "checking", error: "" });
+  inflight = (async () => {
+    try {
+      const result = rt === "desktop" ? await checkDesktop() : await checkAndroid();
+      return finishCheck(result);
+    } catch (e) {
+      reportQuiet("update check", e, "debug");
+      useUpdateStore.setState({ phase: "idle", error: "check failed" });
+      return finishCheck("failed");
+    } finally {
+      inflight = null;
+    }
+  })();
+  return inflight;
+}
+
+export async function retryUpdateDownload(): Promise<void> {
+  const update = useUpdateStore.getState().update;
+  if (update) await startDesktopDownload(update);
+}
+
+export async function installDownloadedUpdate(): Promise<void> {
+  const { update, phase } = useUpdateStore.getState();
+  if (!update || phase !== "ready") return;
+  useUpdateStore.setState({ phase: "installing", error: "" });
+  try {
+    await update.install({ restartAfterInstall: true });
+  } catch (e) {
+    reportQuiet("update install", e);
+    useUpdateStore.setState({ phase: "ready", error: "install failed" });
+    throw e;
+  }
+}
+
+export async function openUpdateDownload(): Promise<void> {
+  const configured = useUpdateStore.getState().androidUrl;
+  const url = configured && configured.startsWith(UPDATE_PAGE_URL) ? configured : UPDATE_PAGE_URL;
+  if (runtime() === "desktop" || runtime() === "android") {
+    const { openUrl } = await import("@tauri-apps/plugin-opener");
+    await openUrl(url);
+    return;
+  }
+  window.open(url, "_blank", "noopener,noreferrer");
+}
+
+export async function getCurrentAppVersion(): Promise<string | null> {
+  if (runtime() !== "desktop" && runtime() !== "android") return null;
+  const { getVersion } = await import("@tauri-apps/api/app");
+  return getVersion();
+}

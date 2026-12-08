@@ -7,10 +7,16 @@ import { Button } from "../components/Button";
 import { useUiStore } from "../store";
 import { useNavigate } from "react-router-dom";
 import { useViewportWidth } from "../components/AppLayout";
-import { fetchPublicTimeline, fetchTimeline, withNodeCounts, type PostInfo } from "../backend";
-import { friendlyError } from "../format";
-
-type Tab = "following" | "public";
+import {
+  fetchPublicTimeline,
+  fetchTimeline,
+  getCachedTimeline,
+  getPublicHideReplies,
+  setPublicHideReplies,
+  patchNodeCountsAsync,
+  type PostInfo,
+} from "../backend";
+import { friendlyError, logFailure } from "../format";
 
 // kamelio には中央のおすすめアルゴリズムがないため、「フォロー中」はフォロー中の
 // アカウントと自分の署名済み投稿だけを時系列で表示する。「みんな」はつながっている
@@ -19,32 +25,47 @@ export function HomeScreen() {
   const openCompose = useUiStore((s) => s.openCompose);
   const me = useUiStore((s) => s.me);
   const feedVersion = useUiStore((s) => s.feedVersion);
+  const setCachedTimeline = useUiStore((s) => s.setCachedTimeline);
+  const setCachedPublic = useUiStore((s) => s.setCachedPublic);
   const navigate = useNavigate();
   const mobile = useViewportWidth() < 688;
-  const [tab, setTab] = React.useState<Tab>("following");
-  const [posts, setPosts] = React.useState<PostInfo[] | null>(null);
+  const tab = useUiStore((s) => s.homeTab);
+  const setTab = useUiStore((s) => s.setHomeTab);
+  const [posts, setPosts] = React.useState<PostInfo[] | null>(() => {
+    const ui = useUiStore.getState();
+    return tab === "following" ? ui.cachedTimeline : (ui.cachedPublic?.posts ?? null);
+  });
   const [error, setError] = React.useState("");
   // 「みんな」のページング・対応状況。
-  const [next, setNext] = React.useState<string | null>(null);
-  const [supported, setSupported] = React.useState(true);
+  const [next, setNext] = React.useState<string | null>(() =>
+    tab === "public" ? (useUiStore.getState().cachedPublic?.next ?? null) : null,
+  );
+  const [supported, setSupported] = React.useState(() =>
+    tab === "public" ? (useUiStore.getState().cachedPublic?.supported ?? true) : true,
+  );
   const [moreBusy, setMoreBusy] = React.useState(false);
-  // タブを切り替えた後に、前のタブの遅れた応答で上書きしない。
+  const [hidePublicReplies, setHidePublicRepliesState] = React.useState(false);
+  // タブを切り替えた後や遅れた応答で新しい結果を上書きしない。
   const tabRef = React.useRef(tab);
   tabRef.current = tab;
+  const reqIdRef = React.useRef(0);
+  const feedVerRef = React.useRef(feedVersion);
+  feedVerRef.current = feedVersion;
   // 「さらに読み込む」で続きを足した後は、定期の取り直しで先頭ページに戻さない
   // (新着だけを先頭に足し、読み込んだ続きと位置は保つ)。
   const extendedRef = React.useRef(false);
 
   const load = React.useCallback(() => {
     const want = tab;
+    const reqId = ++reqIdRef.current;
+    const isLatest = () => reqIdRef.current === reqId && tabRef.current === want;
     const req =
       want === "following"
         ? fetchTimeline().then((t) => ({ posts: t, next: null as string | null, supported: true }))
         : fetchPublicTimeline();
-    req
-      .then(async (r) => ({ ...r, posts: await withNodeCounts(r.posts) }))
+    return req
       .then((r) => {
-        if (tabRef.current !== want) return;
+        if (!isLatest()) return;
         if (want === "public" && extendedRef.current) {
           setPosts((p) => {
             const have = new Set((p ?? []).map((x) => x.key));
@@ -53,24 +74,66 @@ export function HomeScreen() {
         } else {
           setPosts(r.posts);
           setNext(r.next);
+          if (want === "following") setCachedTimeline(r.posts);
+          else setCachedPublic(r);
         }
         setSupported(r.supported);
         setError("");
+        // 反応数は裏で取得して差分だけ反映する(投稿の描画を止めない)。
+        patchNodeCountsAsync(r.posts, isLatest, (updater) => {
+          setPosts((cur) => (cur ? updater(cur) : cur));
+          if (want === "following") {
+            useUiStore.setState((s) =>
+              s.cachedTimeline ? { cachedTimeline: updater(s.cachedTimeline) } : s,
+            );
+          }
+        });
       })
       .catch((e) => {
-        if (tabRef.current !== want) return;
+        if (!isLatest()) return;
         setPosts((p) => p ?? []);
         setError(friendlyError(e));
       });
-  }, [tab]);
+  }, [tab, setCachedTimeline, setCachedPublic]);
+
+  // 手動の更新。読み込み中はアイコンが回る(連打は無視)。
+  const [refreshing, setRefreshing] = React.useState(false);
+  const refresh = () => {
+    if (refreshing) return;
+    setRefreshing(true);
+    void load().finally(() => setRefreshing(false));
+  };
 
   React.useEffect(() => {
     extendedRef.current = false;
-    setPosts(null);
-    setNext(null);
-    setSupported(true);
+    setRefreshing(false);
     setError("");
-  }, [tab]);
+    if (tab === "following") {
+      const cached = useUiStore.getState().cachedTimeline;
+      setPosts(cached);
+      setNext(null);
+      setSupported(true);
+      if (cached === null) {
+        // 初回表示: ネットワーク同期を待たずに手元の Vault キャッシュを即座に出す。
+        let alive = true;
+        getCachedTimeline()
+          .then((t) => {
+            if (!alive || tabRef.current !== "following") return;
+            setPosts((cur) => cur ?? t);
+            if (useUiStore.getState().cachedTimeline === null) setCachedTimeline(t);
+          })
+          .catch(logFailure("getCachedTimeline", "debug"));
+        return () => {
+          alive = false;
+        };
+      }
+    } else {
+      const cached = useUiStore.getState().cachedPublic;
+      setPosts(cached ? cached.posts : null);
+      setNext(cached ? cached.next : null);
+      setSupported(cached ? cached.supported : true);
+    }
+  }, [tab, setCachedTimeline]);
 
   // ミュート・ブロックなど手元の変更(feedVersion)の後は、読み込んだ続きも含めて先頭から取り直す
   // (足し込むだけだと、ミュートした相手の投稿が続きの部分に残る)。
@@ -79,31 +142,65 @@ export function HomeScreen() {
   }, [feedVersion]);
 
   React.useEffect(() => {
-    load();
+    void load();
     // 公開投稿はポーリングで追随する(フォロー中は 30 秒、みんなは 60 秒間隔)。
-    const t = setInterval(load, tab === "following" ? 30000 : 60000);
-    return () => clearInterval(t);
+    const t = setInterval(() => void load(), tab === "following" ? 30000 : 60000);
+    return () => {
+      clearInterval(t);
+      // ロック・アカウント切り替え・離脱後に進行中レスポンスでキャッシュを汚染しない。
+      reqIdRef.current += 1;
+    };
   }, [load, feedVersion, tab]);
 
   const loadMore = async () => {
     if (!next || moreBusy) return;
+    const startVer = feedVerRef.current;
+    const startReq = reqIdRef.current;
+    const stillActive = () => tabRef.current === "public" && feedVerRef.current === startVer && reqIdRef.current === startReq;
     setMoreBusy(true);
     try {
       const r = await fetchPublicTimeline(next);
-      if (tabRef.current !== "public") return;
+      if (!stillActive()) return;
       extendedRef.current = true;
       setPosts((p) => {
         const have = new Set((p ?? []).map((x) => x.key));
         return [...(p ?? []), ...r.posts.filter((x) => !have.has(x.key))];
       });
       setNext(r.next);
+      patchNodeCountsAsync(
+        r.posts,
+        stillActive,
+        (updater) => setPosts((cur) => (cur ? updater(cur) : cur)),
+      );
     } catch (e) {
-      if (tabRef.current === "public") setError(friendlyError(e));
+      if (stillActive()) setError(friendlyError(e));
     } finally {
       setMoreBusy(false);
     }
   };
 
+  React.useEffect(() => {
+    let alive = true;
+    getPublicHideReplies()
+      .then((v) => alive && setHidePublicRepliesState(v))
+      .catch(logFailure("getPublicHideReplies", "debug"));
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  const togglePublicReplies = (hide: boolean) => {
+    setHidePublicRepliesState(hide);
+    setPublicHideReplies(hide).catch((e) => {
+      setHidePublicRepliesState(!hide);
+      logFailure("setPublicHideReplies")(e);
+    });
+  };
+
+  const shownPosts = React.useMemo(
+    () => (tab === "public" && hidePublicReplies ? posts?.filter((p) => !p.reply_to) : posts),
+    [posts, tab, hidePublicReplies],
+  );
   const myName = me?.name || "あなた";
 
   return (
@@ -122,7 +219,28 @@ export function HomeScreen() {
             </button>
           ) : undefined
         }
-      />
+      >
+        <button
+          onClick={refresh}
+          disabled={refreshing}
+          aria-label="新着を確認"
+          title="新着を確認"
+          style={{
+            background: "none",
+            border: "none",
+            color: refreshing ? "var(--text-secondary)" : "var(--blue)",
+            cursor: refreshing ? "default" : "pointer",
+            padding: 8,
+            marginRight: -8,
+            borderRadius: "var(--radius-pill)",
+            display: "flex",
+          }}
+        >
+          <span className={refreshing ? "spinning" : undefined} style={{ display: "flex" }}>
+            <Icon name="refresh" size={20} />
+          </span>
+        </button>
+      </ScreenHeader>
 
       <div role="tablist" style={{ display: "flex", borderBottom: "1px solid var(--border)" }}>
         {(
@@ -156,6 +274,38 @@ export function HomeScreen() {
           </button>
         ))}
       </div>
+
+      {tab === "public" && (
+        <div style={{ display: "flex", justifyContent: "flex-end", padding: "8px 16px", borderBottom: "1px solid var(--border)" }}>
+          <div role="group" aria-label="返信の表示" style={{ display: "flex", padding: 2, borderRadius: "var(--radius-pill)", backgroundColor: "var(--surface)", border: "1px solid var(--border)" }}>
+            {(
+              [
+                [false, "すべて"],
+                [true, "返信を除く"],
+              ] as const
+            ).map(([hide, label]) => (
+              <button
+                key={label}
+                type="button"
+                aria-pressed={hidePublicReplies === hide}
+                onClick={() => togglePublicReplies(hide)}
+                style={{
+                  border: "none",
+                  borderRadius: "var(--radius-pill)",
+                  padding: "4px 10px",
+                  fontSize: 12,
+                  fontWeight: hidePublicReplies === hide ? 700 : 500,
+                  color: hidePublicReplies === hide ? "var(--text-primary)" : "var(--text-secondary)",
+                  backgroundColor: hidePublicReplies === hide ? "var(--black)" : "transparent",
+                  cursor: "pointer",
+                }}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* インラインコンポーザ(DESIGN.md §5: What's happening?) */}
       <button
@@ -212,9 +362,14 @@ export function HomeScreen() {
         )
       ) : (
         <>
-          {posts.map((p) => (
-            <PostCard key={p.key} post={p} onChanged={load} />
-          ))}
+          {shownPosts?.length === 0 && tab === "public" && hidePublicReplies ? (
+            <div className="empty-state">
+              <strong>返信を除くと表示できる投稿がありません</strong>
+              「さらに読み込む」で過去の投稿を探せます。
+            </div>
+          ) : (
+            shownPosts?.map((p) => <PostCard key={p.key} post={p} />)
+          )}
           {tab === "public" && next && (
             <div style={{ display: "flex", justifyContent: "center", padding: 16 }}>
               <Button variant="secondary" disabled={moreBusy} onClick={() => void loadMore()}>

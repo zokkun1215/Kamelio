@@ -20,10 +20,43 @@ export function postPath(key: string): string {
 }
 
 // リポスト元・返信先の投稿は画面をまたいで使い回す(同じ投稿を何度も取りに行かない)。
-const postCache = new Map<string, Promise<PostInfo | null>>();
+// ただしいいね数・削除状態は変わるので、解決済みの Promise を恒久の正本にはしない。
+// 表示中はキャッシュを先に使いつつ、キーが必要になった場面ごとに取り直して更新する。
+type PostCacheEntry = {
+  promise: Promise<PostInfo | null>;
+  settled: boolean;
+  value?: PostInfo | null;
+};
+const postCache = new Map<string, PostCacheEntry>();
+
+function fetchPostEntry(key: string): PostCacheEntry {
+  const entry: PostCacheEntry = {
+    promise: getPost(key).catch(fallbackOnError("getPost", null)),
+    settled: false,
+  };
+  entry.promise.then((v) => {
+    entry.settled = true;
+    entry.value = v;
+    // 見つからなかったものは次回取り直す(期限切れでないのに一時的な失敗を残さない)。
+    if (v === null && postCache.get(key) === entry) postCache.delete(key);
+  });
+  postCache.delete(key);
+  postCache.set(key, entry);
+  while (postCache.size > 200) {
+    const first = postCache.keys().next().value;
+    if (first === undefined) break;
+    postCache.delete(first);
+  }
+  return entry;
+}
+
 /** 使い回しから外す(削除した投稿が引用・返信先の埋め込みに残らないように)。 */
 export function forgetPost(key: string) {
   postCache.delete(key);
+}
+/** ロック・アカウント切り替え時に埋め込み投稿のキャッシュを捨てる。 */
+export function clearPostCache() {
+  postCache.clear();
 }
 export function usePost(key: string | null | undefined): PostInfo | null | undefined {
   const [p, setP] = React.useState<PostInfo | null | undefined>(undefined);
@@ -33,15 +66,12 @@ export function usePost(key: string | null | undefined): PostInfo | null | undef
       return;
     }
     let alive = true;
-    let pr = postCache.get(key);
-    if (!pr) {
-      pr = getPost(key).catch(fallbackOnError("getPost", null));
-      postCache.set(key, pr);
-      pr.then((v) => {
-        if (v === null) postCache.delete(key); // 見つからなかったものは次回取り直す
-      });
-    }
-    pr.then((v) => alive && setP(v));
+    const prior = postCache.get(key);
+    // 進行中でなければ必ず再検証する。以前の値は描画を待たせないためのもので、
+    // 完了時に新しい PostInfo(反応数・削除状態を含む)へ置き換わる。
+    setP(prior?.settled ? prior.value : undefined);
+    const entry = prior && !prior.settled ? prior : fetchPostEntry(key);
+    entry.promise.then((v) => alive && setP(v));
     return () => {
       alive = false;
     };

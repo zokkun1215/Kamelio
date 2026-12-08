@@ -2,26 +2,47 @@ import React from "react";
 import { Button } from "../components/Button";
 import { Icon } from "../components/Icon";
 import { useUiStore } from "../store";
-import { resetDevice, unlock } from "../backend";
-import { friendlyError } from "../format";
+import { getStatus, listAccounts, resetDevice, switchAccount, unlock, type AccountInfo } from "../backend";
+import { clearMediaCache } from "../components/Media";
+import { clearPostCache } from "../components/PostCard";
+import { friendlyError, logFailure } from "../format";
 
 // ロック解除画面(§24.4)
 export function UnlockScreen() {
   const setUnlocked = useUiStore((s) => s.setUnlocked);
   const setOnboarded = useUiStore((s) => s.setOnboarded);
+  const resetSession = useUiStore((s) => s.resetSession);
+  const bumpSessionEpoch = useUiStore((s) => s.bumpSessionEpoch);
   const [password, setPassword] = React.useState("");
   const [error, setError] = React.useState("");
   const [busy, setBusy] = React.useState(false);
   const [missing, setMissing] = React.useState(false);
   const [resetOpen, setResetOpen] = React.useState(false);
   const [resetting, setResetting] = React.useState(false);
+  // ロック画面でのアカウント切り替え。アクティブなものを最初の選択にする。
+  const [accounts, setAccounts] = React.useState<AccountInfo[]>([]);
+  const [selected, setSelected] = React.useState("");
+  React.useEffect(() => {
+    listAccounts()
+      .then((list) => {
+        setAccounts(list);
+        const active = list.find((a) => a.active);
+        if (active) setSelected(active.file);
+      })
+      .catch(logFailure("listAccounts"));
+  }, []);
 
   const reset = async () => {
     setResetting(true);
     setError("");
     try {
-      await resetDevice();
-      setOnboarded(false);
+      await resetDevice(selected || undefined);
+      const [st, rest] = await Promise.all([getStatus(), listAccounts()]);
+      setAccounts(rest);
+      const active = rest.find((a) => a.active) ?? rest[0];
+      setSelected(active?.file ?? "");
+      setResetOpen(false);
+      setOnboarded(st.onboarded);
     } catch (e) {
       setError(friendlyError(e));
     } finally {
@@ -34,6 +55,19 @@ export function UnlockScreen() {
     setBusy(true);
     setError("");
     try {
+      // アクティブでないアカウントが選ばれているときは切り替え(開けることを
+      // 確かめてから入れ替わる)。Worker/ページを壊さずキャッシュを消して遷移する。
+      const target = accounts.find((a) => a.file === selected);
+      if (target && !target.active) {
+        await switchAccount(target.file, password);
+        setPassword("");
+        clearMediaCache();
+        clearPostCache();
+        resetSession();
+        bumpSessionEpoch();
+        setUnlocked(true);
+        return;
+      }
       const ok = await unlock(password);
       setPassword("");
       if (ok) {
@@ -43,7 +77,7 @@ export function UnlockScreen() {
       }
     } catch (e) {
       setPassword("");
-      setError(friendlyError(e));
+      setError(friendlyError(e, "パスワードを確認してください"));
       // データが無いなら、最初の設定(作成・復元)に進めるようにする。
       setMissing(String(e).includes("vault not found"));
     } finally {
@@ -75,6 +109,74 @@ export function UnlockScreen() {
         <p style={{ color: "var(--text-secondary)", fontSize: 15, margin: "0 0 24px" }}>
           この端末で設定したパスワードを入力してください
         </p>
+        {accounts.length > 1 && (
+          <div style={{ marginBottom: 16, textAlign: "left" }}>
+            <div style={{ color: "var(--text-secondary)", fontSize: 13, marginBottom: 6 }}>
+              アカウント(切り替える場合は選んでからパスワードを入力)
+            </div>
+            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+              {accounts.map((a) => {
+                const on = a.file === selected;
+                return (
+                  <button
+                    type="button"
+                    key={a.file}
+                    onClick={() => setSelected(a.file)}
+                    aria-pressed={on}
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 8,
+                      padding: "8px 12px",
+                      borderRadius: 12,
+                      border: on ? "1px solid var(--blue)" : "1px solid var(--border)",
+                      backgroundColor: on ? "var(--surface)" : "transparent",
+                      color: "var(--text-primary)",
+                      cursor: "pointer",
+                      fontSize: 14,
+                      fontFamily: "ui-monospace, Consolas, monospace",
+                    }}
+                  >
+                    <span
+                      aria-hidden
+                      style={{
+                        width: 8,
+                        height: 8,
+                        borderRadius: "50%",
+                        flexShrink: 0,
+                        backgroundColor: on ? "var(--blue)" : "var(--text-secondary)",
+                      }}
+                    />
+                    <span style={{ display: "flex", flexDirection: "column", alignItems: "flex-start", minWidth: 0 }}>
+                      {a.name && (
+                        <span
+                          style={{
+                            fontFamily: "inherit",
+                            fontWeight: 600,
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                            maxWidth: "100%",
+                          }}
+                        >
+                          {a.name}
+                        </span>
+                      )}
+                      <span style={{ color: a.name ? "var(--text-secondary)" : "inherit", fontSize: a.name ? 12 : 14 }}>
+                        {a.account ? `${a.account.slice(0, 12)}…` : "(パスワード確認前)"}
+                      </span>
+                    </span>
+                    {a.active && (
+                      <span style={{ color: "var(--text-secondary)", fontSize: 12, marginLeft: "auto", flexShrink: 0 }}>
+                        現在
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
         <input
           className="text-input"
           type="password"

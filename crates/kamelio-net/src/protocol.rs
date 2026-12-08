@@ -158,7 +158,41 @@ pub enum Request {
     /// 投稿への反応の数(このノードが署名を確かめた反応から数えたもの)。
     /// 応答は `Keys` で、`ver` は `kamelio_delivery::reactions::pack` した数。
     ReactionCounts { keys: Vec<Vec<u8>> },
+    /// 公開オブジェクトの一括取得(タイムライン同期・添付の断片取得用)。
+    ///
+    /// 1 件ずつの `GetObject` では投稿 1 件ごとに 1 往復かかり、ブラウザ版
+    /// (全ての往復がシリアルな HTTP)では新着確認だけで数十往復が直列に並ぶ。
+    /// 応答は `Objects` で、在ったものだけが(要求の順で)返る。ノード側の
+    /// 応答バジェット(`MAX_BATCH_OBJECT_BYTES`)を超えた分は省略される —
+    /// 無いのと同じ扱いで次のノードを当たるか取り直すこと。キー数は
+    /// `MAX_BATCH_KEYS` まで。知らないノードはエラー(`malformed-request`)を
+    /// 返すので、呼び出し側は 1 件ずつの取得に落とす。
+    GetObjects { kind: u64, keys: Vec<Vec<u8>> },
+    /// キーのプレフィックス列挙の一括版(複数の端末・著者をまたいだ同期用)。
+    ///
+    /// `items` は (プレフィックス, 開始キー) のペアで、応答は `MultiKeys`
+    /// (要求と同じ順の配列の配列)。プレフィックス数は `MAX_MULTI_PREFIXES`
+    /// まで。各プレフィックスは `MAX_MULTI_PER_PREFIX` 件まで返り、ちょうど
+    /// その件数に達したプレフィックスは続きがあるかもしれない — 開始キーを
+    /// 進めて取り直すこと。知らないノードはエラーを返す。
+    ListObjectsMulti {
+        kind: u64,
+        items: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+    },
 }
+
+/// `GetObjects` 1 回に載せられるキー数の上限。
+pub const MAX_BATCH_KEYS: usize = 128;
+/// バッチ応答に含めるオブジェクト本文の総バイト数の上限(ノード側)。
+/// フレーム上限(2 MiB)にキー・版・CBOR の頭を足しても収まる量。
+pub const MAX_BATCH_OBJECT_BYTES: usize = 1536 * 1024;
+/// `ListObjectsMulti` 1 回に載せられるプレフィックス数の上限。
+pub const MAX_MULTI_PREFIXES: usize = 64;
+/// `ListObjectsMulti` でプレフィックスごとに返るキー数の上限。
+/// これだけ返ったプレフィックスは続きがあるかもしれない(開始キーを進めて取り直す)。
+/// 応答全体は MAX_MULTI_PREFIXES × この件数までに抑えられる(総量の上限が先に
+/// 効くことはなく、打ち切りの検査は「ちょうどこの件数返ったか」だけでよい)。
+pub const MAX_MULTI_PER_PREFIX: usize = 64;
 
 impl Drop for Request {
     fn drop(&mut self) {
@@ -261,6 +295,16 @@ impl std::fmt::Debug for Request {
                 .debug_struct("Request::ReactionCounts")
                 .field("count", &keys.len())
                 .finish(),
+            Request::GetObjects { kind, keys } => f
+                .debug_struct("Request::GetObjects")
+                .field("kind", kind)
+                .field("count", &keys.len())
+                .finish(),
+            Request::ListObjectsMulti { kind, items } => f
+                .debug_struct("Request::ListObjectsMulti")
+                .field("kind", kind)
+                .field("count", &items.len())
+                .finish(),
         }
     }
 }
@@ -299,6 +343,14 @@ pub enum Response {
     Keys { keys: Vec<(Vec<u8>, u64)> },
     /// ノードアドレスの一覧。
     Nodes { addrs: Vec<String> },
+    /// 一括取得の結果。(key, version, object)。在ったものだけ、要求の順。
+    Objects {
+        items: Vec<(Vec<u8>, u64, Vec<u8>)>,
+    },
+    /// 一括列挙の結果。要求の `items` と同じ順で、要素ごとに `Keys` と同じ形。
+    MultiKeys {
+        results: Vec<Vec<(Vec<u8>, u64)>>,
+    },
     Error(String),
 }
 
@@ -451,6 +503,32 @@ impl Request {
                 ("op", Value::text("reaction_counts")),
                 ("keys", Value::Array(keys.iter().map(|k| Value::bytes(k.clone())).collect())),
             ]),
+            Request::GetObjects { kind, keys } => Value::map(vec![
+                ("op", Value::text("get_objects")),
+                ("kind", Value::Uint(*kind)),
+                ("keys", Value::Array(keys.iter().map(|k| Value::bytes(k.clone())).collect())),
+            ]),
+            Request::ListObjectsMulti { kind, items } => Value::map(vec![
+                ("op", Value::text("list_objects_multi")),
+                ("kind", Value::Uint(*kind)),
+                (
+                    "items",
+                    Value::Array(
+                        items
+                            .iter()
+                            .map(|(prefix, start)| {
+                                let mut entries = vec![
+                                    ("prefix", Value::bytes(prefix.clone())),
+                                ];
+                                if let Some(s) = start {
+                                    entries.push(("start", Value::bytes(s.clone())));
+                                }
+                                Value::map(entries)
+                            })
+                            .collect(),
+                    ),
+                ),
+            ]),
         };
         let v = zeroize::Zeroizing::new(v);
         Ok(kamelio_cbor::encode_secret(&v)?)
@@ -588,6 +666,36 @@ impl Request {
                     .collect::<CoreResult<Vec<_>>>()?;
                 Ok(Request::ReactionCounts { keys })
             }
+            "get_objects" => {
+                let keys = v
+                    .get("keys")
+                    .and_then(|x| x.as_array())
+                    .ok_or_else(err)?
+                    .iter()
+                    .map(|k| k.as_bytes().map(<[u8]>::to_vec).ok_or_else(err))
+                    .collect::<CoreResult<Vec<_>>>()?;
+                Ok(Request::GetObjects {
+                    kind: v.get_uint("kind").ok_or_else(err)?,
+                    keys,
+                })
+            }
+            "list_objects_multi" => {
+                let items = v
+                    .get("items")
+                    .and_then(|x| x.as_array())
+                    .ok_or_else(err)?
+                    .iter()
+                    .map(|item| {
+                        let prefix = item.get_bytes("prefix").ok_or_else(err)?.to_vec();
+                        let start = item.get_bytes("start").map(|s| s.to_vec());
+                        Ok((prefix, start))
+                    })
+                    .collect::<CoreResult<Vec<_>>>()?;
+                Ok(Request::ListObjectsMulti {
+                    kind: v.get_uint("kind").ok_or_else(err)?,
+                    items,
+                })
+            }
             _ => Err(err()),
         }
     }
@@ -656,6 +764,47 @@ impl Response {
                 (
                     "addrs",
                     Value::Array(addrs.iter().map(|a| Value::text(a.clone())).collect()),
+                ),
+            ]),
+            Response::Objects { items } => Value::map(vec![
+                ("ok", Value::Uint(1)),
+                (
+                    "items",
+                    Value::Array(
+                        items
+                            .iter()
+                            .map(|(k, ver, obj)| {
+                                Value::map(vec![
+                                    ("key", Value::bytes(k.clone())),
+                                    ("ver", Value::Uint(*ver)),
+                                    ("object", Value::bytes(obj.clone())),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                ),
+            ]),
+            Response::MultiKeys { results } => Value::map(vec![
+                ("ok", Value::Uint(1)),
+                (
+                    "multi",
+                    Value::Array(
+                        results
+                            .iter()
+                            .map(|keys| {
+                                Value::Array(
+                                    keys.iter()
+                                        .map(|(k, ver)| {
+                                            Value::map(vec![
+                                                ("key", Value::bytes(k.clone())),
+                                                ("ver", Value::Uint(*ver)),
+                                            ])
+                                        })
+                                        .collect(),
+                                )
+                            })
+                            .collect(),
+                    ),
                 ),
             ]),
             Response::Error(e) => Value::map(vec![
@@ -729,6 +878,32 @@ impl Response {
                 out.push(a.as_text().ok_or_else(err)?.to_owned());
             }
             return Ok(Response::Nodes { addrs: out });
+        }
+        if let Some(items) = v.get("items").and_then(|x| x.as_array()) {
+            let mut out = Vec::new();
+            for item in items {
+                out.push((
+                    item.get_bytes("key").ok_or_else(err)?.to_vec(),
+                    item.get_uint("ver").ok_or_else(err)?,
+                    item.get_bytes("object").ok_or_else(err)?.to_vec(),
+                ));
+            }
+            return Ok(Response::Objects { items: out });
+        }
+        if let Some(multi) = v.get("multi").and_then(|x| x.as_array()) {
+            let mut results = Vec::new();
+            for keys in multi {
+                let arr = keys.as_array().ok_or_else(err)?;
+                let mut out = Vec::new();
+                for item in arr {
+                    out.push((
+                        item.get_bytes("key").ok_or_else(err)?.to_vec(),
+                        item.get_uint("ver").ok_or_else(err)?,
+                    ));
+                }
+                results.push(out);
+            }
+            return Ok(Response::MultiKeys { results });
         }
         Ok(Response::Ok)
     }
@@ -848,6 +1023,25 @@ mod tests {
             Request::ReactionCounts {
                 keys: vec![b"k1".to_vec(), b"k2".to_vec()],
             },
+            Request::GetObjects {
+                kind: objkind::POST,
+                keys: vec![],
+            },
+            Request::GetObjects {
+                kind: objkind::ATTACHMENT,
+                keys: vec![b"hash1".to_vec(), b"hash2".to_vec()],
+            },
+            Request::ListObjectsMulti {
+                kind: objkind::POST,
+                items: vec![],
+            },
+            Request::ListObjectsMulti {
+                kind: objkind::POST,
+                items: vec![
+                    (b"author-a".to_vec(), None),
+                    (b"author-b".to_vec(), Some(b"author-b-key".to_vec())),
+                ],
+            },
         ];
         for r in reqs {
             let decoded = Request::decode(&r.encode().unwrap()).unwrap();
@@ -888,6 +1082,21 @@ mod tests {
             Response::Object { version: 2, object: b"obj".to_vec() },
             Response::NotFound,
             Response::Keys { keys: vec![(b"k1".to_vec(), 1), (b"k2".to_vec(), 5)] },
+            Response::Objects { items: vec![] },
+            Response::Objects {
+                items: vec![
+                    (b"k1".to_vec(), 1, b"object-1".to_vec()),
+                    (b"k2".to_vec(), 7, b"object-2".to_vec()),
+                ],
+            },
+            Response::MultiKeys { results: vec![] },
+            Response::MultiKeys {
+                results: vec![
+                    vec![(b"k1".to_vec(), 1)],
+                    vec![],
+                    vec![(b"k2".to_vec(), 3), (b"k3".to_vec(), 4)],
+                ],
+            },
             Response::Error("proof-invalid".into()),
         ];
         for r in resps {

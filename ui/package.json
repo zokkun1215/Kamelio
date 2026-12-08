@@ -15,11 +15,15 @@
     "deploy": "node scripts/deploy.mjs all",
     "deploy:web": "node scripts/deploy.mjs web",
     "deploy:node": "node scripts/deploy.mjs node",
-    "deploy:check": "node scripts/deploy.mjs check"
+    "deploy:check": "node scripts/deploy.mjs check",
+    "release": "node scripts/release.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.1.1",
     "@tauri-apps/plugin-dialog": "^2.9.0",
+    "@tauri-apps/plugin-notification": "2.3.3",
+    "@tauri-apps/plugin-opener": "2.5.5",
+    "@tauri-apps/plugin-updater": "2.12.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "react-router-dom": "^6.28.0",

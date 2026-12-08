@@ -17,9 +17,12 @@ import {
   linkJoinPoll,
   linkJoinStart,
   restoreAccount,
+  updateProfile,
   type LinkStatus,
 } from "../backend";
 import { friendlyError, logFailure } from "../format";
+import { clearMediaCache } from "../components/Media";
+import { clearPostCache } from "../components/PostCard";
 
 // オンボーディング(§13.6/§24): アカウント作成 → リカバリーフレーズ → 確認 → パスワード
 type Step = "welcome" | "phrase" | "verify" | "password" | "restore" | "link";
@@ -65,8 +68,12 @@ export function OnboardingScreen() {
   const addingAccount = useUiStore((s) => s.addingAccount);
   const setAddingAccount = useUiStore((s) => s.setAddingAccount);
   const resetSession = useUiStore((s) => s.resetSession);
+  const bumpSessionEpoch = useUiStore((s) => s.bumpSessionEpoch);
   const [password, setPassword] = React.useState("");
   const [confirm, setConfirm] = React.useState("");
+  // 表示名。作成時は必須: 名前が無いと身元(ルート鍵・端末リスト)がノードに公開されず、
+  // 「みんな」に投稿してもノードが署名を確かめられず載らないため(2026-12-08 に報告)。
+  const [name, setName] = React.useState("");
   const [written, setWritten] = React.useState(false);
   const [phrase, setPhrase] = React.useState("");
   const [restoreInput, setRestoreInput] = React.useState("");
@@ -118,7 +125,10 @@ export function OnboardingScreen() {
       setRestoreInput("");
       setPassword("");
       setConfirm("");
+      setName("");
       setWritten(false);
+      setExportState("idle");
+      setExportError("");
       // ホスト側に残っている作成途中のアカウント・リンクの手続きも破棄する。
       void abandonOnboarding().catch(logFailure("abandonOnboarding"));
       void linkJoinCancel().catch(logFailure("linkJoinCancel"));
@@ -150,12 +160,16 @@ export function OnboardingScreen() {
   React.useEffect(() => {
     if (step !== "link" || !linkCode) return;
     if (linkStatus?.phase === "ready" || linkStatus?.phase === "expired") return;
+    let alive = true;
     const t = setInterval(() => {
       linkJoinPoll()
-        .then(setLinkStatus)
-        .catch((e) => setError(friendlyError(e)));
+        .then((st) => alive && setLinkStatus(st))
+        .catch((e) => alive && setError(friendlyError(e)));
     }, 3000);
-    return () => clearInterval(t);
+    return () => {
+      alive = false;
+      clearInterval(t);
+    };
   }, [step, linkCode, linkStatus?.phase]);
 
   const copyLinkCode = async () => {
@@ -192,9 +206,12 @@ export function OnboardingScreen() {
   );
   const verifyTouched = verifyPositions.every((pos) => (verifyInput[pos] ?? "").trim().length > 0);
   const passwordOk = password.length >= MIN_PASSWORD && password === confirm;
+  // 作成時は名前が必須。復元は任意(空なら公開済みのプロフィールを上書きしない)。
+  // リンクは既存の端末からプロフィールごと移るので入力しない。
+  const nameOk = mode !== "create" || name.trim().length > 0;
 
   const finish = async () => {
-    if (!passwordOk || busy) return;
+    if (!passwordOk || !nameOk || busy) return;
     setBusy(true);
     setError("");
     try {
@@ -205,6 +222,13 @@ export function OnboardingScreen() {
       } else {
         await restoreAccount(restoreWords.join(" ").toLowerCase(), password);
       }
+      // 名前があればプロフィールとして公開する。公開に失敗してもアカウント
+      // 自体はできているので進める(名前は保存済みとなり、通信が戻れば
+      // エンジンの周期処理が出し直す)。
+      if (name.trim() && mode !== "link") {
+        await updateProfile(name.trim(), "").catch(logFailure("updateProfile"));
+      }
+      setName("");
       // 秘密情報を state から除去してから遷移。
       setPhrase("");
       setRestoreInput("");
@@ -212,8 +236,11 @@ export function OnboardingScreen() {
       setConfirm("");
       // 作成・復元の直後はホスト側の鍵が読み込み済み(ロック解除状態)。
       // サブアカウント追加では新しいアカウントに切り替わっているので、
-      // 前のアカウントの画面状態を破棄する。
+      // 前のアカウントの画面状態とキャッシュを破棄する。
+      clearMediaCache();
+      clearPostCache();
       resetSession();
+      bumpSessionEpoch();
       setUnlocked(true);
       setOnboarded(true);
       setAddingAccount(false);
@@ -247,6 +274,12 @@ export function OnboardingScreen() {
               <br />
               アカウントを管理できるのは、あなただけです。
             </p>
+            {window.location.hash.includes("/add?") && (
+              <p style={{ ...lead, textAlign: "center", color: "var(--blue)" }}>
+                招待リンクから開きました。ここでアカウントを作る(または復元する)と、そのまま相手のページに進みます。
+                デスクトップアプリをお持ちなら、アプリの検索欄にこのリンクを貼り付けることもできます。
+              </p>
+            )}
             <div style={{ display: "flex", flexDirection: "column", gap: 12, marginTop: 32 }}>
               <Button variant="large" disabled={busy} onClick={beginCreate}>
                 {busy ? "鍵を生成しています…" : "新しいアカウントを作成"}
@@ -397,6 +430,27 @@ export function OnboardingScreen() {
               {"この端末に保存する鍵を守るパスワードです。アプリを開くたびに入力します。" +
                 "リカバリーフレーズとは別のものを設定してください。"}
             </p>
+            {mode !== "link" && (
+              <label style={{ display: "block", marginBottom: 12 }}>
+                <div style={{ color: "var(--text-secondary)", fontSize: 13, marginBottom: 4 }}>
+                  名前(表示名){mode === "create" ? " — 必須" : "(任意)"}
+                </div>
+                <input
+                  className="text-input"
+                  autoComplete="nickname"
+                  maxLength={50}
+                  autoFocus
+                  placeholder="例: たろう"
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                />
+                {mode === "create" && (
+                  <div style={{ color: "var(--text-secondary)", fontSize: 12, marginTop: 4 }}>
+                    投稿を「みんな」に載せるには名前が必要です(身元の公開に使われます)
+                  </div>
+                )}
+              </label>
+            )}
             <label style={{ display: "block", marginBottom: 12 }}>
               <div style={{ color: "var(--text-secondary)", fontSize: 13, marginBottom: 4 }}>
                 パスワード({MIN_PASSWORD} 文字以上)
@@ -405,7 +459,7 @@ export function OnboardingScreen() {
                 className="text-input"
                 type="password"
                 autoComplete="new-password"
-                autoFocus
+                autoFocus={mode === "link"}
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
               />
@@ -429,7 +483,7 @@ export function OnboardingScreen() {
                   ? "パスワードが一致しません"
                   : ""}
             </div>
-            <Button variant="large" type="submit" disabled={busy || !passwordOk}>
+            <Button variant="large" type="submit" disabled={busy || !passwordOk || !nameOk}>
               {busy ? "保存しています…" : mode === "create" ? "アカウントを作成" : mode === "link" ? "リンクして始める" : "復元して始める"}
             </Button>
             {error && (

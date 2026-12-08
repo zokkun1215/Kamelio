@@ -3,6 +3,7 @@ import { NavLink, Outlet, useMatch } from "react-router-dom";
 import { Badge, NAV_ITEMS, Sidebar } from "./Sidebar";
 import { RightSidebar } from "./RightSidebar";
 import { ComposeModal } from "./ComposeModal";
+import { UpdateNotice } from "./UpdateNotice";
 import { Icon } from "./Icon";
 import { useUiStore } from "../store";
 import { pollMessages } from "../backend";
@@ -27,9 +28,10 @@ const MOBILE_NAV = NAV_ITEMS.filter((n) => n.to !== "/profile" && n.to !== "/lis
 export function AppLayout() {
   const width = useViewportWidth();
   const mobile = width < 688;
-  // 会話画面では入力欄が画面下端に来るため、モバイルのボトムナビと投稿ボタンを出さない。
+  // 会話画面・グループ会話画面では入力欄が画面下端に来るため、モバイルのボトムナビと投稿ボタンを出さない。
   const inConversation = useMatch("/messages/:id") !== null;
-  const showMobileChrome = mobile && !inConversation;
+  const groupChatOpen = useUiStore((s) => s.groupChatOpen);
+  const showMobileChrome = mobile && !inConversation && !groupChatOpen;
   const collapsed = width < 1400;
   const showRight = width >= 1005;
   const composeOpen = useUiStore((s) => s.composeOpen);
@@ -38,37 +40,49 @@ export function AppLayout() {
   const showToast = useUiStore((s) => s.showToast);
   const refreshMe = useUiStore((s) => s.refreshMe);
   const refreshBadges = useUiStore((s) => s.refreshBadges);
+  const bumpDm = useUiStore((s) => s.bumpDm);
   const unread = useUiStore((s) => s.unreadNotifications);
+  const unreadDm = useUiStore((s) => s.unreadDm);
+  const unreadGroups = useUiStore((s) => s.unreadGroups);
 
   // 自分のプロフィール(サイドバー・投稿欄に出す)。
   React.useEffect(() => {
     void refreshMe();
   }, [refreshMe]);
 
-  // DM のバックグラウンド受信。画面に関係なく 15 秒間隔で巡回し、
-  // 新着があれば知らせる(会話画面ではさらに高速なポーリングが走る)。
-  // 通知(いいね・返信・招待など)の未読数も同じ周期で取り直す。
+  // DM・グループの単一直列ポーラー。重複実行を防ぎつつ、会話中は 8 秒・それ以外は 15 秒間隔で巡回する。
+  // 新着があれば dmVersion を進めて開いている会話画面に再読込を促す。
+  const activeChat = inConversation || groupChatOpen;
+  const activeChatRef = React.useRef(activeChat);
+  activeChatRef.current = activeChat;
   React.useEffect(() => {
     let alive = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     const poll = async () => {
       try {
         const r = await pollMessages();
-        if (alive && r.received > 0) {
-          showToast(`新しいメッセージが ${r.received} 件届きました`);
+        if (alive && (r.received > 0 || r.read_receipts_advanced)) {
+          // 既読水位だけの制御メッセージでも既読表示が変わるので版は進める。
+          // ただし新着本文ではないので、件数のトーストは received だけを見る。
+          bumpDm();
+          if (r.received > 0 && !activeChatRef.current) {
+            showToast(`新しいメッセージが ${r.received} 件届きました`);
+          }
         }
       } catch (e) {
-        // ノード未設定・オフライン等。画面には出さず、15 秒ごとなので debug で残す。
+        // ノード未設定・オフライン等。画面には出さず debug で残す。
         reportQuiet("pollMessages", e, "debug");
       }
-      if (alive) void refreshBadges();
+      if (!alive) return;
+      void refreshBadges();
+      timer = setTimeout(() => void poll(), activeChatRef.current ? 8000 : 15000);
     };
     void poll();
-    const t = setInterval(() => void poll(), 15000);
     return () => {
       alive = false;
-      clearInterval(t);
+      if (timer !== undefined) clearTimeout(timer);
     };
-  }, [showToast, refreshBadges]);
+  }, [showToast, refreshBadges, bumpDm]);
 
   return (
     <div style={{ display: "flex", justifyContent: "center", minHeight: "100vh" }}>
@@ -127,6 +141,8 @@ export function AppLayout() {
                   <span style={{ position: "relative", display: "flex" }}>
                     <Icon name={item.icon} size={24} strokeWidth={isActive ? 2.4 : 1.8} />
                     {item.to === "/notifications" && unread > 0 && <Badge count={unread} />}
+                    {item.to === "/messages" && unreadDm > 0 && <Badge count={unreadDm} />}
+                    {item.to === "/groups" && unreadGroups > 0 && <Badge count={unreadGroups} />}
                   </span>
                 )}
               </NavLink>
@@ -136,6 +152,7 @@ export function AppLayout() {
       )}
 
       {composeOpen && <ComposeModal />}
+      <UpdateNotice />
       {toast && (
         <div role="status" aria-live="polite" className="toast" style={{ bottom: showMobileChrome ? 80 : 24 }}>
           {toast}

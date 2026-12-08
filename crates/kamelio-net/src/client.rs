@@ -41,6 +41,11 @@ impl From<kamelio_core::error::CoreError> for NetError {
 
 pub type NetResult<T> = Result<T, NetError>;
 
+/// GetObjects の応答 1 件分(キー・版・本文)。
+pub type BatchObject = (Vec<u8>, u64, Vec<u8>);
+/// 列挙の応答 1 件分(キー・版)。
+pub type KeyVersion = (Vec<u8>, u64);
+
 /// `Read + Write` をトレイトオブジェクト化するためのトレイト。
 ///
 /// TCP 直通と Tor 経由でストリーム型が異なるため、ポリシー判定後の
@@ -464,6 +469,38 @@ impl<S: Read + Write> NodeClient<S> {
     pub fn reaction_counts(&mut self, keys: &[Vec<u8>]) -> NetResult<Vec<(Vec<u8>, u64)>> {
         match self.roundtrip(&crate::protocol::Request::ReactionCounts { keys: keys.to_vec() })? {
             Response::Keys { keys } => Ok(keys),
+            Response::Error(e) => Err(NetError::NodeError(e)),
+            _ => Err(NetError::BadResponse),
+        }
+    }
+
+    /// 公開オブジェクトの一括取得((キー, 版, 本文)。在ったものだけ、要求の順)。
+    /// 対応していない古いノードは `NodeError` — 呼び出し側は 1 件ずつの取得に落とす。
+    /// ノードの応答バジェットで省略された分は返らない(無いのと同じ扱いで取り直す)。
+    pub fn get_objects(&mut self, kind: u64, keys: &[Vec<u8>]) -> NetResult<Vec<BatchObject>> {
+        match self.roundtrip(&crate::protocol::Request::GetObjects {
+            kind,
+            keys: keys.to_vec(),
+        })? {
+            Response::Objects { items } => Ok(items),
+            Response::Error(e) => Err(NetError::NodeError(e)),
+            _ => Err(NetError::BadResponse),
+        }
+    }
+
+    /// キーのプレフィックス列挙の一括版(要求と同じ順の配列の配列)。
+    /// 対応していない古いノードは `NodeError`。プレフィックスごとの返りは
+    /// `MAX_MULTI_PER_PREFIX` 件まで — ちょうどその件数なら続きがあるかもしれない。
+    pub fn list_objects_multi(
+        &mut self,
+        kind: u64,
+        items: &[(Vec<u8>, Option<Vec<u8>>)],
+    ) -> NetResult<Vec<Vec<KeyVersion>>> {
+        match self.roundtrip(&crate::protocol::Request::ListObjectsMulti {
+            kind,
+            items: items.to_vec(),
+        })? {
+            Response::MultiKeys { results } => Ok(results),
             Response::Error(e) => Err(NetError::NodeError(e)),
             _ => Err(NetError::BadResponse),
         }

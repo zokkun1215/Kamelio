@@ -2,12 +2,26 @@ import React from "react";
 import { ScreenHeader } from "../components/ScreenHeader";
 import { Icon, type IconName } from "../components/Icon";
 import { Button } from "../components/Button";
+import { Toggle } from "../components/Toggle";
 import { useUiStore } from "../store";
 import { useNavigate } from "react-router-dom";
 import { getMutes, muteAccount, setMutedWords,
   exportRecoveryPhrase,
   getCommMode,
+  getDmOpen,
+  getLockMins,
+  getNotifyBody,
+  getNotifyOs,
+  getReadReceipts,
+  getLockOnClose,
+  getTorStatus,
   getListPublicly,
+  setDmOpen,
+  setLockMins,
+  setNotifyBody,
+  setNotifyOs,
+  setReadReceipts,
+  setLockOnClose,
   setListPublicly,
   getDiscoveredNodes,
   getNodeHosting,
@@ -47,6 +61,15 @@ import { friendlyError, logFailure, shortDate } from "../format";
 import { Avatar } from "../components/Avatar";
 import { VerifyDialog } from "./Conversation";
 import { clearMediaCache } from "../components/Media";
+import { clearPostCache } from "../components/PostCard";
+import {
+  checkForUpdates,
+  getCurrentAppVersion,
+  installDownloadedUpdate,
+  openUpdateDownload,
+  showUpdateNotice,
+  useUpdateStore,
+} from "../updates";
 
 // kamelio 固有の設定: 通信モード(§5)・相互検証(§14)・端末リンク(§18)
 type TorMode = "standard" | "relay" | "onion" | "strict";
@@ -55,12 +78,12 @@ const TOR_MODES: { id: TorMode; label: string; desc: string }[] = [
   {
     id: "standard",
     label: "スタンダード",
-    desc: "ノードに直接接続します。.onion のノードには Tor で接続します。内容は常にエンドツーエンドで暗号化されます。",
+    desc: "ノードに直接接続し、通信に遅延をかけません。最も速く動きます。.onion のノードには Tor で接続します。内容は常にエンドツーエンドで暗号化されます。",
   },
   {
     id: "relay",
     label: "リレー(推奨)",
-    desc: "端末同士の直接通信を無効化し、すべてノード経由にします。.onion のノードには Tor で接続します。",
+    desc: "通信に短いランダムの遅延(最大 0.5 秒)をかけ、あなたの操作と通信のタイミングを観測者が結びつけにくくします。少し遅くなります。.onion のノードには Tor で接続します。",
   },
   {
     id: "onion",
@@ -174,23 +197,159 @@ export function SettingsScreen() {
       showToast(friendlyError(e));
     }
   };
+  // 連絡先でない相手からの DM を受け付けるか(既定でオン)。
+  const [dmOpen, setDmOpenState] = React.useState(true);
+  React.useEffect(() => {
+    getDmOpen().then(setDmOpenState).catch(logFailure("getDmOpen"));
+  }, []);
+  const toggleDmOpen = async (next: boolean) => {
+    setDmOpenState(next);
+    try {
+      await setDmOpen(next);
+      showToast(next ? "フォロー外からの DM を受け付けます" : "フォロー外からの DM は受け付けません");
+    } catch (e) {
+      setDmOpenState(!next);
+      showToast(friendlyError(e));
+    }
+  };
+  // 既読水位の送信(既定でオン。受け取った水位の記録は続ける)。
+  const [readReceipts, setReadReceiptsState] = React.useState(true);
+  React.useEffect(() => {
+    getReadReceipts().then(setReadReceiptsState).catch(logFailure("getReadReceipts"));
+  }, []);
+  const toggleReadReceipts = async (next: boolean) => {
+    setReadReceiptsState(next);
+    try {
+      await setReadReceipts(next);
+      showToast(next ? "既読水位を送ります" : "既読水位を送りません");
+    } catch (e) {
+      setReadReceiptsState(!next);
+      showToast(friendlyError(e));
+    }
+  };
+  // OS レベルの通知(既定でオン)と本文の露出。
+  const [notifyOs, setNotifyOsState] = React.useState(true);
+  const [notifyBody, setNotifyBodyState] = React.useState(true);
+  React.useEffect(() => {
+    getNotifyOs().then(setNotifyOsState).catch(logFailure("getNotifyOs"));
+    getNotifyBody().then(setNotifyBodyState).catch(logFailure("getNotifyBody"));
+  }, []);
+  const toggleNotifyOs = async (next: boolean) => {
+    setNotifyOsState(next);
+    try {
+      await setNotifyOs(next);
+      window.dispatchEvent(new CustomEvent("kamelio:notify-os-changed", { detail: next }));
+      showToast(next ? "OS の通知を表示します" : "OS の通知を表示しません");
+    } catch (e) {
+      setNotifyOsState(!next);
+      showToast(friendlyError(e));
+    }
+  };
+  const toggleNotifyBody = async (next: boolean) => {
+    setNotifyBodyState(next);
+    try {
+      await setNotifyBody(next);
+      showToast(next ? "通知に本文を表示します" : "通知に本文を表示しません");
+    } catch (e) {
+      setNotifyBodyState(!next);
+      showToast(friendlyError(e));
+    }
+  };
+  // 自動ロックまでの時間(操作がない時間が続くとロック)。
+  const lockMins = useUiStore((s) => s.lockMins);
+  const setLockMinsStore = useUiStore((s) => s.setLockMinsState);
+  const bumpSessionEpoch = useUiStore((s) => s.bumpSessionEpoch);
+  React.useEffect(() => {
+    let alive = true;
+    getLockMins()
+      .then((m) => {
+        if (alive) setLockMinsStore(m);
+      })
+      .catch(logFailure("getLockMins"));
+    return () => {
+      alive = false;
+    };
+  }, [setLockMinsStore]);
+  // 閉じるボタンで隠した時点で即ロックするか(デスクトップのみ)。
+  const [lockOnClose, setLockOnCloseState] = React.useState(false);
+  React.useEffect(() => {
+    if (runtime() !== "desktop") return;
+    let alive = true;
+    getLockOnClose()
+      .then((v) => {
+        if (alive) setLockOnCloseState(v);
+      })
+      .catch(logFailure("getLockOnClose"));
+    return () => {
+      alive = false;
+    };
+  }, []);
+  const changeLockOnClose = async (on: boolean) => {
+    setLockOnCloseState(on);
+    try {
+      await setLockOnClose(on);
+      showToast(on ? "閉じた時点でロックします" : "閉じてもすぐにはロックしません");
+    } catch (e) {
+      setLockOnCloseState(!on);
+      showToast(friendlyError(e));
+    }
+  };
+  const changeLockMins = async (mins: number) => {
+    const prev = lockMins;
+    setLockMinsStore(mins);
+    try {
+      await setLockMins(mins);
+      showToast(mins === 0 ? "自動ロックしません" : "自動ロックの時間を変えました");
+    } catch (e) {
+      setLockMinsStore(prev);
+      showToast(friendlyError(e));
+    }
+  };
+  // Tor の接続状況(通信モードの欄に出す。ブラウザ版は Tor 非対応なので問い合わせない)。
+  const [torStatus, setTorStatus] = React.useState<{ phase: number; progress: number } | null>(null);
+  React.useEffect(() => {
+    if (runtime() === "web") return;
+    let stop = false;
+    const tick = () => {
+      getTorStatus()
+        .then((s) => {
+          if (!stop) setTorStatus(s);
+        })
+        .catch(logFailure("getTorStatus"));
+    };
+    tick();
+    const t = setInterval(tick, 2000);
+    return () => {
+      stop = true;
+      clearInterval(t);
+    };
+  }, []);
 
   React.useEffect(() => {
-    getNodes().then(setNodesState).catch(logFailure("getNodes"));
-    getDiscoveredNodes().then(setDiscovered).catch(logFailure("getDiscoveredNodes"));
-    getNodeHosting().then(setHostingInfo).catch(logFailure("getNodeHosting"));
-    listAccounts().then(setAccounts).catch(logFailure("listAccounts"));
+    let alive = true;
+    const isWeb = runtime() === "web";
+    getNodes().then((xs) => alive && setNodesState(xs)).catch(logFailure("getNodes"));
+    getDiscoveredNodes().then((xs) => alive && setDiscovered(xs)).catch(logFailure("getDiscoveredNodes"));
+    if (!isWeb) {
+      getNodeHosting().then((h) => alive && setHostingInfo(h)).catch(logFailure("getNodeHosting"));
+    }
+    listAccounts().then((xs) => alive && setAccounts(xs)).catch(logFailure("listAccounts"));
     getCommMode().then((m) => {
-      if (m === "standard" || m === "relay" || m === "onion" || m === "strict") {
+      if (alive && (m === "standard" || m === "relay" || m === "onion" || m === "strict")) {
         setCommModeState(m);
       }
     }).catch(logFailure("getCommMode"));
     // 発見はバックグラウンドで進むため、定期的に再取得する。
     const t = setInterval(() => {
-      getDiscoveredNodes().then(setDiscovered).catch(logFailure("getDiscoveredNodes"));
-      getNodeHosting().then(setHostingInfo).catch(logFailure("getNodeHosting"));
+      getDiscoveredNodes().then((xs) => alive && setDiscovered(xs)).catch(logFailure("getDiscoveredNodes"));
+      if (!isWeb) {
+        getNodeHosting().then((h) => alive && setHostingInfo(h)).catch(logFailure("getNodeHosting"));
+      }
     }, 15000);
-    return () => clearInterval(t);
+    return () => {
+      alive = false;
+      clearInterval(t);
+    };
   }, []);
 
   // ノードの起動中は進捗を見せるため、短い間隔で状態を取り直す。
@@ -281,13 +440,19 @@ export function SettingsScreen() {
   };
 
   // アカウントの切り替え。成功するとアクティブな Vault が入れ替わるので、
-  // すべての画面状態を正しく読み直すため再読み込みする。
+  // Worker/ページを壊さずに全画面のキャッシュと状態を初期化してホームへ移る。
   const doSwitch = async () => {
     if (!switchTarget || !switchPassword || switchBusy) return;
     setSwitchBusy(true);
     try {
       await switchAccount(switchTarget, switchPassword);
-      window.location.reload();
+      setSwitchPassword("");
+      setSwitchTarget(null);
+      clearMediaCache();
+      clearPostCache();
+      resetSession();
+      bumpSessionEpoch();
+      navigate("/", { replace: true });
     } catch (e) {
       showToast(friendlyError(e, "切り替えられませんでした。パスワードを確認してください"));
       setSwitchBusy(false);
@@ -295,11 +460,32 @@ export function SettingsScreen() {
     }
   };
 
+  const updateState = useUpdateStore();
+  const [currentVersion, setCurrentVersion] = React.useState<string | null>(null);
+  React.useEffect(() => {
+    if (runtime() !== "desktop" && runtime() !== "android") return;
+    let alive = true;
+    getCurrentAppVersion()
+      .then((v) => {
+        if (alive) setCurrentVersion(v);
+      })
+      .catch(logFailure("getCurrentAppVersion"));
+    return () => {
+      alive = false;
+    };
+  }, []);
+  const manualUpdateCheck = async () => {
+    const result = await checkForUpdates();
+    if (result === "latest") showToast("このバージョンは最新です");
+    if (result === "failed") showToast("更新を確認できませんでした。後でもう一度お試しください");
+  };
+
   const lockNow = async () => {
     try {
       await lockApp();
       // 復号済みのメッセージ・画像・下書きなどの画面状態もロック時に破棄する。
       clearMediaCache();
+      clearPostCache();
       resetSession();
       setUnlocked(false);
     } catch (e) {
@@ -327,9 +513,12 @@ export function SettingsScreen() {
             }}
           >
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-              <span style={{ fontFamily: "ui-monospace, Consolas, monospace", overflowWrap: "anywhere" }}>
+              <span style={{ overflowWrap: "anywhere", minWidth: 0 }}>
                 {a.active ? "● " : ""}
-                {a.account ? `${a.account.slice(0, 12)}…` : "(パスワード確認前)"}
+                {a.name && <strong style={{ marginRight: 6 }}>{a.name}</strong>}
+                <span style={{ fontFamily: "ui-monospace, Consolas, monospace", color: a.name ? "var(--text-secondary)" : "inherit", fontSize: a.name ? 12 : 14 }}>
+                  {a.account ? `${a.account.slice(0, 12)}…` : "(パスワード確認前)"}
+                </span>
               </span>
               {!a.active && (
                 <button
@@ -372,6 +561,46 @@ export function SettingsScreen() {
         </Button>
       </Section>
 
+      {(runtime() === "desktop" || runtime() === "android") && (
+        <Section icon="refresh" title="アプリの更新">
+          <p style={muted}>
+            現在のバージョン: {currentVersion ?? "確認しています…"}
+          </p>
+          {updateState.version ? (
+            <p style={{ ...muted, color: "var(--text-primary)" }}>
+              新しいバージョン {updateState.version} があります。
+              {runtime() === "desktop"
+                ? updateState.phase === "ready"
+                  ? "ダウンロードと署名の検証が終わっています。再起動すると適用されます。"
+                  : updateState.phase === "downloading"
+                    ? "バックグラウンドでダウンロードしています。"
+                    : "バックグラウンドで準備しています。"
+                : "Android 版はダウンロードページから入手してください。"}
+            </p>
+          ) : (
+            <p style={muted}>
+              {updateState.lastResult === "latest"
+                ? "このバージョンは最新です。"
+                : "起動時と 24 時間ごとに自動で確認します。確認に失敗しても次回の確認まで待ちます。"}
+            </p>
+          )}
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+            <Button variant="secondary" disabled={updateState.phase === "checking"} onClick={() => void manualUpdateCheck()}>
+              {updateState.phase === "checking" ? "確認中…" : "今すぐ確認"}
+            </Button>
+            {updateState.version && updateState.dismissed && (
+              <Button variant="secondary" onClick={showUpdateNotice}>案内を表示</Button>
+            )}
+            {runtime() === "desktop" && updateState.phase === "ready" && (
+              <Button onClick={() => void installDownloadedUpdate().catch(() => {})}>再起動して適用</Button>
+            )}
+            {runtime() === "android" && updateState.version && (
+              <Button onClick={() => void openUpdateDownload().catch(logFailure("open update download"))}>ダウンロードページを開く</Button>
+            )}
+          </div>
+        </Section>
+      )}
+
       <Section icon="devices" title="ノード">
         <p style={muted}>
           メッセージの預け入れ・受け取りに使うノードです(host:port または .onion)。
@@ -396,8 +625,9 @@ export function SettingsScreen() {
             <button
               type="button"
               aria-label={`${n} を削除`}
+              disabled={nodeBusy}
               onClick={() => void saveNodes(nodes.filter((x) => x !== n))}
-              style={{ background: "none", border: "none", color: "var(--red)", cursor: "pointer", fontSize: 13, flexShrink: 0 }}
+              style={{ background: "none", border: "none", color: "var(--red)", cursor: nodeBusy ? "default" : "pointer", opacity: nodeBusy ? 0.5 : 1, fontSize: 13, flexShrink: 0 }}
             >
               削除
             </button>
@@ -410,7 +640,9 @@ export function SettingsScreen() {
             placeholder="例: node1.example.com:9000"
             value={nodeInput}
             onChange={(e) => setNodeInput(e.target.value)}
-            onKeyDown={(e) => e.key === "Enter" && addNode()}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.nativeEvent.isComposing && e.keyCode !== 229) addNode();
+            }}
             style={{ flex: 1, minWidth: 0 }}
           />
           <Button variant="secondary" disabled={nodeBusy || !nodeInput.trim()} onClick={addNode}>
@@ -450,36 +682,12 @@ export function SettingsScreen() {
         <div style={{ marginTop: 20, borderTop: "1px solid var(--border)", paddingTop: 16 }}>
           <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 8 }}>
             <strong style={{ fontSize: 14 }}>このアプリをノードにする</strong>
-            <button
-              role="switch"
-              aria-checked={hosting.enabled}
-              aria-label="ノードホスティングの切り替え"
-              disabled={hostingBusy}
-              onClick={() => toggleHosting(!hosting.enabled)}
-              style={{
-                width: 40,
-                height: 22,
-                borderRadius: 11,
-                border: "none",
-                cursor: hostingBusy ? "wait" : "pointer",
-                backgroundColor: hosting.enabled ? "var(--accent)" : "var(--surface)",
-                position: "relative",
-                transition: "background-color 0.15s",
-              }}
-            >
-              <span
-                style={{
-                  position: "absolute",
-                  top: 3,
-                  left: hosting.enabled ? 21 : 3,
-                  width: 16,
-                  height: 16,
-                  borderRadius: 8,
-                  backgroundColor: "#fff",
-                  transition: "left 0.15s",
-                }}
-              />
-            </button>
+            <Toggle
+              checked={hosting.enabled}
+              busy={hostingBusy}
+              label="ノードホスティングの切り替え"
+              onChange={(next) => toggleHosting(next)}
+            />
           </div>
           <p style={muted}>
             Tor オニオンサービスとして公開されるため、ポート開放は不要で、あなたの IP アドレスは
@@ -541,36 +749,11 @@ export function SettingsScreen() {
         <div style={{ marginTop: 20, borderTop: "1px solid var(--border)", paddingTop: 16 }}>
           <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 8 }}>
             <strong style={{ fontSize: 14 }}>投稿を「みんな」に載せる</strong>
-            <button
-              role="switch"
-              aria-checked={listPublicly}
-              aria-label="投稿を「みんな」に載せるかの切り替え"
-              onClick={() => void toggleListPublicly(!listPublicly)}
-              style={{
-                width: 40,
-                height: 22,
-                borderRadius: 11,
-                border: "none",
-                cursor: "pointer",
-                backgroundColor: listPublicly ? "var(--accent)" : "var(--surface)",
-                position: "relative",
-                flexShrink: 0,
-                transition: "background-color 0.15s",
-              }}
-            >
-              <span
-                style={{
-                  position: "absolute",
-                  top: 3,
-                  left: listPublicly ? 21 : 3,
-                  width: 16,
-                  height: 16,
-                  borderRadius: 8,
-                  backgroundColor: "#fff",
-                  transition: "left 0.15s",
-                }}
-              />
-            </button>
+            <Toggle
+              checked={listPublicly}
+              label="投稿を「みんな」に載せるかの切り替え"
+              onChange={(next) => void toggleListPublicly(next)}
+            />
           </div>
           <p style={muted}>
             オンにすると、これからの投稿と返信が、ホームの「みんな」のタブで、あなたをフォローしていない人にも
@@ -578,6 +761,58 @@ export function SettingsScreen() {
             投稿は期限(30 日)まで残ります。オフにしても、アカウント ID を知っている人は投稿を読めます。
           </p>
         </div>
+        <div style={{ marginTop: 20, borderTop: "1px solid var(--border)", paddingTop: 16 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 8 }}>
+            <strong style={{ fontSize: 14 }}>フォロー外からの DM を受け付ける</strong>
+            <Toggle
+              checked={dmOpen}
+              label="フォロー外からの DM を受け付けるかの切り替え"
+              onChange={(next) => void toggleDmOpen(next)}
+            />
+          </div>
+          <p style={muted}>
+            オンにすると、連絡先に入れていない人からの DM も会話の一覧に表示されます(送信者は端末リストで
+            確かめた上で表示します)。オフにすると、これから届く見知らぬ相手からの DM は受け取りません。
+            すでに届いている会話は残ります。
+          </p>
+        </div>
+      </Section>
+
+      <Section icon="messages" title="メッセージと通知">
+        <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 8 }}>
+          <strong style={{ fontSize: 14 }}>既読を送る</strong>
+          <Toggle
+            checked={readReceipts}
+            label="既読を送るかの切り替え"
+            onChange={(next) => void toggleReadReceipts(next)}
+          />
+        </div>
+        <p style={muted}>
+          開いた会話では、見たメッセージの時刻まで読んだことを相手に伝えます(グループでは「既読 n」)。
+          オフにしても、相手から届いた既読の表示は続きます。既読はオンライン活動を会話相手に明かします。
+        </p>
+        <div style={{ display: "flex", alignItems: "center", gap: 10, margin: "16px 0 8px" }}>
+          <strong style={{ fontSize: 14 }}>通知を表示</strong>
+          <Toggle
+            checked={notifyOs}
+            label="OS の通知を表示するかの切り替え"
+            onChange={(next) => void toggleNotifyOs(next)}
+          />
+        </div>
+        <p style={muted}>
+          アプリを隠している間も、DM・グループ・反応などの新着を OS の通知で知らせます。
+        </p>
+        <div style={{ display: "flex", alignItems: "center", gap: 10, margin: "16px 0 8px" }}>
+          <strong style={{ fontSize: 14 }}>通知に本文を表示</strong>
+          <Toggle
+            checked={notifyBody}
+            label="通知に本文を表示するかの切り替え"
+            onChange={(next) => void toggleNotifyBody(next)}
+          />
+        </div>
+        <p style={muted}>
+          オフにすると、通知は「新しいメッセージ」などの文だけになり、本文の抜粋を画面に出しません。
+        </p>
       </Section>
 
       <Section icon="shield" title="通信モード">
@@ -618,6 +853,36 @@ export function SettingsScreen() {
             );
           })}
         </div>
+        {runtime() !== "web" && torStatus && torStatus.phase !== 0 && (
+          <div
+            role="status"
+            style={{
+              marginTop: 12,
+              padding: "10px 12px",
+              borderRadius: "var(--radius-card)",
+              backgroundColor: "var(--surface)",
+              fontSize: 13,
+              display: "flex",
+              alignItems: "center",
+              gap: 8,
+            }}
+          >
+            <span
+              aria-hidden
+              style={{
+                width: 8,
+                height: 8,
+                borderRadius: "50%",
+                flexShrink: 0,
+                backgroundColor:
+                  torStatus.phase === 2 ? "var(--green)" : torStatus.phase === 3 ? "var(--red)" : "var(--blue)",
+              }}
+            />
+            {torStatus.phase === 1 && `Tor に接続しています… ${torStatus.progress}%`}
+            {torStatus.phase === 2 && "Tor に接続済みです"}
+            {torStatus.phase === 3 && "Tor に接続できませんでした。通信モードやネットワークを確かめてください"}
+          </div>
+        )}
       </Section>
 
       <VerificationSection />
@@ -636,6 +901,44 @@ export function SettingsScreen() {
         <Button variant="secondary" onClick={lockNow}>
           今すぐロック
         </Button>
+        <div style={{ marginTop: 20, borderTop: "1px solid var(--border)", paddingTop: 16 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 8 }}>
+            <strong style={{ fontSize: 14 }}>自動ロック</strong>
+            <select
+              className="text-input"
+              style={{ width: "auto", padding: "4px 8px", fontSize: 13 }}
+              value={lockMins}
+              onChange={(e) => void changeLockMins(Number(e.target.value))}
+              aria-label="自動ロックまでの時間"
+            >
+              <option value={5}>5 分</option>
+              <option value={15}>15 分</option>
+              <option value={30}>30 分</option>
+              <option value={60}>1 時間</option>
+              <option value={360}>6 時間</option>
+              <option value={720}>12 時間</option>
+              <option value={0}>ロックしない</option>
+            </select>
+          </div>
+          <p style={muted}>
+            マウス・キーボード・タッチの操作がない時間がこの長さ続くと、自動的にロックします。操作がある限りロックされません。
+          </p>
+          {runtime() === "desktop" && (
+            <>
+              <div style={{ display: "flex", alignItems: "center", gap: 10, margin: "8px 0" }}>
+                <strong style={{ fontSize: 14 }}>閉じた時点でロックする</strong>
+                <Toggle
+                  checked={lockOnClose}
+                  label="閉じた時点でロックするかの切り替え"
+                  onChange={(next) => void changeLockOnClose(next)}
+                />
+              </div>
+              <p style={muted}>
+                オンにすると、閉じるボタンでトレイに隠した時点ですぐロックします(自動ロックの時間を待ちません)。トレイでのノード運用はロック中も続きます。
+              </p>
+            </>
+          )}
+        </div>
       </Section>
 
       <Section icon="shield" title="使用している暗号方式">
@@ -875,15 +1178,24 @@ function DevicesSection() {
   React.useEffect(reload, [reload]);
 
   // リンクの進行を数秒ごとに確かめる(新しい端末の情報が届くとコードが出る)。
+  const linkPhase = status?.phase;
   React.useEffect(() => {
-    if (!status || status.phase !== "waiting") return;
+    if (linkPhase !== "waiting") return;
+    let alive = true;
     const t = setInterval(() => {
       linkAcceptPoll()
-        .then(setStatus)
-        .catch((e) => showToast(friendlyError(e)));
+        .then((s) => {
+          if (alive) setStatus(s);
+        })
+        .catch((e) => {
+          if (alive) showToast(friendlyError(e));
+        });
     }, 3000);
-    return () => clearInterval(t);
-  }, [status, showToast]);
+    return () => {
+      alive = false;
+      clearInterval(t);
+    };
+  }, [linkPhase, showToast]);
 
   const start = async () => {
     setBusy(true);
@@ -1056,7 +1368,7 @@ function RecoverySection() {
   };
 
   const save = async () => {
-    if (!password || busy) return;
+    if (!password || busy || !canSavePhraseFile()) return;
     setBusy(true);
     try {
       if (runtime() === "desktop") {
@@ -1067,10 +1379,12 @@ function RecoverySection() {
         });
         if (!path) return;
         await exportRecoveryPhrase(path, password);
-      } else if (phrase) {
-        // ブラウザ版: 表示中のフレーズ(パスワード確認済み)をダウンロードする。
-        downloadText("kamelio-recovery-phrase.txt", recoveryPhraseFileBody(phrase));
+      } else {
+        // ブラウザ版: 未表示でも必ずパスワードを検証してフレーズを取得してからダウンロードする。
+        const p = phrase ?? (await revealRecoveryPhrase(password));
+        downloadText("kamelio-recovery-phrase.txt", recoveryPhraseFileBody(p));
       }
+      if (!phrase) setPassword("");
       showToast("保存しました。安全な場所に移してください");
     } catch (e) {
       showToast(friendlyError(e));
@@ -1126,9 +1440,11 @@ function RecoverySection() {
           <Button variant="secondary" disabled={busy || !password} onClick={() => void reveal()}>
             表示
           </Button>
-          <Button variant="secondary" disabled={busy || !password} onClick={() => void save()}>
-            保存
-          </Button>
+          {canSavePhraseFile() && (
+            <Button variant="secondary" disabled={busy || !password} onClick={() => void save()}>
+              保存
+            </Button>
+          )}
         </div>
       )}
     </Section>

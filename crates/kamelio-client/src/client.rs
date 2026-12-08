@@ -156,6 +156,9 @@ pub struct Client {
     feed: FeedPublisher,
     /// グループセッション(§20, ADR 0004)。スナップショットで永続化する。
     pub(crate) groups: HashMap<[u8; 32], kamelio_group::GroupSession>,
+    /// 未関連付けセッション経由で受け取った招待グループ(group_id → 送信者検証鍵のドメイン分離ハッシュ)。
+    /// 通常のグループ枠(`MAX_GROUPS` / `MAX_GROUPS_PER_CREATOR`)とは独立した上限で隔離する。
+    pub(crate) unassociated_groups: HashMap<[u8; 32], [u8; 32]>,
     /// フォロー関係(§19)。スナップショットで永続化する。
     pub(crate) follows: crate::social::FollowList,
     /// 版の巻き戻し検査状態(§17)。スナップショットで永続化する。
@@ -187,6 +190,7 @@ impl Client {
             profile_version: 0,
             pending_cursor: 0,
             groups: HashMap::new(),
+            unassociated_groups: HashMap::new(),
             follows: crate::social::FollowList::default(),
             gate: crate::social::VersionGate::default(),
             send_seqs: HashMap::new(),
@@ -1004,6 +1008,7 @@ impl Client {
             profile_version: 0,
             pending_cursor: 0,
             groups: HashMap::new(),
+            unassociated_groups: HashMap::new(),
             follows: crate::social::FollowList::default(),
             gate: crate::social::VersionGate::default(),
             send_seqs: HashMap::new(),

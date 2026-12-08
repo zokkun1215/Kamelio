@@ -6,7 +6,7 @@ import { Icon } from "../components/Icon";
 import { Button } from "../components/Button";
 import { useUiStore } from "../store";
 import { friendlyError, fullDateTime, messageTime, reportQuiet } from "../format";
-import { addContact, listConversations, type ConversationSummary } from "../backend";
+import { addContact, isInviteLink, listConversations, type ConversationSummary } from "../backend";
 
 const ACCOUNT_HEX = /^[0-9a-f]{64}$/;
 
@@ -15,30 +15,42 @@ export function MessagesScreen() {
   const showToast = useUiStore((s) => s.showToast);
   const bumpFeed = useUiStore((s) => s.bumpFeed);
   const refreshMe = useUiStore((s) => s.refreshMe);
-  const [convs, setConvs] = React.useState<ConversationSummary[] | null>(null);
+  const dmVersion = useUiStore((s) => s.dmVersion);
+  const setCachedConversations = useUiStore((s) => s.setCachedConversations);
+  const [convs, setConvs] = React.useState<ConversationSummary[] | null>(() => useUiStore.getState().cachedConversations);
   const [adding, setAdding] = React.useState(false);
   const [accountInput, setAccountInput] = React.useState("");
   const [busy, setBusy] = React.useState(false);
+  const reqRef = React.useRef(0);
 
   const reload = React.useCallback(() => {
+    const req = ++reqRef.current;
     listConversations()
-      .then(setConvs)
+      .then((xs) => {
+        if (reqRef.current !== req) return;
+        setConvs(xs);
+        setCachedConversations(xs);
+      })
       .catch((e) => {
         reportQuiet("listConversations", e);
-        setConvs((c) => c ?? []);
+        if (reqRef.current === req) setConvs((c) => c ?? []);
       });
-  }, []);
+  }, [setCachedConversations]);
 
   React.useEffect(() => {
     reload();
     const t = setInterval(reload, 15000);
-    return () => clearInterval(t);
-  }, [reload]);
+    return () => {
+      clearInterval(t);
+      reqRef.current += 1;
+    };
+  }, [reload, dmVersion]);
 
   const raw = accountInput.trim();
-  // アカウント ID か招待リンク(kamelio://add?...)を受け付ける。
-  const candidate = raw.startsWith("kamelio://") ? raw : raw.toLowerCase();
-  const valid = ACCOUNT_HEX.test(candidate) || candidate.startsWith("kamelio://add?");
+  // アカウント ID か招待リンク(kamelio://add?... / https://.../#/add?...)を受け付ける。
+  const invite = isInviteLink(raw);
+  const candidate = invite ? raw : raw.toLowerCase();
+  const valid = ACCOUNT_HEX.test(candidate) || invite;
 
   const add = async () => {
     if (!valid || busy) return;
@@ -130,8 +142,13 @@ export function MessagesScreen() {
                 </span>
               )}
             </div>
-            <div className="truncate" style={{ color: "var(--text-secondary)", fontSize: 15 }}>
-              {c.last_body || "まだメッセージはありません"}
+            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <span className="truncate" style={{ flex: 1, color: "var(--text-secondary)", fontSize: 15 }}>
+                {c.last_body || "まだメッセージはありません"}
+              </span>
+              {c.unread && (
+                <span aria-label="未読" title="未読" style={{ width: 9, height: 9, borderRadius: "50%", backgroundColor: "var(--blue)", flexShrink: 0 }} />
+              )}
             </div>
           </div>
         </button>

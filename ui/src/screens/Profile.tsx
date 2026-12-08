@@ -13,14 +13,14 @@ import {
   likedPosts,
   listBookmarks,
   myPosts,
+  patchNodeCountsAsync,
   setProfileHeader,
   updateProfile,
   uploadMedia,
-  withNodeCounts,
   type PostInfo,
 } from "../backend";
 
-type Tab = "posts" | "likes" | "bookmarks";
+type Tab = "posts" | "replies" | "likes" | "bookmarks";
 
 const MAX_NAME = 50;
 const MAX_BIO = 160;
@@ -37,23 +37,36 @@ export function ProfileScreen() {
   const [list, setList] = React.useState<PostInfo[] | null>(null);
   const editing = params.get("edit") === "1";
 
+  const reqRef = React.useRef(0);
   const load = React.useCallback(() => {
     // タブを素早く切り替えたとき、前のタブの遅れた応答で一覧を上書きしない。
-    let alive = true;
-    setList(null);
-    const f = tab === "posts" ? myPosts : tab === "likes" ? likedPosts : listBookmarks;
+    const req = ++reqRef.current;
+    const alive = () => reqRef.current === req;
+    const f = tab === "posts" || tab === "replies" ? myPosts : tab === "likes" ? likedPosts : listBookmarks;
     f()
-      .then(withNodeCounts)
-      .then((l) => alive && setList(l))
+      .then((l) => {
+        if (!alive()) return;
+        const filtered = tab === "posts" ? l.filter((p) => !p.reply_to) : tab === "replies" ? l.filter((p) => p.reply_to !== null) : l;
+        setList(filtered);
+        patchNodeCountsAsync(filtered, alive, (updater) => setList((cur) => (cur ? updater(cur) : cur)));
+      })
       .catch((e) => {
         reportQuiet("loadProfilePosts", e);
-        if (alive) setList([]);
+        if (alive()) setList([]);
       });
     return () => {
-      alive = false;
+      reqRef.current += 1;
     };
   }, [tab]);
-  const pinned = usePost(tab === "posts" && me?.pinned ? me.pinned : null);
+  // タブ切り替え時だけスケルトンに戻し、同一タブの再読込(いいね・削除等)は位置を保つ。
+  React.useEffect(() => {
+    setList(null);
+  }, [tab]);
+  const pinnedKey = tab === "posts" && me?.pinned ? me.pinned : null;
+  // 自分の投稿一覧に同じ投稿があるときはそちらを使う(一覧は反応数をノードの数でも補正する)。
+  const pinnedInList = pinnedKey ? list?.find((p) => p.key === pinnedKey) : undefined;
+  const pinnedFallback = usePost(pinnedKey && list !== null && !pinnedInList ? pinnedKey : null);
+  const pinned = pinnedInList ?? pinnedFallback;
   React.useEffect(load, [load, feedVersion]);
   React.useEffect(() => {
     void refreshMe();
@@ -145,12 +158,20 @@ export function ProfileScreen() {
           >
             <strong>{me?.followers ?? 0}</strong> <span style={{ color: "var(--text-secondary)" }}>フォロワー</span>
           </button>
+          <button
+            type="button"
+            onClick={() => navigate("/lists")}
+            style={{ background: "none", border: "none", padding: 0, color: "var(--blue)", fontSize: 15, cursor: "pointer", marginLeft: "auto" }}
+          >
+            リスト
+          </button>
         </div>
       </div>
       <div role="tablist" style={{ display: "flex", borderBottom: "1px solid var(--border)" }}>
         {(
           [
             ["posts", "投稿"],
+            ["replies", "返信"],
             ["likes", "いいね"],
             ["bookmarks", "ブックマーク"],
           ] as const
@@ -190,6 +211,11 @@ export function ProfileScreen() {
             <>
               <strong>まだ投稿がありません</strong>
               投稿は署名され、誰でも本人のものだと検証できます。
+            </>
+          ) : tab === "replies" ? (
+            <>
+              <strong>返信はありません</strong>
+              投稿への返信がここに表示されます。
             </>
           ) : tab === "likes" ? (
             <>
@@ -231,6 +257,14 @@ function EditProfileModal({ onClose }: { onClose: () => void }) {
   const fileRef = React.useRef<HTMLInputElement>(null);
   const headerRef = React.useRef<HTMLInputElement>(null);
 
+  React.useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !busy) onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [busy, onClose]);
+
   const nameLen = [...name.trim()].length;
   const bioLen = [...bio.trim()].length;
   const ok = nameLen > 0 && nameLen <= MAX_NAME && bioLen <= MAX_BIO && !busy;
@@ -245,12 +279,12 @@ function EditProfileModal({ onClose }: { onClose: () => void }) {
       await updateProfile(name.trim(), bio.trim(), avatarRef);
       if (header === "") await setProfileHeader("");
       else if (header) await setProfileHeader(await uploadMedia(header));
-      await refreshMe();
       showToast("プロフィールを公開しました");
       onClose();
     } catch (e) {
       showToast(friendlyError(e));
     } finally {
+      void refreshMe();
       setBusy(false);
     }
   };

@@ -29,8 +29,9 @@ export async function getStatus(): Promise<Status> {
 }
 
 /// パスワードを忘れたときのやり直し。ロック中に限り、この端末の保存データを消去する。
-export async function resetDevice(): Promise<void> {
-  if (inTauri()) await invoke("reset_device");
+/// `vaultFile` を指定した場合はそのアカウントの Vault だけを削除する。
+export async function resetDevice(vaultFile?: string): Promise<void> {
+  if (inTauri()) await invoke("reset_device", { vaultFile: vaultFile ?? null });
 }
 
 /// 新規アカウント作成。返り値はリカバリーフレーズ(表示専用・保持しない)。
@@ -121,6 +122,8 @@ export async function revealRecoveryPhrase(password: string): Promise<string> {
 export interface AccountInfo {
   file: string;
   account: string;
+  /** 表示名(Vault を開けたときに記録される。未設定・未確認なら空)。 */
+  name: string;
   active: boolean;
 }
 
@@ -221,10 +224,11 @@ export const IDLE_HOSTING: NodeHostingInfo = {
   enabled: false,
   onion_addr: null,
   status: { phase: "idle", progress: 0, error: null, persistent: true },
+  supported: false,
 };
 
 export async function getNodeHosting(): Promise<NodeHostingInfo> {
-  if (!inTauri()) return IDLE_HOSTING;
+  if (!inTauri()) return { ...IDLE_HOSTING, supported: runtime() !== "web" };
   return invoke<NodeHostingInfo>("get_node_hosting");
 }
 
@@ -303,10 +307,27 @@ export async function verificationCode(accountHex: string): Promise<string[]> {
   return ["10394", "88213", "00412", "73920", "11847", "56023", "90311", "42098", "67120", "38841", "20973", "51168"];
 }
 
+/** kamelio://add?... または https://...(/#)/add?... の招待リンクか判定する。 */
+export function isInviteLink(s: string): boolean {
+  const v = s.trim();
+  if (v.startsWith("kamelio://add?")) return true;
+  return /^https?:\/\/[^/\s]+(?:\/[^\s?#]*)?(?:\/#)?\/add\?/i.test(v);
+}
+
 /// 自分の招待リンク(アカウント ID + 自分が公開しているノード)。
+/// メッセンジャーなどで押せるよう https の URL にする。# より後ろはサーバーに
+/// 送られないので、開いても kamelio.top にはアカウント ID が見えない。
+/// アプリを持っていない相手もブラウザ版でそのままつながれる。
 export async function getInviteLink(): Promise<string> {
-  if (!inTauri()) return `kamelio://add?a=${mock.me.account}`;
-  return invoke<string>("get_invite_link");
+  const raw = !inTauri() ? `kamelio://add?a=${mock.me.account}` : await invoke<string>("get_invite_link");
+  const q = raw.split("?")[1];
+  if (!q) return raw;
+  // ブラウザ版では自分のオリジンとサブパスを使う(開発・セルフホストではそちらに開かせる)。
+  const base =
+    runtime() === "web"
+      ? new URL("./", window.location.href).href.replace(/\/$/, "")
+      : "https://kamelio.top";
+  return `${base}/#/add?${q}`;
 }
 
 /// アカウントをブロックする(DM は捨て、投稿は表示しない)。
@@ -330,11 +351,13 @@ export async function listBlocked(): Promise<string[]> {
 export interface PollResult {
   received: number;
   errors: number;
+  /** 既読水位だけが進んだ(新着本文はないが会話表示は更新が必要)。 */
+  read_receipts_advanced: boolean;
 }
 
 export async function pollMessages(): Promise<PollResult> {
   if (inTauri()) return invoke<PollResult>("poll_messages");
-  return { received: 0, errors: 0 };
+  return { received: 0, errors: 0, read_receipts_advanced: false };
 }
 
 export interface MessageInfo {
@@ -344,6 +367,8 @@ export interface MessageInfo {
   body: string;
   at: number;
   atts: string[];
+  /** 相手がこの発言まで読んだ(自分の発言だけ)。 */
+  read: boolean;
 }
 
 export async function getConversation(accountHex: string): Promise<MessageInfo[]> {
@@ -363,7 +388,13 @@ export async function sendDm(accountHex: string, body: string, attachments: stri
     body,
     at: Math.floor(Date.now() / 1000),
     atts: attachments,
+    read: false,
   });
+}
+
+/** 会話を開いたことをエンジンに伝え、既読水位を送らせる。 */
+export async function markDmRead(accountHex: string): Promise<void> {
+  if (inTauri()) await invoke("mark_dm_read", { accountHex });
 }
 
 export interface ConversationSummary {
@@ -372,6 +403,8 @@ export interface ConversationSummary {
   avatar: string;
   last_body: string;
   last_at: number;
+  /** 開いていない間に届いた相手からの発言がある。 */
+  unread: boolean;
 }
 
 export async function listConversations(): Promise<ConversationSummary[]> {
@@ -379,7 +412,7 @@ export async function listConversations(): Promise<ConversationSummary[]> {
   return mock.contacts.map((c) => {
     const msgs = mock.messages[c.account] ?? [];
     const last = msgs[msgs.length - 1];
-    return { peer: c.account, name: c.name, avatar: c.avatar, last_body: last?.body ?? "", last_at: last?.at ?? 0 };
+    return { peer: c.account, name: c.name, avatar: c.avatar, last_body: last?.body ?? "", last_at: last?.at ?? 0, unread: false };
   });
 }
 
@@ -418,6 +451,12 @@ export async function fetchTimeline(): Promise<PostInfo[]> {
   return mock.posts.filter((p) => !mock.isReaction(p)).map((p) => ({ ...p }));
 }
 
+/** ネットワーク同期なしで手元キャッシュからタイムラインを即座に返す。 */
+export async function getCachedTimeline(): Promise<PostInfo[]> {
+  if (inTauri()) return invoke<PostInfo[]>("get_cached_timeline");
+  return mock.posts.filter((p) => !mock.isReaction(p)).map((p) => ({ ...p }));
+}
+
 /** 「みんなの投稿」の 1 ページ。 */
 export interface PublicPage {
   posts: PostInfo[];
@@ -434,6 +473,8 @@ export async function fetchPublicTimeline(before?: string): Promise<PublicPage> 
 }
 
 let mockListPublicly = true;
+let mockDmOpen = true;
+let mockPublicHideReplies = false;
 
 /** 自分の投稿を「みんなの投稿」に載せるか。 */
 export async function getListPublicly(): Promise<boolean> {
@@ -447,6 +488,94 @@ export async function setListPublicly(enabled: boolean): Promise<void> {
     return;
   }
   mockListPublicly = enabled;
+}
+
+/** 「みんな」で返信を省くか(Vault に保存する表示設定)。 */
+export async function getPublicHideReplies(): Promise<boolean> {
+  if (inTauri()) return invoke<boolean>("get_public_hide_replies");
+  return mockPublicHideReplies;
+}
+
+export async function setPublicHideReplies(enabled: boolean): Promise<void> {
+  if (inTauri()) {
+    await invoke("set_public_hide_replies", { enabled });
+    return;
+  }
+  mockPublicHideReplies = enabled;
+}
+
+/** 連絡先でない相手からの DM を受け付けるか。 */
+export async function getDmOpen(): Promise<boolean> {
+  if (inTauri()) return invoke<boolean>("get_dm_open");
+  return mockDmOpen;
+}
+
+export async function setDmOpen(enabled: boolean): Promise<void> {
+  if (inTauri()) {
+    await invoke("set_dm_open", { enabled });
+    return;
+  }
+  mockDmOpen = enabled;
+}
+
+export async function getReadReceipts(): Promise<boolean> {
+  if (inTauri()) return invoke<boolean>("get_read_receipts");
+  return true;
+}
+
+export async function setReadReceipts(enabled: boolean): Promise<void> {
+  if (inTauri()) await invoke("set_read_receipts", { enabled });
+}
+
+export async function getNotifyOs(): Promise<boolean> {
+  if (inTauri()) return invoke<boolean>("get_notify_os");
+  return true;
+}
+
+export async function setNotifyOs(enabled: boolean): Promise<void> {
+  if (inTauri()) await invoke("set_notify_os", { enabled });
+}
+
+export async function getNotifyBody(): Promise<boolean> {
+  if (inTauri()) return invoke<boolean>("get_notify_body");
+  return true;
+}
+
+export async function setNotifyBody(enabled: boolean): Promise<void> {
+  if (inTauri()) await invoke("set_notify_body", { enabled });
+}
+
+export interface TorStatus {
+  /** 0=まだ使っていない / 1=接続中 / 2=接続済み / 3=失敗。 */
+  phase: number;
+  /** ブートストラップの進捗(0〜100)。 */
+  progress: number;
+}
+
+/** Tor の接続状況。 */
+export async function getTorStatus(): Promise<TorStatus> {
+  if (inTauri()) return invoke<TorStatus>("get_tor_status");
+  return { phase: 0, progress: 0 };
+}
+
+/** 自動ロックまでの分数(0=ロックしない)。 */
+export async function getLockMins(): Promise<number> {
+  if (inTauri()) return invoke<number>("get_lock_mins");
+  return 15;
+}
+
+export async function setLockMins(mins: number): Promise<void> {
+  if (inTauri()) await invoke("set_lock_mins", { mins });
+}
+
+/** 閉じるボタンで隠した時点で即ロックするか(デスクトップ)。 */
+export async function getLockOnClose(): Promise<boolean> {
+  if (inTauri()) return invoke<boolean>("get_lock_on_close");
+  return false;
+}
+
+export async function setLockOnClose(on: boolean): Promise<void> {
+  if (inTauri()) await invoke("set_lock_on_close", { on });
 }
 
 export interface PublishOptions {
@@ -519,6 +648,11 @@ export async function reactionCounts(keys: string[]): Promise<ReactionCount[]> {
 const ownToggles = new Map<string, { like: number; repost: number }>();
 const OWN_TOGGLE_MS = 10 * 60 * 1000;
 
+/** ロック・アカウント切り替え時に直近の反応トグル記録を捨てる。 */
+export function clearOwnToggles(): void {
+  ownToggles.clear();
+}
+
 function recentlyToggled(key: string, field: "like" | "repost"): boolean {
   const t = ownToggles.get(key);
   return !!t && Date.now() - t[field] < OWN_TOGGLE_MS;
@@ -547,6 +681,40 @@ export async function withNodeCounts(posts: PostInfo[]): Promise<PostInfo[]> {
       reply_count: Math.max(p.reply_count, c.replies),
     };
   });
+}
+
+/**
+ * 投稿一覧を先に表示しつつ、ノードの反応数だけを裏で取得して差分反映する。
+ * `isAlive()` が false(画面離脱や新しいリクエストに置換済み)ならコールバックを呼ばない。
+ */
+export function patchNodeCountsAsync(
+  posts: PostInfo[],
+  isAlive: () => boolean,
+  onPatched: (updater: (cur: PostInfo[]) => PostInfo[]) => void,
+): void {
+  if (!inTauri() || posts.length === 0) return;
+  const keys = posts.slice(0, 64).map((p) => p.key);
+  reactionCounts(keys)
+    .then((counts) => {
+      if (!isAlive() || counts.length === 0) return;
+      const by = new Map(counts.map((c) => [c.key, c]));
+      onPatched((cur) =>
+        cur.map((p) => {
+          const c = by.get(p.key);
+          if (!c) return p;
+          const like_count = recentlyToggled(p.key, "like") ? p.like_count : Math.max(p.like_count, c.likes);
+          const repost_count = recentlyToggled(p.key, "repost") ? p.repost_count : Math.max(p.repost_count, c.reposts);
+          const reply_count = Math.max(p.reply_count, c.replies);
+          if (like_count === p.like_count && repost_count === p.repost_count && reply_count === p.reply_count) {
+            return p;
+          }
+          return { ...p, like_count, repost_count, reply_count };
+        }),
+      );
+    })
+    .catch((e) => {
+      reportQuiet("reactionCounts", e, "debug");
+    });
 }
 
 export type ReactAction = "like" | "unlike" | "repost" | "unrepost";
@@ -828,11 +996,14 @@ export async function markNotificationsRead(): Promise<void> {
 
 export interface Badges {
   notifications: number;
+  /** 未読のある DM・グループ会話の数。 */
+  dm: number;
+  groups: number;
 }
 
 export async function getBadges(): Promise<Badges> {
   if (inTauri()) return invoke<Badges>("get_badges");
-  return { notifications: mock.notifications.filter((n) => n.unread).length };
+  return { notifications: mock.notifications.filter((n) => n.unread).length, dm: 0, groups: 0 };
 }
 
 // ---------------------------------------------------------------------------
@@ -866,6 +1037,15 @@ export interface GroupInfo {
   names: string[];
   last_body: string;
   last_at: number;
+  /** 開いていない間に届いた他メンバーの発言がある。 */
+  unread: boolean;
+}
+
+export interface GroupReplyInfo {
+  sender: string;
+  mid: string;
+  excerpt: string;
+  at: number;
 }
 
 export interface GroupMessageInfo {
@@ -873,6 +1053,11 @@ export interface GroupMessageInfo {
   sender: string;
   body: string;
   at: number;
+  /** エンベロープのメッセージ ID。旧平文には無く、返信はできない。 */
+  mid: string | null;
+  reply: GroupReplyInfo | null;
+  /** 自分の発言を読んだ現在の他メンバーの人数。 */
+  read_count: number;
 }
 
 export interface MemberInfo {
@@ -898,9 +1083,14 @@ export async function inviteToGroup(groupHex: string, accountHex: string): Promi
   return invoke<void>("invite_to_group", { groupHex, accountHex });
 }
 
-export async function sendGroupMessage(groupHex: string, body: string): Promise<void> {
+export async function sendGroupMessage(groupHex: string, body: string, replyTo?: string | null): Promise<void> {
   if (!inTauri()) return;
-  return invoke<void>("send_group_message", { groupHex, body });
+  return invoke<void>("send_group_message", { groupHex, body, replyTo: replyTo ?? null });
+}
+
+/** グループを開いたことをエンジンに伝え、既読水位を送らせる。 */
+export async function markGroupRead(groupHex: string): Promise<void> {
+  if (inTauri()) await invoke("mark_group_read", { groupHex });
 }
 
 export async function getGroupMessages(groupHex: string): Promise<GroupMessageInfo[]> {
@@ -919,6 +1109,32 @@ export async function removeGroupMember(groupHex: string, accountHex: string): P
 
 export async function leaveGroup(groupHex: string): Promise<void> {
   if (inTauri()) await invoke("leave_group", { groupHex });
+}
+
+export interface GroupInviteInfo {
+  group_hex: string;
+  inviter: string;
+  inviter_name: string;
+  inviter_avatar: string;
+  /** 招待者が確かめ済みか。偽なら成り済ましの可能性を警告する。 */
+  verified: boolean;
+  at: number;
+}
+
+/** 承認待ちのグループ招待の一覧。 */
+export async function listGroupInvites(): Promise<GroupInviteInfo[]> {
+  if (!inTauri()) return [];
+  return invoke<GroupInviteInfo[]>("list_group_invites");
+}
+
+/** グループ招待を承認する(シード配布=参加の意思表示が始まり、一覧に出る)。 */
+export async function acceptGroupInvite(groupHex: string): Promise<void> {
+  if (inTauri()) await invoke("accept_group_invite", { groupHex });
+}
+
+/** グループ招待を拒否する(作成者に通知が行き、名簿から外される)。 */
+export async function declineGroupInvite(groupHex: string): Promise<void> {
+  if (inTauri()) await invoke("decline_group_invite", { groupHex });
 }
 
 // ---------------------------------------------------------------------------

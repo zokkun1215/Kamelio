@@ -86,3 +86,25 @@ pub fn __result<T: serde::Serialize, E: std::fmt::Display>(r: Result<T, E>) -> R
         Err(e) => Err(e.to_string()),
     }
 }
+
+
+// `tauri::Emitter` の代替。Worker 内のエンジンからメインスレッドへイベントを運ぶ。
+use wasm_bindgen::prelude::wasm_bindgen;
+
+#[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(js_namespace = __kamelioHost, js_name = emit)]
+    fn host_emit(event: &str, payload_json: &str);
+}
+
+pub trait Emitter {
+    fn emit<S: serde::Serialize>(&self, event: &str, payload: S) -> Result<(), ()>;
+}
+
+impl Emitter for AppHandle {
+    fn emit<S: serde::Serialize>(&self, event: &str, payload: S) -> Result<(), ()> {
+        let json = serde_json::to_string(&payload).map_err(|_| ())?;
+        host_emit(event, &json);
+        Ok(())
+    }
+}

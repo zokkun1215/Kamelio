@@ -35,8 +35,13 @@ export function ScreenHeader({
     >
       {showBack && (
         <button
+          type="button"
           aria-label="戻る"
-          onClick={() => navigate(-1)}
+          onClick={() => {
+            const idx = (window.history.state as { idx?: number } | null)?.idx ?? 0;
+            if (idx > 0) navigate(-1);
+            else navigate("/");
+          }}
           style={{
             background: "none",
             border: "none",

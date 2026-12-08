@@ -5,7 +5,7 @@ import { PostCard } from "../components/PostCard";
 import { Avatar } from "../components/Avatar";
 import { Icon } from "../components/Icon";
 import { shortId } from "../store";
-import { search, searchPublic, withNodeCounts, type PostInfo, type SearchResult } from "../backend";
+import { isInviteLink, patchNodeCountsAsync, search, searchPublic, type PostInfo, type SearchResult } from "../backend";
 import { friendlyError, logFailure } from "../format";
 
 // kamelio には中央の検索サーバーがない。名前・本文は手元に届いている投稿と連絡先から探し、
@@ -14,7 +14,7 @@ import { friendlyError, logFailure } from "../format";
 /** 「みんなの投稿」をノードに問い合わせる入力か(アカウント ID・招待リンクでは聞かない)。 */
 function asksNode(query: string): boolean {
   const q = query.trim();
-  return !!q && !/^[0-9a-f]{64}$/i.test(q) && !q.startsWith("kamelio://");
+  return !!q && !/^[0-9a-f]{64}$/i.test(q) && !isInviteLink(q);
 }
 
 export function ExploreScreen() {
@@ -22,29 +22,52 @@ export function ExploreScreen() {
   const navigate = useNavigate();
   const query = params.get("q") ?? "";
   const [result, setResult] = React.useState<SearchResult>({ users: [], posts: [], account: null });
+  const [searching, setSearching] = React.useState(false);
   // ノードの「みんなの投稿」からの結果(null は検索中、supported=false は対応していないノード、
   // error は問い合わせの失敗 — 「見つからない」とは区別して表示する)。
   const [pub, setPub] = React.useState<{ posts: PostInfo[]; supported: boolean; error?: string } | null>(null);
 
   React.useEffect(() => {
     let alive = true;
+    const isAlive = () => alive;
+    const q = query.trim();
+    if (!q) {
+      setResult({ users: [], posts: [], account: null });
+      setSearching(false);
+      setPub({ posts: [], supported: true });
+      return;
+    }
+    setSearching(true);
     const t = setTimeout(() => {
       search(query)
-        .then(async (r) => ({ ...r, posts: await withNodeCounts(r.posts) }))
-        .then((r) => alive && setResult(r))
-        .catch(logFailure("search"));
+        .then((r) => {
+          if (!alive) return;
+          setResult(r);
+          setSearching(false);
+          patchNodeCountsAsync(r.posts, isAlive, (updater) =>
+            setResult((cur) => ({ ...cur, posts: updater(cur.posts) })),
+          );
+        })
+        .catch((e) => {
+          logFailure("search")(e);
+          if (alive) setSearching(false);
+        });
     }, 200);
     // ノードへの問い合わせは入力が落ち着いてから。アカウント ID・招待リンクでは聞かない
     // (聞かないときは「みんなの投稿」の結果を空として扱う — 読み込み中のまま残さない)。
     const askNode = asksNode(query);
-    const q = query.trim();
     setPub(askNode ? null : { posts: [], supported: true });
     const t2 =
       askNode
         ? setTimeout(() => {
             searchPublic(q)
-              .then(async (r) => ({ supported: r.supported, posts: await withNodeCounts(r.posts) }))
-              .then((r) => alive && setPub(r))
+              .then((r) => {
+                if (!alive) return;
+                setPub({ supported: r.supported, posts: r.posts });
+                patchNodeCountsAsync(r.posts, isAlive, (updater) =>
+                  setPub((cur) => (cur ? { ...cur, posts: updater(cur.posts) } : cur)),
+                );
+              })
               .catch((e) => alive && setPub({ posts: [], supported: true, error: friendlyError(e) }));
           }, 500)
         : undefined;
@@ -57,7 +80,7 @@ export function ExploreScreen() {
   const localKeys = new Set(result.posts.map((p) => p.key));
   const publicOnly = (pub?.posts ?? []).filter((p) => !localKeys.has(p.key));
 
-  const isInvite = query.trim().startsWith("kamelio://add?");
+  const isInvite = isInviteLink(query);
   const target = result.account;
 
   return (
@@ -120,7 +143,7 @@ export function ExploreScreen() {
         </section>
       )}
 
-      {query.trim() && !target && result.users.length === 0 && result.posts.length === 0 && pub !== null && !pub.error && publicOnly.length === 0 ? (
+      {query.trim() && !searching && !target && result.users.length === 0 && result.posts.length === 0 && pub !== null && !pub.error && publicOnly.length === 0 ? (
         <div className="empty-state">
           <strong>「{query}」に一致するものはありません</strong>
           別のキーワードか、相手のアカウント ID・招待リンクで探してみてください。

@@ -700,13 +700,33 @@ impl Client {
         Ok(Some((p.version, p.display_name.clone(), p.bio.clone())))
     }
 
-    /// 端末リストを取得し、§17 の巻き戻しゲートにかける。
-    pub fn fetch_device_list_gated<S: Read + Write>(
-        &mut self,
+    /// アカウント ID だけから端末リストを取得・検証する(ゲート未適用、クライアントロック外用)。
+    /// 戻り値は (端末リスト, ルート検証鍵, 元のエンベロープの SHA-256)。
+    /// 呼び出し側はその後 `accept_device_list_gate` に通すこと。
+    #[allow(clippy::type_complexity)]
+    pub fn fetch_device_list_by_account_raw<S: Read + Write>(
+        client: &mut NodeClient<S>,
+        account: &AccountId,
+    ) -> ClientResult<
+        Option<(
+            kamelio_core::objects::DeviceList,
+            kamelio_core::hybrid::HybridVerifyingKey,
+            [u8; 32],
+        )>,
+    > {
+        let Some(root_vk) = Self::fetch_root_key(client, account)? else {
+            return Ok(None);
+        };
+        Ok(Self::fetch_device_list_with_root_raw(client, account, &root_vk)?
+            .map(|(list, hash)| (list, root_vk, hash)))
+    }
+
+    /// 既知のルート検証鍵で端末リストを取得・署名検証する(ゲート未適用、クライアントロック外用)。
+    pub fn fetch_device_list_with_root_raw<S: Read + Write>(
         client: &mut NodeClient<S>,
         account: &AccountId,
         root_vk: &kamelio_core::hybrid::HybridVerifyingKey,
-    ) -> ClientResult<Option<kamelio_core::objects::DeviceList>> {
+    ) -> ClientResult<Option<(kamelio_core::objects::DeviceList, [u8; 32])>> {
         use kamelio_core::objects::DeviceList;
         let res = client
             .get_object(kinds::DEVICE_LIST, &account[..])
@@ -721,11 +741,33 @@ impl Client {
         if signed.payload.account != *account {
             return Err(ClientError::Verification);
         }
-        let version = signed.payload.version;
+        Ok(Some((signed.payload, hash)))
+    }
+
+    /// 取得・署名検証済みの端末リストを §17 の巻き戻しゲートに通す。
+    pub fn accept_device_list_gate(
+        &mut self,
+        account: &AccountId,
+        version: u64,
+        hash: [u8; 32],
+    ) -> ClientResult<()> {
         self.gate
             .check_and_accept(kinds::DEVICE_LIST, &account[..], version, hash)
-            .map_err(ClientError::Core)?;
-        Ok(Some(signed.payload))
+            .map_err(ClientError::Core)
+    }
+
+    /// 端末リストを取得し、§17 の巻き戻しゲートにかける。
+    pub fn fetch_device_list_gated<S: Read + Write>(
+        &mut self,
+        client: &mut NodeClient<S>,
+        account: &AccountId,
+        root_vk: &kamelio_core::hybrid::HybridVerifyingKey,
+    ) -> ClientResult<Option<kamelio_core::objects::DeviceList>> {
+        let Some((list, hash)) = Self::fetch_device_list_with_root_raw(client, account, root_vk)? else {
+            return Ok(None);
+        };
+        self.accept_device_list_gate(account, list.version, hash)?;
+        Ok(Some(list))
     }
 
     /// プレキーバンドルを取得し、§17 の巻き戻しゲートにかける。

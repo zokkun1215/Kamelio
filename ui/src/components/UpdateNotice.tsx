@@ -1,0 +1,194 @@
+import React from "react";
+import { Button } from "./Button";
+import { Icon } from "./Icon";
+import {
+  dismissUpdate,
+  installDownloadedUpdate,
+  openUpdateDownload,
+  retryUpdateDownload,
+  useUpdateStore,
+} from "../updates";
+import { runtime } from "../backend";
+import { logFailure } from "../format";
+
+function progressText(downloaded: number, total: number | null): string {
+  const mb = (n: number) => `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  if (!total) return mb(downloaded);
+  const pct = Math.min(100, Math.floor((downloaded / total) * 100));
+  return `${pct}% (${mb(downloaded)} / ${mb(total)})`;
+}
+
+export function UpdateNotice() {
+  const state = useUpdateStore();
+  const [detailsOpen, setDetailsOpen] = React.useState(false);
+  const rt = runtime();
+  React.useEffect(() => setDetailsOpen(false), [state.version]);
+  React.useEffect(() => {
+    if (!detailsOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setDetailsOpen(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [detailsOpen]);
+
+  if (!state.version || state.dismissed || rt === "web" || rt === "mock") return null;
+  const desktop = rt === "desktop";
+  const ready = desktop && state.phase === "ready";
+  const downloading = desktop && state.phase === "downloading";
+  const installing = desktop && state.phase === "installing";
+  const title = ready
+    ? `新しいバージョン ${state.version} をインストールする準備ができました`
+    : `新しいバージョン ${state.version} があります`;
+
+  return (
+    <>
+      <div
+        role="region"
+        aria-label="アプリの更新"
+        className="update-notice"
+        style={{
+          position: "fixed",
+          left: "50%",
+          transform: "translateX(-50%)",
+          width: "min(560px, calc(100vw - 32px))",
+          zIndex: 500,
+          backgroundColor: "var(--elevated)",
+          border: "1px solid var(--border)",
+          borderRadius: "var(--radius-card)",
+          boxShadow: "0 8px 28px rgba(0,0,0,0.45)",
+          padding: 12,
+          display: "flex",
+          alignItems: "center",
+          gap: 10,
+        }}
+      >
+        <span style={{ color: "var(--blue)", display: "inline-flex", flexShrink: 0 }}>
+          <Icon name="refresh" size={20} />
+        </span>
+        <div style={{ flex: 1, minWidth: 0 }}>
+          <div style={{ fontWeight: 700, fontSize: 14 }}>{title}</div>
+          <div style={{ color: "var(--text-secondary)", fontSize: 13 }}>
+            {downloading
+              ? `ダウンロードしています… ${progressText(state.downloaded, state.total)}`
+              : installing
+                ? "インストーラーを起動しています…"
+                : ready
+                  ? "再起動すると更新が適用されます"
+                  : desktop
+                    ? "バックグラウンドで準備します"
+                    : "ダウンロードページから入手できます"}
+          </div>
+        </div>
+        <Button variant="secondary" style={{ height: 32, fontSize: 13, flexShrink: 0 }} onClick={() => setDetailsOpen(true)}>
+          詳細
+        </Button>
+        {ready && (
+          <Button style={{ height: 32, fontSize: 13, flexShrink: 0 }} onClick={() => void installDownloadedUpdate().catch(() => {})}>
+            再起動して適用
+          </Button>
+        )}
+        {!desktop && (
+          <Button style={{ height: 32, fontSize: 13, flexShrink: 0 }} onClick={() => void openUpdateDownload().catch(logFailure("open update download"))}>
+            開く
+          </Button>
+        )}
+        <button
+          type="button"
+          aria-label="更新の案内を閉じる"
+          onClick={dismissUpdate}
+          style={{ background: "none", border: "none", color: "var(--text-secondary)", cursor: "pointer", display: "flex", padding: 4, flexShrink: 0 }}
+        >
+          <Icon name="close" size={16} />
+        </button>
+      </div>
+
+      {detailsOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="アプリの更新"
+          style={{ position: "fixed", inset: 0, zIndex: 700, backgroundColor: "rgba(91,112,131,0.4)", display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }}
+          onClick={() => setDetailsOpen(false)}
+        >
+          <div
+            style={{ backgroundColor: "var(--black)", borderRadius: "var(--radius-card)", width: "100%", maxWidth: 520, padding: 16, boxShadow: "0 0 0 1px rgba(255,255,255,0.15)", animation: "modal-enter 0.15s ease-out" }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, marginBottom: 12 }}>
+              <h2 style={{ fontSize: 18, fontWeight: 700, margin: 0 }}>アプリの更新</h2>
+              <button type="button" aria-label="閉じる" onClick={() => setDetailsOpen(false)} style={{ background: "none", border: "none", color: "var(--text-secondary)", cursor: "pointer", display: "flex" }}>
+                <Icon name="close" size={18} />
+              </button>
+            </div>
+            <p style={{ margin: "0 0 12px", fontSize: 15 }}>
+              バージョン {state.version}
+              {state.date ? ` (${state.date})` : ""}
+            </p>
+            {state.notes && (
+              <div style={{ maxHeight: 220, overflowY: "auto", border: "1px solid var(--border)", borderRadius: 12, padding: 12, marginBottom: 12, whiteSpace: "pre-wrap", overflowWrap: "anywhere", color: "var(--text-secondary)", fontSize: 14 }}>
+                {state.notes}
+              </div>
+            )}
+            {desktop ? (
+              <>
+                <p style={{ color: "var(--text-secondary)", fontSize: 13, margin: "0 0 12px" }}>
+                  ダウンロードと署名の検証は自動で行われます。インストールはあなたが再起動を選んだときだけ実行されます。
+                </p>
+                {downloading && (
+                  <div style={{ marginBottom: 12 }}>
+                    <div style={{ height: 6, borderRadius: 3, backgroundColor: "var(--surface)", overflow: "hidden" }}>
+                      <div style={{ height: "100%", width: state.total ? `${Math.min(100, (state.downloaded / state.total) * 100)}%` : "30%", backgroundColor: "var(--blue)", transition: "width 0.2s" }} />
+                    </div>
+                    <div style={{ color: "var(--text-secondary)", fontSize: 13, marginTop: 6 }}>{progressText(state.downloaded, state.total)}</div>
+                  </div>
+                )}
+                {state.error === "download failed" && (
+                  <p role="alert" style={{ color: "var(--red)", fontSize: 13, margin: "0 0 12px" }}>
+                    ダウンロードできませんでした。ネットワークを確認して再試行してください。
+                  </p>
+                )}
+                {state.error === "install failed" && (
+                  <p role="alert" style={{ color: "var(--red)", fontSize: 13, margin: "0 0 12px" }}>
+                    インストーラーを起動できませんでした。もう一度お試しください。
+                  </p>
+                )}
+                <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+                  {state.error === "download failed" && (
+                    <Button variant="secondary" onClick={() => void retryUpdateDownload()}>
+                      再試行
+                    </Button>
+                  )}
+                  <Button variant="secondary" onClick={() => {
+                      setDetailsOpen(false);
+                      dismissUpdate();
+                    }}>
+                    後で
+                  </Button>
+                  <Button disabled={!ready || installing} onClick={() => void installDownloadedUpdate().catch(() => {})}>
+                    {installing ? "起動中…" : "再起動して適用"}
+                  </Button>
+                </div>
+              </>
+            ) : (
+              <>
+                <p style={{ color: "var(--text-secondary)", fontSize: 13, margin: "0 0 12px" }}>
+                  Android 版はアプリの中から自動ではインストールされません。ブラウザでダウンロードページを開き、新しい APK を入手してください。
+                </p>
+                <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+                  <Button variant="secondary" onClick={() => {
+                      setDetailsOpen(false);
+                      dismissUpdate();
+                    }}>
+                    後で
+                  </Button>
+                  <Button onClick={() => void openUpdateDownload().catch(logFailure("open update download"))}>ダウンロードページを開く</Button>
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+    </>
+  );
+}

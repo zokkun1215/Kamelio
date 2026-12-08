@@ -75,6 +75,13 @@ function rpcUrl(addr: string): string | null {
       return false;
     }
   },
+  emit(event: string, payloadJson: string): void {
+    try {
+      post({ type: "event", event, payload: JSON.parse(payloadJson) });
+    } catch {
+      // 通知イベントの失敗でエンジン本体を止めない。
+    }
+  },
   rpc(addr: string, body: Uint8Array): Uint8Array | null {
     const url = rpcUrl(addr);
     if (!url) return null;
@@ -82,7 +89,7 @@ function rpcUrl(addr: string): string | null {
       const x = new XMLHttpRequest();
       x.open("POST", url, false);
       x.responseType = "arraybuffer";
-      x.timeout = 60_000;
+      x.timeout = 10_000;
       // Content-Type を付けない(単純リクエストにして事前確認の往復を省く)。
       x.send(body.slice());
       if (x.status !== 200 || !(x.response instanceof ArrayBuffer)) return null;
@@ -130,6 +137,20 @@ function crashed(err: unknown): boolean {
   return false;
 }
 
+let deferredTimer: ReturnType<typeof setTimeout> | undefined;
+function scheduleDeferred() {
+  if (deferredTimer !== undefined) return;
+  deferredTimer = setTimeout(() => {
+    deferredTimer = undefined;
+    if (dead) return;
+    try {
+      kamelio_run_deferred();
+    } catch (err) {
+      crashed(err);
+    }
+  }, 50);
+}
+
 self.onmessage = async (e: MessageEvent) => {
   const m = e.data;
   if (m?.type === "init") {
@@ -137,8 +158,7 @@ self.onmessage = async (e: MessageEvent) => {
       gateway = typeof m.base === "string" ? m.base : null;
       relay = m.relay === true;
       selfAddr = typeof m.seed === "string" ? m.seed : null;
-      await openStorage();
-      await init();
+      await Promise.all([openStorage(), init()]);
       kamelio_start(m.isolated === true, selfAddr ?? "");
       post({ type: "ready" });
     } catch (err) {
@@ -161,9 +181,5 @@ self.onmessage = async (e: MessageEvent) => {
     }
     post({ id: m.id, ok: false, error: String(err) });
   }
-  try {
-    kamelio_run_deferred();
-  } catch (err) {
-    crashed(err);
-  }
+  scheduleDeferred();
 };

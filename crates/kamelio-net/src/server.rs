@@ -586,6 +586,46 @@ impl NodeServer {
             Request::ReactionCounts { keys } => Response::Keys {
                 keys: node.reaction_counts(keys, t),
             },
+            Request::GetObjects { kind, keys } => {
+                // 件数・総バイト数ともに有界(無認証の読み取り集約なので、応答の増幅を
+                // フレーム上限以下に抑える)。バジェットを超えた分は省略する — クライアントは
+                // 無いのと同じ扱いで他のノードを当たるか取り直す。
+                use crate::protocol::{MAX_BATCH_KEYS, MAX_BATCH_OBJECT_BYTES};
+                let mut items = Vec::new();
+                let mut bytes = 0usize;
+                for key in keys.iter().take(MAX_BATCH_KEYS) {
+                    if node.is_denied(key) {
+                        continue;
+                    }
+                    let Some((version, object)) = node.objects.get(*kind, key, t) else {
+                        continue;
+                    };
+                    if bytes + object.len() > MAX_BATCH_OBJECT_BYTES && !items.is_empty() {
+                        break;
+                    }
+                    bytes += object.len();
+                    items.push((key.clone(), version, object));
+                }
+                Response::Objects { items }
+            }
+            Request::ListObjectsMulti { kind, items } => {
+                // プレフィックスごとに MAX_MULTI_PER_PREFIX 件まで。ごく活発な(あるいは
+                // ごみで埋められた)プレフィックスが他のプレフィックスの分を食い潰さない
+                // よう、総量の上限は プレフィックス数上限 × プレフィックスあたり上限 に
+                // ちょうど等しくなるよう決めてある(先にプレフィックスごとの上限が効くので
+                // 打ち切りの検査は「ちょうど上限件数返ったか」だけでよい)。続きは開始キーを
+                // 進めて取り直す。
+                use crate::protocol::{MAX_MULTI_PER_PREFIX, MAX_MULTI_PREFIXES};
+                let denied = node.denied_prefixes().to_vec();
+                let mut results = Vec::new();
+                for (prefix, start) in items.iter().take(MAX_MULTI_PREFIXES) {
+                    let keys = node.objects.list_from_filtered(*kind, prefix, start.as_deref(), t, |k| {
+                        !denied.iter().any(|p| k.starts_with(p))
+                    });
+                    results.push(keys.into_iter().take(MAX_MULTI_PER_PREFIX).collect());
+                }
+                Response::MultiKeys { results }
+            },
         }
     }
 }
