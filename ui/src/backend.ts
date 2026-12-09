@@ -369,6 +369,8 @@ export interface MessageInfo {
   atts: string[];
   /** 相手がこの発言まで読んだ(自分の発言だけ)。 */
   read: boolean;
+  /** 相手のどの配送先にも置けていない(自分の発言だけ)。 */
+  unsent: boolean;
 }
 
 export async function getConversation(accountHex: string): Promise<MessageInfo[]> {
@@ -389,6 +391,7 @@ export async function sendDm(accountHex: string, body: string, attachments: stri
     at: Math.floor(Date.now() / 1000),
     atts: attachments,
     read: false,
+    unsent: false,
   });
 }
 
@@ -1142,7 +1145,7 @@ export async function declineGroupInvite(groupHex: string): Promise<void> {
 // ---------------------------------------------------------------------------
 
 export interface DevicesView {
-  devices: { device: string; this: boolean; added: number }[];
+  devices: { device: string; this: boolean; added: number; pending_transfer?: boolean }[];
   revoked: boolean;
 }
 

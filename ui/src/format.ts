@@ -104,6 +104,8 @@ export function friendlyError(e: unknown, fallback = "問題が発生しまし�
     "lock poisoned": "内部エラーが発生しました。アプリを再起動してください",
     "account switched": "アカウントが切り替わったため中断しました",
     "device revoked": "この端末はアカウントから外されています。公開や送信はできません",
+    "link transfer deposit failed":
+      "新しい端末の登録は保存しましたが、転送データを預けられませんでした。自動で再送します",
   };
   if (map[raw]) return map[raw];
   // ネットワーク系のエラーはノードのアドレスなどが前に付くことがあるので、部分一致で探す。

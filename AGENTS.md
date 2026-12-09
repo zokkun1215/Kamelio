@@ -61,6 +61,15 @@ cargo audit                               # 依存変更時(install: cargo insta
 - cargo audit の既知 3 件(rsa/crypto-bigint/libsqlite3-sys)はすべて
   arti-client 0.48(最新)の推移的依存。上流修正を追跡。詳細と露出評価は
   docs/reviews/2026-12-01-security-audit-loop.md の追記参照
+- npm audit の react-router 6 系 advisory(2026-12-09 時点で v6 に修正版なし、
+  v7 への破壊的アップグレードが必要)は受容。根拠: open redirect 系は入力を検証しない
+  navigate/Link が前提だが、kamelio のナビゲーション入力はすべて hex 検証
+  (/^[0-9a-f]{64}$/)、ノードアドレスの文字種白リスト(Add.tsx)、または
+  encodeURIComponent 済みで、未検証の利用者入力がルーターに届く経路がない。
+  deserializeErrors のコンストラクタ注入は SSR ハイドレーション前提で SPA の
+  kamelio には存在しない。matchPath の ReDoS はクライアント側の自己 DoS のみ。
+  v7 移行は破壊的変更を伴うため別途計画する。dev 依存(eslint/plugin-kit・
+  minimatch・typescript-eslint)の advisory は npm audit fix で解消済み
 - グループ制御メッセージは `handle_group_control_for_session` を使うこと
   (ヒントの手動受け渡しは取り違えリスク)
 
@@ -117,6 +126,17 @@ cargo audit                               # 依存変更時(install: cargo insta
   onion が並び、ノードの稼働時間=利用者のオンライン時間が誰でも観測できる。
   自ノードのアドレスは `own-node.txt`(Vault と同じディレクトリ)に記録し、
   サービス起動前でも除外する。PEX で戻ってきた自アドレスはプローブしない
+
+## ノードの起動引数は厳格(2026-12-09)
+
+- 未知の引数は起動を拒否する(exit 2)。以前は黙って無視していたため、--register-pow 等の
+  タイプミスが安全弁の外れた稼働に繋がりえた。本番ノード(kamelio.top)は --register-pow 20 で
+  稼働中(2026-12-06 から。deploy/kamelio-node.service に記録。journal の起動ログで強制を確認済み)
+- 値を取るフラグ(`--seed`・`--advertise`・`--onion`・`--gossip-interval`・`--state`・
+  `--deny-list`・`--web-root`・`--register-pow`)は共通の `required_value` で読み、値が無いときと
+  次のトークンが `--` で始まるときの両方を exit 2 で拒否する。`--advertise --register-pow` のように
+  次のフラグを値として食い違え、安全設定を黙って外さない。負数など `--` 始まりの正当な値は
+  この用途にない。clap 等の依存は増やさない
 
 ## ノード状態の永続化(journal)
 
@@ -184,11 +204,22 @@ cargo audit                               # 依存変更時(install: cargo insta
   Blob から `createImageBitmap` に直接縮小させ、2048 → 1024 → 512 の長辺で段階的に再試行する
   (失敗するより低解像度でも送れる方を優先)。非対応・失敗時は Object URL + `Image` + canvas に
   落とす。ブラウザが EXIF 回転を適用しないと検出した場合だけ canvas transform で補正し、二重回転を避ける
-- エンコードは `toBlob` を優先し `toDataURL` に落とす。空・不正な data URL は失敗とみなし、
-  canvas に画素が描かれたことも確かめる。失敗は日本語で「対応していない形式か、ファイルが壊れて
-  いる可能性があります」「画像が大きすぎるか、メモリが不足している可能性があります」などにし、
-  friendlyError がそのまま利用者に出せる。フォールバック理由は `reportQuiet(..., "debug")` に残す
-- 小さな PNG/GIF/WebP のそのまま送る経路と、GIF のアニメーション保持は変えていない。
+- エンコードは `toBlob` を優先し `toDataURL` に落とす。空・不正な data URL は失敗とみなす。
+  JPEG へ合成するときは canvas を先に不透明の白で塗る。さらに `drawImage` が例外なく無描画に
+  なる故障(Firefox のメモリ・ラスター制約)で白紙の valid JPEG を送らないよう、出力 canvas は
+  1 回だけ描いて 1 回だけ読む。白一色でなければ出力自体で描画を検証済みとして受理する。
+  全体が pure white のときだけ、出力と同じ寸法の probe canvas を sentinel 色 `#ff00ff` で塗って
+  同じ描画を 1 回行い、sentinel のままなら無描画または完全に不可視の入力、sentinel 以外に
+  白系と両立しない画素があれば出力側だけの間欠的な無描画とみなして失敗にする。probe 上で
+  白系と両立する画素だけなら入力が白系なので、出力を描き直さず受理する。**全面透明な PNG/GIF/WebP
+  は送信する意味がない不可視入力なので失敗になる**。失敗は日本語で
+  「対応していない形式か、ファイルが壊れている可能性があります」「画像が大きすぎるか、
+  メモリが不足している可能性があります」などにし、friendlyError がそのまま利用者に出せる。
+  フォールバック理由は `reportQuiet(..., "debug")` に残す
+- 小さな PNG/GIF/WebP のそのまま送る経路と GIF のアニメーション保持は残すが、pass-through でも
+  長辺 256 までの probe canvas に描いて alpha 非ゼロの有無を調べ、完全に不可視な画像は拒否する。
+  元ファイルは無変換で返し、アニメーションは先頭フレームで判定する。probe の作成・描画・読み取りが
+  例外などで判定できないときは検査基盤の失敗で正常な添付を落とさないため従来どおり通す。
   `ui/scripts/test-image-metadata.mjs` は `node --test scripts/test-image-metadata.mjs` で実行
   (ヘッダー解析・EXIF・縮小寸法の回帰テスト)
 
@@ -230,8 +261,10 @@ cargo audit                               # 依存変更時(install: cargo insta
   最大 at」で、壁時計そのものは使わない。更新は比較と max だけ(加算しない)
 - 保存: `dm_read`(peer → 水位)と `group_read`(group → member → 水位)を Vault に
   永続化。両方とも単調増加。DM はフォロー外を受け付けるので、連絡先か端末リストで
-  確かめた送信者だけを記録し、さらに 256 件 LRU で有界化する(見知らぬ送信者に
-  保存領域を埋めさせない)。グループは 16 グループ・32 人で有界化する
+  確かめた送信者だけを `dm_read` に記録し、さらに 256 件 LRU で有界化する(見知らぬ送信者に
+  保存領域を埋めさせない)。確かめる前の水位は `unverified_dm_reads`(CBOR `udr`、256 件)に
+  検証待ちとして残し、DmSender クレームの検証後に `dm_read` へ移す。グループは
+  16 グループ・32 人で有界化する
 - 設定 `read_receipts`(既定オン)で送信だけ止められる。オフでも受信水位の記録と
   相手から届いた既読表示は続く。既読はオンライン活動を会話相手に明かすため、
   設定画面にその注意を出す
@@ -648,12 +681,15 @@ social.rs。匿名性のため、誰が誰をフォロー/ミュート/リスト
   長く持たせない)重複を除き、反応を書いた投稿の生存確認を 1 回の問い合わせで
   `MAX_ALIVE_CHECKS`(4096)件までにする(超えた分は確かめずに数える — 無認証の問い合わせでノードの
   ロックを長く持たせない)。対応状況は `checknode` の例で確かめられる
-- **名前の一時記憶** `extras::cached_identity`(プロセス内 2000 件): 連絡先でない相手の表示名。
+- **名前の一時記憶** `extras::cached_identity`(viewer アカウントごとに 2000 件): 連絡先でない相手の表示名。
   通知の確認・「みんなの投稿」(1 ページ 12 人まで)・ユーザーページで、ルート鍵で検証したプロフィールから入れる。
-  取れなかった相手は 10 分間問い合わせ直さない(`needs_name_lookup`/`remember_name_miss`)。アカウントの
-  切り替えで捨てる(`forget_identities`、`clear_session_caches` から)。Vault の読み込みでは入れない —
-  フォロワー・リストのメンバーの名前は `account_known_name` でそのアカウントのデータから引く
-  (前のアカウントの関係を次のアカウントの画面に出さない)
+  値は検証済みプロフィールの表示名・アバターで、ブロックやミュートを反映した viewer 依存の加工物ではないが、
+  記憶のキーは viewer アカウント+相手アカウントに分ける。実アプリでは同時に 1 アカウントなので製品の挙動は
+  変わらず、テストで複数の AppState が並行して動いても一方のアカウント切り替えが他方の記憶を消さない。
+  取れなかった相手は viewer ごとに 10 分間問い合わせ直さない(`needs_name_lookup`/`remember_name_miss`)。
+  アカウントの切り替えではその viewer の分だけを捨てる(`forget_identities(viewer)`、`clear_session_caches` から)。
+  Vault の読み込みでは入れない — フォロワー・リストのメンバーの名前は `account_known_name` でそのアカウントの
+  データから引く(前のアカウントの関係を次のアカウントの画面に出さない)
 - **リスト**のメンバーはフォローしていなくてもタイムライン同期の対象(フォローしていない相手が合計 64 人まで。
   同期位置の上限 `MAX_FEED_CURSORS` もその分を含む)。
   ミュート・リストの変更は `extras::update_for`(操作を始めたときの世代を確かめ、`persist_lock` の下で
@@ -1203,7 +1239,8 @@ Notifications/Onboarding/Toggle、永続化の有界化。テストは強化方�
   EXIF orientation=6 の大画像が 512x384 / 384x512 に全体縮小され、象限の色で切り抜きでないことを確認した
 - 既読水位は trailing edge を持つ。間引き中に進んだ水位・送信に失敗した水位はプロセス内の
   DM/グループ別 pending(LRU 256 件、永続化しない)に max だけを残し、poll 末尾で間引き期間が
-  明けたものを送る。送信に成功したときだけ送信時刻・送信済み水位を記録して pending を消す。
+  明けたものを DM/グループそれぞれ 4 件まで新しい順に送り、残りは次回以降の poll に回す。
+  送信に成功したときだけ送信時刻・送信済み水位を記録して pending を消す。
   既読オフでは送らず、オフの時点で pending も捨てる(後でオンに戻したとき過去の活動をまとめて明かさない)。
   回帰テストは DM・グループとも「間引き中に水位が進む → 新着なしの poll で trailing edge 送信」
 - グループ送信で一部端末への梱包に失敗しても、永続化後に組み立てできた分は配送する。
@@ -1231,3 +1268,170 @@ Notifications/Onboarding/Toggle、永続化の有界化。テストは強化方�
 - 更新チェックは通信モード(Standard/Relay/Onion/Strict)に関わらず kamelio.top へ直接接続し、
   Tor を通さない。更新確認通信はメッセージングとは別経路で、kamelio.top と経路途中には
   その時刻・IP アドレスから利用者の更新確認が見えることをプライバシー上の注意として受容する
+
+## レビュー指摘対応(2026-12-09)
+
+- **フォロー外 DM の初回既読**: DM の既読水位メタにも本文つき DM と同じ `sacct`
+  (CBOR `sa`)を載せる。受信側は名乗りをそのまま信用せず、送信者未解決なら水位を
+  `unverified_dm_reads`(`unknown:` 端末印 + 名乗りアカウント + 水位、Vault CBOR `udr`、
+  256 件まで)に残し、既存の DmSender クレームで端末リスト照合が済んだ時点で `dm_read` へ移す。
+  検証が失効・上限で落ちたクレームに対応する保留は捨てる。これにより、読んだ側が本文を
+  一度も返す前に送った水位でも、開始側で既読表示になる。回帰テスト:
+  `e2e_stranger_dm_first_read_watermark_reaches_initiator`
+- **帰属済みセッションの水位**: 受信したセッションにアカウント帰属(`sender_account`)があるときは、
+  端末リスト検証を待たずに水位を `dm_read` に記録する。これは sacct の名乗りを信用するのではなく、
+  開始側が確立時に自分で選んだ相手(または端末リスト検証後に返信して関連付けた相手)という
+  ローカルなセッション帰属を信頼根拠にする経路。したがって sacct の無い旧形式の水位も拾える。
+  連絡先/sender_map に登録したり未検証の sacct を信用したりする経路ではない。回帰テスト:
+  `e2e_initiator_records_sacctless_session_read_watermark`
+- **透明画像の添付**: JPEG は alpha を持たないため、縮小・形式変換で canvas へ描く前に
+  不透明の白で塗ってから合成する。四隅+中央の alpha を見る検査は透明画像を誤って失敗にするので
+  廃止し、デコード成功・期待寸法・JPEG エンコード成功に加えて、白塗り後の出力ピクセルで
+  `drawImage` の無描画を検査する。出力が全体 pure white のときだけ同寸法の probe を
+  `#ff00ff` sentinel に描き、sentinel のまま・または白系と両立しない画素がある場合は拒否し、
+  白系と両立する画素だけなら出力を描き直さず受理する。`prepareAvatar` も同じ。
+  完全に不可視な全面透明画像は縮小・形式変換経路だけでなく、小さな PNG/GIF/WebP の
+  pass-through 経路でも拒否する(白紙・不可視送信に意味がない)。pass-through の検査は長辺 256 の
+  probe で alpha を見るだけで元ファイルは無変換。実ブラウザ回帰は
+  `npm run test:image-browser`(Firefox は WebDriver BiDi、Chrome は CDP。どちらも headless・
+  一時プロフィール)で、透明余白つき PNG・全面透明 PNG の拒否・pass-through の通常 PNG/
+  全面透明 PNG・不透明 pure white PNG の受理・`drawImage` no-op 強制失敗・EXIF orientation=6・
+  大画像を確かめる
+- **表示名キャッシュの viewer 分離**: 表示名/名前未取得キャッシュはプロセス共有だが
+  `(viewer, target)` キー。ネットワーク問い合わせ開始時に `ViewerScope::capture` で世代と viewer を
+  persist_lock 下で一緒に確定し、書き込みも persist_lock 下で世代を再確認する。途中でアカウントが
+  切り替わった問い合わせ結果は新しい viewer の記憶に入れない。`process_claims`・`fetch_user`・
+  みんなの投稿・リストメンバー追加で同じ scope を使う。回帰テスト:
+  `display_cache_write_is_dropped_after_session_generation_changes`
+- **既読オフ時の pending 破棄**: 既読送信をオフにしたときは現在の viewer の pending だけを捨てる
+  (`clear_pending_reads_for_viewer`)。他アカウントの pending まで消さない。viewer と設定は
+  アカウント差し替えと同じ persist_lock 下で一緒に読み、切り替え途中の組み合わせで判断しない。
+  回帰テスト: `pending_read_discard_is_scoped_to_viewer`
+- **trailing edge flush の占有回避**: 1 回の poll で送る既読は DM・グループそれぞれ
+  4 件まで。pending は末尾ほど新しいため逆順に見て最近の会話を優先し、残りは次回以降に送る。
+  回帰テスト: `e2e_dm_read_watermark_flush_is_limited_per_poll`
+
+## レビュー ラウンド 4 対応(2026-12-09)
+
+- **既読 off の即時破棄を setter 側で確定**: `set_read_receipts_core` は世代・viewer の確定から
+  設定更新・その viewer の DM/グループ pending 破棄・Vault 永続化までを同じ persist_lock
+  critical section で行う。off→on が poll 間隔内でも、off 時点で破棄済みの pending は flush に残らない。
+  さらに `mark_dm_read_core` / `mark_group_read_core` は pending に残す直前にも persist_lock 下で
+  世代と設定を再確認し、開始時はオンでも送信判断までに off へ切り替わっていた水位は pending に残さない
+  (既に送出を始めた 1 回分はネットワーク上取り消せないため、同時競合までは遡及しない)。
+  回帰テスト: `read_receipts_off_discards_pending_immediately_via_setter`
+- **ネットワーク待ち後の書き込みは世代を再確認**: `recent_page_core` は返ってきた公開投稿について、
+  世代再確認・foreign cache 投入・通知追加・Vault 永続化・公開タイムライン同期時刻の更新を
+  `record_public_page_results` の 1 つの persist_lock critical section に入れる。世代が進んでいたら
+  ページ全体を破棄する。`fetch_user_core` / `get_post_core` も foreign cache 投入前に同じ確認を行い、
+  `get_media_core` は世代と探索先を最初に同じロックで確定し、復号後の media cache 投入と返却の前に
+  persist_lock 下で再確認する(復号鍵つき参照の内容を別アカウントのプロセス内キャッシュへ残さない)。
+  回帰テスト: `generation_crossed_public_results_are_discarded`
+- **mark/note 系の原子化**: `mark_dm_read_core` / `mark_group_read_core` は世代・viewer・既読設定・
+  水位・DM 送信可否を同じ persist_lock 下で読み、`note_dm_opened_locked` / `note_group_opened_locked`
+  による opened 更新と `persist_vault_locked` もその critical section で完了する。既読送信は
+  世代を `send_dm_read_receipt` / `send_group_read_core` へ引き渡し、DM では `with_same_client`、
+  グループでは `send_group_envelope_with_gen` の最初の確定で世代を照合する。poll の trailing edge も
+  flush 開始時に確定した世代を各送信へ渡す。回帰テスト: `note_opened_write_is_dropped_after_generation_changes`
+- **pass-through 可視性検査は原寸**: 長辺 256 への縮小 probe は疎らな低 alpha ピクセルを丸め落とすため、
+  2048x2048 を上限とするタイルに分け、各タイルは拡大縮小せず原寸で描いて alpha を読む。
+  1 ピクセルでも alpha が非ゼロなら pass-through を許可し、全ピクセル 0 のときだけ拒否する。
+  検査基盤の例外時は従来どおり fail-open。ブラウザ回帰に `single-pixel-2048-pass-through` を追加
+- **prepareMedia の GIF 直返しも検査**: 5 MiB 以下の GIF はアニメーション保持のため無変換で返すが、
+  返す前に同じ可視性検査を通す(先頭フレーム判定)。全面透明 GIF は拒否し、可視 GIF は無変換で受理する。
+  デコード不能な GIF は可視性を確かめられず受信側でも描けないため、pass-through 静止画と同じく拒否する。
+  ブラウザ回帰に `transparent-gif-media-rejected` / `visible-gif-media-pass-through` を追加
+
+## レビュー ラウンド 5 対応(2026-12-09)
+
+- **既読 flush は snapshot を信用しない**: `flush_pending_read_receipts` は各送信の前に
+  persist_lock 下で世代と `read_receipts` を再確認し、off または世代不一致なら残りの
+  snapshot へ進まない。さらに DM/グループの既読送信には `SendPolicy::ReadReceipt` を付し、
+  暗号化と Vault 永続化を行う最後の persist_lock 内でも設定を再確認する。off と競合した送信は
+  暗号化前に中断し、送信済み水位として記録しない。暗号化・永続化後に off になった場合だけ、
+  取り消せない 1 件が出うる(許容される同時競合)。回帰テスト:
+  `read_receipts_off_during_flush_stops_remaining_snapshot_entries`
+- **ロック/切り替えで pending 既読を破棄**: `clear_session_caches` は現在 viewer の
+  DM/グループ pending 既読も捨てる。pending は永続化しない best-effort 状態で、次に会話を
+  開いた通常経路で再送できる。他 viewer の pending は消さない。回帰テスト:
+  `lock_and_account_switch_discard_pending_read_watermark`
+- **GIF の論理画面サイズを制限**: `prepareMedia` は pass-through/可視性検査の前に
+  `parseImageMetadata` で GIF の論理画面を読み、幅・高さのどちらかが 2048 を超えれば
+  「GIF の画面サイズが大きすぎます(2048×2048 まで)」で拒否する。巨大論理画面の GIF は
+  縮小 transcode でも browser 側の full decode メモリを抑えられないため、transcode へ回さない。
+  ブラウザ回帰に `huge-gif-media-rejected`(65535x65535 の論理画面)を追加
+
+## レビュー ラウンド 7 対応(2026-12-09)
+
+- **グループ招待の名簿変更は原子バッチ**: `GroupSession::add_members` / `Client::group_add_members` を追加し、追加予定エントリの鍵形式・重複・`members.len() + new_entries <= MAX_GROUP_MEMBERS`・エポックの桁あふれを状態変更の前にすべて検査する。招待側でも発見済み端末から新規エントリを先に確定し、満杯なら 1 件も追加しない。部分適用のロールバックはラチェット/Sender Keys の巻き戻しになりノンス再使用の危険があるため採らず、失敗しうる条件を変更前に排除する。中間エポックは配布を挟まず観測できないので、バッチでは追加件数分まとめて進める。29/32・30/32・32/32 境界は kamelio-group の単体テスト、満杯招待が名簿とエポックを変えないことは `group_invite_at_capacity_leaves_roster_and_epoch_unchanged` で確認する。
+- **端末リンク転送は登録が残る端末にだけ再送**: `process_pending_link_transfers` は pending 読み出し時と deposit 直前の両方で `own_devices` を確認する。端末リスト競合で登録が外れた端末は自分の端末として扱えないため、pending は残さず除去する(再送しないだけ残すと、後から悪意ある/古い一覧へ戻ったときに root entropy の再送が再開しうる)。解除済み・期限切れ・ロック/世代不一致の停止条件は従来どおり。スナップショットには master を含めず、deposit 直前の確認でだけ `Zeroizing` ごと写す。回帰テスト: `pending_link_transfer_is_not_resent_after_device_registration_is_lost`。
+- **最初の network commit 直前の世代確認を全送信経路に統一**: Vault 永続化後も、最初の deposit/put_object は commit 点なので、その直前に `ensure_generation_current` を挟む。対象は DM(既存)、グループ本文/既読、退出通知、`send_app_meta`、公開投稿 `publish_post_with`、招待/除去/リンク confirm(既存)。最初の commit が出た後の個別宛先失敗は、従来どおり部分配送として pending/エラー文言で扱う。世代不一致で止まった送信は network commit していない。`delete_post_with` の tombstone 後 bookkeeping も persist_lock 取得直後に世代を再確認し、不一致なら旧アカウントの後始末を新しい世代へ混ぜない。
+- **pending シード配布は端末単位の名簿不変を確認**: 発見前の `(account, device)` 名簿と critical section 内の現在名簿を比較し、変わっていれば暗号化も last_attempt 更新もせず pending を残して次回やり直す。rounds は、名簿が変わっていないことを前提に「現在名簿の全アカウントへ少なくとも 1 端末ずつ届いた」成功ラウンドだけ進める(アカウント単位。個別端末の欠損は発見エラーまたは配送失敗として成功扱いにしない)。回帰テスト: `pending_seed_distribution_retries_when_roster_changes_during_discovery`。
+- **反応のローカル状態は投稿確定と 1 トランザクション**: いいね/リポスト状態の変更を `publish_post_with` の critical section に移し、投稿連鎖・pending・my_likes/my_reposts を同じ Vault 永続化に載せる。publish が確定前に失敗した場合は mutation 自体が実行されず、確定後の配布失敗ではロールバックしない(連鎖とローカル状態を矛盾させない)。アカウント切り替え後に別アカウントへ rollback を書く経路は廃止。回帰テスト: `reaction_generation_boundary_does_not_mutate_local_state`。
+- **`PendingLinkTransfer.master` は `Zeroizing<[u8; 32]>`**: CBOR encode/decode の境界だけ一時的に bytes 化し、Vault 内の保持は Zeroizing。再送スナップショットの丸ごと clone をやめ、master の写しは実際に送る試行 1 回分だけに最小化した。
+- **未送信 DM を履歴で区別**: `StoredMessage.unsent`/`MessageInfo.unsent` を追加。自分の DM は永続化時点では unsent=true で記録し、相手側の少なくとも 1 つの配送先へ deposit できたら同じ世代のまま sent に更新する。世代不一致で最初の commit 前に止めた場合や全配送先失敗では unsent のまま残り、UI は時刻の代わりに「未送信」と表示する。既存 Vault のメッセージは CBOR `uns` を持たないので sent 扱い(後方互換)。送信成功後〜 sent 簿記前のクラッシュでは未送信に見えることがあるが、これは誤って送信済みに見せるより安全側で、outbox 再送機構は今回の範囲外。回帰テスト: `dm_generation_boundary_leaves_message_marked_unsent`。
+
+## レビュー ラウンド 6 対応(2026-12-09)
+
+- **送信系の世代境界と atomic 永続化**: `send_dm_core` は開始時に persist_lock 下で世代・
+  自分のアカウント/端末・接続先・`device_revoked` を確定し、ピア発見後は世代確認 →
+  `with_same_client` での暗号化 → 履歴追加 → `persist_vault_locked` を 1 つの critical section
+  で完了する。最初の deposit 前にも世代を再確認し、不一致なら預けない。グループ招待・
+  メンバー除去も名簿変更より先に新規/既存/除去対象の発見を済ませ、世代確認・名簿変更・
+  配布暗号化・pending 記録・Vault 永続化を同じ critical section に入れる。発見/配送に
+  失敗したメンバーは `pending_seed_groups` に明示的に残す。`process_pending_seed_distributions`
+  も pending 読み出し時に世代を確定し、各グループの暗号化前・簿記更新前に再確認する。
+  世代不一致では暗号化せず pending を旧アカウントに残す。回帰テスト:
+  `dm_send_generation_boundary_prevents_cross_account_send` /
+  `group_invite_generation_boundary_leaves_roster_unchanged` /
+  `group_remove_generation_boundary_leaves_roster_unchanged` /
+  `pending_seed_distribution_stops_at_generation_boundary`
+- **送信ゲートの共通化**: `send_gate_locked` は persist_lock 保持中に `device_revoked` と
+  実効ノードを確認する。グループ本文・招待・除去・退出・pending 配布に適用し、解除済み端末は
+  制御メッセージも暗号化しない。回帰テスト: `revoked_device_cannot_send_group_messages_or_control`
+- **端末リンク confirm のコミット点**: 新しい端末の登録と `pending_link_transfers`
+  (node/master/blob/started/last_attempt、最大 4 件、blob は 1 MiB 上限)を deposit より先に
+  Vault へ永続化する。deposit 失敗は `link transfer deposit failed` で返し、poll の
+  `process_pending_link_transfers` が同じ blob/master で再送する。再送に成功した時だけ
+  pending を外し、期限切れ・端末解除・revoke・リンクキャンセルでは秘密の再送をやめる。
+  端末一覧は `pending_transfer` を返し、UI に「転送を再送待ち」を出す。回帰テスト:
+  `link_confirm_persists_device_and_pending_transfer_before_deposit`
+- **ロックは link_join も破棄**: `clear_session_caches` は受け入れ側だけでなく参加側の
+  `JoinState` も捨てる。JoinState には端末鍵・転送チャネル・受信済みなら復号済み秘密が残るため、
+  ロック解除なしに finish を継続させない。回帰テスト: `lock_discards_link_join_state`
+- **メタ通知の送信不能を区別**: `send_app_meta` は `MetaSendOutcome::{Sent, NotSendable}` を返し、
+  ノード消失・端末解除を成功と混同しない。暗号化直前の persist_lock 内でも再確認する。
+  既読通知は NotSendable を失敗として pending に残し、通常通知は失敗相手として扱う。
+  回帰テスト: `read_receipt_meta_reports_not_sendable_when_nodes_disappear_in_race`
+- **GIF 上限は内容 sniff**: `prepareMedia` は MIME ではなく `readMetadata(file)` の
+  `format === "gif"` で論理画面 2048 上限を適用する。MIME を `image/png` 等と偽った GIF は
+  上限を回避できない。ブラウザ回帰に `huge-gif-wrong-mime-rejected` を追加。既読 flush の
+  テスト hook は DM の暗号化直前 critical section に移し、最初の policy 確認ではなく最後の
+  再確認が independent に止めることを検証する
+
+## レビュー ラウンド 8 対応(2026-12-09)
+
+- **Vault CBOR 境界の秘密は Zeroizing で伝搬**: `app_data_to_cbor` / `enforce_cbor_budget` は
+  `Zeroizing<Vec<u8>>` を返し、アプリデータのルート Value ツリーも `Zeroizing` で保持して
+  `encode_secret` に渡す。`kamelio_cbor::decode_secret_with_limits` を追加し、Vault エンベロープと
+  アプリデータの decode では値ツリーを破棄時にゼロ化する。CBOR デコーダは配列・マップの
+  partial tree をガードし、途中でデコードが失敗した場合も完了済みの子要素をゼロ化する。
+  端末リンクへ送る `transfer_app_data` も `Zeroizing<Vec<u8>>` で受け渡す。回帰テスト:
+  `pending_link_transfer_master_survives_secret_cbor_roundtrip`
+- **定期再公開は最初の put 直前に世代を再確認**: `refresh_own_posts` は検証済みバイトを得た後の
+  最初の `put_object` 前、および削除マーカー投入経路でも `ensure_generation_current` を通す。
+  `refresh_own_media` は目録・断片の取得後に同じ確認を行い、`put_objects` は `expect_gen` を必須にして
+  最初の投入成功まで API 側でも照合する。一度 commit できた後の残りの複製は中断しない
+  (欠損した半端な保管を増やさない)。回帰テスト:
+  `post_refresh_generation_boundary_blocks_first_put` /
+  `media_refresh_generation_boundary_blocks_first_put`
+- **反応の no-op 判定は確定 critical section で再検査**: `publish_post_with_impl` は persist_lock の
+  内側で評価する `local_check` を受け取り、false なら投稿・ローカル mutation を行わず no-op 成功とする。
+  いいね/リポストはロック外の事前判定を残しつつ、同じ判定を確定前に再評価するため、並行した
+  2 件の同じ反応が両方 commit しない。二重実行の返り値は従来どおり no-op 成功。回帰テスト:
+  `concurrent_duplicate_like_commits_once`
+- **unfollow/remove_contact の mutation を世代・persist_lock で保護**: 連絡先変更は
+  `update_contacts_for_gen` で persist_lock 取得 → 世代確認 → mutation → `persist_vault_locked`
+  の 1 critical section に入れる。世代不一致なら連絡先を変更せず、変更が確定した場合だけ
+  unfollow 通知を spawn する(送信側でも従来どおり世代を照合)。回帰テスト:
+  `contact_mutation_generation_boundary`

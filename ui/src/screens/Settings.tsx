@@ -1259,7 +1259,10 @@ function DevicesSection() {
       {(view?.devices ?? []).map((d) => (
         <div key={d.device} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, backgroundColor: "var(--surface)", borderRadius: 12, padding: "8px 12px", marginBottom: 8 }}>
           <div style={{ minWidth: 0 }}>
-            <div style={{ fontWeight: 700, fontSize: 15 }}>{d.this ? "この端末" : "リンク済みの端末"}</div>
+            <div style={{ fontWeight: 700, fontSize: 15 }}>
+              {d.this ? "この端末" : "リンク済みの端末"}
+              {d.pending_transfer ? <span style={{ color: "var(--text-secondary)", fontSize: 12, fontWeight: 400 }}> · 転送を再送待ち</span> : null}
+            </div>
             <div style={{ color: "var(--text-secondary)", fontSize: 12, fontFamily: "ui-monospace, Consolas, monospace" }}>
               {d.device.slice(0, 16)}
               {d.added > 0 ? ` · ${shortDate(d.added)}から` : ""}

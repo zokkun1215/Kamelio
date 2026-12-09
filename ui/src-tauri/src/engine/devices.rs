@@ -136,6 +136,8 @@ pub struct DeviceInfo {
     pub device: String,
     pub this: bool,
     pub added: u64,
+    /// 端末は登録済みだが、リンク転送の預け入れが未完了。
+    pub pending_transfer: bool,
 }
 
 #[derive(Serialize)]
@@ -157,11 +159,16 @@ pub fn list_devices(state: tauri::State<AppState>) -> Result<DevicesView, String
         device: own,
         this: true,
         added: created,
+        pending_transfer: false,
     }];
     devices.extend(d.own_devices.iter().map(|o| DeviceInfo {
         device: o.device_hex.clone(),
         this: false,
         added: o.added,
+        pending_transfer: d
+            .pending_link_transfers
+            .iter()
+            .any(|p| p.device_hex == o.device_hex),
     }));
     Ok(DevicesView {
         devices,
@@ -187,6 +194,8 @@ pub(crate) fn revoke_device_core(state: &AppState, device: String) -> Result<(),
         let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
         with_app_data(state, |d| {
             d.own_devices.retain(|o| o.device_hex != hex);
+            // 未配送のリンク転送も取り消す。解除した端末へ秘密を届けない。
+            d.pending_link_transfers.retain(|p| p.device_hex != hex);
             if !d.revoked_devices.contains(&hex) {
                 d.revoked_devices.push(hex.clone());
             }
@@ -810,7 +819,7 @@ pub(crate) fn link_accept_poll_core(state: &AppState) -> Result<LinkStatus, Stri
 }
 
 /// 転送するアプリデータ(連絡先・ノード・プロフィール・ブロック・最近の DM など)。
-fn transfer_app_data(d: &AppData, this_device: OwnDevice) -> Vec<u8> {
+fn transfer_app_data(d: &AppData, this_device: OwnDevice) -> Zeroizing<Vec<u8>> {
     let mut t = AppData::new();
     t.nodes = d.nodes.clone();
     t.discovered_nodes = d.discovered_nodes.clone();
@@ -850,7 +859,7 @@ fn transfer_app_data(d: &AppData, this_device: OwnDevice) -> Vec<u8> {
             return if bytes.len() <= MAX_TRANSFER_APP_BYTES {
                 bytes
             } else {
-                Vec::new()
+                Zeroizing::new(Vec::new())
             };
         }
     }
@@ -862,12 +871,29 @@ pub fn link_accept_confirm(
     app: tauri::AppHandle,
     state: tauri::State<AppState>,
 ) -> Result<(), String> {
-    link_accept_confirm_core(&state)?;
-    spawn_publish(&app);
-    Ok(())
+    let result = link_accept_confirm_core(&state);
+    // 端末登録は Vault への永続化をコミット点にする。転送の預け入れだけに
+    // 失敗した場合も、登録済みの端末リストは公開し直す。
+    let committed = result
+        .as_ref()
+        .err()
+        .is_some_and(|e| e == LINK_TRANSFER_DEPOSIT_FAILED);
+    if result.is_ok() || committed {
+        spawn_publish(&app);
+    }
+    result
 }
 
+pub(crate) const LINK_TRANSFER_DEPOSIT_FAILED: &str = "link transfer deposit failed";
+
 pub(crate) fn link_accept_confirm_core(state: &AppState) -> Result<(), String> {
+    link_accept_confirm_core_with(state, rdv_deposit)
+}
+
+pub(crate) fn link_accept_confirm_core_with(
+    state: &AppState,
+    deposit: impl FnOnce(&AppState, &str, &[u8; 32], &[u8]) -> Result<(), String>,
+) -> Result<(), String> {
     let (node, k, gen) = {
         let g = state.link_accept.lock().map_err(|_| "lock poisoned")?;
         let a = g.as_ref().ok_or("no link in progress")?;
@@ -929,7 +955,7 @@ pub(crate) fn link_accept_confirm_core(state: &AppState) -> Result<(), String> {
                         ),
                     ),
                     ("entropy", kamelio_cbor::Value::bytes(entropy.to_vec())),
-                    ("app", kamelio_cbor::Value::bytes(app_bytes)),
+                    ("app", kamelio_cbor::Value::bytes(app_bytes.to_vec())),
                 ])))
                 .map_err(|_| "encode failed".to_string())?,
             );
@@ -948,45 +974,241 @@ pub(crate) fn link_accept_confirm_core(state: &AppState) -> Result<(), String> {
         }
     };
     let mj = rdv_master(&k, "j")?;
-    rdv_deposit(state, &node, &mj, &blob)?;
-    // 新しい端末を自分の端末として覚え、端末リストに載せて出し直す。
+    let device_hex = hex_encode(&new_entry.device_id);
+    // 先に新しい端末の登録と「登録済み・転送未配送」の状態を Vault に永続化する。
+    // これをコミット点にすることで、deposit 中の切り替え・クラッシュでも秘密だけが
+    // 届いて旧端末に記録が残らない状態を作らない。
     {
         let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
         if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
             return Err("account switched".into());
         }
-        let hex = hex_encode(&new_entry.device_id);
         with_app_data(state, |d| {
-            d.revoked_devices.retain(|r| *r != hex);
-            d.own_devices.retain(|o| o.device_hex != hex);
+            if d.device_revoked {
+                return Err("device revoked".to_string());
+            }
+            d.revoked_devices.retain(|r| *r != device_hex);
+            d.own_devices.retain(|o| o.device_hex != device_hex);
             d.own_devices.push(own_of(&new_entry, now));
+            d.pending_link_transfers
+                .retain(|p| p.device_hex != device_hex);
+            d.pending_link_transfers.push(crate::engine::PendingLinkTransfer {
+                node: node.clone(),
+                master: mj.clone(),
+                blob: blob.clone(),
+                device_hex: device_hex.clone(),
+                started: now,
+                last_attempt: now,
+            });
+            if d.pending_link_transfers.len() > 4 {
+                let drop = d.pending_link_transfers.len() - 4;
+                d.pending_link_transfers.drain(..drop);
+            }
             super::social::push_notif(
                 d,
                 Notif {
-                    id: format!("device_linked:{hex}"),
+                    id: format!("device_linked:{device_hex}"),
                     kind: "device_linked".into(),
                     actor_hex: String::new(),
                     post_key: String::new(),
-                    text: hex.clone(),
+                    text: device_hex.clone(),
                     at: now,
                 },
             );
-        })?;
+            Ok(())
+        })
+        .and_then(|r| r)?;
         crate::persist_vault_locked(state)?;
     }
-    if let Ok(mut g) = state.link_accept.lock() {
-        if let Some(a) = g.as_mut() {
-            a.done = true;
-            a.channel = None;
+    // deposit の直前にも世代を確かめる。切り替え済みなら旧アカウントの秘密を
+    // 新しい操作の流れで預けない(永続化済みの pending は旧アカウントに残る)。
+    {
+        let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
+        if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
+            return Err("account switched".into());
+        }
+    }
+    if let Err(e) = deposit(state, &node, &mj, &blob) {
+        let _ = e;
+        return Err(LINK_TRANSFER_DEPOSIT_FAILED.into());
+    }
+    // 届いた。pending と対話状態を同じ世代のまま片付ける。片付けの永続化に
+    // 失敗しても配送は済んでいるため、利用者には成功を返す(再送は冪等)。
+    if let Ok(_persist) = state.persist_lock.lock() {
+        if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) == gen {
+            let _ = with_app_data(state, |d| {
+                d.pending_link_transfers
+                    .retain(|p| p.device_hex != device_hex);
+            })
+            .and_then(|_| crate::persist_vault_locked(state));
+            if let Ok(mut g) = state.link_accept.lock() {
+                if let Some(a) = g.as_mut() {
+                    a.done = true;
+                    a.channel = None;
+                }
+            }
         }
     }
     Ok(())
 }
 
+/// 登録済みだが転送未配送の端末リンクを再送する。失敗しても poll 全体は落とさない。
+pub(crate) fn process_pending_link_transfers(state: &AppState) {
+    struct Snapshot {
+        node: String,
+        blob: Vec<u8>,
+        device_hex: String,
+        started: u64,
+        last_attempt: u64,
+    }
+
+    let now = now();
+    // スナップショットには master を含めない(共有秘密の写しを増やさない)。
+    // 登録が消えた端末への再送はここで止め、pending も除去する。端末一覧の競合で
+    // 登録が外れた以上、その端末は自分の端末として扱えず、root entropy を送り続ける
+    // 正当な根拠がないため(設計判断: pending は残さず除去)。
+    let (gen, pending) = {
+        let Ok(_persist) = state.persist_lock.lock() else {
+            return;
+        };
+        let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
+        let mut revoked = false;
+        let mut changed = false;
+        let snapshot = {
+            let Ok(mut d) = state.app_data.lock() else {
+                return;
+            };
+            if d.device_revoked {
+                // 解除済みの端末からはアカウント秘密を送らない。未配送分は取り消す。
+                revoked = true;
+                changed = !d.pending_link_transfers.is_empty();
+                d.pending_link_transfers.clear();
+                None
+            } else {
+                let before = d.pending_link_transfers.len();
+                let registered: std::collections::HashSet<String> = d
+                    .own_devices
+                    .iter()
+                    .map(|o| o.device_hex.clone())
+                    .collect();
+                d.pending_link_transfers
+                    .retain(|p| registered.contains(&p.device_hex));
+                changed = changed || d.pending_link_transfers.len() != before;
+                if d.pending_link_transfers.is_empty() {
+                    None
+                } else {
+                    Some(
+                        d.pending_link_transfers
+                            .iter()
+                            .map(|p| Snapshot {
+                                node: p.node.clone(),
+                                blob: p.blob.clone(),
+                                device_hex: p.device_hex.clone(),
+                                started: p.started,
+                                last_attempt: p.last_attempt,
+                            })
+                            .collect::<Vec<_>>(),
+                    )
+                }
+            }
+        };
+        if changed {
+            let _ = crate::persist_vault_locked(state);
+        }
+        if revoked {
+            return;
+        }
+        let Some(pending) = snapshot else {
+            return;
+        };
+        (gen, pending)
+    };
+    for p in pending {
+        let expired = p.started != 0 && now.saturating_sub(p.started) > LINK_TTL_SECS;
+        let remove = |state: &AppState| {
+            if let Ok(_persist) = state.persist_lock.lock() {
+                if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) == gen {
+                    let _ = with_app_data(state, |d| {
+                        d.pending_link_transfers
+                            .retain(|x| x.device_hex != p.device_hex);
+                    })
+                    .and_then(|_| crate::persist_vault_locked(state));
+                }
+            }
+        };
+        if expired {
+            // 転送の有効期限を過ぎたら秘密の再送はやめる。登録済み端末は
+            // 利用者が端末一覧から解除できる。
+            remove(state);
+            continue;
+        }
+        if p.last_attempt != 0 && now.saturating_sub(p.last_attempt) < RDV_RESEND_SECS {
+            continue;
+        }
+        // deposit 直前に、世代・対象端末の登録・pending の存在を同じ persist_lock
+        // の下で確かめる。master の写しはこの 1 回だけ(network 待ちにロックを持ち越せない
+        // ため、ロック内の実体を参照したまま送ることはしない)。
+        let master = {
+            let Ok(_persist) = state.persist_lock.lock() else {
+                return;
+            };
+            if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
+                return;
+            }
+            let Ok(d) = state.app_data.lock() else {
+                return;
+            };
+            let registered = d.own_devices.iter().any(|o| o.device_hex == p.device_hex);
+            if !registered {
+                None
+            } else {
+                d.pending_link_transfers
+                    .iter()
+                    .find(|x| x.device_hex == p.device_hex)
+                    .map(|x| x.master.clone())
+            }
+        };
+        let Some(master) = master else {
+            remove(state);
+            continue;
+        };
+        if rdv_deposit(state, &p.node, &master, &p.blob).is_ok() {
+            remove(state);
+        } else if let Ok(_persist) = state.persist_lock.lock() {
+            if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
+                return;
+            }
+            let _ = with_app_data(state, |d| {
+                if let Some(x) = d
+                    .pending_link_transfers
+                    .iter_mut()
+                    .find(|x| x.device_hex == p.device_hex)
+                {
+                    x.last_attempt = now;
+                }
+            })
+            .and_then(|_| crate::persist_vault_locked(state));
+        }
+    }
+}
+
 #[tauri::command]
 pub fn link_accept_cancel(state: tauri::State<AppState>) {
-    if let Ok(mut g) = state.link_accept.lock() {
-        *g = None;
+    let device_hex = if let Ok(mut g) = state.link_accept.lock() {
+        g.take()
+            .and_then(|a| a.qr.map(|qr| hex_encode(&qr.device_id)))
+    } else {
+        None
+    };
+    // confirm が端末登録まで進んだあと deposit に失敗していた場合、キャンセルは
+    // 未配送の転送も取り消す。登録済み端末自体は利用者が端末一覧から解除できる。
+    if let Some(hex) = device_hex {
+        if let Ok(_persist) = state.persist_lock.lock() {
+            let _ = with_app_data(&state, |d| {
+                d.pending_link_transfers.retain(|p| p.device_hex != hex);
+            })
+            .and_then(|_| crate::persist_vault_locked(&state));
+        }
     }
 }
 

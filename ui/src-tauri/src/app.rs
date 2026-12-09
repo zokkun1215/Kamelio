@@ -155,13 +155,35 @@ fn clear_session_caches(state: &AppState) {
     if let Ok(mut a) = state.link_accept.lock() {
         *a = None;
     }
+    // 参加側の JoinState にも端末鍵・転送チャネル・受信済みなら復号済みの
+    // アカウント秘密が残る。ロックでメモリの秘密を消す意味を保つため、
+    // 進行中のリンクは捨ててロック解除後に最初からやり直させる。
+    if let Ok(mut j) = state.link_join.lock() {
+        *j = None;
+    }
     if let Ok(mut r) = state.root_vk_cache.lock() {
         r.clear();
     }
     if let Ok(mut dl) = state.device_list_cache.lock() {
         dl.clear();
     }
-    engine::extras::forget_identities();
+    // 表示名の一時記憶は viewer(見ているアカウント)ごとに分かれている。
+    // 切り替え・ロックで消すのは現在のアカウントの分だけにし、並行して動く
+    // 別の AppState(テスト)や他のアカウントの記憶まで消さない。
+    let viewer_hex = state.client.lock().ok().and_then(|c| {
+        c.as_ref().map(|client| {
+            client
+                .account()
+                .account_id()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        })
+    });
+    if let Some(viewer_hex) = viewer_hex {
+        engine::extras::forget_identities(&viewer_hex);
+        engine::clear_pending_reads_for_viewer(&viewer_hex);
+    }
 }
 
 /// アクティブな Vault のパスを返す。

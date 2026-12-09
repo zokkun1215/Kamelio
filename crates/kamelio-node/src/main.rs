@@ -171,6 +171,19 @@ fn apply_deny_list(node: &Arc<Mutex<MailboxNode>>, path: &std::path::Path) -> Op
     }
 }
 
+/// 値を取るフラグの値を読む。値が無いときだけでなく、次のトークンが
+/// 別のフラグなら値とみなさずに拒否する(`--advertise --register-pow` のように
+/// 安全設定のフラグを値として食い違え、黙って無効化しない)。
+fn required_value(flag: &str, description: &str, args: &mut impl Iterator<Item = String>) -> String {
+    match args.next() {
+        Some(v) if !v.starts_with("--") => v,
+        _ => {
+            eprintln!("kamelio-node: {flag} requires {description}");
+            std::process::exit(2);
+        }
+    }
+}
+
 fn main() {
     let mut listen = "127.0.0.1:9393".to_string();
     let mut seeds: Vec<String> = Vec::new();
@@ -192,53 +205,55 @@ fn main() {
     while let Some(a) = args.next() {
         match a.as_str() {
             "--seed" => {
-                if let Some(v) = args.next() {
-                    seeds.push(v);
-                }
+                let v = required_value("--seed", "a host:port", &mut args);
+                seeds.push(v);
             }
-            "--advertise" => advertise = args.next(),
+            "--advertise" => {
+                advertise = Some(required_value("--advertise", "a host:port", &mut args));
+            }
             "--onion" => {
-                if let Some(v) = args.next() {
-                    onion_nick = Some(v);
+                onion_nick = Some(required_value("--onion", "a nickname", &mut args));
+            }
+            "--register-pow" => {
+                let v = required_value("--register-pow", "a number of bits (e.g. 20)", &mut args);
+                match v.parse::<u8>() {
+                    Ok(b) if b <= kamelio_delivery::pow::MAX_NODE_POW_BITS => register_pow = b,
+                    Ok(b) => {
+                        // 上限を超えるとクライアントが応じず、誰も登録できなくなる。
+                        eprintln!(
+                            "kamelio-node: --register-pow {b} is too large (max {})",
+                            kamelio_delivery::pow::MAX_NODE_POW_BITS
+                        );
+                        std::process::exit(2);
+                    }
+                    Err(_) => {
+                        eprintln!("kamelio-node: --register-pow must be a number of bits (e.g. 20)");
+                        std::process::exit(2);
+                    }
                 }
             }
-            "--register-pow" => match args.next().and_then(|v| v.parse::<u8>().ok()) {
-                Some(b) if b <= kamelio_delivery::pow::MAX_NODE_POW_BITS => register_pow = b,
-                Some(b) => {
-                    // 上限を超えるとクライアントが応じず、誰も登録できなくなる。
-                    eprintln!(
-                        "kamelio-node: --register-pow {b} is too large (max {})",
-                        kamelio_delivery::pow::MAX_NODE_POW_BITS
-                    );
-                    std::process::exit(2);
-                }
-                None => {
-                    eprintln!("kamelio-node: --register-pow requires a number of bits (e.g. 20)");
-                    std::process::exit(2);
-                }
-            },
-            "--deny-list" => match args.next() {
-                Some(v) => deny_path = Some(std::path::PathBuf::from(v)),
-                None => {
-                    eprintln!("kamelio-node: --deny-list requires a file path");
-                    std::process::exit(2);
-                }
-            },
-            "--state" => match args.next() {
-                Some(v) => state_path = Some(std::path::PathBuf::from(v)),
-                None => {
-                    // 値がないまま起動すると、保存されていると誤解したままメモリだけで動く。
-                    eprintln!("kamelio-node: --state requires a file path");
-                    std::process::exit(2);
-                }
-            },
-            "--web-root" => match args.next() {
-                Some(v) => http.web_root = Some(std::path::PathBuf::from(v)),
-                None => {
-                    eprintln!("kamelio-node: --web-root requires a directory");
-                    std::process::exit(2);
-                }
-            },
+            "--deny-list" => {
+                deny_path = Some(std::path::PathBuf::from(required_value(
+                    "--deny-list",
+                    "a file path",
+                    &mut args,
+                )));
+            }
+            "--state" => {
+                // 値がないまま起動すると、保存されていると誤解したままメモリだけで動く。
+                state_path = Some(std::path::PathBuf::from(required_value(
+                    "--state",
+                    "a file path",
+                    &mut args,
+                )));
+            }
+            "--web-root" => {
+                http.web_root = Some(std::path::PathBuf::from(required_value(
+                    "--web-root",
+                    "a directory",
+                    &mut args,
+                )));
+            }
             "--gateway" => http.gateway = true,
             "--web-isolated" => http.isolated = true,
             "--gateway-private" => {
@@ -246,9 +261,12 @@ fn main() {
                 http.gateway_private = true;
             }
             "--gossip-interval" => {
-                if let Some(v) = args.next() {
-                    if let Ok(n) = v.parse() {
-                        interval = n;
+                let v = required_value("--gossip-interval", "seconds", &mut args);
+                match v.parse() {
+                    Ok(n) => interval = n,
+                    Err(_) => {
+                        eprintln!("kamelio-node: --gossip-interval must be a number of seconds");
+                        std::process::exit(2);
                     }
                 }
             }
@@ -256,7 +274,12 @@ fn main() {
                 listen = a;
                 positional_taken = true;
             }
-            _ => {}
+            _ => {
+                // タイプミスしたフラグを黙って無視すると、--register-pow 等の安全弁が
+                // 外れたまま稼働する事故になる。未知の引数は起動を拒否する。
+                eprintln!("kamelio-node: unknown argument: {a}");
+                std::process::exit(2);
+            }
         }
     }
 

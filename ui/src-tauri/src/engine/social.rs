@@ -337,7 +337,7 @@ pub(crate) fn identity_of(d: &AppData, hex: &str, self_hex: &str) -> (String, St
             c.avatar.clone(),
             contact_verified(c),
         ),
-        None => match extras::cached_identity(hex) {
+        None => match extras::cached_identity(self_hex, hex) {
             Some((name, avatar)) if !name.is_empty() => (name, avatar, false),
             _ => match extras::account_known_name(d, hex) {
                 Some(name) => (name, String::new(), false),
@@ -612,6 +612,52 @@ fn remember_foreign(state: &AppState, posts: &[CachedPost]) {
     }
 }
 
+/// ネットワーク取得した投稿をキャッシュに入れる前の世代確認。
+/// 操作の開始時のアカウントと現在のアカウントが違うなら結果を捨てる。
+fn remember_foreign_for_viewer(
+    state: &AppState,
+    scope: &ViewerScope,
+    posts: &[CachedPost],
+) -> Result<(), String> {
+    if posts.is_empty() {
+        return Ok(());
+    }
+    let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
+    if !scope.is_current(state) {
+        return Err(ACCOUNT_SWITCHED.into());
+    }
+    remember_foreign(state, posts);
+    Ok(())
+}
+
+/// 「みんなの投稿」の取得結果(キャッシュ投入・通知・Vault 永続化)を、
+/// 世代の再確認と同じ persist_lock critical section で確定する。
+fn record_public_page_results(
+    state: &AppState,
+    scope: &ViewerScope,
+    posts: &[CachedPost],
+    mark_public_sync: bool,
+) -> Result<(), String> {
+    let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
+    if !scope.is_current(state) {
+        return Err(ACCOUNT_SWITCHED.into());
+    }
+    remember_foreign(state, posts);
+    let added = with_app_data(state, |d| {
+        let before = d.notifications.len();
+        let last = d.notifications.last().map(|n| n.id.clone());
+        notify_from_posts(d, &scope.viewer_hex, posts);
+        d.notifications.len() != before || d.notifications.last().map(|n| n.id.clone()) != last
+    })?;
+    if added {
+        crate::persist_vault_locked(state)?;
+    }
+    if mark_public_sync {
+        LAST_PUBLIC_SYNC.store(now(), std::sync::atomic::Ordering::Relaxed);
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // 投稿の発行
 // ---------------------------------------------------------------------------
@@ -692,6 +738,11 @@ fn distribute_to(state: &AppState, nodes: &[String], job: &PostDistribution) -> 
     }
 }
 
+type PostLocalUpdate = Box<dyn FnOnce(&mut AppData)>;
+/// 確定直前の状態検査(永続化ロックの内側で評価する)。
+/// false なら投稿を作らず no-op 成功とする。
+type PostLocalCheck = Box<dyn FnOnce(&AppData) -> bool>;
+
 /// 投稿を確定(永続化)してから配布する。
 ///
 /// 配布は直通で届くノードへ並行して行い、1 つでも置けたらすぐ返す。Tor 経由のノード
@@ -717,6 +768,22 @@ pub(crate) fn publish_post_with(
     expect_gen: Option<u64>,
     extra_targets: &[AccountId],
 ) -> Result<Published, String> {
+    publish_post_with_impl(state, body, refs, app, expect_gen, extra_targets, None, None, || {})?
+        .ok_or_else(|| "post suppressed".to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn publish_post_with_impl(
+    state: &AppState,
+    body: &str,
+    refs: Vec<String>,
+    app: Option<&tauri::AppHandle>,
+    expect_gen: Option<u64>,
+    extra_targets: &[AccountId],
+    local_check: Option<PostLocalCheck>,
+    local_update: Option<PostLocalUpdate>,
+    before_critical: impl FnOnce(),
+) -> Result<Option<Published>, String> {
     let own = own_node_addrs(state);
     let now = now();
     let (post_bytes, cached, account, device, seq, gen, nodes, targets, flying) = {
@@ -744,6 +811,16 @@ pub(crate) fn publish_post_with(
         if nodes.is_empty() {
             return Err("no nodes configured".into());
         }
+        // ローカル状態に依存する操作(反応など)は、確定トランザクションと同じ
+        // persist_lock の内側で再検査する。ロックの外での事前判定だけだと、
+        // 並んだ 2 つの操作がどちらも古い状態を見て mutation に進みうる。
+        if let Some(check) = local_check {
+            let proceed = with_app_data(state, |d| check(d))?;
+            if !proceed {
+                return Ok(None);
+            }
+        }
+        before_critical();
         let (bytes, cached, account, device, seq) = with_same_client(state, gen, |c| {
             let bytes = c
                 .publish_post_with_refs(body, visibility, refs.clone(), now)
@@ -789,6 +866,11 @@ pub(crate) fn publish_post_with(
                     placed: false,
                 },
             );
+            // 反応状態などのローカル更新も同じ永続化トランザクションに載せる。
+            // ここまで来た後は配布の成否でロールバックしない(投稿連鎖と状態が分かれない)。
+            if let Some(update) = local_update {
+                update(d);
+            }
         })?;
         // 連鎖状態を先に永続化する。失敗したら配布しない。
         crate::persist_vault_locked(state)?;
@@ -800,13 +882,19 @@ pub(crate) fn publish_post_with(
         )
     };
     let key = cached_key(&cached);
+    if let Err(e) = ensure_generation_current(state, gen) {
+        if flying {
+            end_in_flight(&key);
+        }
+        return Err(e);
+    }
     if !flying {
         // 既に配り直しが扱っている(そちらが配布と通知を済ませて待ち行列から外す)。
-        return Ok(Published {
+        return Ok(Some(Published {
             cached,
             distributed: false,
             bytes: post_bytes,
-        });
+        }));
     }
     let job = PostDistribution {
         account,
@@ -840,11 +928,11 @@ pub(crate) fn publish_post_with(
     if distributed == 0 {
         // 待ち行列に残したので、ポーリングの度に配布と通知をやり直す(flush_pending_posts)。
         end_in_flight(&key);
-        return Ok(Published {
+        return Ok(Some(Published {
             cached,
             distributed: false,
             bytes: post_bytes,
-        });
+        }));
     }
     // 投稿がノードに置けてから知らせる(相手はノードから取って確かめる)。通知を送り終えたら
     // 待ち行列から外す(送る前に落ちたら、次のポーリングで配布からやり直す)。
@@ -872,11 +960,11 @@ pub(crate) fn publish_post_with(
         }
         None => finish(state),
     }
-    Ok(Published {
+    Ok(Some(Published {
         cached,
         distributed: true,
         bytes: post_bytes,
-    })
+    }))
 }
 
 /// 配布できていない自分の投稿(待ち行列)を配り直し、置けたものの通知を送る。
@@ -1104,8 +1192,9 @@ pub(crate) fn send_notices(
             notice: Some(key.to_string()),
             ..Default::default()
         };
-        match send_app_meta(state, gen, t, meta) {
-            Ok(()) => {}
+        match send_app_meta(state, gen, t, meta, SendPolicy::Normal) {
+            Ok(MetaSendOutcome::Sent) => {}
+            Ok(MetaSendOutcome::NotSendable) => failed.push(*t),
             Err(e) if e == ACCOUNT_SWITCHED => {
                 failed.extend_from_slice(&targets[i..]);
                 return failed;
@@ -1222,6 +1311,16 @@ fn react_post_with(
     action: String,
     app: Option<&tauri::AppHandle>,
 ) -> Result<(), String> {
+    react_post_with_impl(state, key, action, app, || {})
+}
+
+pub(crate) fn react_post_with_impl(
+    state: &AppState,
+    key: String,
+    action: String,
+    app: Option<&tauri::AppHandle>,
+    before_publish: impl FnOnce(),
+) -> Result<(), String> {
     let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
     let key = key.trim().to_ascii_lowercase();
     parse_post_key(&key).ok_or("bad post key")?;
@@ -1233,53 +1332,54 @@ fn react_post_with(
         _ => return Err("bad action".into()),
     };
     let is_like = matches!(action.as_str(), "like" | "unlike");
-    // 既に同じ状態なら何もしない(連鎖に無駄な投稿を足さない)。
-    let already = with_app_data(state, |d| {
-        let set = if is_like { &d.my_likes } else { &d.my_reposts };
-        set.contains(&key) == add
-    })?;
+    // no-op 判定は世代と同じ persist_lock の下で行う。切り替わっていたら
+    // 旧アカウントの状態を触らない。
+    let already = {
+        let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
+        ensure_generation_locked(state, gen)?;
+        with_app_data(state, |d| {
+            let set = if is_like { &d.my_likes } else { &d.my_reposts };
+            set.contains(&key) == add
+        })?
+    };
     if already {
         return Ok(());
     }
-    // 手元の状態は投稿の確定と一緒に永続化する(publish_post_core の永続化に載る)。
-    with_app_data(state, |d| {
-        let set = if is_like {
-            &mut d.my_likes
-        } else {
-            &mut d.my_reposts
-        };
-        set.retain(|k| *k != key);
-        if add {
-            set.insert(0, key.clone());
-            set.truncate(MAX_REACTIONS);
-        }
-    })?;
-    // 確定していれば(配布できなかった分も後で置き直される)成功。
-    match publish_post_with(
+    // テストはここで並行操作を両方通過させられる。本番では no-op。
+    before_publish();
+    // ローカルの反応状態は publish の critical section 内で更新し、投稿連鎖の確定と
+    // 1 つの Vault 永続化トランザクションにする。no-op 判定も同じ critical section で
+    // 再検査する(事前判定だけでは、並んだ 2 件の反応が両方 mutation に進みうる)。
+    // publish が確定前に失敗した場合は mutation 自体が実行されず、配布だけの失敗では
+    // ロールバックしない(投稿と状態を矛盾させない)。
+    let mutation_key = key.clone();
+    let check_key = key.clone();
+    publish_post_with_impl(
         state,
         "",
         vec![format!("{prefix}{key}")],
         app,
         Some(gen),
         &[],
-    ) {
-        Ok(_) => Ok(()),
-        Err(e) => {
-            // 確定できなかったので手元の状態を戻す。
-            let _ = with_app_data(state, |d| {
-                let set = if is_like {
-                    &mut d.my_likes
-                } else {
-                    &mut d.my_reposts
-                };
-                set.retain(|k| *k != key);
-                if !add {
-                    set.insert(0, key.clone());
-                }
-            });
-            Err(e)
-        }
-    }
+        Some(Box::new(move |d: &AppData| {
+            let set = if is_like { &d.my_likes } else { &d.my_reposts };
+            set.contains(&check_key) != add
+        })),
+        Some(Box::new(move |d: &mut AppData| {
+            let set = if is_like {
+                &mut d.my_likes
+            } else {
+                &mut d.my_reposts
+            };
+            set.retain(|k| *k != mutation_key);
+            if add {
+                set.insert(0, mutation_key.clone());
+                set.truncate(MAX_REACTIONS);
+            }
+        })),
+        || {},
+    )?;
+    Ok(())
 }
 
 /// ブックマークの切り替え(手元だけ。相手にもノードにも知られない)。戻り値は新しい状態。
@@ -1403,9 +1503,10 @@ pub fn get_post(key: String, state: tauri::State<AppState>) -> Result<Option<Pos
 }
 
 pub(crate) fn get_post_core(state: &AppState, key: String) -> Result<Option<PostInfo>, String> {
+    let scope = ViewerScope::capture(state)?;
+    let self_hex = scope.viewer_hex.clone();
     let key = key.trim().to_ascii_lowercase();
     let k = parse_post_key(&key).ok_or("bad post key")?;
-    let self_hex = with_client(state, |c| Ok(hex_encode(&c.account().account_id())))?;
     let local = {
         let d = state.app_data.lock().map_err(|_| "lock poisoned")?;
         if d.blocked.contains(&hex_encode(&k.author)) {
@@ -1425,7 +1526,7 @@ pub(crate) fn get_post_core(state: &AppState, key: String) -> Result<Option<Post
                 .map(|d| search_nodes(&d, &own))?;
             match fetch_single_post(state, &nodes, &k) {
                 Some(p) => {
-                    remember_foreign(state, std::slice::from_ref(&p));
+                    remember_foreign_for_viewer(state, &scope, std::slice::from_ref(&p))?;
                     p
                 }
                 None => return Ok(None),
@@ -1512,7 +1613,8 @@ pub fn fetch_user(account: String, state: tauri::State<AppState>) -> Result<User
 pub(crate) fn fetch_user_core(state: &AppState, account: String) -> Result<UserView, String> {
     let (hex, invite_nodes) = parse_invite(&account).ok_or("invalid account id")?;
     let acc = hex_to_account(&hex).ok_or("invalid account id")?;
-    let self_hex = with_client(state, |c| Ok(hex_encode(&c.account().account_id())))?;
+    let scope = ViewerScope::capture(state)?;
+    let self_hex = scope.viewer_hex.as_str();
     let own = own_node_addrs(state);
     let mut nodes = state
         .app_data
@@ -1585,7 +1687,9 @@ pub(crate) fn fetch_user_core(state: &AppState, account: String) -> Result<UserV
                     .filter(|r| media::is_image_ref(r))
                     .unwrap_or_default(),
             );
-            extras::remember_identity(&hex, &n, &a);
+            if !n.is_empty() {
+                remember_display_for_viewer(state, &scope, &hex, &n, &a);
+            }
             profile = Some((n, b, a));
         }
         if let Some(list) = device_vk(state, &mut conns, &acc).filter(|l| now() < l.expires_at) {
@@ -1621,9 +1725,9 @@ pub(crate) fn fetch_user_core(state: &AppState, account: String) -> Result<UserV
             }
         }
     }
-    remember_foreign(state, &fetched);
+    remember_foreign_for_viewer(state, &scope, &fetched)?;
     let d = state.app_data.lock().map_err(|_| "lock poisoned")?;
-    let mut agg = aggregate(&d, &self_hex);
+    let mut agg = aggregate(&d, self_hex);
     // 取ってきた中にある本人の削除の投稿も効かせる(フォローしていない相手の削除は手元の
     // 集計に入っていない。削除の印に置き換わっていないノードから元の投稿を得ることがある)。
     for p in &fetched {
@@ -1640,7 +1744,7 @@ pub(crate) fn fetch_user_core(state: &AppState, account: String) -> Result<UserV
         .chain(d.timeline.iter().filter(|p| p.author_hex == hex))
         .filter(|p| seen.insert(p.id.clone()))
         .filter(|p| displayable(p, &agg))
-        .map(|p| post_info(&d, p, &self_hex, &agg))
+        .map(|p| post_info(&d, p, self_hex, &agg))
         .collect();
     posts.sort_by_key(|p| std::cmp::Reverse(p.at));
     let (header, mut pinned) = match &ext {
@@ -1746,7 +1850,12 @@ pub(crate) fn send_follow_notice(
             follow: Some(self_hex),
             ..Default::default()
         },
+        SendPolicy::Normal,
     )
+    .and_then(|outcome| match outcome {
+        MetaSendOutcome::Sent => Ok(()),
+        MetaSendOutcome::NotSendable => Err("notice not sendable".into()),
+    })
 }
 
 /// フォロー解除を相手に伝える(相手のフォロワー一覧から外れる)。
@@ -1764,7 +1873,20 @@ pub(crate) fn send_unfollow_notice(
             unfollow: Some(self_hex),
             ..Default::default()
         },
+        SendPolicy::Normal,
     )
+    .and_then(|outcome| match outcome {
+        MetaSendOutcome::Sent => Ok(()),
+        MetaSendOutcome::NotSendable => Err("notice not sendable".into()),
+    })
+}
+
+/// メタ通知の送信結果。`Switched` はエラー文字列で表し、送信不能と通信失敗を
+/// 呼び出し側で区別できるようにする(既読通知は送信不能を成功と混同しない)。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MetaSendOutcome {
+    Sent,
+    NotSendable,
 }
 
 /// 本文の無い E2EE メッセージ(アプリのメタ情報だけ)を相手の全端末に送る。
@@ -1776,18 +1898,38 @@ pub(crate) fn send_app_meta(
     gen: u64,
     account: &AccountId,
     meta: AppMeta,
-) -> Result<(), String> {
-    if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
-        return Err(ACCOUNT_SWITCHED.into());
-    }
+    policy: SendPolicy,
+) -> Result<MetaSendOutcome, String> {
+    send_app_meta_impl(state, gen, account, meta, policy, || {})
+}
+
+pub(crate) fn send_app_meta_impl(
+    state: &AppState,
+    gen: u64,
+    account: &AccountId,
+    meta: AppMeta,
+    policy: SendPolicy,
+    before_encrypt: impl FnOnce(),
+) -> Result<MetaSendOutcome, String> {
     let own = own_node_addrs(state);
-    let (nodes, revoked) = state
-        .app_data
-        .lock()
-        .map_err(|_| "lock poisoned")
-        .map(|d| (effective_nodes(&d, &own), d.device_revoked))?;
+    // 世代と送信設定を同じ persist_lock の下で読む。切り替え途中に旧世代の宛先を
+    // 新しいアカウントのノードへ問い合わせない。
+    let (nodes, revoked) = {
+        let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
+        if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
+            return Err(ACCOUNT_SWITCHED.into());
+        }
+        if policy == SendPolicy::ReadReceipt && !read_receipts_enabled_locked(state)? {
+            return Err(READ_RECEIPTS_DISABLED.into());
+        }
+        state
+            .app_data
+            .lock()
+            .map_err(|_| "lock poisoned")
+            .map(|d| (effective_nodes(&d, &own), d.device_revoked))?
+    };
     if revoked || nodes.is_empty() {
-        return Ok(());
+        return Ok(MetaSendOutcome::NotSendable);
     }
     let now = now();
     let jobs = discover_peer_devices(state, &nodes, account, now)?;
@@ -1796,6 +1938,20 @@ pub(crate) fn send_app_meta(
     {
         // 暗号化と永続化を、アカウントの差し替えと同じロックの下で続けて行う。
         let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
+        before_encrypt();
+        if policy == SendPolicy::ReadReceipt && !read_receipts_enabled_locked(state)? {
+            return Err(READ_RECEIPTS_DISABLED.into());
+        }
+        // 事前確認のあとでノードが消えた・端末が解除された場合も、暗号化前に
+        // 送信不能として返す。成功と誤認して既読水位を捨てないための区別。
+        let not_sendable = state
+            .app_data
+            .lock()
+            .map_err(|_| "lock poisoned")
+            .map(|d| d.device_revoked || effective_nodes(&d, &own).is_empty())?;
+        if not_sendable {
+            return Ok(MetaSendOutcome::NotSendable);
+        }
         with_same_client(state, gen, |c| {
             bind_job_session_vks(c, &jobs);
             for job in &jobs {
@@ -1810,6 +1966,10 @@ pub(crate) fn send_app_meta(
         }
         crate::persist_vault_locked(state)?;
     }
+    // 永続化後の最初の network commit 直前にも世代を照合する。
+    // ここで止めた分は永続化済みだが未配送として扱い、旧アカウントの送信を
+    // 切り替え後のプロセスから出さない。
+    ensure_generation_current(state, gen)?;
     let expires = now + 30 * 86400;
     let mut delivered = 0usize;
     for (dests, blob) in &prepared {
@@ -1819,7 +1979,7 @@ pub(crate) fn send_app_meta(
     if delivered == 0 {
         return Err("notice not delivered".into());
     }
-    Ok(())
+    Ok(MetaSendOutcome::Sent)
 }
 
 /// 送る途中でアカウントが切り替わった(以後の通知も送らない)。
@@ -1911,11 +2071,58 @@ fn sender_in_device_list(
     verified_sender_device_list(state, conns, acc, vk_hex).is_some()
 }
 
-/// ルート鍵で検証したプロフィールの表示名とアバター(一時記憶にも入れる)。
+/// 表示名キャッシュを書く viewer とセッション世代。キャッシュはプロセス共有なので、
+/// ネットワーク問い合わせの開始時に確定した viewer へだけ書き、途中で世代が変わった
+/// ときは書かない。
+pub(crate) struct ViewerScope {
+    pub(crate) gen: u64,
+    pub(crate) viewer_hex: String,
+}
+
+impl ViewerScope {
+    pub(crate) fn capture(state: &AppState) -> Result<Self, String> {
+        // アカウントの差し替えは persist_lock の下で行われる。同じロックの下で世代と
+        // viewer を一緒に読み、新しい世代に古い viewer を組み合わせない。
+        let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
+        let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
+        let viewer_hex = with_client(state, |c| Ok(hex_encode(&c.account().account_id())))?;
+        Ok(Self { gen, viewer_hex })
+    }
+
+    fn is_current(&self, state: &AppState) -> bool {
+        state.session_gen.load(std::sync::atomic::Ordering::SeqCst) == self.gen
+    }
+}
+
+fn remember_display_for_viewer(
+    state: &AppState,
+    scope: &ViewerScope,
+    hex: &str,
+    name: &str,
+    avatar: &str,
+) {
+    // 世代の確認と書き込みを persist_lock でアカウント切り替えと直列化する。
+    // 確認の直後に切り替わると、古い viewer の問い合わせ結果が切り替え後の
+    // キャッシュへ残りうる。
+    let Ok(_persist) = state.persist_lock.lock() else {
+        return;
+    };
+    if !scope.is_current(state) {
+        return;
+    }
+    if name.is_empty() {
+        extras::remember_name_miss(&scope.viewer_hex, hex);
+    } else {
+        extras::remember_identity(&scope.viewer_hex, hex, name, avatar);
+    }
+}
+
+/// ルート鍵で検証したプロフィールの表示名とアバター(開始時の viewer の一時記憶にも入れる)。
 pub(crate) fn fetch_display(
     state: &AppState,
     conns: &mut NodeConns,
     acc: &AccountId,
+    scope: &ViewerScope,
 ) -> Option<(String, String)> {
     for i in 0..conns.addrs.len() {
         let Some(conn) = conns.get(i) else { continue };
@@ -1928,16 +2135,11 @@ pub(crate) fn fetch_display(
                 .avatar_ref
                 .filter(|r| media::is_image_ref(r))
                 .unwrap_or_default();
-            let hex = hex_encode(acc);
-            if name.is_empty() {
-                extras::remember_name_miss(&hex);
-            } else {
-                extras::remember_identity(&hex, &name, &avatar);
-            }
+            remember_display_for_viewer(state, scope, &hex_encode(acc), &name, &avatar);
             return Some((name, avatar));
         }
     }
-    extras::remember_name_miss(&hex_encode(acc));
+    remember_display_for_viewer(state, scope, &hex_encode(acc), "", "");
     None
 }
 
@@ -1991,9 +2193,11 @@ fn concerns_me(d: &AppData, p: &CachedPost, self_hex: &str) -> bool {
 ///
 /// 名乗りは信用しない: フォロー・解除は送信端末が名乗ったアカウントの期限内の端末リストに
 /// 載っているとき、反応は知らされた投稿をその投稿の端末の鍵で確かめられたときだけ。
-pub(crate) fn process_claims(state: &AppState) {
+pub(crate) fn process_claims(state: &AppState) -> bool {
     let own = own_node_addrs(state);
-    let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
+    let Ok(scope) = ViewerScope::capture(state) else {
+        return false;
+    };
     let t_now = now();
     let Ok((nodes, batch)) = state.app_data.lock().map(|d| {
         let retries = claim_retries().lock().ok();
@@ -2027,19 +2231,16 @@ pub(crate) fn process_claims(state: &AppState) {
             .collect();
         (search_nodes(&d, &own), batch)
     }) else {
-        return;
+        return false;
     };
     if batch.is_empty() || nodes.is_empty() {
-        return;
+        return false;
     }
-    let Ok(self_hex) = with_same_client(state, gen, |c| Ok(hex_encode(&c.account().account_id())))
-    else {
-        return;
-    };
     let ctx = ClaimCtx {
         state,
-        gen,
-        self_hex: &self_hex,
+        gen: scope.gen,
+        self_hex: scope.viewer_hex.as_str(),
+        scope: &scope,
     };
     // 接続はこの回を通して使い回す(つながらない・途中で切れたノードを通知ごとに張り直さない —
     // Tor の接続待ちを件数ぶん繰り返してポーリングを止めない)。
@@ -2091,26 +2292,51 @@ pub(crate) fn process_claims(state: &AppState) {
             break;
         }
     }
-    if done.is_empty() {
-        return;
+    let has_unverified = state
+        .app_data
+        .lock()
+        .map(|d| !d.unverified_dm_reads.is_empty())
+        .unwrap_or(false);
+    if done.is_empty() && !has_unverified {
+        return false;
     }
     // 外す分を待ち行列から外し、反映した内容と一緒に永続化する。
     let Ok(_persist) = state.persist_lock.lock() else {
-        return;
+        return false;
     };
     if !ctx.same_session() {
-        return; // 途中でアカウントが切り替わった(別アカウントの Vault に混ぜない)
+        return false; // 途中でアカウントが切り替わった(別アカウントの Vault に混ぜない)
     }
-    if with_app_data(state, |d| {
+    let mut changed = !done.is_empty();
+    let mut read_advanced = false;
+    if let Ok((advanced, unverified_changed)) = with_app_data(state, |d| {
         d.pending_claims.retain(|c| !done.contains(c));
         // dm_open=false で一時保管したまま検証上限に達した未確認 DM は破棄する。
         if !d.dm_open && !expired_dm_tags.is_empty() {
             d.messages
                 .retain(|m| !expired_dm_tags.contains(&m.peer_hex));
         }
-    })
-    .is_ok()
-    {
+        let before = d.unverified_dm_reads.len();
+        let advanced = apply_verified_pending_dm_reads(d);
+        let pending_senders: Vec<(String, String)> = d
+            .pending_claims
+            .iter()
+            .filter_map(|c| match c {
+                Claim::DmSender(a, vk) => Some((a.clone(), vk.clone())),
+                _ => None,
+            })
+            .collect();
+        d.unverified_dm_reads.retain(|p| {
+            pending_senders
+                .iter()
+                .any(|(a, vk)| *a == p.account_hex && unknown_tag_matches_vk(&p.tag, vk))
+        });
+        (advanced, before != d.unverified_dm_reads.len())
+    }) {
+        read_advanced = advanced;
+        changed |= unverified_changed;
+    }
+    if changed {
         let _ = crate::persist_vault_locked(state);
     }
     // 待ち行列から消えた通知の試し直しの状態を残さない(有界に保つ)。ロックの順序は
@@ -2120,12 +2346,14 @@ pub(crate) fn process_claims(state: &AppState) {
             r.retain(|c, _| d.pending_claims.contains(c));
         }
     }
+    read_advanced
 }
 
 struct ClaimCtx<'a> {
     state: &'a AppState,
     gen: u64,
     self_hex: &'a str,
+    scope: &'a ViewerScope,
 }
 
 impl ClaimCtx<'_> {
@@ -2197,7 +2425,7 @@ fn process_claim(
             }
             let at = now();
             let name = if follow {
-                fetch_display(state, conns, &acc)
+                fetch_display(state, conns, &acc, ctx.scope)
                     .map(|(n, _)| n)
                     .unwrap_or_default()
             } else {
@@ -2267,14 +2495,14 @@ fn process_claim(
                 return ClaimOutcome::Ignored;
             }
             // 通知に出す名前(連絡先でない相手)。
-            if extras::needs_name_lookup(&author_hex) {
+            if extras::needs_name_lookup(ctx.self_hex, &author_hex) {
                 let is_contact = state
                     .app_data
                     .lock()
                     .map(|d| d.contacts.iter().any(|c| c.account_hex == author_hex))
                     .unwrap_or(true);
                 if !is_contact {
-                    let _ = fetch_display(state, conns, &k.author);
+                    let _ = fetch_display(state, conns, &k.author, ctx.scope);
                 }
             }
             ctx.update(|d| {
@@ -2332,7 +2560,7 @@ fn process_claim(
             let name = if is_contact {
                 String::new()
             } else {
-                fetch_display(state, conns, &acc)
+                fetch_display(state, conns, &acc, ctx.scope)
                     .map(|(n, _)| n)
                     .unwrap_or_default()
             };
@@ -2448,6 +2676,37 @@ fn process_claim(
     }
 }
 
+/// 連絡先の変更と Vault 永続化を、アカウント差し替えと同じ persist_lock の
+/// critical section に入れる。クロージャは (結果, 変更があったか) を返す。
+fn update_contacts_for_gen<R>(
+    state: &AppState,
+    gen: u64,
+    f: impl FnOnce(&mut AppData) -> (R, bool),
+) -> Result<R, String> {
+    let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
+    ensure_generation_locked(state, gen)?;
+    let (result, changed) = with_app_data(state, f)?;
+    if changed {
+        crate::persist_vault_locked(state)?;
+    }
+    Ok(result)
+}
+
+pub(crate) fn unfollow_account_core(
+    state: &AppState,
+    hex: &str,
+    gen: u64,
+) -> Result<bool, String> {
+    update_contacts_for_gen(state, gen, |d| {
+        let mut changed = false;
+        for c in d.contacts.iter_mut().filter(|c| c.account_hex == hex) {
+            changed |= c.follow;
+            c.follow = false;
+        }
+        (changed, changed)
+    })
+}
+
 /// フォロー解除(連絡先には残し、DM はできる。タイムラインから外す)。
 #[tauri::command(async)]
 pub fn unfollow_account(
@@ -2457,16 +2716,9 @@ pub fn unfollow_account(
 ) -> Result<(), String> {
     let hex = account.trim().to_ascii_lowercase();
     let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
-    let changed = with_app_data(&state, |d| {
-        let mut changed = false;
-        for c in d.contacts.iter_mut().filter(|c| c.account_hex == hex) {
-            changed |= c.follow;
-            c.follow = false;
-        }
-        changed
-    })?;
-    if changed {
-        persist_vault(&state)?;
+    if unfollow_account_core(&state, &hex, gen)? {
+        // mutation が同じ世代で確定した場合だけ通知する。通知の送信側でも
+        // 世代を照合するので、確定後の切り替えで余計なオンライン行動は出ない。
         notify_unfollow_in_background(&app, gen, &hex);
     }
     Ok(())
@@ -2483,6 +2735,20 @@ fn notify_unfollow_in_background(app: &tauri::AppHandle, gen: u64, hex: &str) {
     }
 }
 
+pub(crate) fn remove_contact_core(
+    state: &AppState,
+    hex: &str,
+    gen: u64,
+) -> Result<(bool, bool), String> {
+    update_contacts_for_gen(state, gen, |d| {
+        let was_following = d.contacts.iter().any(|c| c.account_hex == hex && c.follow);
+        let before = d.contacts.len();
+        d.contacts.retain(|c| c.account_hex != hex);
+        let changed = d.contacts.len() != before;
+        ((changed, was_following), changed)
+    })
+}
+
 /// 連絡先を削除する(会話の履歴は残す。再び追加すれば続きが見える)。
 #[tauri::command(async)]
 pub fn remove_contact(
@@ -2492,17 +2758,9 @@ pub fn remove_contact(
 ) -> Result<(), String> {
     let hex = account.trim().to_ascii_lowercase();
     let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
-    let (changed, was_following) = with_app_data(&state, |d| {
-        let was = d.contacts.iter().any(|c| c.account_hex == hex && c.follow);
-        let before = d.contacts.len();
-        d.contacts.retain(|c| c.account_hex != hex);
-        (d.contacts.len() != before, was)
-    })?;
-    if changed {
-        persist_vault(&state)?;
-        if was_following {
-            notify_unfollow_in_background(&app, gen, &hex);
-        }
+    let (changed, was_following) = remove_contact_core(&state, &hex, gen)?;
+    if changed && was_following {
+        notify_unfollow_in_background(&app, gen, &hex);
     }
     Ok(())
 }
@@ -2687,7 +2945,10 @@ pub fn get_badges(state: tauri::State<AppState>) -> Badges {
     let ids: Result<(String, Vec<String>), String> = with_client(&state, |c| {
         Ok((
             hex_encode(&c.account().account_id()),
-            c.group_ids().iter().map(|g| hex_encode(g)).collect::<Vec<_>>(),
+            c.group_ids()
+                .iter()
+                .map(|g| hex_encode(g))
+                .collect::<Vec<_>>(),
         ))
     });
     let (self_hex, group_ids) = ids.unwrap_or_default();
@@ -2970,7 +3231,8 @@ fn recent_page_core(
         Some(b) => Some(parse_recent_cursor(b).ok_or("bad cursor")?),
         None => None,
     };
-    let self_hex = with_client(state, |c| Ok(hex_encode(&c.account().account_id())))?;
+    let scope = ViewerScope::capture(state)?;
+    let self_hex = scope.viewer_hex.as_str();
     let own = own_node_addrs(state);
     let (mut nodes, blocked) = {
         let d = state.app_data.lock().map_err(|_| "lock poisoned")?;
@@ -3111,36 +3373,24 @@ fn recent_page_core(
         }
         if p.author_hex == self_hex
             || contacts.contains(&p.author_hex)
-            || !extras::needs_name_lookup(&p.author_hex)
+            || !extras::needs_name_lookup(self_hex, &p.author_hex)
             || !looked.insert(p.author_hex.clone())
         {
             continue;
         }
         if let Some(acc) = hex_to_account(&p.author_hex) {
-            let _ = fetch_display(state, &mut conns, &acc);
+            let _ = fetch_display(state, &mut conns, &acc, &scope);
         }
     }
-    if before.is_none() && query.is_none() {
-        LAST_PUBLIC_SYNC.store(now(), std::sync::atomic::Ordering::Relaxed);
-    }
-    // 返信・詳細画面から参照できるよう、一時保持に入れる。
-    remember_foreign(state, &posts);
-    // フォローしていない相手からの、自分の投稿への返信も通知にする(署名は確かめ済み)。
-    let added = with_app_data(state, |d| {
-        let before = d.notifications.len();
-        let last = d.notifications.last().map(|n| n.id.clone());
-        notify_from_posts(d, &self_hex, &posts);
-        d.notifications.len() != before || d.notifications.last().map(|n| n.id.clone()) != last
-    })?;
-    if added {
-        let _ = persist_vault(state);
-    }
+    // ネットワーク待ちの間に世代が変わっていたら結果を捨てる。書くときは世代確認・
+    // キャッシュ投入・通知・Vault 永続化を同じ critical section で行う。
+    record_public_page_results(state, &scope, &posts, before.is_none() && query.is_none())?;
     let d = state.app_data.lock().map_err(|_| "lock poisoned")?;
-    let agg = aggregate(&d, &self_hex);
+    let agg = aggregate(&d, self_hex);
     let mut out: Vec<PostInfo> = posts
         .iter()
-        .filter(|p| displayable(p, &agg) && !extras::is_muted(&d, p, &self_hex))
-        .map(|p| post_info(&d, p, &self_hex, &agg))
+        .filter(|p| displayable(p, &agg) && !extras::is_muted(&d, p, self_hex))
+        .map(|p| post_info(&d, p, self_hex, &agg))
         .collect();
     out.sort_by_key(|p| std::cmp::Reverse(p.at));
     Ok(PublicPage {
@@ -3287,8 +3537,22 @@ pub fn get_read_receipts(state: tauri::State<AppState>) -> bool {
 /// 既読水位を送るかを切り替える(受信水位の記録は続ける)。
 #[tauri::command(async)]
 pub fn set_read_receipts(enabled: bool, state: tauri::State<AppState>) -> Result<(), String> {
-    with_app_data(&state, |d| d.read_receipts = enabled)?;
-    persist_vault(&state)
+    set_read_receipts_core(&state, enabled)
+}
+
+pub(crate) fn set_read_receipts_core(state: &AppState, enabled: bool) -> Result<(), String> {
+    let scope = ViewerScope::capture(state)?;
+    // 設定変更・その viewer の pending 破棄・Vault 永続化を同じ critical section に入れる。
+    // off→on を poll 間隔内に切り替えても、off 時点以前の活動が後で送られない。
+    let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
+    if !scope.is_current(state) {
+        return Err(ACCOUNT_SWITCHED.into());
+    }
+    with_app_data(state, |d| d.read_receipts = enabled)?;
+    if !enabled {
+        clear_pending_reads_for_viewer(&scope.viewer_hex);
+    }
+    crate::persist_vault_locked(state)
 }
 
 /// OS レベルの通知を出すか。
@@ -3489,5 +3753,87 @@ mod tests {
         .unwrap();
         let j = AppMeta::decode(&junk);
         assert!(j.atts.is_empty() && j.sync_peer.is_none());
+    }
+
+    #[test]
+    fn display_cache_write_is_dropped_after_session_generation_changes() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "kamelio-display-cache-test-{}-{nanos}",
+            std::process::id()
+        ));
+        let state = AppState::new(dir.clone(), dir.join("kamelio-vault.bin"), None);
+        let viewer = "9e".repeat(32);
+        extras::forget_identities(&viewer);
+        let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
+        let scope = ViewerScope {
+            gen,
+            viewer_hex: viewer.clone(),
+        };
+        let found = "9f".repeat(32);
+        let missed = "a0".repeat(32);
+        let late = "a1".repeat(32);
+
+        remember_display_for_viewer(&state, &scope, &found, "Alice", "avatar");
+        remember_display_for_viewer(&state, &scope, &missed, "", "");
+        assert_eq!(
+            extras::cached_identity(&viewer, &found),
+            Some(("Alice".to_string(), "avatar".to_string()))
+        );
+        assert!(!extras::needs_name_lookup(&viewer, &missed));
+
+        state
+            .session_gen
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        remember_display_for_viewer(&state, &scope, &late, "Bob", "avatar");
+        remember_display_for_viewer(&state, &scope, &late, "", "");
+        assert_eq!(extras::cached_identity(&viewer, &late), None);
+        assert!(extras::needs_name_lookup(&viewer, &late));
+        extras::forget_identities(&viewer);
+    }
+
+    #[test]
+    fn generation_crossed_public_results_are_discarded() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "kamelio-public-generation-test-{}-{nanos}",
+            std::process::id()
+        ));
+        let state = AppState::new(dir.clone(), dir.join("kamelio-vault.bin"), None);
+        let viewer = "11".repeat(32);
+        let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
+        let scope = ViewerScope {
+            gen,
+            viewer_hex: viewer.clone(),
+        };
+        let target = post_key_str(&viewer, &"dd".repeat(16), 1, &"ee".repeat(32));
+        let author = "22".repeat(32);
+        let posts = vec![post(
+            &"ab".repeat(32),
+            &author,
+            "reply",
+            10,
+            vec![format!("re:{target}")],
+        )];
+
+        state
+            .session_gen
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            record_public_page_results(&state, &scope, &posts, true).unwrap_err(),
+            ACCOUNT_SWITCHED
+        );
+        assert_eq!(
+            remember_foreign_for_viewer(&state, &scope, &posts).unwrap_err(),
+            ACCOUNT_SWITCHED
+        );
+        assert!(state.foreign_posts.lock().unwrap().is_empty());
+        assert!(state.app_data.lock().unwrap().notifications.is_empty());
     }
 }

@@ -174,26 +174,6 @@ function applyExifTransform(ctx: CanvasRenderingContext2D, orientation: number, 
   }
 }
 
-function assertCanvasPainted(ctx: CanvasRenderingContext2D, width: number, height: number) {
-  try {
-    const points: [number, number][] = [
-      [0, 0],
-      [Math.max(0, width - 1), 0],
-      [0, Math.max(0, height - 1)],
-      [Math.max(0, width - 1), Math.max(0, height - 1)],
-      [Math.floor(width / 2), Math.floor(height / 2)],
-    ];
-    for (const [x, y] of points) {
-      const px = ctx.getImageData(Math.min(x, width - 1), Math.min(y, height - 1), 1, 1).data;
-      if (px[3] !== 0) return;
-    }
-    throw new Error("canvas draw produced no pixels");
-  } catch (e) {
-    if (e instanceof Error && e.message === "canvas draw produced no pixels") throw e;
-    reportQuiet("prepareImage: canvas validation", e, "debug");
-  }
-}
-
 async function canvasToJpegDataUrl(canvas: HTMLCanvasElement, quality: number): Promise<string> {
   if (typeof canvas.toBlob === "function") {
     try {
@@ -216,6 +196,80 @@ async function canvasToJpegDataUrl(canvas: HTMLCanvasElement, quality: number): 
   return url;
 }
 
+function canvasUniformColor(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  red: number,
+  green: number,
+  blue: number,
+): boolean {
+  const data = ctx.getImageData(0, 0, width, height).data;
+  for (let i = 0; i < data.length; i += 4) {
+    if (data[i] !== red || data[i + 1] !== green || data[i + 2] !== blue || data[i + 3] !== 255) return false;
+  }
+  return true;
+}
+
+function paintBaseAndDraw(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  baseColor: string,
+  draw: (ctx: CanvasRenderingContext2D) => void,
+) {
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.fillStyle = baseColor;
+  ctx.fillRect(0, 0, width, height);
+  draw(ctx);
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+}
+
+/**
+ * 白を下地にした描画が本当に canvas へ出たかを確かめる。
+ * drawImage が例外を出さずに何も描かない故障(Firefox のメモリ・ラスター制約)では、
+ * 白紙の valid JPEG ができてしまう。出力は 1 回だけ描いて読み、全体が白いときだけ
+ * 同じ寸法の probe を sentinel 色で塗って 1 回だけ描き直す。sentinel のままなら
+ * 「無描画」または「完全に不可視の入力」、sentinel 以外に白系ではありえない画素があれば
+ * 出力側の描画だけが間欠的に失敗したとみなして失敗にする。白い画素だけなら
+ * 入力が白系なので出力どおり受理する。
+ */
+function verifyVisibleCanvasDraw(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  draw: (ctx: CanvasRenderingContext2D) => void,
+) {
+  if (!canvasUniformColor(ctx, width, height, 255, 255, 255)) return;
+  const probe = document.createElement("canvas");
+  probe.width = width;
+  probe.height = height;
+  try {
+    const pctx = probe.getContext("2d");
+    if (!pctx) throw new Error(ENCODE_ERROR);
+    pctx.imageSmoothingEnabled = true;
+    pctx.imageSmoothingQuality = "high";
+    paintBaseAndDraw(pctx, width, height, "#ff00ff", draw);
+    const data = pctx.getImageData(0, 0, width, height).data;
+    let allSentinel = true;
+    let hasNonWhite = false;
+    for (let i = 0; i < data.length; i += 4) {
+      const sentinel = data[i] === 255 && data[i + 1] === 0 && data[i + 2] === 255 && data[i + 3] === 255;
+      if (sentinel) continue;
+      allSentinel = false;
+      // sentinel(255,0,255)の上で、白い画素は alpha に関係なく R=B=255 にしかならない
+      // (半透明なら G だけが落ちる)。その形に見えるものは白系と区別できないので証拠にせず、
+      // この形でないものだけを「出力が白一色なのは矛盾する非白の画素」とみなす。
+      const whiteCompatible = data[i] === 255 && data[i + 2] === 255;
+      if (!whiteCompatible) hasNonWhite = true;
+    }
+    if (allSentinel || hasNonWhite) throw new Error(ENCODE_ERROR);
+  } finally {
+    probe.width = 0;
+    probe.height = 0;
+  }
+}
+
 async function drawAndEncode(
   decoded: DecodedImage,
   outputWidth: number,
@@ -235,9 +289,12 @@ async function drawAndEncode(
     const swap = manualOrientation && orientation >= 5 && orientation <= 8;
     const drawWidth = swap ? outputHeight : outputWidth;
     const drawHeight = swap ? outputWidth : outputHeight;
-    if (manualOrientation) applyExifTransform(ctx, orientation, drawWidth, drawHeight);
-    ctx.drawImage(decoded.source, 0, 0, drawWidth, drawHeight);
-    assertCanvasPainted(ctx, outputWidth, outputHeight);
+    const draw = (target: CanvasRenderingContext2D) => {
+      if (manualOrientation) applyExifTransform(target, orientation, drawWidth, drawHeight);
+      target.drawImage(decoded.source, 0, 0, drawWidth, drawHeight);
+    };
+    paintBaseAndDraw(ctx, outputWidth, outputHeight, "#ffffff", draw);
+    verifyVisibleCanvasDraw(ctx, outputWidth, outputHeight, draw);
     return await canvasToJpegDataUrl(canvas, quality);
   } catch (e) {
     if (e instanceof Error && e.message === ENCODE_ERROR) throw e;
@@ -337,9 +394,59 @@ async function decodeAny(file: File): Promise<DecodedImage> {
   }
 }
 
-async function validateDecodable(file: File): Promise<void> {
+const PASSTHROUGH_PROBE_TILE_DIM = 2048;
+
+/**
+ * pass-through でも、完全に不可視な画像だけは送らない。
+ * 元ファイルは無変換で返すため、ここでの canvas は可視性の検査だけに使う。alpha は
+ * 縮小すると丸め落ちることがあるので、タイルに分けても拡大縮小せず原寸で検査する
+ * (1 タイルは最大 2048x2048 RGBA = 16 MiB)。canvas 作成・描画・読み取りが例外などで
+ * 判定できないときは従来どおり pass-through する(検査基盤の失敗で正常な添付を落とさないため)。
+ */
+async function validatePassThroughVisible(file: File): Promise<void> {
   const decoded = await decodeAny(file);
-  decoded.close?.();
+  let invisible = false;
+  try {
+    const tileWidth = Math.min(decoded.width, PASSTHROUGH_PROBE_TILE_DIM);
+    const tileHeight = Math.min(decoded.height, PASSTHROUGH_PROBE_TILE_DIM);
+    const canvas = document.createElement("canvas");
+    canvas.width = tileWidth;
+    canvas.height = tileHeight;
+    try {
+      const ctx = canvas.getContext("2d");
+      if (ctx) {
+        ctx.imageSmoothingEnabled = false;
+        try {
+          invisible = true;
+          let sawVisible = false;
+          for (let y = 0; y < decoded.height && !sawVisible; y += tileHeight) {
+            for (let x = 0; x < decoded.width && !sawVisible; x += tileWidth) {
+              const w = Math.min(tileWidth, decoded.width - x);
+              const h = Math.min(tileHeight, decoded.height - y);
+              ctx.drawImage(decoded.source, x, y, w, h, 0, 0, w, h);
+              const data = ctx.getImageData(0, 0, w, h).data;
+              for (let i = 3; i < data.length; i += 4) {
+                if (data[i] !== 0) {
+                  sawVisible = true;
+                  break;
+                }
+              }
+            }
+          }
+          invisible = !sawVisible;
+        } catch (e) {
+          reportQuiet("prepareImage: pass-through visibility probe", e, "debug");
+          invisible = false;
+        }
+      }
+    } finally {
+      canvas.width = 0;
+      canvas.height = 0;
+    }
+  } finally {
+    decoded.close?.();
+  }
+  if (invisible) throw new Error(ENCODE_ERROR);
 }
 
 /**
@@ -358,7 +465,7 @@ export async function prepareImage(file: File, maxDim = 2048): Promise<string> {
     meta.height <= maxDim &&
     file.size <= MAX_PASSTHROUGH_BYTES
   ) {
-    await validateDecodable(file);
+    await validatePassThroughVisible(file);
     return blobToDataUrl(file);
   }
   if (meta) return transcodeKnownImage(file, meta, maxDim, 0.85);
@@ -370,6 +477,8 @@ export async function prepareImage(file: File, maxDim = 2048): Promise<string> {
 
 /** GIF をそのまま送る上限(アニメーションを保つ)。 */
 const MAX_GIF_BYTES = 5 * 1024 * 1024;
+const MAX_GIF_DIM = 2048;
+const GIF_OVERSIZE_ERROR = "GIF の画面サイズが大きすぎます(2048×2048 まで)";
 
 /** MP4 のブランド(エンジンの sniff_mime と同じ。QuickTime 独自の qt は含まない)。 */
 const MP4_BRANDS = ["isom", "iso2", "iso4", "iso5", "iso6", "mp41", "mp42", "avc1", "dash", "M4V "];
@@ -384,13 +493,6 @@ async function sniffVideo(file: File): Promise<"mp4" | "webm" | null> {
   return null;
 }
 
-async function isGifBytes(file: File): Promise<boolean> {
-  const head = new Uint8Array(await file.slice(0, 6).arrayBuffer());
-  if (head.length < 6) return false;
-  const sig = Array.from(head).map((b) => String.fromCharCode(b)).join("");
-  return sig === "GIF87a" || sig === "GIF89a";
-}
-
 /**
  * 選んだ画像ファイルを送れるデータ URL にする。GIF はそのまま、
  * ほかの画像は `prepareImage` で整える。動画は添付できない。
@@ -399,7 +501,16 @@ export async function prepareMedia(file: File): Promise<string> {
   if ((await sniffVideo(file)) || file.type.startsWith("video/")) {
     throw new Error("動画は添付できません。画像を選んでください");
   }
-  if (file.type === "image/gif" && file.size <= MAX_GIF_BYTES && (await isGifBytes(file))) return blobToDataUrl(file);
+  // 上限は内容の sniff に従う。ファイル拡張子や MIME を偽っても、実体が GIF なら
+  // デコード時の画面サイズ上限を回避できないようにする。
+  const meta = await readMetadata(file);
+  if (meta?.format === "gif" && (meta.width > MAX_GIF_DIM || meta.height > MAX_GIF_DIM)) {
+    throw new Error(GIF_OVERSIZE_ERROR);
+  }
+  if (file.type === "image/gif" && meta?.format === "gif" && file.size <= MAX_GIF_BYTES) {
+    await validatePassThroughVisible(file);
+    return blobToDataUrl(file);
+  }
   return prepareImage(file);
 }
 
@@ -414,8 +525,11 @@ export async function prepareAvatar(file: File, size = 400): Promise<string> {
   const ctx = canvas.getContext("2d");
   if (!ctx) throw new Error(ENCODE_ERROR);
   try {
-    ctx.drawImage(img, (img.naturalWidth - side) / 2, (img.naturalHeight - side) / 2, side, side, 0, 0, size, size);
-    assertCanvasPainted(ctx, size, size);
+    const draw = (target: CanvasRenderingContext2D) => {
+      target.drawImage(img, (img.naturalWidth - side) / 2, (img.naturalHeight - side) / 2, side, side, 0, 0, size, size);
+    };
+    paintBaseAndDraw(ctx, size, size, "#ffffff", draw);
+    verifyVisibleCanvasDraw(ctx, size, size, draw);
     return await canvasToJpegDataUrl(canvas, 0.88);
   } catch (e) {
     reportQuiet("prepareAvatar", e, "debug");

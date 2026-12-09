@@ -20,6 +20,7 @@ import {
   type ContactInfo,
   type MessageInfo,
 } from "../backend";
+import { LinkifiedText } from "../external-link";
 
 const ACCOUNT_HEX = /^[0-9a-f]{64}$/;
 const MAX_IMAGES = 4;
@@ -252,12 +253,12 @@ function RealConversation({ account }: { account: string }) {
                   <MediaGrid atts={m.atts} maxHeight={220} />
                 </div>
               )}
-              {m.body}
+              <LinkifiedText text={m.body} linkColor={m.from_me ? "#e8f4ff" : undefined} />
               <time
                 title={fullDateTime(m.at)}
-                style={{ display: "block", fontSize: 11, opacity: 0.75, marginTop: 2, textAlign: "right", padding: m.atts.length > 0 && !m.body ? "0 8px 4px" : 0 }}
+                style={{ display: "block", fontSize: 11, opacity: 0.75, marginTop: 2, textAlign: "right", padding: m.atts.length > 0 && !m.body ? "0 8px 4px" : 0, color: m.from_me && m.unsent ? "#ffd7d7" : undefined }}
               >
-                {m.from_me && m.read ? `既読 ${messageTime(m.at)}` : messageTime(m.at)}
+                {m.from_me && m.unsent ? "未送信" : m.from_me && m.read ? `既読 ${messageTime(m.at)}` : messageTime(m.at)}
               </time>
             </div>
           </div>

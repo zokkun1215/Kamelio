@@ -215,15 +215,25 @@ pub fn decode_with_limits(
     max_size: usize,
     max_depth: usize,
 ) -> Result<Value, CborError> {
-    if bytes.len() > max_size {
-        return Err(CborError::SizeLimit);
-    }
-    let mut dec = Decoder {
-        input: bytes,
-        pos: 0,
-        max_depth,
-    };
+    let mut dec = Decoder::new(bytes, max_size, max_depth)?;
     let v = dec.decode_value(0)?;
+    if dec.pos != bytes.len() {
+        return Err(CborError::TrailingBytes);
+    }
+    Ok(v)
+}
+
+/// 上限を指定してデコードし、値ツリーを破棄時にゼロ化する。
+/// 秘密素材を含むスナップショット・アプリデータのデコードに使う。
+/// デコード途中で失敗した場合も、それまでに作られた配列・マップの partial tree は
+/// デコーダ内のガードがゼロ化する。
+pub fn decode_secret_with_limits(
+    bytes: &[u8],
+    max_size: usize,
+    max_depth: usize,
+) -> Result<zeroize::Zeroizing<Value>, CborError> {
+    let mut dec = Decoder::new(bytes, max_size, max_depth)?;
+    let v = zeroize::Zeroizing::new(dec.decode_value(0)?);
     if dec.pos != bytes.len() {
         return Err(CborError::TrailingBytes);
     }
@@ -236,7 +246,63 @@ struct Decoder<'a> {
     max_depth: usize,
 }
 
+/// 再帰デコードの途中でエラーになったとき、完了済みの子要素をゼロ化するガード。
+/// 成功時は `into_inner` で中身を返し、ガードには空の Vec だけが残る。
+struct ValuesGuard(Vec<Value>);
+
+impl ValuesGuard {
+    fn push(&mut self, v: Value) {
+        self.0.push(v);
+    }
+
+    fn into_inner(mut self) -> Vec<Value> {
+        core::mem::take(&mut self.0)
+    }
+}
+
+impl Drop for ValuesGuard {
+    fn drop(&mut self) {
+        for v in &mut self.0 {
+            zeroize::Zeroize::zeroize(v);
+        }
+        self.0.clear();
+    }
+}
+
+struct EntriesGuard(Vec<(String, Value)>);
+
+impl EntriesGuard {
+    fn push(&mut self, entry: (String, Value)) {
+        self.0.push(entry);
+    }
+
+    fn into_inner(mut self) -> Vec<(String, Value)> {
+        core::mem::take(&mut self.0)
+    }
+}
+
+impl Drop for EntriesGuard {
+    fn drop(&mut self) {
+        for (k, v) in &mut self.0 {
+            zeroize::Zeroize::zeroize(k);
+            zeroize::Zeroize::zeroize(v);
+        }
+        self.0.clear();
+    }
+}
+
 impl<'a> Decoder<'a> {
+    fn new(input: &'a [u8], max_size: usize, max_depth: usize) -> Result<Self, CborError> {
+        if input.len() > max_size {
+            return Err(CborError::SizeLimit);
+        }
+        Ok(Self {
+            input,
+            pos: 0,
+            max_depth,
+        })
+    }
+
     fn byte(&mut self) -> Result<u8, CborError> {
         let b = *self.input.get(self.pos).ok_or(CborError::UnexpectedEof)?;
         self.pos += 1;
@@ -336,11 +402,12 @@ impl<'a> Decoder<'a> {
                     // 要素数は残りバイト数を超えられない(各要素最低 1 バイト)。
                     return Err(CborError::SizeLimit);
                 }
-                let mut items = Vec::with_capacity(len.min(1024));
+                let mut items = ValuesGuard(Vec::with_capacity(len.min(1024)));
                 for _ in 0..len {
-                    items.push(self.decode_value(depth + 1)?);
+                    let item = self.decode_value(depth + 1)?;
+                    items.push(item);
                 }
-                Ok(Value::Array(items))
+                Ok(Value::Array(items.into_inner()))
             }
             5 => {
                 let (_, len) = self.read_head()?;
@@ -349,7 +416,7 @@ impl<'a> Decoder<'a> {
                     // 各エントリはキー・値で最低 2 バイト。
                     return Err(CborError::SizeLimit);
                 }
-                let mut entries = Vec::with_capacity(len.min(512));
+                let mut entries = EntriesGuard(Vec::with_capacity(len.min(512)));
                 let mut prev_key: Option<Vec<u8>> = None;
                 for _ in 0..len {
                     // キーはテキストのみ。raw bytes を保存して canonical order を検査する。
@@ -376,7 +443,7 @@ impl<'a> Decoder<'a> {
                     let v = self.decode_value(depth + 1)?;
                     entries.push((s.to_string(), v));
                 }
-                Ok(Value::Map(entries))
+                Ok(Value::Map(entries.into_inner()))
             }
             // major 6(タグ)はプロファイル外。major は 3 ビットなので 0..=7 のみ。
             // 未信頼入力経路にパニック分岐を残さないため、網羅は Err で閉じる。

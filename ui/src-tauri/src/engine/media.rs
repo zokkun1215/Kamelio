@@ -27,7 +27,9 @@ const MEDIA_TTL_SECS: u64 = 30 * 86400;
 const MAX_CACHE_BYTES: usize = 48 * 1024 * 1024;
 
 /// MP4 として受け付ける主ブランド(ftyp の直後の 4 バイト)。
-const MP4_BRANDS: &[&[u8]] = &[b"isom", b"iso2", b"iso4", b"iso5", b"iso6", b"mp41", b"mp42", b"avc1", b"dash", b"M4V "];
+const MP4_BRANDS: &[&[u8]] = &[
+    b"isom", b"iso2", b"iso4", b"iso5", b"iso6", b"mp41", b"mp42", b"avc1", b"dash", b"M4V ",
+];
 
 /// 受け付ける画像・動画の種類。中身の先頭バイトで判定し、利用者・相手の申告は信用しない
 /// (SVG などスクリプトを含みうる形式は扱わない)。動画は MP4(ftyp)と WebM だけ。
@@ -184,6 +186,9 @@ pub fn upload_media(data: String, state: tauri::State<AppState>) -> Result<Strin
 }
 
 pub(crate) fn upload_media_core(state: &AppState, data: String) -> Result<String, String> {
+    // 暗号化と複製には時間がかかりうる。開始時の世代を覚え、最初の put の
+    // 直前に照合する(切り替え後のプロセスから旧アカウントの画像を出さない)。
+    let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
     let raw = data.split_once(',').map(|(_, b)| b).unwrap_or(&data);
     if raw.len() > MAX_MEDIA_BYTES / 3 * 4 + 16 {
         return Err("media too large".into());
@@ -217,7 +222,7 @@ pub(crate) fn upload_media_core(state: &AppState, data: String) -> Result<String
     if nodes.is_empty() {
         return Err("no nodes configured".into());
     }
-    let stored = put_objects(state, &nodes, &objects);
+    let stored = put_objects(state, &nodes, &objects, gen)?;
     if stored == 0 {
         return Err("どのノードにも画像を置けませんでした".into());
     }
@@ -232,30 +237,48 @@ pub(crate) fn upload_media_core(state: &AppState, data: String) -> Result<String
 }
 
 /// 断片をノードに置く。全断片を置けたノードの数を返す。
-fn put_objects(state: &AppState, nodes: &[String], objects: &[([u8; 32], &[u8])]) -> usize {
+/// 世代は最初の投入が成功する直前まで照合する。一度投入できたらコミット境界を
+/// 越えているので、残りの断片・複製は中断しない(中途半端な欠損を増やさない)。
+fn put_objects(
+    state: &AppState,
+    nodes: &[String],
+    objects: &[([u8; 32], &[u8])],
+    expect_gen: u64,
+) -> Result<usize, String> {
     let now = now();
     let mut ok_nodes = 0usize;
+    let mut committed = false;
     for addr in nodes.iter().take(MAX_UPLOAD_NODES) {
         let Ok(mut conn) = connect_node(state, addr) else {
             continue;
         };
         // 版は時刻にする: 内容アドレス検査に未対応の古いノードでも、同じ内容の
         // 再公開(期限の延長)を新しい版として受け付けてもらえる。
-        let all = objects.iter().all(|(h, b)| {
-            conn.put_object(
-                kamelio_net::protocol::objkind::ATTACHMENT,
-                h,
-                now,
-                b,
-                now + MEDIA_TTL_SECS,
-            )
-            .is_ok()
-        });
+        let mut all = true;
+        for (h, b) in objects {
+            if !committed {
+                ensure_generation_current(state, expect_gen)?;
+            }
+            if conn
+                .put_object(
+                    kamelio_net::protocol::objkind::ATTACHMENT,
+                    h,
+                    now,
+                    b,
+                    now + MEDIA_TTL_SECS,
+                )
+                .is_err()
+            {
+                all = false;
+                break;
+            }
+            committed = true;
+        }
         if all {
             ok_nodes += 1;
         }
     }
-    ok_nodes
+    Ok(ok_nodes)
 }
 
 /// 内容アドレスのオブジェクトを、ハッシュが合うものが見つかるまでノードを順に当たって得る。
@@ -372,11 +395,18 @@ pub(crate) fn get_media_core(state: &AppState, r: String) -> Result<String, Stri
     }
     let m = parse_ref(&r).ok_or("bad media ref")?;
     let own = own_node_addrs(state);
-    let nodes = state
-        .app_data
-        .lock()
-        .map_err(|_| "lock poisoned")
-        .map(|d| search_nodes(&d, &own))?;
+    // 世代と探索先を同じ persist_lock の下で確定する。ネットワーク待ちの間に
+    // アカウントが切り替わっていたら、復号結果もキャッシュも新しいアカウントへ持ち越さない。
+    let (gen, nodes) = {
+        let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
+        let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
+        let nodes = state
+            .app_data
+            .lock()
+            .map_err(|_| "lock poisoned")
+            .map(|d| search_nodes(&d, &own))?;
+        (gen, nodes)
+    };
     let mut conns: Vec<(String, Option<BoxedNodeClient>)> =
         nodes.into_iter().map(|a| (a, None)).collect();
     let index = get_verified(&mut conns, state, &m.index).ok_or("media not found")?;
@@ -408,14 +438,20 @@ pub(crate) fn get_media_core(state: &AppState, r: String) -> Result<String, Stri
         return Err("bad media type".into());
     }
     let url = format!("data:{};base64,{}", m.mime, b64_encode(&plain));
-    if let Ok(mut cache) = state.media_cache.lock() {
-        cache.push_back((r, url.clone()));
-        let mut total: usize = cache.iter().map(|(k, v)| k.len() + v.len()).sum();
-        while total > MAX_CACHE_BYTES {
-            let Some((k, v)) = cache.pop_front() else {
-                break;
-            };
-            total -= k.len() + v.len();
+    {
+        let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
+        if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
+            return Err(crate::engine::social::ACCOUNT_SWITCHED.into());
+        }
+        if let Ok(mut cache) = state.media_cache.lock() {
+            cache.push_back((r, url.clone()));
+            let mut total: usize = cache.iter().map(|(k, v)| k.len() + v.len()).sum();
+            while total > MAX_CACHE_BYTES {
+                let Some((k, v)) = cache.pop_front() else {
+                    break;
+                };
+                total -= k.len() + v.len();
+            }
         }
     }
     Ok(url)
@@ -424,6 +460,14 @@ pub(crate) fn get_media_core(state: &AppState, r: String) -> Result<String, Stri
 /// 自分が公開した添付(投稿・アバター)の保管期限を延ばす(全ノードに置き直す)。
 /// 1 件でも全ノードで見つからないものは延長しようがないので飛ばす。
 pub(crate) fn refresh_own_media(state: &AppState, gen: u64) -> Result<(), String> {
+    refresh_own_media_impl(state, gen, || {})
+}
+
+pub(crate) fn refresh_own_media_impl(
+    state: &AppState,
+    gen: u64,
+    before_commit: impl Fn(),
+) -> Result<(), String> {
     let own = own_node_addrs(state);
     let (refs, nodes) = {
         let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
@@ -456,12 +500,15 @@ pub(crate) fn refresh_own_media(state: &AppState, gen: u64) -> Result<(), String
         let Some(pieces) = get_pieces_verified(&mut conns, state, &hashes) else {
             continue;
         };
-        let mut objects: Vec<([u8; 32], Vec<u8>)> =
-            hashes.iter().copied().zip(pieces).collect();
+        let mut objects: Vec<([u8; 32], Vec<u8>)> = hashes.iter().copied().zip(pieces).collect();
         objects.push((m.index, index));
         let borrowed: Vec<([u8; 32], &[u8])> =
             objects.iter().map(|(h, b)| (*h, b.as_slice())).collect();
-        put_objects(state, &nodes, &borrowed);
+        // 目録と断片の取得でネットワーク待ちをした後なので、put の境界でも
+        // 世代を確かめる(API 側でも最初の投入前に強制する)。
+        before_commit();
+        ensure_generation_current(state, gen)?;
+        let _ = put_objects(state, &nodes, &borrowed, gen)?;
     }
     Ok(())
 }
@@ -519,7 +566,10 @@ mod tests {
         assert_eq!(sniff_mime(b"\0\0\0\x20ftypavif\0\0"), None);
         assert_eq!(sniff_mime(b"\0\0\0\x20ftypheic\0\0"), None);
         assert_eq!(sniff_mime(b"\0\0\0\x20ftypqt  \0\0"), None);
-        assert_eq!(sniff_mime(&[0x1a, 0x45, 0xdf, 0xa3, 1, 0]), Some("video/webm"));
+        assert_eq!(
+            sniff_mime(&[0x1a, 0x45, 0xdf, 0xa3, 1, 0]),
+            Some("video/webm")
+        );
         assert_eq!(sniff_mime(b"RIFF\0\0\0\0WEBPVP8 "), Some("image/webp"));
     }
 }

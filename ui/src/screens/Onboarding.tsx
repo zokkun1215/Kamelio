@@ -23,6 +23,7 @@ import {
 import { friendlyError, logFailure } from "../format";
 import { clearMediaCache } from "../components/Media";
 import { clearPostCache } from "../components/PostCard";
+import { DesktopDownloadLink } from "../components/DesktopDownload";
 
 // オンボーディング(§13.6/§24): アカウント作成 → リカバリーフレーズ → 確認 → パスワード
 type Step = "welcome" | "phrase" | "verify" | "password" | "restore" | "link";
@@ -596,6 +597,7 @@ export function OnboardingScreen() {
             </Button>
           </form>
         )}
+        {step === "welcome" && <DesktopDownloadLink />}
       </div>
     </div>
   );

@@ -591,6 +591,45 @@ impl GroupSession {
         Ok(())
     }
 
+    /// メンバー追加の原子バッチ(作成者のみ)。
+    ///
+    /// 追加予定エントリを状態変更の前にすべて検査し、容量・鍵形式・エポックの
+    /// いずれかに問題があれば 1 件も適用しない。状態巻き戻しはメッセージ鍵の
+    /// 再使用に繋がるためロールバックはせず、失敗しうる条件を変更前に排除する。
+    /// 途中で配布を挟まない限り、追加ごとの中間エポックを観測する者はいないので
+    /// エポックは追加件数分まとめて進める。
+    pub fn add_members(&mut self, entries: &[MemberEntry]) -> GroupResult<usize> {
+        if self.own_account != self.creator {
+            return Err(GroupError::Unauthorized);
+        }
+        let mut additions: Vec<MemberEntry> = Vec::new();
+        for entry in entries {
+            HybridVerifyingKey::from_bytes(&entry.device_vk).map_err(GroupError::Core)?;
+            let duplicate = self
+                .members
+                .iter()
+                .chain(additions.iter())
+                .any(|m| m.account == entry.account && m.device == entry.device);
+            if !duplicate {
+                additions.push(entry.clone());
+            }
+        }
+        if self.members.len() + additions.len() > MAX_GROUP_MEMBERS {
+            return Err(GroupError::CapacityExceeded);
+        }
+        let next_epoch = self
+            .epoch
+            .checked_add(additions.len() as u64)
+            .ok_or(GroupError::CapacityExceeded)?;
+        if additions.is_empty() {
+            return Ok(0);
+        }
+        let count = additions.len();
+        self.members.extend(additions);
+        self.bump_epoch(next_epoch);
+        Ok(count)
+    }
+
     /// メンバー削除(作成者のみ)。エポックを進め、以降の鍵から外す。
     pub fn remove_member(&mut self, account: &AccountId, device: &DeviceId) -> GroupResult<()> {
         if self.own_account != self.creator {
@@ -1376,6 +1415,89 @@ mod tests {
         assert!(
             DistributionMessage::decode_signed(&signed, &alice.device().verifying_key()).is_err()
         );
+    }
+
+    fn fill_group_to(gs: &mut GroupSession, total: usize, seed_account: &Account) {
+        assert!(total <= MAX_GROUP_MEMBERS);
+        while gs.members.len() < total {
+            let mut e = entry_of(seed_account);
+            let n = gs.members.len() as u8;
+            e.device[15] = e.device[15].wrapping_add(n);
+            e.device[14] = n;
+            gs.members.push(e);
+        }
+    }
+
+    fn batch_entries(seed_account: &Account, count: usize, salt: u8) -> Vec<MemberEntry> {
+        (0..count)
+            .map(|i| {
+                let mut e = entry_of(seed_account);
+                e.device[13] = salt;
+                e.device[14] = 0x80 + i as u8;
+                e.device[15] = e.device[15].wrapping_add(salt ^ i as u8);
+                e
+            })
+            .collect()
+    }
+
+    #[test]
+    fn batch_invite_at_29_of_32_accepts_exact_capacity() {
+        let alice = Account::create(1000).unwrap().account;
+        let filler = Account::create(1000).unwrap().account;
+        let invited = Account::create(1000).unwrap().account;
+        let mut gs = GroupSession::create(
+            alice.account_id(),
+            alice.device().device_id(),
+            &alice.device().verifying_key().to_bytes(),
+        );
+        fill_group_to(&mut gs, 29, &filler);
+        let entries = batch_entries(&invited, 3, 0x29);
+        assert_eq!(gs.add_members(&entries).unwrap(), 3);
+        assert_eq!(gs.members.len(), 32);
+    }
+
+    #[test]
+    fn batch_invite_at_30_of_32_rejects_without_partial_roster_change() {
+        let alice = Account::create(1000).unwrap().account;
+        let filler = Account::create(1000).unwrap().account;
+        let invited = Account::create(1000).unwrap().account;
+        let mut gs = GroupSession::create(
+            alice.account_id(),
+            alice.device().device_id(),
+            &alice.device().verifying_key().to_bytes(),
+        );
+        fill_group_to(&mut gs, 30, &filler);
+        let epoch = gs.epoch;
+        let roster = gs.members.clone();
+        let entries = batch_entries(&invited, 3, 0x30);
+        assert!(matches!(
+            gs.add_members(&entries),
+            Err(GroupError::CapacityExceeded)
+        ));
+        assert_eq!(gs.members, roster);
+        assert_eq!(gs.epoch, epoch);
+    }
+
+    #[test]
+    fn batch_invite_at_32_of_32_rejects_without_partial_roster_change() {
+        let alice = Account::create(1000).unwrap().account;
+        let filler = Account::create(1000).unwrap().account;
+        let invited = Account::create(1000).unwrap().account;
+        let mut gs = GroupSession::create(
+            alice.account_id(),
+            alice.device().device_id(),
+            &alice.device().verifying_key().to_bytes(),
+        );
+        fill_group_to(&mut gs, 32, &filler);
+        let epoch = gs.epoch;
+        let roster = gs.members.clone();
+        let entries = batch_entries(&invited, 1, 0x32);
+        assert!(matches!(
+            gs.add_members(&entries),
+            Err(GroupError::CapacityExceeded)
+        ));
+        assert_eq!(gs.members, roster);
+        assert_eq!(gs.epoch, epoch);
     }
 
     #[test]

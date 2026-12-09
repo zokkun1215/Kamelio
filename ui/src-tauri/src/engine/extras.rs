@@ -465,27 +465,41 @@ pub(crate) fn decode(v: &Value, out: &mut AppData) {
 // 表示名の一時記憶(連絡先でない相手。プロセス内だけ)
 // ---------------------------------------------------------------------------
 
-type NameCache = Mutex<HashMap<String, (String, String)>>;
+/// 表示名の記憶は見ているアカウント(viewer)ごとに分ける。実アプリでは同時に
+/// 1 アカウントだけなので製品の挙動は変わらないが、テストで複数の AppState が
+/// 並行して動いても、一方のアカウント切り替えが他方の記憶を消さない。
+/// 値そのものはルート鍵で検証したプロフィールの表示名・アバターで、ブロックや
+/// ミュートを反映した viewer 依存の加工物ではない。
+type NameCache = Mutex<HashMap<(String, String), (String, String)>>;
 
 fn name_cache() -> &'static NameCache {
     static CACHE: OnceLock<NameCache> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// 連絡先でない相手の表示名とアバター(ルート鍵で検証したプロフィールから)。
-pub(crate) fn cached_identity(hex: &str) -> Option<(String, String)> {
-    name_cache().lock().ok()?.get(hex).cloned()
+fn identity_key(viewer_hex: &str, hex: &str) -> (String, String) {
+    (viewer_hex.to_string(), hex.to_string())
 }
 
-/// アカウントの切り替えで一時記憶を捨てる(前のアカウントで見た相手の名前を次のアカウントの
-/// 画面に出さない)。フォロワー・リストのメンバーの名前はアカウントのデータから引く
-/// (`account_known_name`)。
-pub(crate) fn forget_identities() {
+/// 連絡先でない相手の表示名とアバター(ルート鍵で検証したプロフィールから)。
+pub(crate) fn cached_identity(viewer_hex: &str, hex: &str) -> Option<(String, String)> {
+    name_cache()
+        .lock()
+        .ok()?
+        .get(&identity_key(viewer_hex, hex))
+        .cloned()
+}
+
+/// アカウントの切り替えで、そのアカウントの一時記憶を捨てる(前のアカウントで見た
+/// 相手の名前を次のアカウントの画面に出さない)。viewer ごとに分かれているため、
+/// 他のアカウントの記憶は消さない。フォロワー・リストのメンバーの名前はアカウントの
+/// データから引く(`account_known_name`)。
+pub(crate) fn forget_identities(viewer_hex: &str) {
     if let Ok(mut c) = name_cache().lock() {
-        c.clear();
+        c.retain(|(viewer, _), _| viewer != viewer_hex);
     }
     if let Ok(mut m) = miss_cache().lock() {
-        m.clear();
+        m.retain(|(viewer, _), _| viewer != viewer_hex);
     }
 }
 
@@ -508,7 +522,7 @@ pub(crate) fn account_known_name(d: &AppData, hex: &str) -> Option<String> {
 /// プロフィールの無い投稿者へ問い合わせ続けないように)。
 const NAME_MISS_TTL_SECS: u64 = 600;
 
-type MissCache = Mutex<HashMap<String, u64>>;
+type MissCache = Mutex<HashMap<(String, String), u64>>;
 
 fn miss_cache() -> &'static MissCache {
     static CACHE: OnceLock<MissCache> = OnceLock::new();
@@ -516,46 +530,57 @@ fn miss_cache() -> &'static MissCache {
 }
 
 /// 名前をノードに問い合わせるべきか(記憶に無く、最近取れなかった相手でもない)。
-pub(crate) fn needs_name_lookup(hex: &str) -> bool {
-    if cached_identity(hex).is_some_and(|(n, _)| !n.is_empty()) {
+pub(crate) fn needs_name_lookup(viewer_hex: &str, hex: &str) -> bool {
+    if cached_identity(viewer_hex, hex).is_some_and(|(n, _)| !n.is_empty()) {
         return false;
     }
     let now = now();
     miss_cache()
         .lock()
-        .map(|m| m.get(hex).is_none_or(|at| now.saturating_sub(*at) >= NAME_MISS_TTL_SECS))
+        .map(|m| {
+            m.get(&identity_key(viewer_hex, hex))
+                .is_none_or(|at| now.saturating_sub(*at) >= NAME_MISS_TTL_SECS)
+        })
         .unwrap_or(true)
 }
 
 /// 名前を取れなかった(プロフィールが無い・つながらない)ことを記録する。
-pub(crate) fn remember_name_miss(hex: &str) {
+pub(crate) fn remember_name_miss(viewer_hex: &str, hex: &str) {
     if let Ok(mut m) = miss_cache().lock() {
         let now = now();
-        if m.len() >= MAX_NAME_CACHE && !m.contains_key(hex) {
-            m.retain(|_, at| now.saturating_sub(*at) < NAME_MISS_TTL_SECS);
-            if m.len() >= MAX_NAME_CACHE {
-                m.clear();
+        let key = identity_key(viewer_hex, hex);
+        let viewer_entries = m.keys().filter(|(viewer, _)| viewer == viewer_hex).count();
+        if viewer_entries >= MAX_NAME_CACHE && !m.contains_key(&key) {
+            // まずこの viewer の期限切れだけを捨て、それでも満杯ならこの viewer の分だけを
+            // 空ける(他の viewer の記憶を巻き込まない)。
+            m.retain(|(viewer, _), at| {
+                viewer != viewer_hex || now.saturating_sub(*at) < NAME_MISS_TTL_SECS
+            });
+            if m.keys().filter(|(viewer, _)| viewer == viewer_hex).count() >= MAX_NAME_CACHE {
+                m.retain(|(viewer, _), _| viewer != viewer_hex);
             }
         }
-        m.insert(hex.to_string(), now);
+        m.insert(key, now);
     }
 }
 
-pub(crate) fn remember_identity(hex: &str, name: &str, avatar: &str) {
+pub(crate) fn remember_identity(viewer_hex: &str, hex: &str, name: &str, avatar: &str) {
     if name.is_empty() {
         return;
     }
     if let Ok(mut c) = name_cache().lock() {
+        let key = identity_key(viewer_hex, hex);
         // 既に分かっているアバターは、名前だけの記録で消さない。
         let avatar = if avatar.is_empty() {
-            c.get(hex).map(|(_, a)| a.clone()).unwrap_or_default()
+            c.get(&key).map(|(_, a)| a.clone()).unwrap_or_default()
         } else {
             avatar.to_string()
         };
-        if c.len() >= MAX_NAME_CACHE && !c.contains_key(hex) {
-            c.clear();
+        let viewer_entries = c.keys().filter(|(viewer, _)| viewer == viewer_hex).count();
+        if viewer_entries >= MAX_NAME_CACHE && !c.contains_key(&key) {
+            c.retain(|(viewer, _), _| viewer != viewer_hex);
         }
-        c.insert(hex.to_string(), (name.chars().take(MAX_PROFILE_CHARS).collect(), avatar));
+        c.insert(key, (name.chars().take(MAX_PROFILE_CHARS).collect(), avatar));
     }
 }
 
@@ -728,6 +753,11 @@ fn delete_post_with(state: &AppState, key: String, app: Option<&tauri::AppHandle
     };
     let unpinned = {
         let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
+        // tombstone の確定後に切り替わっていたら、旧アカウントの後始末を
+        // 切り替え後の世代へ混ぜない。元のアカウントへ戻ったとき再実行できる。
+        if ensure_generation_locked(state, gen).is_err() {
+            return Ok(());
+        }
         let unpinned = with_app_data(state, |d| {
             if !d.deleted_posts.contains(&key) {
                 d.deleted_posts.push(key.clone());
@@ -1244,17 +1274,19 @@ pub fn set_list_member(
     member: bool,
     state: tauri::State<AppState>,
 ) -> Result<(), String> {
-    // 世代を先に読む(名前の問い合わせの間に切り替わったら、別のアカウントのリストに書かない)。
-    let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
+    // 世代と viewer を先に確定する(名前の問い合わせの間に切り替わったら、
+    // 別アカウントのリスト・表示名キャッシュに書かない)。
+    let scope = social::ViewerScope::capture(&state)?;
+    let gen = scope.gen;
     let hex = account.trim().to_ascii_lowercase();
     let acc = hex_to_account(&hex).ok_or("invalid account id")?;
-    let self_hex = with_same_client(&state, gen, |c| Ok(hex_encode(&c.account().account_id())))?;
+    let self_hex = scope.viewer_hex.as_str();
     let mut name = String::new();
     if member {
         let known = state
             .app_data
             .lock()
-            .map(|d| social::identity_of(&d, &hex, &self_hex).0)
+            .map(|d| social::identity_of(&d, &hex, self_hex).0)
             .unwrap_or_default();
         if known.ends_with('…') {
             let own = own_node_addrs(&state);
@@ -1264,7 +1296,9 @@ pub fn set_list_member(
                 .map_err(|_| "lock poisoned")
                 .map(|d| search_nodes(&d, &own))?;
             let mut conns = NodeConns::new(&state, &nodes);
-            name = social::fetch_display(&state, &mut conns, &acc).map(|(n, _)| n).unwrap_or_default();
+            name = social::fetch_display(&state, &mut conns, &acc, &scope)
+                .map(|(n, _)| n)
+                .unwrap_or_default();
         } else {
             name = known;
         }
@@ -1459,5 +1493,36 @@ mod tests {
         assert_eq!(d.deleted_posts, vec![key(&me, 3)]);
         // 2 回目は増えない。
         assert!(!record_own_deletions(&mut d, &me, &posts));
+    }
+
+    #[test]
+    fn identity_cache_is_scoped_by_viewer_and_forgets_only_that_viewer() {
+        let viewer_a = "aa".repeat(32);
+        let viewer_b = "bb".repeat(32);
+        let target = "cc".repeat(32);
+        let missing = "dd".repeat(32);
+        remember_identity(&viewer_a, &target, "Alice", "avatar-a");
+        remember_identity(&viewer_b, &target, "Bob", "avatar-b");
+        assert_eq!(
+            cached_identity(&viewer_a, &target),
+            Some(("Alice".to_string(), "avatar-a".to_string()))
+        );
+        assert_eq!(
+            cached_identity(&viewer_b, &target),
+            Some(("Bob".to_string(), "avatar-b".to_string()))
+        );
+
+        remember_name_miss(&viewer_a, &missing);
+        assert!(!needs_name_lookup(&viewer_a, &missing));
+        assert!(needs_name_lookup(&viewer_b, &missing));
+
+        forget_identities(&viewer_a);
+        assert_eq!(cached_identity(&viewer_a, &target), None);
+        assert!(needs_name_lookup(&viewer_a, &missing));
+        assert_eq!(
+            cached_identity(&viewer_b, &target),
+            Some(("Bob".to_string(), "avatar-b".to_string()))
+        );
+        forget_identities(&viewer_b);
     }
 }

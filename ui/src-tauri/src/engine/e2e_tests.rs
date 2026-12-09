@@ -115,6 +115,11 @@ fn group_read_wm(d: &Dev, group_hex: &str, member: &str) -> Option<u64> {
         })
 }
 
+fn read_receipt_test_guard() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// 招待 → 承認 → 最初のシード配布まで済んだ 2 人のグループを作る。
 fn accepted_group(a: &Dev, b: &Dev, b_hex: &str) -> ([u8; 32], String) {
     let gid = with_client(&a.state, |c| Ok(c.create_group())).unwrap();
@@ -1366,6 +1371,7 @@ fn e2e_group_replies_and_read_watermarks() {
 /// 制御メッセージは履歴に残らない。水位は単調増加で、未確認の送信者の分は保存しない。
 #[test]
 fn e2e_dm_read_watermark() {
+    let _guard = read_receipt_test_guard();
     let node = start_node();
     let a = device("dra", &node);
     let b = device("drb", &node);
@@ -1449,6 +1455,7 @@ fn e2e_dm_read_watermark() {
             wm: Some(u64::MAX),
             ..Default::default()
         },
+        SendPolicy::Normal,
     )
     .unwrap();
     let r = poll_messages_core(&a.state).unwrap();
@@ -1499,9 +1506,122 @@ fn e2e_dm_read_watermark() {
     assert!(!d.dm_read.iter().any(|(p, _)| *p == stranger));
 }
 
+/// フォロー外 DM で、読んだ側が本文を返す前に送った最初の既読水位が、
+/// 送信者検証の順序をまたいで開始側に記録される。
+#[test]
+fn e2e_stranger_dm_first_read_watermark_reaches_initiator() {
+    let _guard = read_receipt_test_guard();
+    let node = start_node();
+    let a = device("sra", &node);
+    let b = device("srb", &node);
+    let a_hex = create_account(&a, &node, "Alice");
+    let b_hex = create_account(&b, &node, "Bob");
+    // どちらも相手を連絡先に入れないフォロー外 DM。A 側は B の本文をまだ受けていないので、
+    // 既読水位だけでは送信者を確かめられない従来経路の回帰を試す。
+    send_dm_core(&a.state, b_hex.clone(), "はじめまして".into(), None).unwrap();
+    poll_messages_core(&b.state).unwrap();
+    let at = messages(&b)
+        .iter()
+        .find(|m| m.peer_hex == a_hex && m.body == "はじめまして")
+        .expect("B に A の DM が届く")
+        .at;
+    assert!(b
+        .state
+        .app_data
+        .lock()
+        .unwrap()
+        .sender_map
+        .iter()
+        .any(|x| x.account_hex == a_hex));
+
+    // B は本文を一度も返さずに会話を開いて既読水位だけを送る。
+    assert!(messages(&b)
+        .iter()
+        .all(|m| !(m.peer_hex == a_hex && m.from_me)));
+    mark_dm_read_core(&b.state, &a_hex).unwrap();
+    let r = poll_messages_core(&a.state).unwrap();
+    assert_eq!(
+        (r.received, r.read_receipts_advanced),
+        (0, true),
+        "水位は履歴を増やさず、検証後に既読状態を進める"
+    );
+    assert_eq!(dm_read_wm(&a, &b_hex), Some(at));
+    assert!(a
+        .state
+        .app_data
+        .lock()
+        .unwrap()
+        .sender_map
+        .iter()
+        .any(|x| x.account_hex == b_hex));
+    assert!(a
+        .state
+        .app_data
+        .lock()
+        .unwrap()
+        .unverified_dm_reads
+        .is_empty());
+}
+
+/// 開始側では、帰属済みセッションから届いた sacct なしの水位も端末リスト検証を待たずに記録する。
+#[test]
+fn e2e_initiator_records_sacctless_session_read_watermark() {
+    let _guard = read_receipt_test_guard();
+    let node = start_node();
+    let a = device("swa", &node);
+    let b = device("swb", &node);
+    let a_hex = create_account(&a, &node, "Alice");
+    let b_hex = create_account(&b, &node, "Bob");
+
+    // A が開始したフォロー外 DM。A は B を連絡先にも sender_map にも持たないが、
+    // セッションには開始時に選んだ相手として B が帰属している。
+    send_dm_core(
+        &a.state,
+        b_hex.clone(),
+        "sacct なしでも読んでね".into(),
+        None,
+    )
+    .unwrap();
+    poll_messages_core(&b.state).unwrap();
+    let at = messages(&b)
+        .iter()
+        .find(|m| m.peer_hex == a_hex && m.body == "sacct なしでも読んでね")
+        .expect("B に A の DM が届く")
+        .at;
+    {
+        let d = a.state.app_data.lock().unwrap();
+        assert!(!d.contacts.iter().any(|c| c.account_hex == b_hex));
+        assert!(!d.sender_map.iter().any(|x| x.account_hex == b_hex));
+    }
+
+    // sacct を付けない旧形式の水位だけを返す。開始側のセッション帰属だけで記録できる。
+    social::send_app_meta(
+        &b.state,
+        gen_of(&b.state),
+        &hex_to_account(&a_hex).unwrap(),
+        social::AppMeta {
+            wm: Some(at),
+            ..Default::default()
+        },
+        SendPolicy::Normal,
+    )
+    .unwrap();
+    let r = poll_messages_core(&a.state).unwrap();
+    assert_eq!((r.received, r.read_receipts_advanced), (0, true));
+    assert_eq!(dm_read_wm(&a, &b_hex), Some(at));
+    assert!(a
+        .state
+        .app_data
+        .lock()
+        .unwrap()
+        .unverified_dm_reads
+        .is_empty());
+}
+
 /// 間引き中に進んだ DM の既読水位は、新着がなくても trailing edge で送られる。
 #[test]
 fn e2e_dm_read_watermark_trailing_edge() {
+    let _guard = read_receipt_test_guard();
     let node = start_node();
     let a = device("dtra", &node);
     let b = device("dtrb", &node);
@@ -1564,9 +1684,49 @@ fn e2e_dm_read_watermark_trailing_edge() {
     );
 }
 
+/// trailing edge は 1 poll あたり DM 4 件までに制限し、
+/// 最近記録された会話を優先して残りを次の poll に回す。
+#[test]
+fn e2e_dm_read_watermark_flush_is_limited_per_poll() {
+    let _guard = read_receipt_test_guard();
+    let node = start_node();
+    let a = device("fla", &node);
+    let b = device("flb", &node);
+    let a_hex = create_account(&a, &node, "Alice");
+    let b_hex = create_account(&b, &node, "Bob");
+
+    let keys: Vec<String> = (0..6)
+        .map(|i| format!("d:{a_hex}:flush-{i}-{b_hex}"))
+        .collect();
+    for (i, key) in keys.iter().enumerate() {
+        record_pending_read(false, key, &a_hex, &b_hex, 1_000 + i as u64, None);
+    }
+    let remaining_keys = || {
+        pending_reads_snapshot(false)
+            .into_iter()
+            .filter(|p| keys.contains(&p.key))
+            .map(|p| p.key)
+            .collect::<Vec<_>>()
+    };
+
+    poll_messages_core(&a.state).unwrap();
+    assert_eq!(
+        remaining_keys(),
+        vec![keys[0].clone(), keys[1].clone()],
+        "1 回目は新しい 4 件だけを送り、古い 2 件を残す"
+    );
+
+    poll_messages_core(&a.state).unwrap();
+    assert!(
+        remaining_keys().is_empty(),
+        "2 回目の poll で残りが送られる"
+    );
+}
+
 /// 間引き中に進んだグループの既読水位も、新着なしの poll で trailing edge 送信される。
 #[test]
 fn e2e_group_read_watermark_trailing_edge() {
+    let _guard = read_receipt_test_guard();
     let node = start_node();
     let a = device("gtra", &node);
     let b = device("gtrb", &node);
@@ -1637,6 +1797,143 @@ fn e2e_group_read_watermark_trailing_edge() {
     );
 }
 
+/// 既読送信をオフにした viewer の pending だけを捨て、別 viewer の pending は残す。
+#[test]
+fn pending_read_discard_is_scoped_to_viewer() {
+    let _guard = read_receipt_test_guard();
+    let viewer_a = "aa".repeat(32);
+    let viewer_b = "bb".repeat(32);
+    let target = "cc".repeat(32);
+    for group in [false, true] {
+        let prefix = if group { "g" } else { "d" };
+        record_pending_read(
+            group,
+            &format!("{prefix}:{viewer_a}:discard-test-{target}"),
+            &viewer_a,
+            &target,
+            1_000,
+            None,
+        );
+        record_pending_read(
+            group,
+            &format!("{prefix}:{viewer_b}:discard-test-{target}"),
+            &viewer_b,
+            &target,
+            1_000,
+            None,
+        );
+    }
+
+    clear_pending_reads_for_viewer(&viewer_a);
+
+    for group in [false, true] {
+        let pending = pending_reads_snapshot(group);
+        assert!(
+            pending.iter().all(|p| p.self_hex != viewer_a),
+            "設定をオフにした viewer の pending は DM/グループとも消える"
+        );
+        assert!(
+            pending.iter().any(|p| p.self_hex == viewer_b),
+            "別 viewer の pending は残る"
+        );
+    }
+    clear_pending_reads_for_viewer(&viewer_b);
+}
+
+/// flush が最初に取った snapshot を回し続けず、送信中の off で残りを止める。
+/// 2 件目の直前で off にするので、loop 側の再確認が無ければ hook が 3 回目に進み、
+/// 暗号化直前の再確認が無ければ 2 件目まで送られてしまう。
+#[test]
+fn read_receipts_off_during_flush_stops_remaining_snapshot_entries() {
+    let _guard = read_receipt_test_guard();
+    let node = start_node();
+    let a = device("flstopa", &node);
+    let b = device("flstopb", &node);
+    let a_hex = create_account(&a, &node, "FlushStopA");
+    let b_hex = create_account(&b, &node, "FlushStopB");
+    add_contact_core(&a.state, &b_hex).unwrap();
+    add_contact_core(&b.state, &a_hex).unwrap();
+
+    let keys: Vec<String> = (0..3)
+        .map(|i| format!("d:{a_hex}:flush-stop-{i}-{b_hex}"))
+        .collect();
+    for (i, key) in keys.iter().enumerate() {
+        record_pending_read(false, key, &a_hex, &b_hex, 2_000 + i as u64, None);
+    }
+
+    let mut hook_calls = 0usize;
+    {
+        let mut disable_on_second = || {
+            hook_calls += 1;
+            if hook_calls == 2 {
+                // hook は persist_lock を保持した暗号化直前で走る。setter を呼ぶと
+                // 同じロックを取り直してデッドロックするので、設定値だけを直接倒す。
+                with_app_data(&a.state, |d| d.read_receipts = false).unwrap();
+            }
+        };
+        flush_pending_read_receipts_impl(&a.state, &mut disable_on_second);
+    }
+
+    assert_eq!(
+        hook_calls, 2,
+        "off 後は snapshot に残っている次の会話へ進まない"
+    );
+    let sent = keys.iter().filter(|key| last_read_sent_wm(key) > 0).count();
+    assert_eq!(sent, 1, "off と競合した 2 件目は暗号化せず送らない");
+}
+
+/// ロックではその viewer の pending 既読水位を捨て、解除しても旧水位を送らない。
+/// アカウント切り替えでも同じ clear_session_caches を通ることを、別アカウントの作成で確かめる。
+#[test]
+fn lock_and_account_switch_discard_pending_read_watermark() {
+    let _guard = read_receipt_test_guard();
+    let node = start_node();
+    let a = device("lockrra", &node);
+    let b = device("lockrrb", &node);
+    let a_hex = create_account(&a, &node, "LockReceiptA");
+    let b_hex = create_account(&b, &node, "LockReceiptB");
+    add_contact_core(&a.state, &b_hex).unwrap();
+    add_contact_core(&b.state, &a_hex).unwrap();
+
+    let key = format!("d:{a_hex}:lock-{b_hex}");
+    record_pending_read(false, &key, &a_hex, &b_hex, 1_000, None);
+    assert!(pending_reads_snapshot(false).iter().any(|p| p.key == key));
+
+    crate::lock_app_core(&a.state);
+    assert!(
+        pending_reads_snapshot(false).iter().all(|p| p.key != key),
+        "ロックで pending は破棄される"
+    );
+
+    let path = crate::active_vault_path(&a.state);
+    {
+        let _persist = a.state.persist_lock.lock().unwrap();
+        crate::open_and_install_locked(
+            &a.state,
+            &path,
+            None,
+            Zeroizing::new(PASSWORD.to_string()),
+            false,
+        )
+        .unwrap();
+    }
+    poll_messages_core(&a.state).unwrap();
+    poll_messages_core(&b.state).unwrap();
+    assert_eq!(
+        dm_read_wm(&b, &a_hex),
+        None,
+        "ロック前の pending 水位は解除後の flush で送られない"
+    );
+
+    record_pending_read(false, &key, &a_hex, &b_hex, 1_000, None);
+    assert!(pending_reads_snapshot(false).iter().any(|p| p.key == key));
+    let _second = create_account(&a, &node, "SecondAccount");
+    assert!(
+        pending_reads_snapshot(false).iter().all(|p| p.key != key),
+        "アカウント切り替えでも pending は破棄される"
+    );
+}
+
 /// OS 通知は収集時ではなく取り出し時の設定で評価する: 後からミュートした相手は出ず、
 /// 本文を隠す設定にした通知には本文が残らない。
 #[test]
@@ -1681,4 +1978,757 @@ fn e2e_os_notifications_evaluate_mute_and_body_at_drain() {
     assert_eq!(shown.len(), 1);
     assert_eq!(shown[0].title, "Bob");
     assert!(shown[0].body.contains("三番目の秘密"), "{}", shown[0].body);
+}
+
+/// 既読送信を切る setter は、次の poll を待たずその viewer の pending を即時に捨てる。
+#[test]
+fn read_receipts_off_discards_pending_immediately_via_setter() {
+    let _guard = read_receipt_test_guard();
+    let node = start_node();
+    let a = device("rrsetter", &node);
+    let viewer = create_account(&a, &node, "ReceiptSetter");
+    let target = format!("rr-setter-{}", std::process::id());
+    let key = format!("d:{viewer}:{target}");
+    record_pending_read(false, &key, &viewer, &target, 1_000, None);
+    assert!(pending_reads_snapshot(false).iter().any(|p| p.key == key));
+
+    social::set_read_receipts_core(&a.state, false).unwrap();
+    assert!(
+        pending_reads_snapshot(false).iter().all(|p| p.key != key),
+        "off にした時点で pending は残らない"
+    );
+
+    social::set_read_receipts_core(&a.state, true).unwrap();
+    assert!(
+        pending_reads_snapshot(false).iter().all(|p| p.key != key),
+        "off→on が poll 間隔内でも破棄済みの pending は復活しない"
+    );
+}
+
+/// opened の記録は、永続化前の世代再確認に落ちたら現在のアカウントへ書かない。
+#[test]
+fn note_opened_write_is_dropped_after_generation_changes() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "kamelio-opened-generation-test-{}-{nanos}",
+        std::process::id()
+    ));
+    let state = AppState::new(dir.clone(), dir.join("kamelio-vault.bin"), None);
+    let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
+    state
+        .session_gen
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        note_dm_opened_locked(&state, gen, &"aa".repeat(32), now()).unwrap_err(),
+        social::ACCOUNT_SWITCHED
+    );
+    assert!(state.app_data.lock().unwrap().dm_opened.is_empty());
+}
+
+/// DM 送信の暗号化直前で世代が変わったら、履歴にも残さず送信しない。
+#[test]
+fn dm_send_generation_boundary_prevents_cross_account_send() {
+    let node = start_node();
+    let a = device("gendma", &node);
+    let b = device("gendmb", &node);
+    let a_hex = create_account(&a, &node, "GenDmA");
+    let b_hex = create_account(&b, &node, "GenDmB");
+    add_contact_core(&a.state, &b_hex).unwrap();
+    add_contact_core(&b.state, &a_hex).unwrap();
+
+    let state_ref = &a.state;
+    let err = send_dm_core_impl(
+        &a.state,
+        b_hex.clone(),
+        "世代境界の本文".into(),
+        None,
+        || {
+            state_ref
+                .session_gen
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        },
+        || {},
+    )
+    .unwrap_err();
+    assert_eq!(err, social::ACCOUNT_SWITCHED);
+    assert!(
+        messages(&a).iter().all(|m| m.body != "世代境界の本文"),
+        "世代不一致で暗号化していない本文を履歴に残さない"
+    );
+    poll_messages_core(&b.state).unwrap();
+    assert!(
+        messages(&b).iter().all(|m| m.body != "世代境界の本文"),
+        "切り替え後の別主体から本文が出ない"
+    );
+}
+
+/// グループ招待は、発見後の critical section で世代が変わっていたら名簿を進めない。
+#[test]
+fn group_invite_generation_boundary_leaves_roster_unchanged() {
+    let node = start_node();
+    let a = device("geninva", &node);
+    let b = device("geninvb", &node);
+    let _a_hex = create_account(&a, &node, "GenInvA");
+    let b_hex = create_account(&b, &node, "GenInvB");
+    let gid = with_client(&a.state, |c| Ok(c.create_group())).unwrap();
+    let ghex = hex_encode(&gid);
+    let before = with_client(&a.state, |c| Ok(c.group_members(&gid).len())).unwrap();
+
+    let state_ref = &a.state;
+    let err = invite_to_group_core_impl(&a.state, ghex, b_hex, || {
+        state_ref
+            .session_gen
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    })
+    .unwrap_err();
+    assert_eq!(err, social::ACCOUNT_SWITCHED);
+    let after = with_client(&a.state, |c| Ok(c.group_members(&gid).len())).unwrap();
+    assert_eq!(after, before, "世代不一致では招待の名簿変更を確定しない");
+}
+
+/// メンバー除去も、暗号化/永続化の critical section 前の世代不一致では名簿を変えない。
+#[test]
+fn group_remove_generation_boundary_leaves_roster_unchanged() {
+    let node = start_node();
+    let a = device("genrma", &node);
+    let b = device("genrmb", &node);
+    let _a_hex = create_account(&a, &node, "GenRmA");
+    let b_hex = create_account(&b, &node, "GenRmB");
+    let (gid, ghex) = accepted_group(&a, &b, &b_hex);
+    let before = with_client(&a.state, |c| Ok(c.group_members(&gid).len())).unwrap();
+    assert!(before >= 2, "accepted_group に自分と B がいる");
+    let pending_before = a
+        .state
+        .app_data
+        .lock()
+        .unwrap()
+        .pending_seed_groups
+        .iter()
+        .filter(|p| p.group_hex == ghex)
+        .count();
+
+    let state_ref = &a.state;
+    let err = groups::remove_member_core_impl(
+        &a.state,
+        &gid,
+        &hex_to_account(&b_hex).unwrap(),
+        || {
+            state_ref
+                .session_gen
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err, social::ACCOUNT_SWITCHED);
+    let after = with_client(&a.state, |c| Ok(c.group_members(&gid).len())).unwrap();
+    assert_eq!(after, before, "世代不一致では除去を確定しない");
+    let pending_after = a
+        .state
+        .app_data
+        .lock()
+        .unwrap()
+        .pending_seed_groups
+        .iter()
+        .filter(|p| p.group_hex == ghex)
+        .count();
+    assert_eq!(
+        pending_after, pending_before,
+        "暗号化していないのに再配布 pending の状態を変えない"
+    );
+}
+
+/// pending シード配布は世代不一致なら暗号化せず、旧アカウントの pending を残す。
+#[test]
+fn pending_seed_distribution_stops_at_generation_boundary() {
+    let node = start_node();
+    let a = device("genseeda", &node);
+    let b = device("genseedb", &node);
+    let _a_hex = create_account(&a, &node, "GenSeedA");
+    let b_hex = create_account(&b, &node, "GenSeedB");
+    let (_gid, ghex) = accepted_group(&a, &b, &b_hex);
+    with_app_data(&a.state, |d| groups::mark_seed_pending(d, &ghex, now())).unwrap();
+
+    let state_ref = &a.state;
+    let mut bumped = false;
+    process_pending_seed_distributions_impl(&a.state, || {
+        if !bumped {
+            bumped = true;
+            state_ref
+                .session_gen
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    assert!(
+        a.state
+            .app_data
+            .lock()
+            .unwrap()
+            .pending_seed_groups
+            .iter()
+            .any(|p| p.group_hex == ghex),
+        "世代不一致なら pending を完了扱いにしない"
+    );
+    let received = poll_messages_core(&b.state).unwrap().received;
+    assert_eq!(received, 0, "世代不一致後に新しい配布を送らない");
+}
+
+/// 解除済み端末は、グループ本文だけでなく招待・除去・退出の制御送信も拒否する。
+#[test]
+fn revoked_device_cannot_send_group_messages_or_control() {
+    let node = start_node();
+    let a = device("revga", &node);
+    let b = device("revgb", &node);
+    let c = device("revgc", &node);
+    let _a_hex = create_account(&a, &node, "RevokedA");
+    let b_hex = create_account(&b, &node, "RevokedB");
+    let c_hex = create_account(&c, &node, "RevokedC");
+    let (gid, ghex) = accepted_group(&a, &b, &b_hex);
+    with_app_data(&a.state, |d| d.device_revoked = true).unwrap();
+
+    assert_eq!(
+        send_group_message_core(&a.state, ghex.clone(), "送れない".into()).unwrap_err(),
+        "device revoked"
+    );
+    assert_eq!(
+        invite_to_group_core(&a.state, ghex.clone(), c_hex).unwrap_err(),
+        "device revoked"
+    );
+    assert_eq!(
+        groups::remove_member_core(&a.state, &gid, &hex_to_account(&b_hex).unwrap()).unwrap_err(),
+        "device revoked"
+    );
+    assert_eq!(
+        groups::leave_group_core(&a.state, &ghex).unwrap_err(),
+        "device revoked"
+    );
+    let members = with_client(&a.state, |cc| Ok(cc.group_members(&gid).len())).unwrap();
+    assert!(members >= 2, "拒否された制御操作で名簿が変わらない");
+}
+
+/// 既読メタは、最初の確認のあとでノードが消えた race を成功と混同しない。
+#[test]
+fn read_receipt_meta_reports_not_sendable_when_nodes_disappear_in_race() {
+    let node = start_node();
+    let a = device("metaracea", &node);
+    let b = device("metaraceb", &node);
+    let _a_hex = create_account(&a, &node, "MetaRaceA");
+    let b_hex = create_account(&b, &node, "MetaRaceB");
+    let target = hex_to_account(&b_hex).unwrap();
+    let outcome = social::send_app_meta_impl(
+        &a.state,
+        gen_of(&a.state),
+        &target,
+        social::AppMeta {
+            wm: Some(42),
+            ..Default::default()
+        },
+        SendPolicy::ReadReceipt,
+        || {
+            with_app_data(&a.state, |d| d.nodes.clear()).unwrap();
+        },
+    )
+    .unwrap();
+    assert_eq!(outcome, social::MetaSendOutcome::NotSendable);
+}
+
+/// 端末リンクの confirm は端末登録の永続化をコミット点にし、deposit 失敗を再送できる。
+#[test]
+fn link_confirm_persists_device_and_pending_transfer_before_deposit() {
+    let node = start_node();
+    let a = device("linkorda", &node);
+    let j = device("linkordj", &node);
+    let a_hex = create_account(&a, &node, "LinkOrderA");
+
+    let code = devices::link_join_start_core(&j.state).unwrap();
+    devices::link_accept_start_core(&a.state, code).unwrap();
+    let mut verified = false;
+    for _ in 0..20 {
+        let js = devices::link_join_poll_core(&j.state).unwrap();
+        let as_ = devices::link_accept_poll_core(&a.state).unwrap();
+        if js.phase == "verify" && as_.phase == "verify" {
+            verified = true;
+            break;
+        }
+    }
+    assert!(verified, "リンクがコード照合まで進む");
+
+    let forced = |_state: &AppState, _node: &str, _master: &[u8; 32], _blob: &[u8]| {
+        Err("forced deposit failure".to_string())
+    };
+    let err = devices::link_accept_confirm_core_with(&a.state, forced).unwrap_err();
+    assert_eq!(err, devices::LINK_TRANSFER_DEPOSIT_FAILED);
+    let (device_hex, blob_len) = {
+        let d = a.state.app_data.lock().unwrap();
+        let p = d
+            .pending_link_transfers
+            .first()
+            .expect("deposit 失敗でも転送 pending が残る");
+        assert!(
+            d.own_devices.iter().any(|o| o.device_hex == p.device_hex),
+            "deposit 前に端末登録が永続化側で確定している"
+        );
+        (p.device_hex.clone(), p.blob.len())
+    };
+    assert!(blob_len > 0);
+
+    // 再送処理は同じ blob/master を使い、成功したら pending を片付ける。
+    with_app_data(&a.state, |d| {
+        if let Some(p) = d
+            .pending_link_transfers
+            .iter_mut()
+            .find(|p| p.device_hex == device_hex)
+        {
+            p.last_attempt = 0;
+        }
+    })
+    .unwrap();
+    devices::process_pending_link_transfers(&a.state);
+    assert!(
+        a.state
+            .app_data
+            .lock()
+            .unwrap()
+            .pending_link_transfers
+            .iter()
+            .all(|p| p.device_hex != device_hex),
+        "再送成功で pending は消える"
+    );
+
+    let mut ready = false;
+    for _ in 0..20 {
+        if devices::link_join_poll_core(&j.state).unwrap().phase == "ready" {
+            ready = true;
+            break;
+        }
+    }
+    assert!(ready, "再送された転送を新しい端末が受け取れる");
+    devices::link_join_finish_core(&j.state, PASSWORD.into()).unwrap();
+    assert_eq!(account_hex(&j), a_hex);
+}
+
+
+/// 世代不一致で送られなかった DM は、送信済みと区別できるよう未送信のまま残る。
+#[test]
+fn dm_generation_boundary_leaves_message_marked_unsent() {
+    let node = start_node();
+    let a = device("unsenta", &node);
+    let b = device("unsentb", &node);
+    let a_hex = create_account(&a, &node, "UnsentA");
+    let b_hex = create_account(&b, &node, "UnsentB");
+    add_contact_core(&a.state, &b_hex).unwrap();
+    add_contact_core(&b.state, &a_hex).unwrap();
+
+    let state_ref = &a.state;
+    let err = send_dm_core_impl(
+        &a.state,
+        b_hex.clone(),
+        "世代境界で送らない本文".into(),
+        None,
+        || {},
+        || {
+            state_ref
+                .session_gen
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err, social::ACCOUNT_SWITCHED);
+    let m = messages(&a)
+        .into_iter()
+        .find(|m| m.body == "世代境界で送らない本文")
+        .expect("永続化済みの本文は履歴に残る");
+    assert!(m.from_me);
+    assert!(m.unsent, "network commit 前に止めた DM は未送信と分かる");
+    poll_messages_core(&b.state).unwrap();
+    assert!(
+        messages(&b).iter().all(|m| m.body != "世代境界で送らない本文"),
+        "世代不一致後に配送しない"
+    );
+}
+
+/// 反応のローカル状態は投稿確定の critical section に入る。世代不一致では汚染しない。
+#[test]
+fn reaction_generation_boundary_does_not_mutate_local_state() {
+    let node = start_node();
+    let a = device("reactgen", &node);
+    let _a_hex = create_account(&a, &node, "ReactGen");
+    let key = format!("{}.{}.1.{}", "11".repeat(32), "22".repeat(16), "33".repeat(32));
+    let state_ref = &a.state;
+    let err = social::react_post_with_impl(&a.state, key.clone(), "like".into(), None, || {
+        state_ref
+            .session_gen
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    })
+    .unwrap_err();
+    assert_eq!(err, social::ACCOUNT_SWITCHED);
+    assert!(
+        !a.state.app_data.lock().unwrap().my_likes.contains(&key),
+        "世代不一致でいいね状態を変更しない"
+    );
+}
+
+/// 名簿が満杯の招待は、追加済み端末や進んだエポックを残さず失敗する。
+#[test]
+fn group_invite_at_capacity_leaves_roster_and_epoch_unchanged() {
+    let node = start_node();
+    let a = device("capa", &node);
+    let b = device("capb", &node);
+    let _a_hex = create_account(&a, &node, "CapA");
+    let b_hex = create_account(&b, &node, "CapB");
+    let gid = with_client(&a.state, |c| Ok(c.create_group())).unwrap();
+    let ghex = hex_encode(&gid);
+    with_client(&a.state, |c| {
+        let base = c
+            .group_members(&gid)
+            .into_iter()
+            .next()
+            .ok_or("missing creator".to_string())?;
+        while c.group_members(&gid).len() < kamelio_client::MAX_GROUP_MEMBERS {
+            let mut e = base.clone();
+            let n = c.group_members(&gid).len() as u8;
+            e.device[14] = n;
+            e.device[15] = e.device[15].wrapping_add(n);
+            c.group_add_member(&gid, e)
+                .map_err(|_| "fill failed".to_string())?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let before = with_client(&a.state, |c| {
+        Ok((c.group_members(&gid).len(), c.group_epoch(&gid)))
+    })
+    .unwrap();
+    let err = invite_to_group_core(&a.state, ghex, b_hex).unwrap_err();
+    assert!(err.contains("人数上限"), "unexpected error: {err}");
+    let after = with_client(&a.state, |c| {
+        Ok((c.group_members(&gid).len(), c.group_epoch(&gid)))
+    })
+    .unwrap();
+    assert_eq!(after, before, "容量超過では名簿もエポックも進めない");
+    assert_eq!(
+        poll_messages_core(&b.state).unwrap().received,
+        0,
+        "容量超過の招待配布を送らない"
+    );
+}
+
+/// pending シード配布は、発見中に名簿が変わっていたら暗号化せず次回へ残す。
+#[test]
+fn pending_seed_distribution_retries_when_roster_changes_during_discovery() {
+    let node = start_node();
+    let a = device("seedrosta", &node);
+    let b = device("seedrostb", &node);
+    let _a_hex = create_account(&a, &node, "SeedRostA");
+    let b_hex = create_account(&b, &node, "SeedRostB");
+    let (gid, ghex) = accepted_group(&a, &b, &b_hex);
+    with_app_data(&a.state, |d| groups::mark_seed_pending(d, &ghex, now())).unwrap();
+
+    let mut changed = false;
+    process_pending_seed_distributions_impl(&a.state, || {
+        if changed {
+            return;
+        }
+        changed = true;
+        // persist_lock → client の順で、発見済み名簿に 1 端末足す。
+        with_client(&a.state, |c| {
+            let mut e = c
+                .group_members(&gid)
+                .into_iter()
+                .find(|m| m.account == hex_to_account(&b_hex).unwrap())
+                .ok_or("missing member".to_string())?;
+            e.device[15] = e.device[15].wrapping_add(0x71);
+            c.group_add_member(&gid, e)
+                .map_err(|_| "hook add failed".to_string())
+        })
+        .unwrap();
+    });
+    let p = a
+        .state
+        .app_data
+        .lock()
+        .unwrap()
+        .pending_seed_groups
+        .iter()
+        .find(|p| p.group_hex == ghex)
+        .cloned()
+        .expect("名簿変更時は pending を残す");
+    assert_eq!(p.rounds, 0);
+    assert_eq!(p.last_attempt, 0, "暗号化していない試行を進めない");
+    assert_eq!(
+        poll_messages_core(&b.state).unwrap().received,
+        0,
+        "名簿が変わった発見結果で配布を送らない"
+    );
+}
+
+/// 端末リンク転送の再送は、対象端末が自分の端末一覧に残っているときだけ行う。
+#[test]
+fn pending_link_transfer_is_not_resent_after_device_registration_is_lost() {
+    let node = start_node();
+    let a = device("linkrega", &node);
+    let j = device("linkregj", &node);
+    let _a_hex = create_account(&a, &node, "LinkRegA");
+
+    let code = devices::link_join_start_core(&j.state).unwrap();
+    devices::link_accept_start_core(&a.state, code).unwrap();
+    let mut verified = false;
+    for _ in 0..20 {
+        let js = devices::link_join_poll_core(&j.state).unwrap();
+        let as_ = devices::link_accept_poll_core(&a.state).unwrap();
+        if js.phase == "verify" && as_.phase == "verify" {
+            verified = true;
+            break;
+        }
+    }
+    assert!(verified);
+    let forced = |_state: &AppState, _node: &str, _master: &[u8; 32], _blob: &[u8]| {
+        Err("forced deposit failure".to_string())
+    };
+    assert_eq!(
+        devices::link_accept_confirm_core_with(&a.state, forced).unwrap_err(),
+        devices::LINK_TRANSFER_DEPOSIT_FAILED
+    );
+    let device_hex = a
+        .state
+        .app_data
+        .lock()
+        .unwrap()
+        .pending_link_transfers
+        .first()
+        .map(|p| p.device_hex.clone())
+        .expect("pending transfer");
+    // 端末リストの競合(merge_devices)でリンク直後の登録が外れた状態を再現する。
+    with_app_data(&a.state, |d| {
+        d.own_devices.retain(|o| o.device_hex != device_hex);
+        if let Some(p) = d
+            .pending_link_transfers
+            .iter_mut()
+            .find(|p| p.device_hex == device_hex)
+        {
+            p.last_attempt = 0;
+        }
+    })
+    .unwrap();
+    devices::process_pending_link_transfers(&a.state);
+    assert!(
+        a.state
+            .app_data
+            .lock()
+            .unwrap()
+            .pending_link_transfers
+            .iter()
+            .all(|p| p.device_hex != device_hex),
+        "登録のない端末への転送 pending は残さない"
+    );
+    for _ in 0..3 {
+        assert_ne!(
+            devices::link_join_poll_core(&j.state).unwrap().phase,
+            "ready",
+            "登録を失った端末へ root entropy を再送しない"
+        );
+    }
+}
+
+/// ロックは端末リンク参加側の秘密を含む一時状態も破棄する。
+#[test]
+fn lock_discards_link_join_state() {
+    let node = start_node();
+    let j = device("joinlock", &node);
+    let _code = devices::link_join_start_core(&j.state).unwrap();
+    assert!(j.state.link_join.lock().unwrap().is_some());
+    crate::lock_app_core(&j.state);
+    assert!(
+        j.state.link_join.lock().unwrap().is_none(),
+        "ロック後に JoinState を残さない"
+    );
+    assert!(
+        devices::link_join_poll_core(&j.state).is_err(),
+        "ロック解除なしにリンクを継続できない"
+    );
+}
+
+/// 端末リンク転送の共有秘密は、アプリデータの CBOR 往復で正しく保たれる。
+/// 返り値・中間ツリーが Zeroizing であることは型で強制する。
+#[test]
+fn pending_link_transfer_master_survives_secret_cbor_roundtrip() {
+    let mut d = AppData::new();
+    let master = [0x5au8; 32];
+    d.pending_link_transfers.push(PendingLinkTransfer {
+        node: "127.0.0.1:1".into(),
+        master: Zeroizing::new(master),
+        blob: vec![1, 2, 3, 4],
+        device_hex: "aa".repeat(16),
+        started: 10,
+        last_attempt: 20,
+    });
+    let encoded = app_data_to_cbor(&d);
+    let back = app_data_from_cbor(&encoded[..]);
+    let got = back
+        .pending_link_transfers
+        .first()
+        .expect("pending link transfer");
+    assert_eq!(*got.master, master);
+    assert_eq!(got.blob, vec![1, 2, 3, 4]);
+}
+
+/// 投稿の定期再公開は、検証済みバイトを得た後の最初の put 直前に世代を再検査する。
+#[test]
+fn post_refresh_generation_boundary_blocks_first_put() {
+    let node = start_node();
+    let a = device("postrefreshgen", &node);
+    let _a_hex = create_account(&a, &node, "PostRefreshGen");
+    social::publish_post_core(&a.state, "延長する投稿", vec![]).unwrap();
+    let flipped = std::sync::atomic::AtomicBool::new(false);
+    let err = refresh_own_posts_impl(&a.state, || {
+        if !flipped.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            a.state
+                .session_gen
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    })
+    .unwrap_err();
+    assert_eq!(err, social::ACCOUNT_SWITCHED);
+}
+
+/// 添付の定期再公開も、ネットワーク取得後の put 境界で世代を再検査する。
+#[test]
+fn media_refresh_generation_boundary_blocks_first_put() {
+    let node = start_node();
+    let a = device("mediarefreshgen", &node);
+    let _a_hex = create_account(&a, &node, "MediaRefreshGen");
+    let image = png();
+    let r = media::upload_media_core(
+        &a.state,
+        format!("data:image/png;base64,{}", media::b64_encode(&image)),
+    )
+    .unwrap();
+    with_app_data(&a.state, |d| media::remember_own_attachments(d, &[r])).unwrap();
+    let gen = gen_of(&a.state);
+    let flipped = std::sync::atomic::AtomicBool::new(false);
+    let err = media::refresh_own_media_impl(&a.state, gen, || {
+        if !flipped.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            a.state
+                .session_gen
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    })
+    .unwrap_err();
+    assert_eq!(err, social::ACCOUNT_SWITCHED);
+}
+
+/// 事前の no-op 判定を両方が通過した並行いいねでも、確定側の再検査で 1 件だけになる。
+#[test]
+fn concurrent_duplicate_like_commits_once() {
+    let node = start_node();
+    let a = device("reactrace", &node);
+    let _a_hex = create_account(&a, &node, "ReactRace");
+    let target = social::publish_post_core(&a.state, "対象の投稿", vec![]).unwrap();
+    let key = social::cached_key(&target);
+    let before_len = a.state.app_data.lock().unwrap().timeline.len();
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    std::thread::scope(|s| {
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let state = &a.state;
+            let key = key.clone();
+            let barrier = barrier.clone();
+            handles.push(s.spawn(move || {
+                social::react_post_with_impl(state, key, "like".into(), None, move || {
+                    barrier.wait();
+                })
+            }));
+        }
+        for h in handles {
+            h.join().unwrap().unwrap();
+        }
+    });
+    let d = a.state.app_data.lock().unwrap();
+    assert_eq!(d.my_likes.iter().filter(|k| **k == key).count(), 1);
+    assert_eq!(
+        d.timeline.len(),
+        before_len + 1,
+        "2 件目のいいね投稿は critical section 内の再検査で suppress される"
+    );
+}
+
+/// 連絡先の mutation は stale な世代では行わず、同じ世代では確定できる。
+#[test]
+fn contact_mutation_generation_boundary() {
+    let node = start_node();
+    let a = device("contactgen", &node);
+    let _a_hex = create_account(&a, &node, "ContactGen");
+    let target = "44".repeat(32);
+    with_app_data(&a.state, |d| {
+        d.contacts.push(Contact {
+            account_hex: target.clone(),
+            display_name: "Target".into(),
+            devices: Vec::new(),
+            bio: String::new(),
+            avatar: String::new(),
+            follow: true,
+            verified_fp: String::new(),
+        });
+    })
+    .unwrap();
+
+    let stale = gen_of(&a.state);
+    a.state
+        .session_gen
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        social::unfollow_account_core(&a.state, &target, stale).unwrap_err(),
+        social::ACCOUNT_SWITCHED
+    );
+    assert!(
+        a.state
+            .app_data
+            .lock()
+            .unwrap()
+            .contacts
+            .iter()
+            .any(|c| c.account_hex == target && c.follow),
+        "世代不一致ではフォロー状態を変更しない"
+    );
+    assert_eq!(
+        social::remove_contact_core(&a.state, &target, stale).unwrap_err(),
+        social::ACCOUNT_SWITCHED
+    );
+    assert!(
+        a.state
+            .app_data
+            .lock()
+            .unwrap()
+            .contacts
+            .iter()
+            .any(|c| c.account_hex == target),
+        "世代不一致では連絡先を削除しない"
+    );
+
+    let gen = gen_of(&a.state);
+    assert!(social::unfollow_account_core(&a.state, &target, gen).unwrap());
+    assert!(
+        a.state
+            .app_data
+            .lock()
+            .unwrap()
+            .contacts
+            .iter()
+            .any(|c| c.account_hex == target && !c.follow)
+    );
+    assert_eq!(
+        social::remove_contact_core(&a.state, &target, gen).unwrap(),
+        (true, false)
+    );
+    assert!(
+        !a.state
+            .app_data
+            .lock()
+            .unwrap()
+            .contacts
+            .iter()
+            .any(|c| c.account_hex == target)
+    );
 }

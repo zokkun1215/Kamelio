@@ -1,5 +1,6 @@
 import React from "react";
 import { useNavigate } from "react-router-dom";
+import { LinkifiedText } from "../external-link";
 
 // 投稿の本文: #ハッシュタグは検索へ、@メンションはユーザーページへのリンクにする。
 // メンションは投稿の参照(署名の内側)に載った相手だけをリンクにする(本文の「@名前」を
@@ -86,7 +87,7 @@ export function RichText({ text, mentions = [] }: { text: string; mentions?: { a
     <>
       {tokens.map((t, i) =>
         t.kind === "text" ? (
-          <React.Fragment key={i}>{t.text}</React.Fragment>
+          <LinkifiedText key={i} text={t.text} />
         ) : (
           <button
             key={i}

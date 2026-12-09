@@ -1,5 +1,6 @@
 import React from "react";
 import { Button } from "../components/Button";
+import { DesktopDownloadLink } from "../components/DesktopDownload";
 import { Icon } from "../components/Icon";
 import { useUiStore } from "../store";
 import { getStatus, listAccounts, resetDevice, switchAccount, unlock, type AccountInfo } from "../backend";
@@ -246,6 +247,7 @@ export function UnlockScreen() {
             </div>
           </div>
         )}
+        <DesktopDownloadLink />
       </form>
     </div>
   );

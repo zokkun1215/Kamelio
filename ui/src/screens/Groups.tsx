@@ -27,6 +27,7 @@ import {
 } from "../backend";
 import { friendlyError, fullDateTime, logFailure, messageTime } from "../format";
 import { countGraphemes, MESSAGE_MAX_GRAPHEMES } from "../graphemes";
+import { LinkifiedText } from "../external-link";
 
 function groupTitle(g: GroupInfo | undefined, id: string): string {
   if (g && g.names.length > 0) {
@@ -484,7 +485,7 @@ function GroupConversation({
                   <div className="truncate">{m.reply.excerpt}</div>
                 </div>
               )}
-              {m.body}
+              <LinkifiedText text={m.body} linkColor={mine ? "#e8f4ff" : undefined} />
             </div>
           );
           const replyAction = m.mid && actionFor === m.id && (

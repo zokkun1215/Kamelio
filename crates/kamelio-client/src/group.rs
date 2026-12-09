@@ -214,6 +214,21 @@ impl Client {
         Ok(())
     }
 
+    /// グループにメンバーを原子バッチで追加する(作成者のみ)。
+    /// いずれかの検証・容量に失敗した場合は 1 件も名簿を変更しない。
+    pub fn group_add_members(
+        &mut self,
+        group: &[u8; 32],
+        entries: &[MemberEntry],
+    ) -> ClientResult<usize> {
+        let gs = self
+            .groups
+            .get_mut(group)
+            .ok_or(ClientError::Verification)?;
+        gs.add_members(entries)
+            .map_err(|_| ClientError::Verification)
+    }
+
     /// グループからメンバーを削除する(作成者のみ)。
     pub fn group_remove_member(
         &mut self,
@@ -251,6 +266,11 @@ impl Client {
                 .get(group)
                 .map(|g| g.creator == self.account().account_id())
                 .unwrap_or(false)
+    }
+
+    /// グループの現在エポック(未参加なら None)。
+    pub fn group_epoch(&self, group: &[u8; 32]) -> Option<u64> {
+        self.groups.get(group).map(|g| g.epoch)
     }
 
     /// グループのメンバー一覧。

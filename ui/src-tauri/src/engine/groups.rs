@@ -75,90 +75,157 @@ pub(crate) fn remove_member_core(
     gid: &[u8; 32],
     account: &AccountId,
 ) -> Result<(), String> {
-    let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
+    remove_member_core_impl(state, gid, account, || {})
+}
+
+pub(crate) fn remove_member_core_impl(
+    state: &AppState,
+    gid: &[u8; 32],
+    account: &AccountId,
+    before_critical: impl FnOnce(),
+) -> Result<(), String> {
     let own = own_node_addrs(state);
-    let nodes = state
-        .app_data
-        .lock()
-        .map_err(|_| "lock poisoned")
-        .map(|d| effective_nodes(&d, &own))?;
-    if nodes.is_empty() {
-        return Err("no nodes configured".into());
-    }
+    // 世代・接続先・解除状態・現在の名簿を同じ persist_lock の下で確定する。
+    let (gen, nodes, roster_before, recipients, target_devices) = {
+        let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
+        let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
+        let nodes = send_gate_locked(state, &own)?;
+        let (roster, recipients, targets) = with_same_client(state, gen, |c| {
+            if !c.is_group_creator(gid) {
+                return Err("グループの作成者だけがメンバーを外せます".to_string());
+            }
+            let mine = c.account().account_id();
+            if *account == mine {
+                return Err("自分自身は外せません".to_string());
+            }
+            let members = c.group_members(gid);
+            let targets: Vec<[u8; 16]> = members
+                .iter()
+                .filter(|m| m.account == *account)
+                .map(|m| m.device)
+                .collect();
+            if targets.is_empty() {
+                return Err("メンバーではありません".to_string());
+            }
+            let mut roster: Vec<(AccountId, [u8; 16])> =
+                members.iter().map(|m| (m.account, m.device)).collect();
+            roster.sort();
+            let target_set: std::collections::HashSet<[u8; 16]> = targets.iter().copied().collect();
+            let mut recipients: Vec<AccountId> = members
+                .iter()
+                .filter(|m| {
+                    m.account != mine
+                        && !(m.account == *account && target_set.contains(&m.device))
+                })
+                .map(|m| m.account)
+                .collect();
+            recipients.sort();
+            recipients.dedup();
+            Ok((roster, recipients, targets))
+        })?;
+        (gen, nodes, roster, recipients, targets)
+    };
     let now = now();
-    // 1. 名簿から外す(まだネットワークには出さない)。
-    let remaining: Vec<AccountId> = with_same_client(state, gen, |c| {
-        if !c.is_group_creator(gid) {
-            return Err("グループの作成者だけがメンバーを外せます".to_string());
-        }
-        let mine = c.account().account_id();
-        if *account == mine {
-            return Err("自分自身は外せません".to_string());
-        }
-        let targets: Vec<[u8; 16]> = c
-            .group_members(gid)
-            .iter()
-            .filter(|m| m.account == *account)
-            .map(|m| m.device)
-            .collect();
-        if targets.is_empty() {
-            return Err("メンバーではありません".to_string());
-        }
-        for dev in &targets {
-            c.group_remove_member(gid, account, dev)
-                .map_err(|_| "remove member failed".to_string())?;
-        }
-        let mut rest: Vec<AccountId> = c
-            .group_members(gid)
-            .iter()
-            .map(|m| m.account)
-            .filter(|a| *a != mine)
-            .collect();
-        rest.sort();
-        rest.dedup();
-        Ok(rest)
-    })?;
-    // 2. 残りのメンバーには新しい名簿とシード、外したメンバーには名簿だけを送る。
+
+    // 1. 残るメンバーと外すメンバーの発見を、名簿変更より先に全部行う。
+    //    発見できない端末があっても pending 配布で追いかけるため、
+    //    名簿変更と配布生成は atomic に進める。
     let mut jobs: Vec<PeerJob> = Vec::new();
-    for acc in &remaining {
-        if let Ok(found) = discover_peer_devices(state, &nodes, acc, now) {
-            jobs.extend(found);
+    let mut missing_discovery = false;
+    for acc in &recipients {
+        match discover_peer_devices(state, &nodes, acc, now) {
+            Ok(found) => jobs.extend(found),
+            Err(_) => missing_discovery = true,
         }
     }
-    let removed_jobs = discover_peer_devices(state, &nodes, account, now).unwrap_or_default();
+    let removed_jobs = match discover_peer_devices(state, &nodes, account, now) {
+        Ok(found) => found,
+        Err(_) => {
+            missing_discovery = true;
+            Vec::new()
+        }
+    };
+
+    // 2. 世代確認・名簿変更・配布暗号化・水位整理・pending 記録・永続化を
+    //    1 つの critical section で完了する。
     let mut prepared: Vec<(Vec<Destination>, Vec<u8>)> = Vec::new();
+    let mut wrap_failed = 0usize;
     {
         let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
-        with_same_client(state, gen, |c| {
+        send_gate_locked(state, &own)?;
+        before_critical();
+        let remaining: Vec<AccountId> = with_same_client(state, gen, |c| {
+            if !c.is_group_creator(gid) {
+                return Err("グループの作成者だけがメンバーを外せます".to_string());
+            }
+            let mut current: Vec<(AccountId, [u8; 16])> = c
+                .group_members(gid)
+                .iter()
+                .map(|m| (m.account, m.device))
+                .collect();
+            current.sort();
+            if current != roster_before {
+                return Err("グループの名簿が変更されました。もう一度試してください".to_string());
+            }
+            for dev in &target_devices {
+                c.group_remove_member(gid, account, dev)
+                    .map_err(|_| "remove member failed".to_string())?;
+            }
             bind_job_session_vks(c, &jobs);
             bind_job_session_vks(c, &removed_jobs);
             for job in &jobs {
-                let blob = c
-                    .send_group_distribution(&job.peer, gid, false, now)
-                    .map_err(|_| "distribution failed".to_string())?;
-                prepared.push((job.dests.clone(), blob));
+                match c.send_group_distribution(&job.peer, gid, false, now) {
+                    Ok(blob) => prepared.push((job.dests.clone(), blob)),
+                    Err(_) => wrap_failed += 1,
+                }
             }
             for job in &removed_jobs {
-                let blob = c
-                    .send_group_distribution(&job.peer, gid, true, now)
-                    .map_err(|_| "distribution failed".to_string())?;
-                prepared.push((job.dests.clone(), blob));
+                match c.send_group_distribution(&job.peer, gid, true, now) {
+                    Ok(blob) => prepared.push((job.dests.clone(), blob)),
+                    Err(_) => wrap_failed += 1,
+                }
             }
-            Ok(())
+            let mine = c.account().account_id();
+            let mut rest: Vec<AccountId> = c
+                .group_members(gid)
+                .iter()
+                .map(|m| m.account)
+                .filter(|a| *a != mine)
+                .collect();
+            rest.sort();
+            rest.dedup();
+            Ok(rest)
         })?;
-        // 3. 名簿とセッションの状態を永続化してから配送する。
-        //    既読水位は新しい名簿全体に揃える(外した相手だけでなく、
-        //    過去の不整合で残った非メンバーの分も落とす)。
+        // 既読水位は新しい名簿全体に揃える(外した相手だけでなく、
+        // 過去の不整合で残った非メンバーの分も落とす)。
         let roster_hex: Vec<String> = remaining.iter().map(|a| hex_encode(a)).collect();
         let group_hex = hex_encode(gid);
         with_app_data(state, |d| {
-            prune_group_read_to_roster(d, &group_hex, &roster_hex)
+            prune_group_read_to_roster(d, &group_hex, &roster_hex);
+            if missing_discovery || wrap_failed > 0 {
+                mark_seed_pending(d, &group_hex, now);
+            }
         })?;
         crate::persist_vault_locked(state)?;
     }
+
+    // 3. 永続化後に配送する。届かなかった端末があるときは再配布を pending に残す。
+    ensure_generation_current(state, gen)?;
     let expires = now + 30 * 86400;
+    let mut delivery_incomplete = false;
     for (dests, blob) in &prepared {
-        deposit_to_dests(state, dests, blob, expires);
+        if deposit_to_dests(state, dests, blob, expires) == 0 {
+            delivery_incomplete = true;
+        }
+    }
+    if delivery_incomplete {
+        let group_hex = hex_encode(gid);
+        if let Ok(_persist) = state.persist_lock.lock() {
+            if ensure_generation_locked(state, gen).is_ok() {
+                let _ = with_app_data(state, |d| mark_seed_pending(d, &group_hex, now))
+                    .and_then(|_| crate::persist_vault_locked(state));
+            }
+        }
     }
     Ok(())
 }
@@ -193,15 +260,25 @@ fn leave_group_core_with(
     group_hex: &str,
     notify_network: bool,
 ) -> Result<(), String> {
-    let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
     let gid = hex_to_32(group_hex.trim()).ok_or("invalid group id")?;
     let ghex = hex_encode(&gid);
     let own = own_node_addrs(state);
-    let nodes = state
-        .app_data
-        .lock()
-        .map_err(|_| "lock poisoned")
-        .map(|d| effective_nodes(&d, &own))?;
+    // 通信を伴う退出は送信ゲート(解除端末・接続先)を最初に確定する。
+    // 手元だけの破棄(偽招待の拒否)は送信しないためゲートを要求しない。
+    let (gen, nodes) = {
+        let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
+        let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
+        let nodes = if notify_network {
+            send_gate_locked(state, &own)?
+        } else {
+            state
+                .app_data
+                .lock()
+                .map_err(|_| "lock poisoned")
+                .map(|d| effective_nodes(&d, &own))?
+        };
+        (gen, nodes)
+    };
     let now = now();
     let (is_creator, notify_targets) = with_same_client(state, gen, |c| {
         let mine = c.account().account_id();
@@ -242,6 +319,10 @@ fn leave_group_core_with(
     };
     {
         let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
+        if notify_network {
+            // 発見中に端末が解除されていたら通知を暗号化しない。
+            send_gate_locked(state, &own)?;
+        }
         with_same_client(state, gen, |c| {
             if !jobs.is_empty() {
                 bind_job_session_vks(c, &jobs);
@@ -282,6 +363,9 @@ fn leave_group_core_with(
             d.pending_group_invites.retain(|p| p.group_hex != ghex);
         })?;
         crate::persist_vault_locked(state)?;
+    }
+    if notify_network {
+        ensure_generation_current(state, gen)?;
     }
     let expires = now + 30 * 86400;
     for (dests, blob) in &prepared {
