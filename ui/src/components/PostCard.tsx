@@ -6,7 +6,7 @@ import { MediaGrid } from "./Media";
 import { RichText } from "./RichText";
 import { useUiStore } from "../store";
 import { fallbackOnError, friendlyError, fullDateTime, reltime } from "../format";
-import { deletePost, getPost, muteAccount, pinPost, reactPost, toggleBookmark, type PostInfo } from "../backend";
+import { deletePost, getPost, muteAccount, pinPost, publishModFlag, reactPost, toggleBookmark, type PostInfo } from "../backend";
 
 // DESIGN.md §4 Post Card + Action Icons 準拠
 
@@ -171,12 +171,20 @@ function EmbeddedPost({ postKey }: { postKey: string }) {
         <span className="truncate" style={{ fontWeight: 700, fontSize: 14 }}>{p.author_name}</span>
         <span style={{ color: "var(--text-secondary)", fontSize: 14, flexShrink: 0 }}>· {reltime(p.at)}</span>
       </div>
-      {p.body && (
-        <div style={{ fontSize: 15, lineHeight: "20px", whiteSpace: "pre-wrap", overflowWrap: "anywhere", marginTop: 4 }}>
-          <RichText text={p.body} mentions={p.mentions} />
+      {p.moderation ? (
+        <div style={{ color: "var(--text-secondary)", fontSize: 14, marginTop: 4 }}>
+          {p.moderation.kind === "cw" ? `閲覧注意${p.moderation.text ? `: ${p.moderation.text}` : ""}` : "信頼するアカウントがフラグを付けています"}。開いて確認できます
         </div>
+      ) : (
+        <>
+          {p.body && (
+            <div style={{ fontSize: 15, lineHeight: "20px", whiteSpace: "pre-wrap", overflowWrap: "anywhere", marginTop: 4 }}>
+              <RichText text={p.body} mentions={p.mentions} />
+            </div>
+          )}
+          <MediaGrid atts={p.atts} maxHeight={200} />
+        </>
       )}
-      <MediaGrid atts={p.atts} maxHeight={200} />
     </div>
   );
 }
@@ -201,7 +209,7 @@ export function PostCard({
   return <PostBody post={post} onChanged={onChanged} pinned={pinned} threadLine={threadLine} />;
 }
 
-type MenuItem = { label: string; icon: "trash" | "pin" | "mute" | "quote" | "repost"; danger?: boolean; onClick: () => void };
+type MenuItem = { label: string; icon: "trash" | "pin" | "mute" | "quote" | "repost" | "shield"; danger?: boolean; onClick: () => void };
 
 /** 投稿の「…」・リポストのメニュー。 */
 function PopMenu({ items, onClose }: { items: MenuItem[]; onClose: () => void }) {
@@ -325,6 +333,10 @@ function PostBody({
   const [state, setState] = React.useState(post);
   React.useEffect(() => setState(post), [post]);
   const [menu, setMenu] = React.useState<null | "more" | "repost" | "confirm-delete">(null);
+  const [opened, setOpened] = React.useState(false);
+  const [flagging, setFlagging] = React.useState(false);
+  const [flagCategory, setFlagCategory] = React.useState(1);
+  const [flagComment, setFlagComment] = React.useState("");
   const [deleted, setDeleted] = React.useState(false);
   const isPinned = !!me?.pinned && me.pinned === state.key;
 
@@ -353,6 +365,14 @@ function PostBody({
         { label: "削除", icon: "trash", danger: true, onClick: () => setMenu("confirm-delete") },
       ]
     : [
+        {
+          label: "フラグを付ける",
+          icon: "shield",
+          onClick: () => {
+            setMenu(null);
+            setFlagging(true);
+          },
+        },
         {
           label: `${state.author_name} さんをミュート`,
           icon: "mute",
@@ -439,6 +459,26 @@ function PostBody({
   };
 
   const quote = state.repost_of && (state.body.trim() || state.atts.length > 0) ? state.repost_of : null;
+  const mod = state.moderation;
+  const folded = !!mod && !opened;
+  const categoryName = (n: number) => ({ 1: "スパム", 2: "違法", 3: "センシティブ未処理", 4: "ハラスメント", 5: "その他" })[n] ?? "その他";
+  const foldText = mod?.kind === "cw"
+    ? `閲覧注意${mod.text ? `: ${mod.text}` : ""}`
+    : mod?.kind === "post_flags"
+      ? `信頼するアカウントがフラグを付けています(${mod.count} 件: ${mod.categories.map(categoryName).join("・")})`
+      : mod
+        ? `信頼するアカウントがこの投稿者にフラグを付けています(${mod.count} 件: ${mod.categories.map(categoryName).join("・")})`
+        : "";
+  const sendFlag = async () => {
+    try {
+      await publishModFlag("post", state.id, flagCategory, flagComment.trim());
+      setFlagging(false);
+      setFlagComment("");
+      showToast("フラグを公開しました。反映には少し時間がかかります");
+    } catch (e) {
+      showToast(friendlyError(e));
+    }
+  };
 
   if (deleted) return null;
 
@@ -523,14 +563,42 @@ function PostBody({
             返信先: <span style={{ color: "var(--blue)" }}>@{keyAuthor(state.reply_to).slice(0, 8)} の投稿</span>
           </button>
         )}
-        {state.body && (
+        {flagging && (
+          <div onClick={(e) => e.stopPropagation()} style={{ marginTop: 8, padding: 12, border: "1px solid var(--border)", borderRadius: 12 }}>
+            <div style={{ fontWeight: 700, fontSize: 15 }}>この投稿にフラグを付ける</div>
+            <div style={{ color: "var(--text-secondary)", fontSize: 13, marginTop: 4 }}>
+              フラグは公開の発言になり、あなたのアカウントに結び付きます。
+            </div>
+            <select aria-label="フラグの種類" value={flagCategory} onChange={(e) => setFlagCategory(Number(e.target.value))} style={{ width: "100%", marginTop: 8, padding: 8, background: "var(--black)", color: "var(--text-primary)", border: "1px solid var(--border)", borderRadius: 8 }}>
+              {[1, 2, 3, 4, 5].map((n) => <option key={n} value={n}>{categoryName(n)}</option>)}
+            </select>
+            <textarea aria-label="フラグのコメント(任意)" value={flagComment} onChange={(e) => setFlagComment(e.target.value.slice(0, 140))} placeholder="コメント(任意・140 字まで)" rows={2} style={{ width: "100%", boxSizing: "border-box", marginTop: 8, padding: 8, background: "none", color: "var(--text-primary)", border: "1px solid var(--border)", borderRadius: 8, resize: "none", fontFamily: "inherit" }} />
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 8 }}>
+              <button type="button" onClick={() => setFlagging(false)} style={{ background: "none", border: "1px solid var(--border)", color: "var(--text-primary)", borderRadius: 999, padding: "6px 14px", cursor: "pointer" }}>キャンセル</button>
+              <button type="button" onClick={() => void sendFlag()} style={{ background: "var(--blue)", border: "none", color: "#fff", borderRadius: 999, padding: "6px 14px", cursor: "pointer", fontWeight: 700 }}>公開する</button>
+            </div>
+          </div>
+        )}
+        {mod && (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              setOpened((v) => !v);
+            }}
+            style={{ marginTop: 6, padding: 10, border: "1px solid var(--border)", borderRadius: 12, background: "var(--surface)", color: "var(--text-primary)", cursor: "pointer", textAlign: "left", fontSize: 14 }}
+          >
+            {foldText} — {folded ? "タップして表示" : "タップして隠す"}
+          </button>
+        )}
+        {!folded && state.body && (
           <div style={{ fontSize: 15, lineHeight: "20px", whiteSpace: "pre-wrap", wordBreak: "break-word", overflowWrap: "anywhere", marginTop: 2 }}>
             <RichText text={state.body} mentions={state.mentions} />
           </div>
         )}
-        <MediaGrid atts={state.atts} />
-        {quote && <EmbeddedPost postKey={quote} />}
-        <div style={{ display: "flex", justifyContent: "space-between", maxWidth: 425, marginTop: 8, marginLeft: -8 }}>
+        {!folded && <MediaGrid atts={state.atts} />}
+        {!folded && quote && <EmbeddedPost postKey={quote} />}
+        {!folded && <div style={{ display: "flex", justifyContent: "space-between", maxWidth: 425, marginTop: 8, marginLeft: -8 }}>
           <ActionButton icon="reply" count={state.reply_count} color="#1d9bf0" label="返信" onClick={() => openCompose(state)} />
           <span style={{ position: "relative" }}>
             <ActionButton
@@ -559,7 +627,7 @@ function PostBody({
             onClick={() => void bookmark()}
           />
           <ActionButton icon="share" color="#1d9bf0" label="本文をコピー" onClick={() => void share()} />
-        </div>
+        </div>}
       </div>
       </div>
     </article>

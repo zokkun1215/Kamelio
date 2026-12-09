@@ -304,6 +304,9 @@ pub struct PostInfo {
     /// (自分の投稿の定期的な置き直しで後から届く)。
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub undelivered: bool,
+    /// モデレーションによる折りたたみ判定(なければ None)。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub moderation: Option<crate::engine::moderation::ModerationInfo>,
 }
 
 #[derive(Serialize, Clone)]
@@ -492,6 +495,7 @@ pub(crate) fn post_info(d: &AppData, p: &CachedPost, self_hex: &str, agg: &Agg) 
             })
             .collect(),
         undelivered: false,
+        moderation: None,
     }
 }
 
@@ -526,7 +530,7 @@ pub(crate) fn timeline_view(state: &AppState, self_hex: &str) -> Result<Vec<Post
         .filter(|p| !d.blocked.contains(&p.author_hex))
         .filter(|p| p.author_hex == self_hex || following.contains(p.author_hex.as_str()))
         .filter(|p| displayable(p, &agg) && !extras::is_muted(&d, p, self_hex))
-        .map(|p| post_info(&d, p, self_hex, &agg))
+        .filter_map(|p| crate::engine::moderation::visible_post_info(&d, p, self_hex, &agg))
         .collect();
     out.sort_by_key(|p| std::cmp::Reverse(p.at));
     out.truncate(200);
@@ -543,7 +547,7 @@ pub fn my_posts(state: tauri::State<AppState>) -> Result<Vec<PostInfo>, String> 
         .timeline
         .iter()
         .filter(|p| p.author_hex == self_hex && displayable(p, &agg))
-        .map(|p| post_info(&d, p, &self_hex, &agg))
+        .filter_map(|p| crate::engine::moderation::visible_post_info(&d, p, &self_hex, &agg))
         .collect();
     out.sort_by_key(|p| std::cmp::Reverse(p.at));
     Ok(out)
@@ -559,7 +563,9 @@ pub fn liked_posts(state: tauri::State<AppState>) -> Result<Vec<PostInfo>, Strin
     let mut out = Vec::new();
     for k in &d.my_likes {
         if let Some(p) = find_cached(&d, &foreign, k) {
-            out.push(post_info(&d, &p, &self_hex, &agg));
+            if let Some(info) = crate::engine::moderation::visible_post_info(&d, &p, &self_hex, &agg) {
+                out.push(info);
+            }
         }
     }
     out.sort_by_key(|p| std::cmp::Reverse(p.at));
@@ -592,6 +598,7 @@ fn find_cached(
                     at: b.at,
                     key_seq: k.key_seq,
                     refs: b.atts.iter().map(|a| format!("{REF_ATT}{a}")).collect(),
+                    cw: None,
                 })
         })
 }
@@ -768,7 +775,21 @@ pub(crate) fn publish_post_with(
     expect_gen: Option<u64>,
     extra_targets: &[AccountId],
 ) -> Result<Published, String> {
-    publish_post_with_impl(state, body, refs, app, expect_gen, extra_targets, None, None, || {})?
+    publish_post_with_impl(state, body, refs, app, expect_gen, extra_targets, None, None, || {}, None)?
+        .ok_or_else(|| "post suppressed".to_string())
+}
+
+/// CW つき公開投稿。`cw` は空でないときだけ署名対象に載る。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn publish_post_with_cw(
+    state: &AppState,
+    body: &str,
+    refs: Vec<String>,
+    app: Option<&tauri::AppHandle>,
+    expect_gen: Option<u64>,
+    cw: Option<String>,
+) -> Result<Published, String> {
+    publish_post_with_impl(state, body, refs, app, expect_gen, &[], None, None, || {}, cw)?
         .ok_or_else(|| "post suppressed".to_string())
 }
 
@@ -783,6 +804,7 @@ fn publish_post_with_impl(
     local_check: Option<PostLocalCheck>,
     local_update: Option<PostLocalUpdate>,
     before_critical: impl FnOnce(),
+    cw: Option<String>,
 ) -> Result<Option<Published>, String> {
     let own = own_node_addrs(state);
     let now = now();
@@ -823,7 +845,7 @@ fn publish_post_with_impl(
         before_critical();
         let (bytes, cached, account, device, seq) = with_same_client(state, gen, |c| {
             let bytes = c
-                .publish_post_with_refs(body, visibility, refs.clone(), now)
+                .publish_post_with_refs_and_cw(body, visibility, refs.clone(), cw.as_deref(), now)
                 .map_err(|_| "post build failed".to_string())?;
             // キーは確定後の連番(= この投稿の device_sequence + 1)。既に公開済みの
             // 投稿と衝突しないよう、この取り決めは変えないこと(refresh_own_posts 参照)。
@@ -840,6 +862,7 @@ fn publish_post_with_impl(
                 at: now,
                 key_seq: seq,
                 refs: refs.clone(),
+                cw: obj.payload.cw.clone(),
             };
             Ok((bytes, cached, account, device, seq))
         })?;
@@ -1241,6 +1264,7 @@ pub fn publish_post_cmd(
     reply_to: Option<String>,
     quote_of: Option<String>,
     mentions: Option<Vec<String>>,
+    cw: Option<String>,
     app: tauri::AppHandle,
     state: tauri::State<AppState>,
 ) -> Result<PostInfo, String> {
@@ -1280,11 +1304,16 @@ pub fn publish_post_cmd(
         return Err(format!("メンションは {MAX_MENTIONS} 人までです"));
     }
     refs.extend(ms.iter().map(|m| format!("{REF_MENTION}{m}")));
-    let published = publish_post_with(&state, body, refs, Some(&app), Some(gen), &[])?;
+    let cw = cw
+        .map(|x| x.trim().chars().take(crate::engine::MAX_MOD_CW_CHARS).collect::<String>())
+        .filter(|x| !x.is_empty());
+    let published = publish_post_with_cw(&state, body, refs, Some(&app), Some(gen), cw)?;
     let cached = published.cached;
     let self_hex = cached.author_hex.clone();
     let d = state.app_data.lock().map_err(|_| "lock poisoned")?;
-    let mut info = post_info(&d, &cached, &self_hex, &aggregate(&d, &self_hex));
+    let agg = aggregate(&d, &self_hex);
+    let mut info = crate::engine::moderation::visible_post_info(&d, &cached, &self_hex, &agg)
+        .unwrap_or_else(|| post_info(&d, &cached, &self_hex, &agg));
     info.undelivered = !published.distributed;
     Ok(info)
 }
@@ -1378,6 +1407,7 @@ pub(crate) fn react_post_with_impl(
             }
         })),
         || {},
+        None,
     )?;
     Ok(())
 }
@@ -1423,7 +1453,7 @@ pub fn list_bookmarks(state: tauri::State<AppState>) -> Result<Vec<PostInfo>, St
     Ok(d.bookmarks
         .iter()
         .filter_map(|b| find_cached(&d, &foreign, &b.key))
-        .map(|p| post_info(&d, &p, &self_hex, &agg))
+        .filter_map(|p| crate::engine::moderation::visible_post_info(&d, &p, &self_hex, &agg))
         .collect())
 }
 
@@ -1466,6 +1496,7 @@ fn to_cached(key_seq: u64, p: &PublicPost) -> CachedPost {
         at: p.created_at.min(now().saturating_add(MAX_CLOCK_SKEW_SECS)),
         key_seq,
         refs: sanitize_refs(&p.attachment_refs),
+        cw: p.cw.clone(),
     }
 }
 
@@ -1539,7 +1570,7 @@ pub(crate) fn get_post_core(state: &AppState, key: String) -> Result<Option<Post
     if agg.deleted.contains(&key) {
         return Ok(None);
     }
-    Ok(Some(post_info(&d, &p, &self_hex, &agg)))
+    Ok(crate::engine::moderation::visible_post_info(&d, &p, &self_hex, &agg))
 }
 
 /// 投稿への返信(手元に届いているもの = フォロー中のアカウントと自分の返信、それに
@@ -1575,7 +1606,7 @@ pub fn get_replies(key: String, state: tauri::State<AppState>) -> Result<Vec<Pos
         .filter(|p| ref_target(&p.refs, REF_REPLY) == Some(key.as_str()))
         .filter(|p| displayable(p, &agg) && !extras::is_muted(&d, p, &self_hex))
         .filter(|p| seen.insert(p.id.clone()))
-        .map(|p| post_info(&d, p, &self_hex, &agg))
+        .filter_map(|p| crate::engine::moderation::visible_post_info(&d, p, &self_hex, &agg))
         .collect();
     // 投稿者自身の続き(スレッド)を先に、ほかは古い順。
     let author = key.split('.').next().unwrap_or("").to_string();
@@ -1744,7 +1775,7 @@ pub(crate) fn fetch_user_core(state: &AppState, account: String) -> Result<UserV
         .chain(d.timeline.iter().filter(|p| p.author_hex == hex))
         .filter(|p| seen.insert(p.id.clone()))
         .filter(|p| displayable(p, &agg))
-        .map(|p| post_info(&d, p, self_hex, &agg))
+        .filter_map(|p| crate::engine::moderation::visible_post_info(&d, p, self_hex, &agg))
         .collect();
     posts.sort_by_key(|p| std::cmp::Reverse(p.at));
     let (header, mut pinned) = match &ext {
@@ -3116,7 +3147,7 @@ pub fn search(query: String, state: tauri::State<AppState>) -> Result<SearchResu
                     .to_lowercase()
                     .contains(&q)
         })
-        .map(|p| post_info(&d, p, &self_hex, &agg))
+        .filter_map(|p| crate::engine::moderation::visible_post_info(&d, p, &self_hex, &agg))
         .collect();
     posts.sort_by_key(|p| std::cmp::Reverse(p.at));
     posts.truncate(100);
@@ -3390,7 +3421,7 @@ fn recent_page_core(
     let mut out: Vec<PostInfo> = posts
         .iter()
         .filter(|p| displayable(p, &agg) && !extras::is_muted(&d, p, self_hex))
-        .map(|p| post_info(&d, p, self_hex, &agg))
+        .filter_map(|p| crate::engine::moderation::visible_post_info(&d, p, self_hex, &agg))
         .collect();
     out.sort_by_key(|p| std::cmp::Reverse(p.at));
     Ok(PublicPage {
@@ -3624,6 +3655,7 @@ mod tests {
             at,
             key_seq: at,
             refs,
+            cw: None,
         }
     }
 

@@ -170,6 +170,8 @@ fn ensure_node_hosting(state: &crate::AppState) {
         set_hosting_status(state, HostingPhase::Running, None);
     }
     remember_own_node(state, &onion);
+    // 起動後に、購読中 ModList の現状態をノードの拒否リストへ反映する。
+    crate::engine::moderation::apply_embedded_node_deny(state);
 }
 
 /// ノードの起動(ジャーナルの再生・Tor の準備・公開の再試行を含み、長くかかる)を

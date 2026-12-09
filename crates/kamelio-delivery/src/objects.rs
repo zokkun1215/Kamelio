@@ -109,11 +109,11 @@ impl ObjectStore {
 
     /// 条件に合うキーのオブジェクトをすべて除く(運用者の配信拒否用)。
     /// 戻り値は除いたもの(種別, キー, 版)。
-    pub(crate) fn remove_matching(&mut self, mut f: impl FnMut(&[u8]) -> bool) -> Vec<(u64, Vec<u8>, u64)> {
+    pub(crate) fn remove_matching(&mut self, mut f: impl FnMut(u64, &[u8], &[u8]) -> bool) -> Vec<(u64, Vec<u8>, u64)> {
         let mut freed = 0usize;
         let mut removed = Vec::new();
         self.objects.retain(|(kind, key), o| {
-            if f(key) {
+            if f(*kind, key, &o.object) {
                 freed += entry_cost(key, &o.object);
                 removed.push((*kind, key.clone(), o.version));
                 false

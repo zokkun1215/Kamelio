@@ -2732,3 +2732,117 @@ fn contact_mutation_generation_boundary() {
             .any(|c| c.account_hex == target)
     );
 }
+
+
+#[test]
+fn e2e_moderation_cw_flags_modlist_and_generation_boundary() {
+    use kamelio_core::objects::ModTarget;
+    let node = start_node();
+    let a = device("mod-a", &node);
+    let b = device("mod-b", &node);
+    let c = device("mod-c", &node);
+    let d = device("mod-d", &node);
+    let a_hex = create_account(&a, &node, "Alice");
+    let _b_hex = create_account(&b, &node, "Bob");
+    let c_hex = create_account(&c, &node, "Carol");
+    let d_hex = create_account(&d, &node, "Dave");
+    add_contact_core(&b.state, &a_hex).unwrap();
+    add_contact_core(&b.state, &c_hex).unwrap();
+    add_contact_core(&b.state, &d_hex).unwrap();
+
+    // CW つき投稿は表示時に「cw」の折りたたみ判定になる。
+    social::publish_post_with_cw(
+        &a.state,
+        "刺激の強い画像の説明",
+        Vec::new(),
+        None,
+        None,
+        Some("閲覧注意テスト".into()),
+    )
+    .unwrap();
+    let tl = fetch_timeline_core(&b.state).unwrap();
+    let cw_post = tl.iter().find(|p| p.body.contains("刺激")).expect("CW 投稿");
+    assert_eq!(cw_post.moderation.as_ref().map(|m| m.kind.as_str()), Some("cw"));
+    assert_eq!(cw_post.moderation.as_ref().and_then(|m| m.text.as_deref()), Some("閲覧注意テスト"));
+
+    // CW の無い投稿への信頼集合内フラグは、閾値 1 で post_flags 折りたたみになる。
+    let plain_published = social::publish_post_with_cw(&a.state, "通常の投稿", Vec::new(), None, None, None).unwrap();
+    let plain = plain_published.cached.clone();
+    let plain_bytes = plain_published.bytes.clone();
+    let plain_key = social::cached_key(&plain);
+    let tl = fetch_timeline_core(&b.state).unwrap();
+    let plain = tl.iter().find(|p| p.key == plain_key).expect("通常投稿").clone();
+    assert!(plain.moderation.is_none());
+    let post_id = hex_to_32(&plain.id).unwrap();
+    moderation::publish_mod_flag_core(&c.state, ModTarget::post(post_id), 4, "test").unwrap();
+    let tl = fetch_timeline_core(&b.state).unwrap();
+    let flagged = tl.iter().find(|p| p.key == plain_key).expect("フラグ対象");
+    let m = flagged.moderation.as_ref().expect("フラグ折りたたみ");
+    assert_eq!(m.kind, "post_flags");
+    assert_eq!(m.count, 1);
+    assert!(m.categories.contains(&4));
+
+    // アカウントフラグは信頼集合内の異なる 2 人からそろって初めて畳まれる。
+    // 1 人だけでは表示され、2 人目で count=2 の account_flags になる。
+    let third_published = social::publish_post_with_cw(&a.state, "三番目の投稿", Vec::new(), None, None, None).unwrap();
+    let third_key = social::cached_key(&third_published.cached);
+    moderation::publish_mod_flag_core(&c.state, ModTarget::account(hex_to_account(&a_hex).unwrap()), 1, "first").unwrap();
+    let tl = fetch_timeline_core(&b.state).unwrap();
+    let third = tl.iter().find(|p| p.key == third_key).expect("三番目の投稿");
+    assert!(third.moderation.is_none(), "1 件目だけではアカウントフラグで畳まない");
+    moderation::publish_mod_flag_core(&d.state, ModTarget::account(hex_to_account(&a_hex).unwrap()), 1, "second").unwrap();
+    let tl = fetch_timeline_core(&b.state).unwrap();
+    let third = tl.iter().find(|p| p.key == third_key).expect("三番目の投稿");
+    let m = third.moderation.as_ref().expect("2 件でアカウントフラグ折りたたみ");
+    assert_eq!(m.kind, "account_flags");
+    assert_eq!(m.count, 2);
+    assert!(m.categories.contains(&1));
+
+    // 購読中 ModList の account 対象は投稿を隠し、del で再表示される。
+    let account = hex_to_account(&a_hex).unwrap();
+    moderation::mod_list_update_core(&c.state, vec![ModTarget::account(account)], Vec::new()).unwrap();
+    {
+        let mut d = b.state.app_data.lock().unwrap();
+        d.mod_list_subscriptions.push(c_hex.clone());
+    }
+    crate::persist_vault(&b.state).unwrap();
+    assert!(moderation::sync_subscribed_mod_lists(&b.state).unwrap());
+    let tl = fetch_timeline_core(&b.state).unwrap();
+    assert!(!tl.iter().any(|p| p.author == a_hex), "ModList 掲載中は隠れる");
+    moderation::mod_list_update_core(&c.state, Vec::new(), vec![ModTarget::account(account)]).unwrap();
+    assert!(moderation::sync_subscribed_mod_lists(&b.state).unwrap());
+    let tl = fetch_timeline_core(&b.state).unwrap();
+    assert!(tl.iter().any(|p| p.author == a_hex), "del 後は再表示される");
+
+    // 埋め込みノードの deny: ModList の post 対象は、保管済みでも post_id で除去され、
+    // 以後の put も拒否される(投稿キーから post_id を導けないためノード側で本文を見る)。
+    moderation::mod_list_update_core(&c.state, vec![ModTarget::post(post_id)], Vec::new()).unwrap();
+    assert!(moderation::sync_subscribed_mod_lists(&b.state).unwrap());
+    let server = std::sync::Arc::new(kamelio_net::server::NodeServer::new(kamelio_delivery::MailboxNode::new()));
+    *b.state.hosting_server.lock().unwrap() = Some(std::sync::Arc::clone(&server));
+    b.state.app_data.lock().unwrap().node_hosting = true;
+    let node = server.node();
+    let k = social::parse_post_key(&plain_key).unwrap();
+    let object_key = kamelio_client::social::post_key(&k.author, &k.device, k.key_seq);
+    node.lock()
+        .unwrap()
+        .put_object(kamelio_net::protocol::objkind::POST, &object_key, 1, plain_bytes.clone(), now() + 30 * 86400, now(), true)
+        .unwrap();
+    moderation::apply_embedded_node_deny(&b.state);
+    assert!(node.lock().unwrap().objects.get(kamelio_net::protocol::objkind::POST, &object_key, now()).is_none());
+    assert!(node
+        .lock()
+        .unwrap()
+        .put_object(kamelio_net::protocol::objkind::POST, &object_key, 1, plain_bytes, now() + 30 * 86400, now(), true)
+        .is_err());
+
+    // 世代境界: 永続化のあと最初の put の前に世代が進むと、公開操作は拒否される。
+    let before = gen_of(&c.state);
+    let err = moderation::publish_mod_flag_core_with_hook(&c.state, ModTarget::post(post_id), 1, "", || {
+        c.state
+            .session_gen
+            .store(before + 1, std::sync::atomic::Ordering::SeqCst);
+    })
+    .expect_err("世代をまたいだ公開は拒否される");
+    assert_eq!(err, social::ACCOUNT_SWITCHED);
+}

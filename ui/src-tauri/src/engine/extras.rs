@@ -97,6 +97,7 @@ fn enc_post(p: &CachedPost) -> Value {
         ("at", Value::Uint(p.at)),
         ("k", Value::Uint(p.key_seq)),
         ("r", texts(&p.refs)),
+        ("cw", Value::text(p.cw.clone().unwrap_or_default())),
     ])
 }
 
@@ -111,6 +112,10 @@ fn dec_post(p: &Value) -> Option<CachedPost> {
         at: p.get_uint("at").unwrap_or(0),
         key_seq: p.get_uint("k").unwrap_or(0),
         refs: ad_texts(p, "r"),
+        cw: p
+            .get_text("cw")
+            .filter(|x| !x.is_empty())
+            .map(|x| x.chars().take(crate::engine::MAX_MOD_CW_CHARS).collect()),
     })
 }
 
@@ -1334,7 +1339,7 @@ pub fn list_timeline(id: String, state: tauri::State<AppState>) -> Result<Vec<Po
         .iter()
         .filter(|p| members.contains(p.author_hex.as_str()) && !d.blocked.contains(&p.author_hex))
         .filter(|p| social::displayable(p, &agg) && !is_muted(&d, p, &self_hex))
-        .map(|p| social::post_info(&d, p, &self_hex, &agg))
+        .filter_map(|p| crate::engine::moderation::visible_post_info(&d, p, &self_hex, &agg))
         .collect();
     out.sort_by_key(|p| std::cmp::Reverse(p.at));
     out.truncate(200);
@@ -1481,6 +1486,7 @@ mod tests {
             at: 1,
             key_seq: 9,
             refs,
+            cw: None,
         };
         let posts = vec![
             // 別の端末の自分の削除は記録する。

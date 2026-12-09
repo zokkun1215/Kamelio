@@ -233,6 +233,9 @@ pub struct MailboxNode {
     rejected_peers: HashMap<String, u64>,
     /// 運用者が配信を拒否する公開オブジェクトのキー接頭辞(§23.4)。
     denied_prefixes: Vec<Vec<u8>>,
+    /// 拒否する投稿 ID。キー接頭辞とは別名空間(post_id は投稿者が選べるので、
+    /// アカウント ID と混ぜると投稿 1 件の拒否が他人のアカウント拒否に化ける)。
+    denied_post_ids: std::collections::HashSet<[u8; 32]>,
     /// 新規登録に要求する計算証明のビット数(0 = 要求しない)。
     register_pow_bits: u8,
     /// 「みんなの投稿」の索引(メモリ上のみ。起動時に `rebuild_recent` で作り直す)。
@@ -475,6 +478,7 @@ impl MailboxNode {
             excluded_peers: std::collections::HashSet::new(),
             rejected_peers: HashMap::new(),
             denied_prefixes: Vec::new(),
+            denied_post_ids: std::collections::HashSet::new(),
             register_pow_bits: 0,
             recent: crate::recent::RecentIndex::new(),
             reactions: crate::reactions::ReactionIndex::new(),
@@ -1153,7 +1157,7 @@ impl MailboxNode {
         now: u64,
         immutable: bool,
     ) -> DeliveryResult<()> {
-        if self.is_denied(key) {
+        if self.is_denied(key) || self.is_denied_post_object(kind, object.as_slice()) {
             return Err(DeliveryError::Denied);
         }
         // 投稿は不変(版 1)。版 2 以上(削除の印)は、著者が署名した削除の投稿をこのノードが
@@ -1295,13 +1299,29 @@ impl MailboxNode {
     /// (プロフィール・端末リスト・投稿など)すべて、投稿キー(56 バイト)なら 1 件。
     /// 暗号文のメールボックスはアカウントと結びつかないので対象外。
     pub fn set_denied_prefixes(&mut self, prefixes: Vec<Vec<u8>>) {
+        self.set_denied_objects(prefixes, Vec::new());
+    }
+
+    /// キー接頭辞と投稿 ID の拒否リストをまとめて設定する。アカウント ID などの
+    /// キー接頭辞と post_id は別名空間で、post_id は保管・公開時に投稿本文を
+    /// デコードして照合する。
+    pub fn set_denied_objects(&mut self, prefixes: Vec<Vec<u8>>, post_ids: Vec<[u8; 32]>) {
         let prefixes: Vec<Vec<u8>> = prefixes
             .into_iter()
             .filter(|p| !p.is_empty() && p.len() <= crate::objects::MAX_OBJECT_KEY_LEN)
             .collect();
+        let denied_post_ids: std::collections::HashSet<[u8; 32]> = post_ids.into_iter().collect();
+        let post_id_denied = |kind: u64, object: &[u8]| {
+            kind == crate::recent::kinds::POST
+                && kamelio_core::objects::SignedObject::<kamelio_core::objects::PublicPost>::decode_envelope(object)
+                    .map(|obj| denied_post_ids.contains(&obj.payload.post_id))
+                    .unwrap_or(false)
+        };
         let removed = self
             .objects
-            .remove_matching(|key| prefixes.iter().any(|p| key.starts_with(p)));
+            .remove_matching(|kind, key, object| {
+                prefixes.iter().any(|p| key.starts_with(p)) || post_id_denied(kind, object)
+            });
         // 消したことをジャーナルにも残す(期限 0 の更新 = 再生時に期限切れとして捨てられる)。
         // 残さないと、拒否リストから外した後の再起動で、消したはずのものが戻る。
         let mut append_failed = false;
@@ -1320,6 +1340,7 @@ impl MailboxNode {
                 }
             }
         }
+        self.denied_post_ids = denied_post_ids;
         self.denied_prefixes = prefixes;
         if append_failed {
             // 消した記録を書けなかった。このままクラッシュ・再起動すると消したはず
@@ -1704,9 +1725,24 @@ impl MailboxNode {
         &self.denied_prefixes
     }
 
+    /// 投稿 ID として拒否しているもの(キー接頭辞とは別名空間)。
+    pub fn denied_post_ids(&self) -> impl Iterator<Item = &[u8; 32]> {
+        self.denied_post_ids.iter()
+    }
+
     /// 配信拒否の対象か。
     pub fn is_denied(&self, key: &[u8]) -> bool {
         self.denied_prefixes.iter().any(|p| key.starts_with(p))
+    }
+
+    /// 投稿 ID で拒否された公開投稿か(put の入力だけを見る。保管済みのものは
+    /// `set_denied_prefixes` の時点で取り除かれる)。
+    fn is_denied_post_object(&self, kind: u64, object: &[u8]) -> bool {
+        kind == crate::recent::kinds::POST
+            && !self.denied_post_ids.is_empty()
+            && kamelio_core::objects::SignedObject::<kamelio_core::objects::PublicPost>::decode_envelope(object)
+                .map(|obj| self.denied_post_ids.contains(&obj.payload.post_id))
+                .unwrap_or(false)
     }
 
     /// 期限切れを即座に掃除する(1 秒に 1 回の制限を無視する。起動時の再生後に使う)。

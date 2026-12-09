@@ -13,6 +13,10 @@ pub const LABEL_DEVICE_LIST: &str = "kamelio-device-list-v1";
 pub const LABEL_MAILBOX_LIST: &str = "kamelio-mailbox-list-v1";
 /// 公開投稿(端末鍵で署名、§19.2)。
 pub const LABEL_PUBLIC_POST: &str = "kamelio-public-post-v1";
+/// 共有モデレーションリスト(ルート鍵で署名、docs/spec/moderation.md)。
+pub const LABEL_MOD_LIST: &str = "kamelio-mod-list-v1";
+/// モデレーションフラグ(公開の発言、docs/spec/moderation.md)。
+pub const LABEL_MOD_FLAG: &str = "kamelio-mod-flag-v1";
 /// 端末リンク(§18.2)。
 pub const LABEL_DEVICE_LINK: &str = "kamelio-device-link-v1";
 /// ルート鍵ローテーション(§13.3)。

@@ -4,6 +4,7 @@ use crate::feed::FeedPublisher;
 use crate::message::{conversation_id, ConversationId, ConversationReceiver, MessageContent, ReceivedMessage};
 use kamelio_core::account::Account;
 use kamelio_core::keys::{AccountId, DeviceId};
+use kamelio_core::objects::ModList;
 use kamelio_core::prekey::{PrekeyBundle, PrekeySecrets};
 use kamelio_crypto::x25519::X25519PublicKey;
 use kamelio_session::kika::KikaInitialMessage;
@@ -37,6 +38,8 @@ pub enum ClientError {
     PendingFull,
     /// 処理済みメッセージの重複配送(複数預け先・再送)。破棄してよい。
     DuplicateMessage,
+    /// モデレーション操作の入力が仕様外(未知 kind/category・容量超過など)。
+    InvalidModerationInput(&'static str),
 }
 
 impl ClientError {
@@ -154,6 +157,9 @@ pub struct Client {
     pending: Vec<(u64, Vec<u8>)>,
     /// 自分の公開投稿チェーン(§19.2)。端末ごとのストリーム。
     feed: FeedPublisher,
+    /// 自分の共有モデレーションリストの最新編集状態(docs/spec/moderation.md)。
+    /// 公開した版を覚えて seq を単調に進める。スナップショットに永続化する。
+    pub(crate) own_mod_list: ModList,
     /// グループセッション(§20, ADR 0004)。スナップショットで永続化する。
     pub(crate) groups: HashMap<[u8; 32], kamelio_group::GroupSession>,
     /// 未関連付けセッション経由で受け取った招待グループ(group_id → 送信者検証鍵のドメイン分離ハッシュ)。
@@ -171,6 +177,7 @@ impl Client {
         let device_id = account.device().device_id();
         Client {
             feed: FeedPublisher::new(device_id),
+            own_mod_list: ModList::empty(),
             account,
             prekeys: PrekeySecrets::generate(opk_count, pqopk_count, 10),
             spk_id: 1,
@@ -937,6 +944,19 @@ impl Client {
         refs: Vec<String>,
         now: u64,
     ) -> ClientResult<Vec<u8>> {
+        self.publish_post_with_refs_and_cw(content, visibility, refs, None, now)
+    }
+
+    /// 参照と CW(閲覧注意テキスト)つきで公開投稿を発行する。
+    /// `cw` が `Some` の空でない文字列なら body に "cw" キーを載せる。
+    pub fn publish_post_with_refs_and_cw(
+        &mut self,
+        content: &str,
+        visibility: &str,
+        refs: Vec<String>,
+        cw: Option<&str>,
+        now: u64,
+    ) -> ClientResult<Vec<u8>> {
         let mut post = self.feed.build_post(
             self.account.account_id(),
             content.to_string(),
@@ -944,6 +964,7 @@ impl Client {
             now,
         );
         post.attachment_refs = refs;
+        post.cw = cw.filter(|text| !text.is_empty()).map(str::to_string);
         let signed = kamelio_core::objects::SignedObject::sign(
             post,
             self.account.device().signing_key(),
@@ -989,6 +1010,7 @@ impl Client {
         let device_id = account.device().device_id();
         Client {
             feed: FeedPublisher::new(device_id),
+            own_mod_list: ModList::empty(),
             account,
             prekeys,
             spk_id,

@@ -306,6 +306,13 @@ pub fn run() {
             engine::get_group_messages,
             engine::mark_group_read,
             engine::mark_dm_read,
+            engine::moderation::get_own_mod_list,
+            engine::moderation::mod_list_add_target,
+            engine::moderation::mod_list_remove_target,
+            engine::moderation::subscribe_mod_list,
+            engine::moderation::unsubscribe_mod_list,
+            engine::moderation::list_mod_list_subscriptions,
+            engine::moderation::publish_mod_flag_cmd,
             engine::hosting::set_node_hosting,
             engine::hosting::get_node_hosting,
         ])

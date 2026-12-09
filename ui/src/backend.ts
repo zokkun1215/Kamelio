@@ -423,6 +423,14 @@ export async function listConversations(): Promise<ConversationSummary[]> {
 // 公開投稿
 // ---------------------------------------------------------------------------
 
+export interface ModerationInfo {
+  kind: "cw" | "post_flags" | "account_flags";
+  text: string | null;
+  count: number;
+  categories: number[];
+  sensitive_only: boolean;
+}
+
 export interface PostInfo {
   id: string;
   /// 投稿キー(`著者.端末.連番.投稿ID`)。返信・反応・リンクに使う。
@@ -447,6 +455,8 @@ export interface PostInfo {
   mentions: { account: string; name: string }[];
   /** 投稿の直後だけ: 保存はしたが、まだどのノードにも置けていない(後で自動的に置き直す)。 */
   undelivered?: boolean;
+  /** モデレーションによる折りたたみ判定。 */
+  moderation?: ModerationInfo;
 }
 
 export async function fetchTimeline(): Promise<PostInfo[]> {
@@ -588,6 +598,8 @@ export interface PublishOptions {
   quoteOf?: string;
   /** メンションするアカウント(最大 5)。 */
   mentions?: string[];
+  /** 閲覧注意の文面(空なら付けない)。 */
+  cw?: string;
 }
 
 export async function publishPost(content: string, attachments: string[] = [], opts: PublishOptions = {}): Promise<PostInfo> {
@@ -598,8 +610,65 @@ export async function publishPost(content: string, attachments: string[] = [], o
       replyTo: opts.replyTo ?? null,
       quoteOf: opts.quoteOf ?? null,
       mentions: opts.mentions ?? [],
+      cw: opts.cw ?? null,
     });
   return mock.addPost(content, attachments, opts);
+}
+
+// ---------------------------------------------------------------------------
+// 分散モデレーション
+// ---------------------------------------------------------------------------
+
+export interface ModTargetInfo {
+  kind: "account" | "post";
+  id: string;
+}
+
+export interface OwnModListInfo {
+  seq: number;
+  targets: ModTargetInfo[];
+  published_seq: number;
+  pending_publish: boolean;
+}
+
+export interface ModListSubscriptionInfo {
+  account: string;
+  name: string;
+  seq: number;
+  target_count: number;
+}
+
+export async function getOwnModList(): Promise<OwnModListInfo> {
+  if (inTauri()) return invoke<OwnModListInfo>("get_own_mod_list");
+  return { seq: 0, targets: [], published_seq: 0, pending_publish: false };
+}
+
+export async function modListAddTarget(kind: "account" | "post", idHex: string): Promise<boolean> {
+  if (inTauri()) return invoke<boolean>("mod_list_add_target", { kind, idHex });
+  return true;
+}
+
+export async function modListRemoveTarget(kind: "account" | "post", idHex: string): Promise<boolean> {
+  if (inTauri()) return invoke<boolean>("mod_list_remove_target", { kind, idHex });
+  return true;
+}
+
+export async function subscribeModList(accountHex: string): Promise<void> {
+  if (inTauri()) await invoke("subscribe_mod_list", { accountHex });
+}
+
+export async function unsubscribeModList(accountHex: string): Promise<void> {
+  if (inTauri()) await invoke("unsubscribe_mod_list", { accountHex });
+}
+
+export async function listModListSubscriptions(): Promise<ModListSubscriptionInfo[]> {
+  if (inTauri()) return invoke<ModListSubscriptionInfo[]>("list_mod_list_subscriptions");
+  return [];
+}
+
+/** 公開投稿にフラグを付ける。フラグ自体は公開の発言になる。 */
+export async function publishModFlag(targetKind: "account" | "post", targetHex: string, category: number, comment: string): Promise<void> {
+  if (inTauri()) await invoke("publish_mod_flag_cmd", { targetKind, targetHex, category, comment });
 }
 
 /** 自分の投稿を削除する(フォロワーの手元・ノードからも消える)。 */

@@ -113,6 +113,12 @@ fn attachment_object_valid(key: &[u8], object: &[u8]) -> bool {
     key.len() == 32 && kamelio_crypto::hash::sha256(object)[..] == key[..]
 }
 
+/// ModFlag の内容アドレス検査: キー後半 32 バイトは内容の SHA-256 であること。
+/// 前半のアカウント帰属は署名検証を行うクライアント側で閉じる。
+fn mod_flag_object_valid(key: &[u8], object: &[u8]) -> bool {
+    key.len() == 64 && key.get(32..) == Some(&kamelio_crypto::hash::sha256(object)[..])
+}
+
 fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -487,11 +493,32 @@ impl NodeServer {
                     Err(e) => Response::Error(format!("{e:?}")),
                 }
             }
-            // 投稿のキーは 著者(32) ‖ 端末(16) ‖ 連番(8) の 56 バイトに限る(それ以外は
-            // 一覧を乱すだけのごみ)。
-            Request::PutObject { kind, key, .. }
-                if *kind == crate::protocol::objkind::POST && key.len() != 56 =>
+            // オブジェクトキーの形を種別ごとに検査する(それ以外は一覧を乱すだけのごみ)。
+            // 投稿: 著者(32) ‖ 端末(16) ‖ 連番(8) = 56、ModList: アカウント(32)、
+            // ModFlag: アカウント(32) ‖ 内容ハッシュ(32) = 64。ModFlag の版は 1 固定で、
+            // 大きな版番号を先に置いて正当な再公開を実質無効化させない。
+            Request::PutObject {
+                kind, key, version, ..
+            }
+                if (*kind == crate::protocol::objkind::POST && key.len() != 56)
+                    || (*kind == crate::protocol::objkind::MOD_LIST && key.len() != 32)
+                    || (*kind == crate::protocol::objkind::MOD_FLAG
+                        && (key.len() != 64 || *version != 1)) =>
             {
+                Response::Error("InvalidObject".into())
+            }
+            Request::PutObject {
+                kind,
+                key,
+                version,
+                object,
+                expires_at,
+            } if *kind == crate::protocol::objkind::MOD_FLAG
+                && !mod_flag_object_valid(key, object) =>
+            {
+                // 内容アドレスに合わないものは保管しない。検査しないと無認証 put で
+                // 正規のフラグキーを先に占有し、 immutable な版 1 のまま締め出せる。
+                let _ = (version, expires_at);
                 Response::Error("InvalidObject".into())
             }
             Request::PutObject {
@@ -529,10 +556,11 @@ impl NodeServer {
                 expires_at,
             } if *kind == crate::protocol::objkind::ROOT_KEY
                 || *kind == crate::protocol::objkind::POST
-                || *kind == crate::protocol::objkind::ATTACHMENT =>
+                || *kind == crate::protocol::objkind::ATTACHMENT
+                || *kind == crate::protocol::objkind::MOD_FLAG =>
             match node.put_object(*kind, key, *version, object.clone(), *expires_at, t, true) {
-                // ルート鍵は内容が鍵から一意に決まり、投稿は不変(版は常に 1)。
-                // どちらも同じ内容の再公開は版に関係なく期限だけを延ばす(投稿者による
+                // ルート鍵・投稿・添付・フラグは内容が変わらないオブジェクト。
+                // 同じ内容の再公開は版に関係なく期限だけを延ばす(投稿者による
                 // 期限前の再公開を可能にする。第三者が同じ内容で延長しても害はない)。
                 Ok(()) => Response::Ok,
                 Err(e) => Response::Error(format!("{e:?}")),

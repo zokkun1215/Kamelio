@@ -1459,3 +1459,50 @@ Notifications/Onboarding/Toggle、永続化の有界化。テストは強化方�
   パスワードは ~/.kamelio/updater-key-password.txt。**両方を失うと更新を出せなくなる**ので利用者がバックアップを持つこと
 - サーバーの Caddy は /updates/ を配信する設定済み(/etc/caddy/Caddyfile、バックアップは Caddyfile.bak-20261209)
 - Android APK は未配布(release-input/android/ に署名済み APK を置いてリリースすると同梱される)
+
+## 分散モデレーション基盤(2026-12-10 実装)
+
+- 仕様は `docs/spec/moderation.md`。オブジェクト種別は `objkind::MOD_LIST = 8`
+  (key = account_id 32B)と `objkind::MOD_FLAG = 9`
+  (key = account_id 32B || SHA-256(envelope) 32B)。ノードは意味を理解しないが、
+  ModFlag についてはキー長・内容ハッシュの一致・版 1 固定だけを検査し、
+  同一内容の再公開を期限延長として扱う immutable 経路に入れる
+- `PublicPost` は任意 `cw` を持つ。未知の body キーは意味づけせず `extra_fields`
+  に保持し、deterministic 再エンコードの署名入力を変えないこと(落とすと将来の
+  正当な投稿の署名検証に失敗する)
+- ModList はルート鍵署名。v1 実装では add/del を累積した編集操作集合を各版に
+  保持し、現状態は累積 add から累積 del を引く(del 優先)。一度 del に入った対象は
+  再 add しても効かないため、自分のリストでは入力エラーにする。容量 4096 は
+  累積表現を載せる各版の上限であり、実質そのリスト全体の操作数上限になる
+- `Client::prepare_mod_list_update` / `prepare_mod_list_renewal` は状態と seq を
+  前進させる。`distribute_mod_list` の前に必ず export_state → Vault 永続化を
+  完了させること(§15.7)。変更のない更新は `Ok(None)`
+- ModFlag は端末鍵署名(ルート鍵の用途を広げない)。検証は対象アカウントの
+  検証済み端末リストに対して `verify_mod_flag_with_device_list` で行う。
+  `fetch_verified_mod_flags` は端末リスト取得・署名検証・新しい順 4096 件までをまとめる。
+  取得は 1 件 8 KiB・総受信 32 MiB で有界化し、不正で捨てるオブジェクトも受信バイトに計上する
+- 表示判定は UI 非依存の `apply_moderation`。入力のフラグは直接フォローだけの
+  信頼集合に絞り、署名検証済みのものだけを渡す。優先度は自分のブロック →
+  購読 ModList → cw → 投稿フラグ → アカウントフラグ
+- エンジン統合は `ui/src-tauri/src/engine/moderation.rs`。判定はキャッシュに
+  焼き付けず、`visible_post_info` が表示経路ごとに Vault 内の購読状態・検証済み
+  フラグ・CW から再計算する。Hidden は一覧から落とし、Fold は `PostInfo.moderation`
+  に乗せる。タイムライン同期ではフォロー中アカウントの ModFlag を端末リストで
+  検証して Vault に保持する(著者あたり 1024・全体 4096、新しい順。フォローを
+  外した著者の分は信頼集合から外れるので保持しない)
+- 購読先は Vault AppData に 32 件まで保存する。購読先の ModList は全応答ノードの
+  うち最も新しい検証済み版を選び、同じ seq で内容が違うものは競合として採用しない。
+  v1 は累積表現なので最新版だけから現状態を再構成できる。巻き戻しゲートを通した版だけを
+  Vault に書き、ネットワーク待ちの後は世代を確認してから書く
+- 自分の ModList の更新は `prepare_mod_list_update` → export_state → Vault 永続化 →
+  `distribute_mod_list`。変更はバックグラウンドで公開し、失敗しても定期の
+  `prepare_mod_list_renewal` が現状態全体を載せた新版で追いつかせる。ModFlag は
+  不変でクライアント状態を進めないが、公開操作なので同じく永続化してから put する
+- 埋め込みノードへの deny 適用は自分のノードだけ。account は従来どおりキー接頭辞、
+  post は post_id の別名空間で照合する(`post_id` は投稿者が任意に選べるので、
+  32 バイトの生値をアカウント ID の接頭辞に混ぜてはいけない。混ぜると投稿 1 件の
+  deny が他人のアカウント deny に化ける)。既知の設計判断として仕様にも明記した。
+  差分がないときは `set_denied_objects` を呼ばない
+- UI は composer の「閲覧注意」、PostCard の折りたたみ/フラグ作成、設定の
+  ModList 管理セクション。フラグは公開発言であることを確認文に出し、自分の投稿には
+  メニューを出さない

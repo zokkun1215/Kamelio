@@ -1,0 +1,769 @@
+// 分散モデレーションのエンジン統合(docs/spec/moderation.md)。
+//
+// ノードは判断しない配管に留め、購読・検証済みフラグ・表示判定は利用者の
+// クライアントが行う。自分の ModList の公開は §15.7(状態前進 → Vault 永続化 → put)
+// と世代境界の規律に従う。
+
+use super::*;
+use kamelio_client::moderation::{
+    apply_moderation, apply_mod_list_versions, ModerationDecision, ModerationFold,
+    ModerationTargets,
+};
+use kamelio_core::objects::{ModFlag, ModTarget, ModTargetKind, MOD_FLAG_MAX_COMMENT_CHARS};
+use serde::Serialize;
+
+/// UI に返す折りたたみ判定。
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct ModerationInfo {
+    /// "cw" / "post_flags" / "account_flags"。
+    pub kind: String,
+    /// CW の本文(フラグ由来なら None)。
+    pub text: Option<String>,
+    pub count: usize,
+    pub categories: Vec<u64>,
+    pub sensitive_only: bool,
+}
+
+/// ModList の対象 1 件。
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct ModTargetInfo {
+    pub kind: String,
+    pub id: String,
+}
+
+/// 自分の ModList の表示用状態。
+#[derive(Serialize, Clone)]
+pub struct OwnModListInfo {
+    pub seq: u64,
+    pub targets: Vec<ModTargetInfo>,
+    pub published_seq: u64,
+    pub pending_publish: bool,
+}
+
+/// 購読先の表示用状態。
+#[derive(Serialize, Clone)]
+pub struct ModListSubscriptionInfo {
+    pub account: String,
+    pub name: String,
+    pub seq: u64,
+    pub target_count: usize,
+}
+
+fn target_from_input(kind: &str, id_hex: &str) -> Result<ModTarget, String> {
+    let id_hex = id_hex.trim().to_ascii_lowercase();
+    let id = hex_to_32(&id_hex).ok_or("bad target id")?;
+    match kind {
+        "account" => Ok(ModTarget::account(id)),
+        "post" => Ok(ModTarget::post(id)),
+        _ => Err("bad target kind".into()),
+    }
+}
+
+fn target_info(t: &ModTarget) -> Option<ModTargetInfo> {
+    if !t.is_known() {
+        return None;
+    }
+    Some(ModTargetInfo {
+        kind: t.kind.as_str().to_string(),
+        id: hex_encode(&t.id),
+    })
+}
+
+fn insert_stored_target(out: &mut ModerationTargets, kind: &str, id_hex: &str) {
+    let Some(id) = hex_to_32(id_hex) else { return };
+    match kind {
+        "account" => {
+            out.accounts.insert(id);
+        }
+        "post" => {
+            out.posts.insert(id);
+        }
+        _ => {}
+    }
+}
+
+fn stored_list_targets(l: &StoredModListState) -> ModerationTargets {
+    let mut out = ModerationTargets::default();
+    for (kind, id) in &l.targets {
+        insert_stored_target(&mut out, kind, id);
+    }
+    out
+}
+
+fn own_block_targets(d: &AppData) -> ModerationTargets {
+    let mut out = ModerationTargets::default();
+    for a in &d.blocked {
+        if let Some(id) = hex_to_account(a) {
+            out.accounts.insert(id);
+        }
+    }
+    out
+}
+
+fn subscribed_targets(d: &AppData) -> Vec<ModerationTargets> {
+    d.mod_list_states
+        .iter()
+        .filter(|l| d.mod_list_subscriptions.contains(&l.account_hex))
+        .map(stored_list_targets)
+        .collect()
+}
+
+fn stored_as_flag(f: &StoredModFlag) -> Option<ModFlag> {
+    let target = hex_to_32(&f.target_hex)?;
+    let kind = match f.target_kind.as_str() {
+        "account" => ModTargetKind::Account,
+        "post" => ModTargetKind::Post,
+        _ => return None,
+    };
+    Some(ModFlag {
+        target_kind: kind,
+        target,
+        category: f.category,
+        created_at: f.created_at,
+        comment: String::new(),
+    })
+}
+
+/// 信頼集合(直接フォロー)に絞った、検証済みフラグ。
+fn trusted_flags(d: &AppData) -> Vec<ModFlag> {
+    let trusted: std::collections::HashSet<&str> = d
+        .contacts
+        .iter()
+        .filter(|c| c.follow)
+        .map(|c| c.account_hex.as_str())
+        .collect();
+    // 閾値は「フラグ object の数」ではなく信頼集合内の異なる著者の数で
+    // 見る。同じ著者が同じ対象に複数のフラグを出しても 1 人分に抑え、
+    // 表示は重大な category を優先する(不変 object なので取り下げられない)。
+    let rank = |category: u64| match category {
+        1 | 2 | 4 => 2,
+        3 => 1,
+        _ => 0,
+    };
+    let mut best: std::collections::HashMap<(String, String, String), (u64, ModFlag)> =
+        std::collections::HashMap::new();
+    for stored in d
+        .mod_flags
+        .iter()
+        .filter(|f| trusted.contains(f.author_hex.as_str()))
+    {
+        let Some(flag) = stored_as_flag(stored) else { continue };
+        let key = (
+            stored.author_hex.clone(),
+            stored.target_kind.clone(),
+            stored.target_hex.clone(),
+        );
+        let r = rank(flag.category);
+        match best.get(&key) {
+            Some((cur, _)) if *cur >= r => {}
+            _ => {
+                best.insert(key, (r, flag));
+            }
+        }
+    }
+    best.into_values().map(|(_, flag)| flag).collect()
+}
+
+/// 投稿 1 件の表示判定。判定はキャッシュではなく表示時に再計算する。
+pub(crate) fn decision_for_post(d: &AppData, p: &CachedPost) -> ModerationDecision {
+    let Some(post_id) = hex_to_32(&p.id) else {
+        return ModerationDecision::Show;
+    };
+    let Some(author) = hex_to_account(&p.author_hex) else {
+        return ModerationDecision::Show;
+    };
+    let blocks = own_block_targets(d);
+    let lists = subscribed_targets(d);
+    let flags = trusted_flags(d);
+    apply_moderation(&post_id, &author, &blocks, &lists, p.cw.as_deref(), &flags)
+}
+
+fn moderation_info(decision: ModerationDecision) -> Option<ModerationInfo> {
+    match decision {
+        ModerationDecision::Fold(ModerationFold::ContentWarning(text)) => Some(ModerationInfo {
+            kind: "cw".into(),
+            text: Some(text),
+            count: 0,
+            categories: Vec::new(),
+            sensitive_only: false,
+        }),
+        ModerationDecision::Fold(ModerationFold::PostFlags {
+            count,
+            categories,
+            sensitive_only,
+        }) => Some(ModerationInfo {
+            kind: "post_flags".into(),
+            text: None,
+            count,
+            categories,
+            sensitive_only,
+        }),
+        ModerationDecision::Fold(ModerationFold::AccountFlags { count, categories }) => {
+            Some(ModerationInfo {
+                kind: "account_flags".into(),
+                text: None,
+                count,
+                categories,
+                sensitive_only: false,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// モデレーション適用済みの PostInfo。Hidden なら None。
+pub(crate) fn visible_post_info(
+    d: &AppData,
+    p: &CachedPost,
+    self_hex: &str,
+    agg: &social::Agg,
+) -> Option<PostInfo> {
+    match decision_for_post(d, p) {
+        ModerationDecision::Hidden => None,
+        decision => {
+            let mut info = social::post_info(d, p, self_hex, agg);
+            info.moderation = moderation_info(decision);
+            Some(info)
+        }
+    }
+}
+
+/// 自分の ModList の現状態。
+#[tauri::command(async)]
+pub fn get_own_mod_list(state: tauri::State<AppState>) -> Result<OwnModListInfo, String> {
+    let list = with_client(&state, |c| Ok(c.own_mod_list().clone()))?;
+    let targets = ModerationTargets::from_mod_list(&list);
+    let mut items: Vec<ModTargetInfo> = targets
+        .accounts
+        .iter()
+        .filter_map(|id| target_info(&ModTarget::account(*id)))
+        .chain(
+            targets
+                .posts
+                .iter()
+                .filter_map(|id| target_info(&ModTarget::post(*id))),
+        )
+        .collect();
+    items.sort_by(|a, b| a.kind.cmp(&b.kind).then_with(|| a.id.cmp(&b.id)));
+    let d = state.app_data.lock().map_err(|_| "lock poisoned")?;
+    Ok(OwnModListInfo {
+        seq: list.seq,
+        targets: items,
+        published_seq: d.mod_list_published_seq,
+        pending_publish: d.mod_list_pending_publish,
+    })
+}
+
+/// 公開用に確定した自分の ModList を各ノードへ置く。最初の put の前に世代を再確認する。
+fn distribute_mod_list_object(
+    state: &AppState,
+    gen: u64,
+    account: AccountId,
+    object: &[u8],
+    seq: u64,
+    nodes: &[String],
+) -> usize {
+    let expires = now() + 30 * 86400;
+    let mut stored = 0usize;
+    for addr in nodes {
+        if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
+            break;
+        }
+        if stored == 0 && ensure_generation_current(state, gen).is_err() {
+            break;
+        }
+        let Ok(mut conn) = connect_node(state, addr) else {
+            continue;
+        };
+        if Client::distribute_mod_list(&mut conn, &account, object, seq, expires).is_ok() {
+            stored += 1;
+        }
+    }
+    stored
+}
+
+fn note_mod_list_published(state: &AppState, gen: u64, seq: u64) {
+    if let Ok(_persist) = state.persist_lock.lock() {
+        if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) == gen
+            && with_app_data(state, |d| {
+                d.mod_list_published_seq = d.mod_list_published_seq.max(seq);
+                if d.mod_list_published_seq >= seq {
+                    d.mod_list_pending_publish = false;
+                }
+                d.last_mod_list_refresh = now();
+            })
+            .is_ok()
+        {
+            let _ = crate::persist_vault_locked(state);
+        }
+    }
+}
+
+/// 自分の ModList へ add/del を積む。状態前進と Vault 永続化を先に確定し、
+/// 公開はバックグラウンドで行う(失敗しても定期再公開が引き継ぐ)。
+fn update_own_mod_list(
+    state: &AppState,
+    add: Vec<ModTarget>,
+    del: Vec<ModTarget>,
+    app: Option<&tauri::AppHandle>,
+) -> Result<bool, String> {
+    let own = own_node_addrs(state);
+    let (gen, nodes, object, account, seq) = {
+        let _publishing = state.publish_lock.lock().map_err(|_| "lock poisoned")?;
+        let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
+        let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
+        let nodes = send_gate_locked(state, &own)?;
+        let now = now();
+        let (object, account, seq) = with_same_client(state, gen, |c| {
+            let Some(object) = c
+                .prepare_mod_list_update(&add, &del, now)
+                .map_err(|_| "invalid mod list update".to_string())?
+            else {
+                return Ok((None, c.account().account_id(), c.own_mod_list().seq));
+            };
+            Ok((Some(object), c.account().account_id(), c.own_mod_list().seq))
+        })?;
+        let Some(object) = object else {
+            return Ok(false);
+        };
+        with_app_data(state, |d| d.mod_list_pending_publish = true)?;
+        crate::persist_vault_locked(state)?;
+        (gen, nodes, object, account, seq)
+    };
+    let distribute = std::sync::Arc::new(move |state: &AppState| {
+        let stored = distribute_mod_list_object(state, gen, account, &object, seq, &nodes);
+        if stored > 0 {
+            note_mod_list_published(state, gen, seq);
+        }
+    });
+    if let Some(app) = app {
+        let app = app.clone();
+        let spawn_distribute = std::sync::Arc::clone(&distribute);
+        let spawned = crate::platform::spawn("kamelio-modlist-publish", move || {
+            use tauri::Manager;
+            let state = app.state::<AppState>();
+            spawn_distribute(&state);
+        });
+        if !spawned {
+            distribute(state);
+        }
+    } else {
+        distribute(state);
+    }
+    Ok(true)
+}
+
+#[tauri::command(async)]
+pub fn mod_list_add_target(
+    kind: String,
+    id_hex: String,
+    app: tauri::AppHandle,
+    state: tauri::State<AppState>,
+) -> Result<bool, String> {
+    let target = target_from_input(&kind, &id_hex)?;
+    update_own_mod_list(&state, vec![target], Vec::new(), Some(&app))
+}
+
+#[tauri::command(async)]
+pub fn mod_list_remove_target(
+    kind: String,
+    id_hex: String,
+    app: tauri::AppHandle,
+    state: tauri::State<AppState>,
+) -> Result<bool, String> {
+    let target = target_from_input(&kind, &id_hex)?;
+    update_own_mod_list(&state, Vec::new(), vec![target], Some(&app))
+}
+
+#[cfg(all(test, not(kamelio_web)))]
+pub(crate) fn mod_list_update_core(
+    state: &AppState,
+    add: Vec<ModTarget>,
+    del: Vec<ModTarget>,
+) -> Result<bool, String> {
+    update_own_mod_list(state, add, del, None)
+}
+
+/// 自分の ModList を TTL 更新のため新版として再公開する。
+/// 変更が未公開でも、現状態全体を載せた新版なのでそれで公開を追いつかせる。
+pub(crate) fn refresh_own_mod_list(state: &AppState) -> Result<(), String> {
+    let own = own_node_addrs(state);
+    let (gen, nodes, object, account, seq) = {
+        let _publishing = state.publish_lock.lock().map_err(|_| "lock poisoned")?;
+        let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
+        let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
+        let nodes = send_gate_locked(state, &own)?;
+        let (object, account, seq) = with_same_client(state, gen, |c| {
+            let object = c
+                .prepare_mod_list_renewal(now())
+                .map_err(|_| "mod list renewal failed".to_string())?;
+            Ok((object, c.account().account_id(), c.own_mod_list().seq))
+        })?;
+        with_app_data(state, |d| d.mod_list_pending_publish = true)?;
+        crate::persist_vault_locked(state)?;
+        (gen, nodes, object, account, seq)
+    };
+    let stored = distribute_mod_list_object(state, gen, account, &object, seq, &nodes);
+    if stored == 0 {
+        return Err("mod list publish failed".into());
+    }
+    note_mod_list_published(state, gen, seq);
+    Ok(())
+}
+
+/// ModFlag を発行する。クライアント状態は進まないが、公開操作なので
+/// エンベロープ作成 → Vault 永続化 → ネットワーク送信の順序を守る。
+fn publish_flag_impl(
+    state: &AppState,
+    target: ModTarget,
+    category: u64,
+    comment: &str,
+) -> Result<(), String> {
+    publish_flag_impl_with_hook(state, target, category, comment, || {})
+}
+
+fn publish_flag_impl_with_hook(
+    state: &AppState,
+    target: ModTarget,
+    category: u64,
+    comment: &str,
+    before_network: impl FnOnce(),
+) -> Result<(), String> {
+    if comment.chars().count() > MOD_FLAG_MAX_COMMENT_CHARS {
+        return Err("mod flag comment capacity".into());
+    }
+    let own = own_node_addrs(state);
+    let now = now();
+    let (gen, nodes, object, account) = {
+        let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
+        let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
+        let nodes = send_gate_locked(state, &own)?;
+        let (object, account) = with_same_client(state, gen, |c| {
+            let object = c
+                .publish_mod_flag(&target, category, comment, now)
+                .map_err(|_| "invalid mod flag".to_string())?;
+            Ok((object, c.account().account_id()))
+        })?;
+        // 不変オブジェクトで連鎖状態は進まないが、公開操作の順序は §15.7 に合わせる。
+        crate::persist_vault_locked(state)?;
+        (gen, nodes, object, account)
+    };
+    before_network();
+    ensure_generation_current(state, gen)?;
+    let expires = now + 30 * 86400;
+    let mut stored = 0usize;
+    for addr in &nodes {
+        if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
+            return Err(social::ACCOUNT_SWITCHED.into());
+        }
+        let Ok(mut conn) = connect_node(state, addr) else {
+            continue;
+        };
+        if kamelio_client::moderation::distribute_mod_flag(&mut conn, &account, &object, expires)
+            .is_ok()
+        {
+            stored += 1;
+        }
+    }
+    if stored == 0 {
+        return Err("mod flag publish failed".into());
+    }
+    Ok(())
+}
+
+#[tauri::command(async)]
+pub fn publish_mod_flag_cmd(
+    target_kind: String,
+    target_hex: String,
+    category: u64,
+    comment: String,
+    state: tauri::State<AppState>,
+) -> Result<(), String> {
+    let target = target_from_input(&target_kind, &target_hex)?;
+    publish_flag_impl(&state, target, category, comment.trim())
+}
+
+#[cfg(all(test, not(kamelio_web)))]
+pub(crate) fn publish_mod_flag_core(
+    state: &AppState,
+    target: ModTarget,
+    category: u64,
+    comment: &str,
+) -> Result<(), String> {
+    publish_flag_impl(state, target, category, comment)
+}
+
+#[cfg(all(test, not(kamelio_web)))]
+pub(crate) fn publish_mod_flag_core_with_hook(
+    state: &AppState,
+    target: ModTarget,
+    category: u64,
+    comment: &str,
+    before_network: impl FnOnce(),
+) -> Result<(), String> {
+    publish_flag_impl_with_hook(state, target, category, comment, before_network)
+}
+
+/// 購読中 ModList の現状態の和集合を、ホスティング中の埋め込みノードの
+/// deny リストに反映する。account はオブジェクトキー接頭辞、post は
+/// 署名済み投稿の post_id という別名空間で解釈する(post_id は投稿者が
+/// 選べる値なので、アカウント ID の接頭辞と混ぜない)。
+#[cfg(not(kamelio_web))]
+pub(crate) fn apply_embedded_node_deny(state: &AppState) {
+    let enabled = state.app_data.lock().map(|d| d.node_hosting).unwrap_or(false);
+    if !enabled {
+        return;
+    }
+    let Some(server) = state
+        .hosting_server
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(std::sync::Arc::clone))
+    else {
+        return;
+    };
+    let mut accounts = std::collections::BTreeSet::<Vec<u8>>::new();
+    let mut posts = std::collections::BTreeSet::<[u8; 32]>::new();
+    if let Ok(d) = state.app_data.lock() {
+        for l in &d.mod_list_states {
+            if !d.mod_list_subscriptions.contains(&l.account_hex) {
+                continue;
+            }
+            for (kind, id) in &l.targets {
+                if let Some(bytes) = hex_decode(id) {
+                    if kind == "account" {
+                        accounts.insert(bytes);
+                    } else if kind == "post" {
+                        if let Ok(id) = <[u8; 32]>::try_from(bytes.as_slice()) {
+                            posts.insert(id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let prefixes: Vec<Vec<u8>> = accounts.into_iter().collect();
+    let post_ids: Vec<[u8; 32]> = posts.into_iter().collect();
+    let node = server.node();
+    if let Ok(mut n) = node.lock() {
+        let current_posts: std::collections::BTreeSet<[u8; 32]> = n.denied_post_ids().copied().collect();
+        let wanted_posts: std::collections::BTreeSet<[u8; 32]> = post_ids.iter().copied().collect();
+        // 差分があるときだけ置き直す(del は購読状態から外れるので自然に解除される)。
+        if n.denied_prefixes() != prefixes.as_slice() || current_posts != wanted_posts {
+            n.set_denied_objects(prefixes, post_ids);
+        }
+    };
+}
+
+#[cfg(kamelio_web)]
+pub(crate) fn apply_embedded_node_deny(_state: &AppState) {}
+
+/// 購読を追加する。
+#[tauri::command(async)]
+pub fn subscribe_mod_list(
+    account_hex: String,
+    app: tauri::AppHandle,
+    state: tauri::State<AppState>,
+) -> Result<(), String> {
+    let account_hex = account_hex.trim().to_ascii_lowercase();
+    hex_to_account(&account_hex).ok_or("bad account")?;
+    {
+        let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
+        let added = with_app_data(&state, |d| {
+            if d.mod_list_subscriptions.contains(&account_hex) {
+                return Ok(false);
+            }
+            if d.mod_list_subscriptions.len() >= MAX_MOD_SUBSCRIPTIONS {
+                return Err("mod list subscription capacity".to_string());
+            }
+            d.mod_list_subscriptions.push(account_hex.clone());
+            Ok(true)
+        })??;
+        if !added {
+            return Ok(());
+        }
+        crate::persist_vault_locked(&state)?;
+    }
+    // 追加直後に同期を試す(結果はバックグラウンドで反映される)。
+    let app = app.clone();
+    crate::platform::spawn("kamelio-modlist-sync", move || {
+        use tauri::Manager;
+        let state = app.state::<AppState>();
+        let _ = sync_subscribed_mod_lists(&state);
+    });
+    Ok(())
+}
+
+#[tauri::command(async)]
+pub fn unsubscribe_mod_list(account_hex: String, state: tauri::State<AppState>) -> Result<(), String> {
+    let account_hex = account_hex.trim().to_ascii_lowercase();
+    let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
+    let changed = with_app_data(&state, |d| {
+        let before = d.mod_list_subscriptions.len() + d.mod_list_states.len();
+        d.mod_list_subscriptions.retain(|a| a != &account_hex);
+        d.mod_list_states.retain(|l| l.account_hex != account_hex);
+        before != d.mod_list_subscriptions.len() + d.mod_list_states.len()
+    })?;
+    if changed {
+        crate::persist_vault_locked(&state)?;
+        apply_embedded_node_deny(&state);
+    }
+    Ok(())
+}
+
+#[tauri::command(async)]
+pub fn list_mod_list_subscriptions(state: tauri::State<AppState>) -> Vec<ModListSubscriptionInfo> {
+    let Ok(self_hex) = with_client(&state, |c| Ok(hex_encode(&c.account().account_id()))) else {
+        return Vec::new();
+    };
+    let Ok(d) = state.app_data.lock() else { return Vec::new() };
+    d.mod_list_subscriptions
+        .iter()
+        .map(|a| {
+            let l = d.mod_list_states.iter().find(|x| &x.account_hex == a);
+            ModListSubscriptionInfo {
+                account: a.clone(),
+                name: social::identity_of(&d, a, &self_hex).0,
+                seq: l.map(|x| x.seq).unwrap_or(0),
+                target_count: l.map(|x| x.targets.len()).unwrap_or(0),
+            }
+        })
+        .collect()
+}
+
+/// 購読先の ModList を取得・検証し、現状態を Vault に反映する。
+/// v1 は各版に累積操作が載るので、検証済みの最新版 1 件から現状態を再構成できる。
+pub(crate) fn sync_subscribed_mod_lists(state: &AppState) -> Result<bool, String> {
+    let own = own_node_addrs(state);
+    let (gen, nodes, subs) = {
+        let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
+        let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
+        let d = state.app_data.lock().map_err(|_| "lock poisoned")?;
+        (gen, search_nodes(&d, &own), d.mod_list_subscriptions.clone())
+    };
+    if subs.is_empty() {
+        return Ok(false);
+    }
+    let mut accepted: Vec<(String, u64, ModerationTargets)> = Vec::new();
+    for sub in &subs {
+        if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
+            return Err(social::ACCOUNT_SWITCHED.into());
+        }
+        let Some(account) = hex_to_account(sub) else { continue };
+        // すべての応答から最も新しい版を選ぶ。最初に応答したノードの古い版で
+        // 止めると、巻き戻しゲートが同じ版を受理し続けて新しい版へ追いつけない。
+        let mut best: Option<(kamelio_core::objects::ModList, [u8; 32])> = None;
+        let mut conflict = false;
+        for addr in &nodes {
+            let Ok(mut conn) = connect_node(state, addr) else { continue };
+            let Some(root) = cached_root_key(state, &mut conn, &account).ok().flatten() else {
+                continue;
+            };
+            let Ok(Some((list, hash))) =
+                Client::fetch_mod_list_with_root_raw(&mut conn, &account, &root)
+            else {
+                continue;
+            };
+            match &best {
+                None => best = Some((list, hash)),
+                Some((cur, cur_hash)) if list.seq > cur.seq => best = Some((list, hash)),
+                Some((cur, cur_hash)) if list.seq == cur.seq && hash != *cur_hash => conflict = true,
+                _ => {}
+            }
+        }
+        if conflict {
+            continue;
+        }
+        if let Some((list, hash)) = best {
+            // 巻き戻しゲートはクライアントのロック下で。受理したものだけを採用する。
+            if with_same_client(state, gen, |c| {
+                c.accept_mod_list_gate(&account, list.seq, hash)
+                    .map_err(|_| "gate".to_string())
+            })
+            .is_err()
+            {
+                continue;
+            }
+            if let Ok(targets) = apply_mod_list_versions([&list]) {
+                accepted.push((sub.clone(), list.seq, targets));
+            }
+        }
+    }
+    if accepted.is_empty() {
+        return Ok(false);
+    }
+    // ネットワーク待ちの後なので、世代を確認してから書く。巻き戻しゲートは
+    // クライアントスナップショットに入るので、表示用の現状態に差が無くても
+    // (TTL 更新などで)受理した版は必ず Vault へ残す。
+    let had_accepted = !accepted.is_empty();
+    let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
+    ensure_generation_locked(state, gen)?;
+    let changed = with_app_data(state, |d| {
+        let mut changed = false;
+        for (account_hex, seq, targets) in accepted {
+            let mut flat: Vec<(String, String)> = targets
+                .accounts
+                .iter()
+                .map(|id| ("account".to_string(), hex_encode(id)))
+                .chain(
+                    targets
+                        .posts
+                        .iter()
+                        .map(|id| ("post".to_string(), hex_encode(id))),
+                )
+                .collect();
+            flat.sort();
+            let pos = d.mod_list_states.iter().position(|x| x.account_hex == account_hex);
+            let next = StoredModListState { account_hex, seq, targets: flat };
+            match pos {
+                Some(i) if d.mod_list_states[i] != next => {
+                    d.mod_list_states[i] = next;
+                    changed = true;
+                }
+                None => {
+                    d.mod_list_states.push(next);
+                    changed = true;
+                }
+                _ => {}
+            }
+        }
+        d.mod_list_states.truncate(MAX_MOD_SUBSCRIPTIONS);
+        let mut total = 0usize;
+        for l in &mut d.mod_list_states {
+            let room = MAX_STORED_MOD_LIST_TARGETS_TOTAL.saturating_sub(total);
+            if l.targets.len() > room {
+                l.targets.truncate(room);
+                changed = true;
+            }
+            total += l.targets.len();
+        }
+        changed
+    })?;
+    if had_accepted {
+        crate::persist_vault_locked(state)?;
+    }
+    if changed {
+        apply_embedded_node_deny(state);
+    }
+    Ok(changed)
+}
+
+/// 定期同期での購読 ModList の間引き付き更新。初回・購読追加直後は間隔を待たない。
+pub(crate) fn sync_subscribed_mod_lists_maybe(state: &AppState) {
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = now();
+    if now.saturating_sub(LAST.load(std::sync::atomic::Ordering::Relaxed)) < 600 {
+        return;
+    }
+    let has_subs = state
+        .app_data
+        .lock()
+        .map(|d| !d.mod_list_subscriptions.is_empty())
+        .unwrap_or(false);
+    if !has_subs {
+        return;
+    }
+    LAST.store(now, std::sync::atomic::Ordering::Relaxed);
+    let _ = sync_subscribed_mod_lists(state);
+}
+

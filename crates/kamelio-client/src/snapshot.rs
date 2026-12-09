@@ -26,6 +26,7 @@ use kamelio_cbor::Value;
 use kamelio_core::account::Account;
 use kamelio_core::error::CoreError;
 use kamelio_core::keys::DeviceKeys;
+use kamelio_core::objects::{ModList, SignedPayload};
 use kamelio_core::prekey::PrekeySecrets;
 use kamelio_core::recovery::{derive_root_seeds, ENTROPY_LEN};
 use kamelio_session::Session;
@@ -230,6 +231,10 @@ impl Client {
             ("feed_seq", Value::Uint(self.feed_publisher().export().0)),
             ("feed_hash", Value::bytes(self.feed_publisher().export().1.to_vec())),
             (
+                "own_mod_list",
+                Value::bytes(kamelio_cbor::encode(&self.own_mod_list().encode_body()?)?),
+            ),
+            (
                 "groups",
                 Value::Array(std::mem::take(&mut *groups)),
             ),
@@ -325,6 +330,19 @@ impl Client {
                 h.copy_from_slice(hash);
                 client.restore_feed(seq, h);
             }
+        }
+
+        // 自分のモデレーションリスト。任意フィールド(旧スナップショットには無い)。
+        // 値自体は公開操作の記録で秘密ではないが、版と累積 add/del は送信前状態の
+        // 唯一の保管先なので永続化する。
+        if let Some(bytes) = v.get_bytes("own_mod_list") {
+            let mv = kamelio_cbor::decode_with_limits(
+                bytes,
+                bytes.len().max(1024),
+                kamelio_cbor::DEFAULT_MAX_DEPTH,
+            )?;
+            let list = <ModList as SignedPayload>::decode_body(&mv)?;
+            client.restore_own_mod_list(list);
         }
 
         // セッション。

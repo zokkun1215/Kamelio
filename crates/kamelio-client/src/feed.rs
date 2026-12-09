@@ -52,6 +52,8 @@ impl FeedPublisher {
             content,
             attachment_refs: vec![],
             revision: 1,
+            cw: None,
+            extra_fields: Vec::new(),
         }
     }
 

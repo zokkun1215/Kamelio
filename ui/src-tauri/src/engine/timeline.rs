@@ -15,7 +15,7 @@
 // 変えない(検証は全てローカルで、バッチは往復を束ねるだけ)。
 
 use super::*;
-use kamelio_core::objects::{DeviceList, PublicPost, SignedObject};
+use kamelio_core::objects::{DeviceList, ModFlag, PublicPost, SignedObject};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// フェーズ A の結果(著者 1 人分の準備)。
@@ -158,6 +158,9 @@ pub(crate) fn sync_round(
     let (posts, posts_incomplete) =
         conns.fetch_objects_verified(kamelio_net::protocol::objkind::POST, &want_keys, &key_verify);
 
+    // ---- フェーズ C2: 著者の ModFlag の取得・署名検証 ----
+    let mod_flags = prefetch_mod_flags(state, &mut conns, authors, &setups, now);
+
     // ---- フェーズ D: カーソル遷移(従来のロジックをオラクル差し替えで駆動) ----
     let mut out: Vec<AuthorSync> = Vec::new();
     for author_hex in authors {
@@ -168,6 +171,7 @@ pub(crate) fn sync_round(
             valid_devices: None,
             profile: None,
             entries: Vec::new(),
+            mod_flags: mod_flags.get(author_hex).cloned().unwrap_or_default(),
         };
         let Some(setup) = setups.get(author_hex) else {
             out.push(sync);
@@ -275,11 +279,79 @@ pub(crate) fn sync_round(
                     at: p.created_at,
                     key_seq: key,
                     refs: social::sanitize_refs(&p.attachment_refs),
+                    cw: p.cw.clone(),
                 });
             }
             sync.cursors.push(cur);
         }
         out.push(sync);
+    }
+    out
+}
+
+/// フェーズ C2: 直接フォロー中の著者が公開した ModFlag を取り、端末リストで署名検証する。
+/// フラグ自体は不変なので、ここで確かめたものは以後の表示判定に使える。
+fn prefetch_mod_flags(
+    _state: &AppState,
+    conns: &mut NodeConns,
+    authors: &[String],
+    setups: &HashMap<String, AuthorSetup>,
+    now: u64,
+) -> HashMap<String, Vec<StoredModFlag>> {
+    let mut out: HashMap<String, Vec<StoredModFlag>> = HashMap::new();
+    for author_hex in authors {
+        let Some(setup) = setups.get(author_hex) else { continue };
+        let mut objects: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
+        // フラグは通常ほとんど無い。応答した最大 2 ノードの和集合を取る。
+        let mut answered = 0usize;
+        for i in 0..conns.addrs.len() {
+            if answered >= 2 { break; }
+            let Some(c) = conns.get(i) else { continue };
+            match kamelio_client::moderation::fetch_mod_flag_objects(c, &setup.account) {
+                Ok(items) => {
+                    if !items.is_empty() || answered == 0 {
+                        answered += 1;
+                    }
+                    for (key, _version, bytes) in items {
+                        objects.entry(key).or_insert(bytes);
+                    }
+                }
+                Err(_) => conns.mark_failed(i),
+            }
+        }
+        if objects.is_empty() { continue; }
+        let mut flags = Vec::new();
+        for (key, bytes) in objects {
+            if flags.len() >= MAX_STORED_MOD_FLAGS_PER_ACCOUNT { break; }
+            let Ok(obj) = SignedObject::<ModFlag>::decode_envelope(&bytes) else { continue };
+            if kamelio_client::moderation::verify_mod_flag_with_device_list(
+                &obj,
+                &setup.account,
+                &setup.list,
+                now,
+            )
+            .is_err()
+            {
+                continue;
+            }
+            let f = &obj.payload;
+            if !f.target_kind.is_known() { continue; }
+            let expected = kamelio_client::moderation::mod_flag_key(&setup.account, &bytes);
+            if expected.as_slice() != key.as_slice() { continue; }
+            flags.push(StoredModFlag {
+                key: hex_encode(&key),
+                author_hex: hex_encode(&setup.account),
+                target_kind: f.target_kind.as_str().to_string(),
+                target_hex: hex_encode(&f.target),
+                category: f.category,
+                created_at: f.created_at,
+            });
+        }
+        if !flags.is_empty() {
+            flags.sort_by_key(|f| (std::cmp::Reverse(f.created_at), f.key.clone()));
+            flags.truncate(MAX_STORED_MOD_FLAGS_PER_ACCOUNT);
+            out.insert(author_hex.clone(), flags);
+        }
     }
     out
 }

@@ -41,6 +41,10 @@ pub mod objkind {
     pub const ATTACHMENT: u64 = 6;
     /// プロフィールの拡張(ヘッダー画像・固定投稿、ルート鍵で署名)。key = account_id(32B)。
     pub const PROFILE_EXT: u64 = 7;
+    /// 共有モデレーションリスト(docs/spec/moderation.md)。key = account_id(32B)。
+    pub const MOD_LIST: u64 = 8;
+    /// モデレーションフラグ(不変)。key = account_id(32B) || SHA-256(envelope)(32B)。
+    pub const MOD_FLAG: u64 = 9;
 }
 
 /// 投稿オブジェクトのキーを組み立てる。

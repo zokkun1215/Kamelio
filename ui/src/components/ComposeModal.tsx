@@ -121,6 +121,8 @@ export function ComposeModal() {
   // 投稿されるのは前後の空白を除いた本文なので、文字数もそれで数える。
   const lengths = React.useMemo(() => parts.map((t) => countGraphemes(t.trim())), [parts]);
   const [posting, setPosting] = React.useState<false | "upload" | "post">(false);
+  const [cwEnabled, setCwEnabled] = React.useState(false);
+  const [cwText, setCwText] = React.useState("");
   const hasDraft = parts.some((t) => t.trim().length > 0) || media.length > 0;
   const canPost =
     !posting &&
@@ -204,6 +206,7 @@ export function ComposeModal() {
           quoteOf: fresh && i === 0 ? quote?.key : undefined,
           // 本文から「@名前」を消した相手はメンションから外す(本文に無い相手に通知しない)。
           mentions: i === 0 ? mentions.filter((m) => parts[0].includes(`@${m.name}`)).map((m) => m.account) : [],
+          cw: cwEnabled ? cwText.trim() || "閲覧注意" : undefined,
         });
         prev = p.key;
         undelivered ||= !!p.undelivered;
@@ -411,6 +414,22 @@ export function ComposeModal() {
             </div>
           );
         })}
+        <div style={{ margin: "10px 0 0 52px", padding: 10, border: "1px solid var(--border)", borderRadius: 12 }}>
+          <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 14, fontWeight: 700, cursor: "pointer" }}>
+            <input type="checkbox" checked={cwEnabled} disabled={!!posting} onChange={(e) => setCwEnabled(e.target.checked)} />
+            閲覧注意を付ける
+          </label>
+          {cwEnabled && (
+            <input
+              aria-label="閲覧注意の文面"
+              value={cwText}
+              disabled={!!posting}
+              onChange={(e) => setCwText(e.target.value.slice(0, 280))}
+              placeholder="閲覧注意"
+              style={{ width: "100%", boxSizing: "border-box", marginTop: 8, padding: "8px 10px", borderRadius: 8, border: "1px solid var(--border)", background: "none", color: "var(--text-primary)", outline: "none", fontSize: 14 }}
+            />
+          )}
+        </div>
         <div style={{ display: "flex", alignItems: "center", gap: 6, color: "var(--blue)", fontSize: 13, fontWeight: 700, padding: "8px 0 0 52px" }}>
           <Icon name="shield" size={14} />
           公開投稿として署名され、誰でも検証できます(添付も公開されます)

@@ -340,6 +340,8 @@ mod tests {
             content: String::new(),
             attachment_refs: refs,
             revision: 0,
+            cw: None,
+            extra_fields: Vec::new(),
         }
     }
 

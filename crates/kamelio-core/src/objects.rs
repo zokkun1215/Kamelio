@@ -328,13 +328,37 @@ pub struct PublicPost {
     /// 添付参照(暗号文の保管場所と鍵参照)。§21。
     pub attachment_refs: Vec<String>,
     pub revision: u64,
+    /// 閲覧注意の理由(空でなければ表示を折りたたむ。docs/spec/moderation.md)。
+    pub cw: Option<String>,
+    /// この版が知らない body キー。表示ロジックでは読み飛ばすが、署名検証で
+    /// 再エンコードしたバイト列が署名時と一致するようそのまま保持する
+    /// (落とすと未知キーつきの正当な投稿の署名が検証できない)。
+    pub extra_fields: Vec<(String, Value)>,
+}
+
+/// PublicPost body の既知キー。これ以外は将来拡張として読み飛ばす。
+fn is_known_post_body_key(key: &str) -> bool {
+    matches!(
+        key,
+        "post_id"
+            | "author"
+            | "device"
+            | "seq"
+            | "prev"
+            | "created_at"
+            | "visibility"
+            | "content"
+            | "attachments"
+            | "revision"
+            | "cw"
+    )
 }
 
 impl SignedPayload for PublicPost {
     const LABEL: &'static str = labels::LABEL_PUBLIC_POST;
 
     fn encode_body(&self) -> CoreResult<Value> {
-        Ok(Value::map(vec![
+        let mut entries = vec![
             ("post_id", Value::bytes(self.post_id.to_vec())),
             ("author", Value::bytes(self.author_id.to_vec())),
             ("device", Value::bytes(self.device_id.to_vec())),
@@ -353,13 +377,32 @@ impl SignedPayload for PublicPost {
                 ),
             ),
             ("revision", Value::Uint(self.revision)),
-        ]))
+        ];
+        if let Some(cw) = &self.cw {
+            entries.push(("cw", Value::text(cw.clone())));
+        }
+        // 既知キーは型つきの欄が正を表す。未知キーは署名対象の保全のためだけに保持し、
+        // 衝突するものを二重に出すと DuplicateKey でエンコードできないため省く。
+        entries.extend(
+            self.extra_fields
+                .iter()
+                .filter(|(k, _)| !is_known_post_body_key(k))
+                .map(|(k, v)| (k.as_str(), v.clone())),
+        );
+        Ok(Value::map(entries))
     }
 
     fn decode_body(v: &Value) -> CoreResult<Self> {
-        if v.as_map().map(|m| m.len()) != Some(10) {
-            return Err(CoreError::MalformedObject("post fields"));
-        }
+        // 厳格な個数一致では読まない。将来の拡張キーは意味づけせず読み飛ばすが、
+        // extra_fields に保持して再エンコード時の署名入力を変えない(§12.6)。
+        let entries = v
+            .as_map()
+            .ok_or(CoreError::MalformedObject("post fields"))?;
+        let extra_fields: Vec<(String, Value)> = entries
+            .iter()
+            .filter(|(k, _)| !is_known_post_body_key(k))
+            .map(|(k, val)| (k.clone(), val.clone()))
+            .collect();
         let b32 = |k: &str| -> CoreResult<[u8; 32]> {
             let x = v
                 .get_bytes(k)
@@ -412,11 +455,305 @@ impl SignedPayload for PublicPost {
             revision: v
                 .get_uint("revision")
                 .ok_or(CoreError::MalformedObject("post revision"))?,
+            cw: match v.get("cw") {
+                None => None,
+                Some(val) => Some(
+                    val.as_text()
+                        .ok_or(CoreError::MalformedObject("post cw"))?
+                        .to_string(),
+                ),
+            },
+            extra_fields,
         })
     }
 
     fn version(&self) -> u64 {
         self.revision
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 分散モデレーション(docs/spec/moderation.md)
+// ---------------------------------------------------------------------------
+
+/// 1 版の ModList に載せられる target の上限(add/del 合計)。
+pub const MOD_LIST_MAX_TARGETS_PER_VERSION: usize = 4096;
+/// ModFlag コメントの最大文字数(Unicode 文字数)。
+pub const MOD_FLAG_MAX_COMMENT_CHARS: usize = 140;
+
+/// ModFlag category: スパム。
+pub const MOD_CATEGORY_SPAM: u64 = 1;
+/// ModFlag category: 違法。
+pub const MOD_CATEGORY_ILLEGAL: u64 = 2;
+/// ModFlag category: センシティブ未処理。
+pub const MOD_CATEGORY_SENSITIVE: u64 = 3;
+/// ModFlag category: ハラスメント。
+pub const MOD_CATEGORY_HARASSMENT: u64 = 4;
+/// ModFlag category: その他(集計しない)。
+pub const MOD_CATEGORY_OTHER: u64 = 5;
+
+/// モデレーション対象の種別。
+///
+/// 未知の値はデコード時に拒否せず `Unknown` として保持する。表示判定では
+/// 無効エントリとして落とすが、署名検証では再エンコードが署名時のバイト列と
+/// 一致する必要があるため、文字列は落とさずに残す。
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ModTargetKind {
+    /// アカウント ID(32 バイト)を対象にする。
+    Account,
+    /// 公開投稿の post_id(32 バイト)を対象にする。
+    Post,
+    /// この版が知らない種別。判定ロジックでは無効エントリとして落とす。
+    Unknown(String),
+}
+
+impl ModTargetKind {
+    /// ワイヤ上の文字列。
+    pub fn as_str(&self) -> &str {
+        match self {
+            ModTargetKind::Account => "account",
+            ModTargetKind::Post => "post",
+            ModTargetKind::Unknown(s) => s,
+        }
+    }
+
+    /// この版が意味を理解する種別か。
+    pub fn is_known(&self) -> bool {
+        matches!(self, ModTargetKind::Account | ModTargetKind::Post)
+    }
+
+    fn from_wire(s: &str) -> Self {
+        match s {
+            "account" => ModTargetKind::Account,
+            "post" => ModTargetKind::Post,
+            other => ModTargetKind::Unknown(other.to_string()),
+        }
+    }
+}
+
+/// ModList の対象。account/post のいずれも id は 32 バイトに統一する。
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ModTarget {
+    pub kind: ModTargetKind,
+    pub id: [u8; 32],
+}
+
+impl ModTarget {
+    /// アカウント対象を作る。
+    pub fn account(id: [u8; 32]) -> Self {
+        ModTarget {
+            kind: ModTargetKind::Account,
+            id,
+        }
+    }
+
+    /// 投稿対象を作る。
+    pub fn post(id: [u8; 32]) -> Self {
+        ModTarget {
+            kind: ModTargetKind::Post,
+            id,
+        }
+    }
+
+    /// この版が意味を理解する対象か。
+    pub fn is_known(&self) -> bool {
+        self.kind.is_known()
+    }
+}
+
+fn encode_mod_target(t: &ModTarget) -> Value {
+    Value::map(vec![
+        ("kind", Value::text(t.kind.as_str().to_string())),
+        ("id", Value::bytes(t.id.to_vec())),
+    ])
+}
+
+fn decode_mod_target(v: &Value) -> CoreResult<ModTarget> {
+    if v.as_map().map(|m| m.len()) != Some(2) {
+        return Err(CoreError::MalformedObject("mod target fields"));
+    }
+    let kind = v
+        .get_text("kind")
+        .ok_or(CoreError::MalformedObject("mod target kind"))?;
+    let id = v
+        .get_bytes("id")
+        .ok_or(CoreError::MalformedObject("mod target id"))?;
+    if id.len() != 32 {
+        return Err(CoreError::MalformedObject("mod target id len"));
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(id);
+    Ok(ModTarget {
+        kind: ModTargetKind::from_wire(kind),
+        id: out,
+    })
+}
+
+/// 共有モデレーションリスト。アカウントごとに 1 本の版つきオブジェクト。
+///
+/// add/del は累積された操作集合として保持する。現状態は「add にあって
+/// del にない対象」で、del が優先する。ルート鍵で署名する。
+#[derive(Clone)]
+pub struct ModList {
+    pub seq: u64,
+    pub updated_at: u64,
+    pub add: Vec<ModTarget>,
+    pub del: Vec<ModTarget>,
+}
+
+impl ModList {
+    /// 空の初期状態。
+    pub fn empty() -> Self {
+        ModList {
+            seq: 0,
+            updated_at: 0,
+            add: Vec::new(),
+            del: Vec::new(),
+        }
+    }
+
+    /// add/del 合計件数。
+    pub fn target_count(&self) -> usize {
+        self.add.len().saturating_add(self.del.len())
+    }
+}
+
+impl SignedPayload for ModList {
+    const LABEL: &'static str = labels::LABEL_MOD_LIST;
+
+    fn encode_body(&self) -> CoreResult<Value> {
+        if self.target_count() > MOD_LIST_MAX_TARGETS_PER_VERSION {
+            return Err(CoreError::MalformedObject("mod list target capacity"));
+        }
+        Ok(Value::map(vec![
+            ("seq", Value::Uint(self.seq)),
+            ("updated_at", Value::Uint(self.updated_at)),
+            (
+                "add",
+                Value::Array(self.add.iter().map(encode_mod_target).collect()),
+            ),
+            (
+                "del",
+                Value::Array(self.del.iter().map(encode_mod_target).collect()),
+            ),
+        ]))
+    }
+
+    fn decode_body(v: &Value) -> CoreResult<Self> {
+        if v.as_map().map(|m| m.len()) != Some(4) {
+            return Err(CoreError::MalformedObject("mod list fields"));
+        }
+        let add_values = v
+            .get("add")
+            .and_then(|a| a.as_array())
+            .ok_or(CoreError::MalformedObject("mod list add"))?;
+        let del_values = v
+            .get("del")
+            .and_then(|a| a.as_array())
+            .ok_or(CoreError::MalformedObject("mod list del"))?;
+        if add_values.len().saturating_add(del_values.len()) > MOD_LIST_MAX_TARGETS_PER_VERSION {
+            return Err(CoreError::MalformedObject("mod list target capacity"));
+        }
+        let add = add_values
+            .iter()
+            .map(decode_mod_target)
+            .collect::<CoreResult<Vec<_>>>()?;
+        let del = del_values
+            .iter()
+            .map(decode_mod_target)
+            .collect::<CoreResult<Vec<_>>>()?;
+        Ok(ModList {
+            seq: v
+                .get_uint("seq")
+                .ok_or(CoreError::MalformedObject("mod list seq"))?,
+            updated_at: v
+                .get_uint("updated_at")
+                .ok_or(CoreError::MalformedObject("mod list updated_at"))?,
+            add,
+            del,
+        })
+    }
+
+    fn version(&self) -> u64 {
+        self.seq
+    }
+}
+
+/// モデレーションフラグ。1 件 1 オブジェクトの不変の公開発言。
+#[derive(Clone)]
+pub struct ModFlag {
+    pub target_kind: ModTargetKind,
+    pub target: [u8; 32],
+    pub category: u64,
+    pub created_at: u64,
+    pub comment: String,
+}
+
+impl ModFlag {
+    /// 対象を `ModTarget` として返す。
+    pub fn moderation_target(&self) -> ModTarget {
+        ModTarget {
+            kind: self.target_kind.clone(),
+            id: self.target,
+        }
+    }
+}
+
+impl SignedPayload for ModFlag {
+    const LABEL: &'static str = labels::LABEL_MOD_FLAG;
+
+    fn encode_body(&self) -> CoreResult<Value> {
+        if self.comment.chars().count() > MOD_FLAG_MAX_COMMENT_CHARS {
+            return Err(CoreError::MalformedObject("mod flag comment capacity"));
+        }
+        Ok(Value::map(vec![
+            (
+                "target_kind",
+                Value::text(self.target_kind.as_str().to_string()),
+            ),
+            ("target", Value::bytes(self.target.to_vec())),
+            ("category", Value::Uint(self.category)),
+            ("created_at", Value::Uint(self.created_at)),
+            ("comment", Value::text(self.comment.clone())),
+        ]))
+    }
+
+    fn decode_body(v: &Value) -> CoreResult<Self> {
+        if v.as_map().map(|m| m.len()) != Some(5) {
+            return Err(CoreError::MalformedObject("mod flag fields"));
+        }
+        let kind = v
+            .get_text("target_kind")
+            .ok_or(CoreError::MalformedObject("mod flag target_kind"))?;
+        let target = v
+            .get_bytes("target")
+            .ok_or(CoreError::MalformedObject("mod flag target"))?;
+        if target.len() != 32 {
+            return Err(CoreError::MalformedObject("mod flag target len"));
+        }
+        let mut target_id = [0u8; 32];
+        target_id.copy_from_slice(target);
+        let comment = v
+            .get_text("comment")
+            .ok_or(CoreError::MalformedObject("mod flag comment"))?;
+        if comment.chars().count() > MOD_FLAG_MAX_COMMENT_CHARS {
+            return Err(CoreError::MalformedObject("mod flag comment capacity"));
+        }
+        Ok(ModFlag {
+            target_kind: ModTargetKind::from_wire(kind),
+            target: target_id,
+            category: v
+                .get_uint("category")
+                .ok_or(CoreError::MalformedObject("mod flag category"))?,
+            created_at: v
+                .get_uint("created_at")
+                .ok_or(CoreError::MalformedObject("mod flag created_at"))?,
+            comment: comment.to_string(),
+        })
+    }
+
+    fn version(&self) -> u64 {
+        1
     }
 }
 
@@ -974,6 +1311,8 @@ mod tests {
             content: "はじめての投稿".into(),
             attachment_refs: vec![],
             revision: 1,
+            cw: None,
+            extra_fields: Vec::new(),
         };
         let obj = SignedObject::sign(post, dk.signing_key()).unwrap();
         let bytes = obj.encode_envelope().unwrap();
@@ -981,6 +1320,157 @@ mod tests {
         decoded.verify(&dk.verifying_key()).unwrap();
         assert_eq!(decoded.payload.device_sequence, 7);
         assert_eq!(decoded.payload.content, "はじめての投稿");
+    }
+
+    fn sample_post(dk: &DeviceKeys) -> PublicPost {
+        PublicPost {
+            post_id: [2u8; 32],
+            author_id: [3u8; 32],
+            device_id: dk.device_id(),
+            device_sequence: 7,
+            previous_hash: [0u8; 32],
+            created_at: 1234,
+            visibility: "public".into(),
+            content: "はじめての投稿".into(),
+            attachment_refs: vec![],
+            revision: 1,
+            cw: None,
+            extra_fields: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn public_post_cw_encoding_and_lenient_decode() {
+        let dk = DeviceKeys::generate(1000);
+        // cw が無ければ従来どおり 10 キー。
+        let post = sample_post(&dk);
+        let body = post.encode_body().unwrap();
+        assert_eq!(body.as_map().map(|m| m.len()), Some(10));
+        assert!(body.get("cw").is_none());
+
+        // cw つきは署名つきで往復する。
+        let mut post = sample_post(&dk);
+        post.cw = Some("ネタバレ".into());
+        let obj = SignedObject::sign(post, dk.signing_key()).unwrap();
+        let bytes = obj.encode_envelope().unwrap();
+        let decoded: SignedObject<PublicPost> = SignedObject::decode_envelope(&bytes).unwrap();
+        decoded.verify(&dk.verifying_key()).unwrap();
+        assert_eq!(decoded.payload.cw.as_deref(), Some("ネタバレ"));
+
+        // 将来の未知キーは意味づけせず読み飛ばせる。必須キーは従来どおり必須。
+        let mut entries = body.as_map().unwrap().to_vec();
+        entries.push(("future_key".into(), Value::Uint(99)));
+        let future_body = Value::Map(entries);
+        let decoded_body = <PublicPost as SignedPayload>::decode_body(&future_body).unwrap();
+        assert_eq!(decoded_body.extra_fields.len(), 1);
+        assert_eq!(decoded_body.extra_fields[0].0, "future_key");
+        let without_content = Value::Map(
+            body.as_map()
+                .unwrap()
+                .iter()
+                .filter(|(k, _)| k != "content")
+                .cloned()
+                .collect(),
+        );
+        assert!(<PublicPost as SignedPayload>::decode_body(&without_content).is_err());
+    }
+
+    #[test]
+    fn public_post_unknown_keys_preserve_signature_input() {
+        // 検証は body の再エンコードに依存する。未知キーを落とすと、将来の
+        // クライアントが正しく署名した投稿を古い実装が検証できなくなる。
+        let dk = DeviceKeys::generate(1000);
+        let mut post = sample_post(&dk);
+        post.extra_fields = vec![("future_key".into(), Value::Uint(99))];
+        let obj = SignedObject::sign(post, dk.signing_key()).unwrap();
+        let bytes = obj.encode_envelope().unwrap();
+        let decoded: SignedObject<PublicPost> = SignedObject::decode_envelope(&bytes).unwrap();
+        decoded.verify(&dk.verifying_key()).unwrap();
+        assert_eq!(decoded.payload.extra_fields.len(), 1);
+    }
+
+    #[test]
+    fn mod_list_roundtrip_and_bounds() {
+        let root = HybridSigningKey::generate();
+        let mut list = ModList::empty();
+        list.seq = 3;
+        list.updated_at = 2000;
+        list.add = vec![ModTarget::account([4u8; 32]), ModTarget::post([5u8; 32])];
+        list.del = vec![ModTarget::account([4u8; 32])];
+        let obj = SignedObject::sign(list.clone(), &root).unwrap();
+        let bytes = obj.encode_envelope().unwrap();
+        let decoded: SignedObject<ModList> = SignedObject::decode_envelope(&bytes).unwrap();
+        decoded.verify(&root.verifying_key()).unwrap();
+        assert_eq!(decoded.payload.version(), 3);
+        assert_eq!(decoded.payload.add.len(), 2);
+        assert_eq!(decoded.payload.del.len(), 1);
+
+        // id は 32 バイト厳格、4096 件上限は超過を拒否する。
+        let bad_target = Value::map(vec![
+            ("kind", Value::text("account")),
+            ("id", Value::bytes(vec![0u8; 31])),
+        ]);
+        let bad = Value::map(vec![
+            ("seq", Value::Uint(1)),
+            ("updated_at", Value::Uint(1)),
+            ("add", Value::Array(vec![bad_target])),
+            ("del", Value::Array(vec![])),
+        ]);
+        assert!(<ModList as SignedPayload>::decode_body(&bad).is_err());
+        let mut full = ModList::empty();
+        full.add = (0..MOD_LIST_MAX_TARGETS_PER_VERSION)
+            .map(|i| {
+                let mut id = [0u8; 32];
+                id[..4].copy_from_slice(&(i as u32).to_be_bytes());
+                ModTarget::account(id)
+            })
+            .collect();
+        assert!(<ModList as SignedPayload>::encode_body(&full).is_ok());
+        full.del.push(ModTarget::post([1u8; 32]));
+        assert!(<ModList as SignedPayload>::encode_body(&full).is_err());
+    }
+
+    #[test]
+    fn mod_flag_roundtrip_unknowns_and_comment_bound() {
+        let dk = DeviceKeys::generate(1000);
+        let flag = ModFlag {
+            target_kind: ModTargetKind::Post,
+            target: [6u8; 32],
+            category: MOD_CATEGORY_SPAM,
+            created_at: 3000,
+            comment: "スパム".into(),
+        };
+        let obj = SignedObject::sign(flag, dk.signing_key()).unwrap();
+        let bytes = obj.encode_envelope().unwrap();
+        let decoded: SignedObject<ModFlag> = SignedObject::decode_envelope(&bytes).unwrap();
+        decoded.verify(&dk.verifying_key()).unwrap();
+        assert_eq!(decoded.payload.version(), 1);
+        assert_eq!(decoded.payload.comment, "スパム");
+
+        // 未知 kind/category はデコード自体は拒否しない(判定側で落とす)。
+        let unknown = Value::map(vec![
+            ("target_kind", Value::text("future")),
+            ("target", Value::bytes(vec![7u8; 32])),
+            ("category", Value::Uint(99)),
+            ("created_at", Value::Uint(1)),
+            ("comment", Value::text("")),
+        ]);
+        let decoded = <ModFlag as SignedPayload>::decode_body(&unknown).unwrap();
+        assert!(!decoded.target_kind.is_known());
+        assert_eq!(decoded.category, 99);
+
+        // 140 字を超えるコメントは作成・デコードともに拒否。切り詰めはしない。
+        let long = "あ".repeat(MOD_FLAG_MAX_COMMENT_CHARS + 1);
+        let mut flag = ModFlag {
+            target_kind: ModTargetKind::Account,
+            target: [8u8; 32],
+            category: MOD_CATEGORY_OTHER,
+            created_at: 1,
+            comment: long.clone(),
+        };
+        assert!(<ModFlag as SignedPayload>::encode_body(&flag).is_err());
+        flag.comment = "あ".repeat(MOD_FLAG_MAX_COMMENT_CHARS);
+        assert!(<ModFlag as SignedPayload>::encode_body(&flag).is_ok());
     }
 
     #[test]

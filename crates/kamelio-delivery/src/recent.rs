@@ -389,6 +389,8 @@ mod tests {
             content: format!("post {seq}"),
             attachment_refs: refs,
             revision: 0,
+            cw: None,
+            extra_fields: Vec::new(),
         };
         let bytes = SignedObject::sign(p, a.acc.device().signing_key())
             .unwrap()
@@ -688,6 +690,8 @@ mod tests {
             content: "forged".into(),
             attachment_refs: Vec::new(),
             revision: 0,
+            cw: None,
+            extra_fields: Vec::new(),
         };
         let fp = SignedObject::sign(forged, forger.acc.device().signing_key())
             .unwrap()

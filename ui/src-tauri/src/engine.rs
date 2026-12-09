@@ -41,6 +41,8 @@ pub(crate) mod extras;
 pub(crate) mod nodes;
 #[path = "engine/timeline.rs"]
 pub(crate) mod timeline;
+#[path = "engine/moderation.rs"]
+pub(crate) mod moderation;
 // ネイティブのコマンドは engine::hosting::{get,set}_node_hosting(ブラウザ版は engine 直下の代替)。
 #[cfg(not(kamelio_web))]
 #[path = "engine/hosting.rs"]
@@ -471,6 +473,25 @@ pub struct SenderResolution {
 /// sender_map の上限(連投で埋められないように)。
 pub const MAX_SENDER_MAP: usize = 64;
 
+/// 検証済みで手元に保持する ModFlag(判定に必要な部分だけ)。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredModFlag {
+    pub key: String,
+    pub author_hex: String,
+    pub target_kind: String,
+    pub target_hex: String,
+    pub category: u64,
+    pub created_at: u64,
+}
+
+/// 購読中 ModList の、ある取得版の現状態(add から del を引いたもの)。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredModListState {
+    pub account_hex: String,
+    pub seq: u64,
+    pub targets: Vec<(String, String)>,
+}
+
 pub struct AppData {
     pub nodes: Vec<String>,
     pub contacts: Vec<Contact>,
@@ -601,6 +622,12 @@ pub struct AppData {
     pub pending_claims: Vec<social::Claim>,
     /// 配布・通知が済んでいない自分の投稿(extras::PendingPost)。
     pub pending_posts: Vec<extras::PendingPost>,
+    pub mod_flags: Vec<StoredModFlag>,
+    pub mod_list_subscriptions: Vec<String>,
+    pub mod_list_states: Vec<StoredModListState>,
+    pub mod_list_published_seq: u64,
+    pub mod_list_pending_publish: bool,
+    pub last_mod_list_refresh: u64,
 }
 
 /// pending シード配布の発見対象アカウントと端末単位名簿。
@@ -726,6 +753,12 @@ impl AppData {
             lists: Vec::new(),
             pending_claims: Vec::new(),
             pending_posts: Vec::new(),
+            mod_flags: Vec::new(),
+            mod_list_subscriptions: Vec::new(),
+            mod_list_states: Vec::new(),
+            mod_list_published_seq: 0,
+            mod_list_pending_publish: false,
+            last_mod_list_refresh: 0,
         }
     }
 }
@@ -784,6 +817,8 @@ pub struct CachedPost {
     pub key_seq: u64,
     /// 投稿の参照(返信先・リポスト・いいね・添付。social.rs の形式)。
     pub refs: Vec<String>,
+    /// 投稿者の付けた閲覧注意(空なら None)。
+    pub cw: Option<String>,
 }
 
 /// 使い捨てプレキー(X25519・ML-KEM それぞれ)の在庫。消費されたら補充して
@@ -807,6 +842,13 @@ const MAX_TIMELINE_BYTES: usize = 1024 * 1024;
 const MAX_BLOCKED: usize = 1000;
 /// 保存する表示名・自己紹介の上限(文字数)。
 const MAX_PROFILE_CHARS: usize = 1024;
+pub(crate) const MAX_MOD_CW_CHARS: usize = 280;
+pub(crate) const MAX_MOD_SUBSCRIPTIONS: usize = 32;
+pub(crate) const MAX_STORED_MOD_FLAGS: usize = 4096;
+pub(crate) const MAX_STORED_MOD_FLAGS_PER_ACCOUNT: usize = 1024;
+/// Vault に保持する購読 ModList 対象の総数上限(32 件の購読がすべて
+/// プロトコル上限いっぱいでも、Vault の保存上限を破らないようにする)。
+pub(crate) const MAX_STORED_MOD_LIST_TARGETS_TOTAL: usize = 8192;
 
 /// ノードアドレスの形式検査(kamelio-delivery::valid_node_addr と同じ規則)。
 /// 到達性は別途プローブで確認する。
@@ -1407,6 +1449,7 @@ pub fn app_data_to_cbor(d: &AppData) -> zeroize::Zeroizing<Vec<u8>> {
                             ("at", Value::Uint(p.at)),
                             ("k", Value::Uint(p.key_seq)),
                             ("r", texts(&p.refs)),
+                            ("cw", Value::text(p.cw.clone().unwrap_or_default())),
                         ])
                     })
                     .collect(),
@@ -1543,6 +1586,56 @@ pub fn app_data_to_cbor(d: &AppData) -> zeroize::Zeroizing<Vec<u8>> {
                     .collect(),
             ),
         ),
+        (
+            "mfl",
+            Value::Array(
+                d.mod_flags
+                    .iter()
+                    .map(|f| {
+                        Value::map(vec![
+                            ("k", Value::text(f.key.clone())),
+                            ("a", Value::text(f.author_hex.clone())),
+                            ("tk", Value::text(f.target_kind.clone())),
+                            ("t", Value::text(f.target_hex.clone())),
+                            ("c", Value::Uint(f.category)),
+                            ("at", Value::Uint(f.created_at)),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+        ("mlsub", texts(&d.mod_list_subscriptions)),
+        (
+            "mlst",
+            Value::Array(
+                d.mod_list_states
+                    .iter()
+                    .map(|l| {
+                        Value::map(vec![
+                            ("a", Value::text(l.account_hex.clone())),
+                            ("s", Value::Uint(l.seq)),
+                            (
+                                "ts",
+                                Value::Array(
+                                    l.targets
+                                        .iter()
+                                        .map(|(k, id)| {
+                                            Value::map(vec![
+                                                ("k", Value::text(k.clone())),
+                                                ("id", Value::text(id.clone())),
+                                            ])
+                                        })
+                                        .collect(),
+                                ),
+                            ),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+        ("mlps", Value::Uint(d.mod_list_published_seq)),
+        ("mlpn", Value::Uint(d.mod_list_pending_publish as u64)),
+        ("mlr", Value::Uint(d.last_mod_list_refresh)),
     ]);
     let root = zeroize::Zeroizing::new(Value::map(fields));
     kamelio_cbor::encode_secret(&root)
@@ -1729,6 +1822,10 @@ pub fn app_data_from_cbor(bytes: &[u8]) -> AppData {
                 at: p.get_uint("at").unwrap_or(0),
                 key_seq: p.get_uint("k").unwrap_or(0),
                 refs: ad_texts(p, "r"),
+                cw: p
+                    .get_text("cw")
+                    .filter(|x| !x.is_empty())
+                    .map(|x| x.chars().take(MAX_MOD_CW_CHARS).collect()),
             });
         }
     }
@@ -1986,6 +2083,59 @@ pub fn app_data_from_cbor(bytes: &[u8]) -> AppData {
             }
         }
     }
+    if let Some(Value::Array(items)) = v.get("mfl") {
+        for f in items.iter().take(MAX_STORED_MOD_FLAGS) {
+            let (Some(key), Some(author), Some(kind), Some(target)) = (
+                f.get_text("k"),
+                f.get_text("a").and_then(hex_to_account),
+                f.get_text("tk"),
+                f.get_text("t").and_then(hex_to_32),
+            ) else { continue };
+            if key.len() != 128 || !key.bytes().all(|c| c.is_ascii_hexdigit()) { continue; }
+            if !matches!(kind, "account" | "post") { continue; }
+            out.mod_flags.push(StoredModFlag {
+                key: key.to_string(),
+                author_hex: hex_encode(&author),
+                target_kind: kind.to_string(),
+                target_hex: hex_encode(&target),
+                category: f.get_uint("c").unwrap_or(0),
+                created_at: f.get_uint("at").unwrap_or(0),
+            });
+        }
+    }
+    out.mod_list_subscriptions = ad_texts(&v, "mlsub");
+    out.mod_list_subscriptions.retain(|a| hex_to_account(a).is_some());
+    out.mod_list_subscriptions.truncate(MAX_MOD_SUBSCRIPTIONS);
+    if let Some(Value::Array(items)) = v.get("mlst") {
+        for l in items.iter().take(MAX_MOD_SUBSCRIPTIONS) {
+            let Some(account) = l.get_text("a").and_then(hex_to_account) else { continue };
+            let mut targets = Vec::new();
+            if let Some(Value::Array(ts)) = l.get("ts") {
+                for t in ts.iter().take(kamelio_core::objects::MOD_LIST_MAX_TARGETS_PER_VERSION) {
+                    let (Some(kind), Some(id)) = (t.get_text("k"), t.get_text("id").and_then(hex_to_32)) else { continue };
+                    if matches!(kind, "account" | "post") {
+                        targets.push((kind.to_string(), hex_encode(&id)));
+                    }
+                }
+            }
+            out.mod_list_states.push(StoredModListState {
+                account_hex: hex_encode(&account),
+                seq: l.get_uint("s").unwrap_or(0),
+                targets,
+            });
+        }
+    }
+    {
+        let mut total = 0usize;
+        for l in &mut out.mod_list_states {
+            let room = MAX_STORED_MOD_LIST_TARGETS_TOTAL.saturating_sub(total);
+            l.targets.truncate(room);
+            total += l.targets.len();
+        }
+    }
+    out.mod_list_published_seq = v.get_uint("mlps").unwrap_or(0);
+    out.mod_list_pending_publish = v.get_uint("mlpn").unwrap_or(0) != 0;
+    out.last_mod_list_refresh = v.get_uint("mlr").unwrap_or(0);
     extras::decode(&v, &mut out);
     if let Some(Value::Array(items)) = v.get("messages") {
         for m in items {
@@ -3246,6 +3396,20 @@ fn run_republish(state: &AppState) {
                 let _ = crate::persist_vault_locked(state);
             }
         }
+    }
+    // 自分の ModList も投稿と同じ周期で TTL を更新する。未公開の変更も
+    // 現状態全体を載せた新版で追いつかせる。
+    let modlist_due = state
+        .app_data
+        .lock()
+        .map(|d| {
+            d.mod_list_pending_publish
+                || (d.last_mod_list_refresh > 0
+                    && now.saturating_sub(d.last_mod_list_refresh) >= POST_REFRESH_SECS)
+        })
+        .unwrap_or(false);
+    if modlist_due {
+        let _ = moderation::refresh_own_mod_list(state);
     }
 }
 
@@ -6758,6 +6922,12 @@ pub(crate) fn fetch_timeline_core(state: &AppState) -> Result<Vec<PostInfo>, Str
                         changed = true;
                     }
                 }
+                for f in &r.mod_flags {
+                    if !d.mod_flags.iter().any(|x| x.key == f.key) {
+                        d.mod_flags.push(f.clone());
+                        changed = true;
+                    }
+                }
                 // 自分の端末リストに載っている別端末(別の端末がリンクしたもの)を覚える
                 // (その端末から届く、自分が送ったメッセージの写しを見分けるため)。
                 if r.author_hex == self_hex {
@@ -6821,6 +6991,24 @@ pub(crate) fn fetch_timeline_core(state: &AppState) -> Result<Vec<PostInfo>, Str
                     }
                 }
                 d.timeline.truncate(cut);
+                // フォローを外した著者のフラグは信頼集合から外れるので保持しない。
+                // アカウントごと・全体の両方で有界化し、新しいものを残す。
+                let trusted: std::collections::HashSet<String> = d
+                    .contacts
+                    .iter()
+                    .filter(|c| c.follow)
+                    .map(|c| c.account_hex.clone())
+                    .collect();
+                d.mod_flags.retain(|f| trusted.contains(&f.author_hex));
+                d.mod_flags.sort_by_key(|f| (f.author_hex.clone(), std::cmp::Reverse(f.created_at)));
+                let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+                d.mod_flags.retain(|f| {
+                    let n = counts.entry(f.author_hex.clone()).or_insert(0);
+                    *n += 1;
+                    *n <= MAX_STORED_MOD_FLAGS_PER_ACCOUNT
+                });
+                d.mod_flags.sort_by_key(|f| std::cmp::Reverse(f.created_at));
+                d.mod_flags.truncate(MAX_STORED_MOD_FLAGS);
                 // 表示しない著者の同期位置は捨ててから、上限で古い方を落とす。
                 d.feed_cursors.retain(|c| keep.contains(&c.author_hex));
                 if d.feed_cursors.len() > MAX_FEED_CURSORS {
@@ -6833,6 +7021,8 @@ pub(crate) fn fetch_timeline_core(state: &AppState) -> Result<Vec<PostInfo>, Str
             let _ = crate::persist_vault_locked(state);
         }
     }
+    moderation::sync_subscribed_mod_lists_maybe(state);
+    moderation::apply_embedded_node_deny(state);
     social::timeline_view(state, &self_hex)
 }
 
@@ -6893,6 +7083,8 @@ pub(crate) struct AuthorSync {
     profile: Option<(String, String, String)>,
     /// 期限内の端末リストの項目(自分のアカウントなら、リンク済みの別端末を知るのに使う)。
     entries: Vec<kamelio_core::objects::DeviceListEntry>,
+    /// この同期で署名検証に通った ModFlag。
+    mod_flags: Vec<StoredModFlag>,
 }
 
 /// 次の投稿をどう扱うか(ハッシュ連鎖の判定)。
@@ -7992,6 +8184,7 @@ mod tests {
                 at: i as u64,
                 key_seq: i as u64,
                 refs: Vec::new(),
+                cw: None,
             });
         }
         d.messages.push(StoredMessage {

@@ -51,7 +51,15 @@ import { getMutes, muteAccount, setMutedWords,
   switchAccount,
   unblockAccount,
   verificationCode,
+  getOwnModList,
+  listModListSubscriptions,
+  modListAddTarget,
+  modListRemoveTarget,
+  subscribeModList,
+  unsubscribeModList,
   type AccountInfo,
+  type ModListSubscriptionInfo,
+  type OwnModListInfo,
   type ContactInfo,
   type DevicesView,
   type LinkStatus,
@@ -148,6 +156,86 @@ function hostingStatusText(h: NodeHostingInfo): string {
     default:
       return "まもなく起動します…";
   }
+}
+
+
+// 分散モデレーションの設定。自分の ModList と購読先を管理する。
+function ModerationSettings() {
+  const showToast = useUiStore((s) => s.showToast);
+  const [own, setOwn] = React.useState<OwnModListInfo | null>(null);
+  const [subs, setSubs] = React.useState<ModListSubscriptionInfo[]>([]);
+  const [targetKind, setTargetKind] = React.useState<"account" | "post">("account");
+  const [targetId, setTargetId] = React.useState("");
+  const [subInput, setSubInput] = React.useState("");
+  const [busy, setBusy] = React.useState(false);
+  const validHex = (v: string) => /^[0-9a-f]{64}$/.test(v.trim().toLowerCase());
+  const reload = React.useCallback(() => {
+    void Promise.all([getOwnModList(), listModListSubscriptions()])
+      .then(([o, ss]) => {
+        setOwn(o);
+        setSubs(ss);
+      })
+      .catch((e) => showToast(friendlyError(e)));
+  }, [showToast]);
+  React.useEffect(() => reload(), [reload]);
+  const run = async (f: () => Promise<unknown>, done: string) => {
+    setBusy(true);
+    try {
+      await f();
+      showToast(done);
+      reload();
+    } catch (e) {
+      showToast(friendlyError(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const inputStyle: React.CSSProperties = { width: "100%", boxSizing: "border-box", padding: "9px 10px", borderRadius: 8, border: "1px solid var(--border)", background: "none", color: "var(--text-primary)", outline: "none", fontSize: 14 };
+  return (
+    <Section icon="shield" title="モデレーション">
+      <p style={muted}>
+        自分の ModList に入れたアカウント・投稿は、購読している人の画面で表示されません。
+        変更はバックグラウンドで公開され、ノードに行き渡るまで少し時間がかかります。
+      </p>
+      <strong style={{ fontSize: 15 }}>自分の ModList</strong>
+      <div style={{ ...muted, marginTop: 4 }}>
+        版 {own?.seq ?? 0}{own?.pending_publish ? "・公開処理中" : ""}{own && own.published_seq < own.seq ? "・未公開の変更あり" : ""}
+      </div>
+      <div style={{ display: "grid", gridTemplateColumns: "130px 1fr auto", gap: 8, marginTop: 8 }}>
+        <select aria-label="対象の種類" value={targetKind} onChange={(e) => setTargetKind(e.target.value as "account" | "post")} style={{ ...inputStyle, background: "var(--black)" }}>
+          <option value="account">アカウント</option>
+          <option value="post">投稿</option>
+        </select>
+        <input aria-label="対象 ID" value={targetId} onChange={(e) => setTargetId(e.target.value)} placeholder="64 文字の 16 進 ID" style={inputStyle} />
+        <Button disabled={busy || !validHex(targetId)} onClick={() => void run(() => modListAddTarget(targetKind, targetId.trim().toLowerCase()), "ModList に追加しました")}>追加</Button>
+      </div>
+      <div style={{ marginTop: 10, display: "grid", gap: 6 }}>
+        {(own?.targets ?? []).length === 0 ? <div style={muted}>対象はまだありません</div> : own?.targets.map((t) => (
+          <div key={`${t.kind}:${t.id}`} style={{ display: "flex", alignItems: "center", gap: 8, padding: "7px 0", borderBottom: "1px solid var(--border)" }}>
+            <span style={{ color: "var(--text-secondary)", fontSize: 13, width: 90 }}>{t.kind === "account" ? "アカウント" : "投稿"}</span>
+            <code className="truncate" style={{ flex: 1, fontSize: 12 }}>{t.id}</code>
+            <button type="button" disabled={busy} onClick={() => void run(() => modListRemoveTarget(t.kind, t.id), "ModList から削除しました")} style={{ background: "none", border: "none", color: "var(--red)", cursor: "pointer", fontWeight: 700 }}>削除</button>
+          </div>
+        ))}
+      </div>
+      <strong style={{ display: "block", fontSize: 15, marginTop: 18 }}>購読している ModList</strong>
+      <div style={{ display: "grid", gridTemplateColumns: "1fr auto", gap: 8, marginTop: 8 }}>
+        <input aria-label="購読するアカウント ID" value={subInput} onChange={(e) => setSubInput(e.target.value)} placeholder="アカウント ID(64 文字の 16 進)" style={inputStyle} />
+        <Button disabled={busy || !validHex(subInput) || subs.length >= 32} onClick={() => void run(() => subscribeModList(subInput.trim().toLowerCase()), "購読を追加しました")}>購読</Button>
+      </div>
+      <div style={{ marginTop: 10, display: "grid", gap: 6 }}>
+        {subs.length === 0 ? <div style={muted}>購読しているリストはありません</div> : subs.map((x) => (
+          <div key={x.account} style={{ display: "flex", alignItems: "center", gap: 8, padding: "7px 0", borderBottom: "1px solid var(--border)" }}>
+            <div style={{ flex: 1, minWidth: 0 }}>
+              <div className="truncate" style={{ fontWeight: 700, fontSize: 14 }}>{x.name || `@${x.account.slice(0, 8)}`}</div>
+              <div style={{ color: "var(--text-secondary)", fontSize: 12 }}>{x.target_count} 件・版 {x.seq || "未取得"}</div>
+            </div>
+            <button type="button" disabled={busy} onClick={() => void run(() => unsubscribeModList(x.account), "購読を解除しました")} style={{ background: "none", border: "none", color: "var(--red)", cursor: "pointer", fontWeight: 700 }}>解除</button>
+          </div>
+        ))}
+      </div>
+    </Section>
+  );
 }
 
 export function SettingsScreen() {
@@ -605,6 +693,8 @@ export function SettingsScreen() {
       {/* web 版ではアプリの更新セクションが出ないので、デスクトップ版の案内をここに出す
           (マニフェストが無ければ DesktopDownloadLink 自身が何も描画しない) */}
       <DesktopDownloadLink />
+
+      <ModerationSettings />
 
       <Section icon="devices" title="ノード">
         <p style={muted}>
