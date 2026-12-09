@@ -1,6 +1,6 @@
 import React from "react";
 import { useNavigate } from "react-router-dom";
-import { LinkifiedText } from "../external-link";
+import { LinkifiedText, matchUrlAt } from "../external-link";
 
 // 投稿の本文: #ハッシュタグは検索へ、@メンションはユーザーページへのリンクにする。
 // メンションは投稿の参照(署名の内側)に載った相手だけをリンクにする(本文の「@名前」を
@@ -41,6 +41,13 @@ function tokenize(text: string, mentions: { account: string; name: string }[]): 
     buf = "";
   };
   while (i < text.length) {
+    // URL は先にまとめて消費する(中の # フラグメントや @ をタグ・メンションと誤認しない)。
+    const urlLen = matchUrlAt(text, i);
+    if (urlLen > 0) {
+      buf += text.slice(i, i + urlLen);
+      i += urlLen;
+      continue;
+    }
     if (text[i] === "@") {
       const m = names.find((n) => text.startsWith(n.needle, i) && endsAtBoundary(n.needle, text[i + n.needle.length]));
       if (m) {

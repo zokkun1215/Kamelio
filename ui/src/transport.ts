@@ -7,7 +7,7 @@
 // どの経路もコマンド名と引数(camelCase)・戻り値の形は同じ。
 
 import { invoke as tauriInvoke } from "@tauri-apps/api/core";
-import { webInvoke, webListen } from "kamelio:web-engine";
+import { webInvoke, webListen, resetWebStorage } from "kamelio:web-engine";
 
 export type Runtime = "desktop" | "android" | "web" | "mock";
 
@@ -26,6 +26,13 @@ export const hasEngine = (): boolean => runtime() !== "mock";
 export function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
   if (runtime() === "web") return webInvoke(cmd, args) as Promise<T>;
   return tauriInvoke<T>(cmd, args);
+}
+
+/** ブラウザ版の保存領域(OPFS)を初期化して再読み込みする。web 以外では何もしない。
+ *  アカウントのデータはすべて失われる — 呼び出し側で利用者に必ず確認すること。 */
+export async function resetWebAppStorage(): Promise<void> {
+  if (runtime() !== "web") return;
+  await resetWebStorage();
 }
 
 /** エンジンからのイベントを購読する(デスクトップ/Android は Tauri、ブラウザ版は Worker)。 */

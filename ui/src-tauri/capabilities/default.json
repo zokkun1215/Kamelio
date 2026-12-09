@@ -17,6 +17,12 @@
         },
         {
           "url": "https://kamelio.top/updates/*"
+        },
+        {
+          "url": "https://*"
+        },
+        {
+          "url": "http://*"
         }
       ]
     }

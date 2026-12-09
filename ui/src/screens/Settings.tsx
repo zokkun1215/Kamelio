@@ -59,6 +59,7 @@ import { getMutes, muteAccount, setMutedWords,
 } from "../backend";
 import { friendlyError, logFailure, shortDate } from "../format";
 import { Avatar } from "../components/Avatar";
+import { DesktopDownloadLink } from "../components/DesktopDownload";
 import { VerifyDialog } from "./Conversation";
 import { clearMediaCache } from "../components/Media";
 import { clearPostCache } from "../components/PostCard";
@@ -600,6 +601,10 @@ export function SettingsScreen() {
           </div>
         </Section>
       )}
+
+      {/* web 版ではアプリの更新セクションが出ないので、デスクトップ版の案内をここに出す
+          (マニフェストが無ければ DesktopDownloadLink 自身が何も描画しない) */}
+      <DesktopDownloadLink />
 
       <Section icon="devices" title="ノード">
         <p style={muted}>

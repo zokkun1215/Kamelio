@@ -15,6 +15,7 @@ interface SyncHandle {
   write(buf: Uint8Array, opts: { at: number }): number;
   truncate(len: number): void;
   flush(): void;
+  close(): void;
 }
 
 let handles: SyncHandle[] = [];
@@ -164,6 +165,22 @@ self.onmessage = async (e: MessageEvent) => {
     } catch (err) {
       post({ type: "fatal", error: describe(err) });
     }
+    return;
+  }
+  // 保存領域の初期化: 同期ハンドルを閉じる。ハンドルを保持したままだとブラウザの
+  // サイトデータ消去も JS からの削除もできない(NoModificationAllowedError)ので、
+  // ここで明示的に手放し、メインスレッド側でディレクトリを消して再読み込みする。
+  // dead(エンジン停止)でも受け付ける — 壊れた状態からの回復経路なので。
+  if (m?.type === "reset") {
+    for (const h of handles) {
+      try {
+        h.close();
+      } catch {
+        // 既に閉じている等。続行。
+      }
+    }
+    handles = [];
+    post({ type: "reset-done" });
     return;
   }
   if (m?.type !== "call") return;

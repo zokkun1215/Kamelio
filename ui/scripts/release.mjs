@@ -351,12 +351,19 @@ function htmlEscape(s) {
 }
 
 function writeDownloadPage(dir, version, notes, files) {
+  // 利用者が選ぶのはインストーラだけ。latest.json(自動更新が読むマニフェスト)や
+  // index.html 自身・署名ファイルを一覧に出すと紛らわしいので対象を拡張子で決める。
+  const kinds = [
+    [/-setup\.exe$/, "Windows インストーラ"],
+    [/\.apk$/, "Android(APK)"],
+  ];
   const links = files
-    .filter((f) => !f.endsWith(".sig"))
     .map((f) => {
-      const kind = f.endsWith(".apk") ? "Android(APK)" : "Windows インストーラ";
+      const kind = kinds.find(([re]) => re.test(f))?.[1];
+      if (!kind) return null;
       return `<li><a href="./${encodeURIComponent(f)}">${htmlEscape(kind)}: ${htmlEscape(f)}</a></li>`;
     })
+    .filter((x) => x !== null)
     .join("\n");
   const body = `<!doctype html>
 <html lang="ja">
@@ -371,7 +378,15 @@ main{max-width:680px;width:100%}a{color:#1d9bf0}.card{border:1px solid #2f3336;b
 </head>
 <body><main class="card">
 <h1>kamelio ${htmlEscape(version)}</h1>
-<p>利用する端末に合うファイルを選んでください。Android は APK を開いて更新をインストールします。</p>
+<p>使い続けるならデスクトップ版がおすすめです。</p>
+<ul>
+<li>閉じてもメッセージを受け取れ、通知が届きます(ブラウザ版はタブを閉じると止まります)</li>
+<li>データがブラウザの掃除で消えることがありません</li>
+<li>通信を Tor で隠せます(接続先に IP アドレスが見えません)</li>
+<li>配信サーバーに頼らず各ノードへ直接つながり、応答も速くなります</li>
+</ul>
+<p>利用する端末に合うファイルを選んでください。Android は APK を開いて更新をインストールします。<br>
+初めてインストールするときは Windows の警告が出ることがありますが、「詳細情報」を押すと「実行」を選べます。</p>
 <ul>
 ${links}
 </ul>

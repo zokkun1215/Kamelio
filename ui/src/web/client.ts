@@ -106,6 +106,36 @@ export async function webInvoke(cmd: string, args?: Record<string, unknown>): Pr
 }
 
 
+/** 保存領域(OPFS)を初期化してページを再読み込みする。
+ *  ワーカーに同期ハンドルを閉じさせてからディレクトリを消す — ハンドルを保持した
+ *  ままだと削除できず、ブラウザのサイトデータ消去も確実に働かないため、壊れた状態からの
+ *  回復はこの経路だけが確実。アカウントのデータは失われる(呼び出し側で利用者に確認すること)。 */
+export async function resetWebStorage(): Promise<void> {
+  start();
+  if (worker) {
+    const w = worker;
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, 3000);
+      const onMsg = (e: MessageEvent) => {
+        if (e.data?.type === "reset-done") {
+          clearTimeout(timer);
+          w.removeEventListener("message", onMsg);
+          resolve();
+        }
+      };
+      w.addEventListener("message", onMsg);
+      w.postMessage({ type: "reset" });
+    });
+  }
+  try {
+    const root = await navigator.storage.getDirectory();
+    await root.removeEntry("kamelio", { recursive: true });
+  } catch {
+    // 消せなくても再読み込みは行う(別タブが保持している等。この場合は別タブを閉じる案内が出る)。
+  }
+  window.location.reload();
+}
+
 /** Worker のエンジンからのイベントを購読する。戻り値で解除する。 */
 export function webListen(event: string, cb: (payload: unknown) => void): () => void {
   start();

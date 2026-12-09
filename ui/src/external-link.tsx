@@ -4,14 +4,33 @@ import { runtime } from "./transport";
 // 外部 URL のリンク化と警告(§利用者要求 2026-12-09)。
 // http/https だけをリンクにする(javascript: や data: は対象外)。
 
-/** http(s) URL の検出。空白・引用符・括弧類で区切る。 */
-const URL_RE = /https?:\/\/[^\s<>"')\]\}]+/gu;
+/** http(s) URL の検出。空白・引用符・括弧類に加え、日本語の句読点・全角括弧・全角空白でも区切る
+ *  (日本語は空白で区切らないため、全角文字を区切りに含めないと後続の文ごと URL に吸収される)。 */
+const URL_RE = /https?:\/\/[^\s<>"')\]\}。、！？「」『』【】（）〈〉《》　]+/gu;
 /** 文末に付きがちな読点・句点・閉じ括弧は URL に含めない。 */
 const TRAILING = /[.,;:!?\),。、\]\}>"']+$/u;
 
 export interface UrlSegment {
   text: string;
   url: string | null;
+}
+
+/** テキストの index 位置に有効な URL があればその長さ、なければ 0。
+ *  トークナイザ(RichText)が URL 内の # や @ をタグ・メンションと誤認しないための共有。 */
+export function matchUrlAt(text: string, index: number): number {
+  const re = new RegExp(URL_RE.source, "uy");
+  re.lastIndex = index;
+  const m = re.exec(text);
+  if (!m || m.index !== index) return 0;
+  const trimmed = m[0].replace(TRAILING, "");
+  if (!trimmed) return 0;
+  try {
+    const u = new URL(trimmed);
+    if ((u.protocol === "https:" || u.protocol === "http:") && u.hostname.length > 0) return trimmed.length;
+  } catch {
+    return 0;
+  }
+  return 0;
 }
 
 /** テキストを URL とそれ以外に分割する。URL として妥当でないものはテキストのまま。 */
@@ -59,17 +78,27 @@ export function useExternalLinkWarning(): {
 } {
   const [url, setUrl] = React.useState<string | null>(null);
   const [opening, setOpening] = React.useState(false);
-  const warnExternalLink = React.useCallback((u: string) => setUrl(u), []);
+  const [error, setError] = React.useState<string | null>(null);
+  const warnExternalLink = React.useCallback((u: string) => {
+    setError(null);
+    setUrl(u);
+  }, []);
   const close = React.useCallback(() => {
     setUrl(null);
     setOpening(false);
+    setError(null);
   }, []);
   const confirm = React.useCallback(() => {
     if (!url || opening) return;
     setOpening(true);
-    openExternalUrl(url)
-      .catch(() => undefined)
-      .finally(close);
+    setError(null);
+    openExternalUrl(url).then(
+      () => close(),
+      () => {
+        setOpening(false);
+        setError("リンクを開けませんでした");
+      },
+    );
   }, [url, opening, close]);
   const externalLinkDialog = url ? (
     <div
@@ -116,6 +145,11 @@ export function useExternalLinkWarning(): {
         >
           {url}
         </p>
+        {error && (
+          <p role="alert" style={{ fontSize: 13, color: "var(--red, #e05360)", margin: "0 0 12px" }}>
+            {error}
+          </p>
+        )}
         <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
           <button
             type="button"

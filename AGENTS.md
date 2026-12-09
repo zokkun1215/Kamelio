@@ -1435,3 +1435,27 @@ Notifications/Onboarding/Toggle、永続化の有界化。テストは強化方�
   の 1 critical section に入れる。世代不一致なら連絡先を変更せず、変更が確定した場合だけ
   unfollow 通知を spawn する(送信側でも従来どおり世代を照合)。回帰テスト:
   `contact_mutation_generation_boundary`
+
+## ブラウザ版の保存領域とサイトデータ消去(2026-12-09)
+
+- OPFS の同期アクセスハンドルは排他: ワーカーが保持している間は JS の removeEntry でも
+  ブラウザのサイトデータ消去でもファイルを消せない(NoModificationAllowedError)。
+  消去はブラウザ・タイミング次第で不完全な残骸(片方だけ残る・中身が壊れる)を残しうる
+- 残骸で両スロットの見出しが読めないと pick_slot が STORE_DAMAGED で起動を断る
+  (黙って初期化するとアカウントを失うため)。この状態はブラウザの消去では回復できず
+  利用者が詰む(2026-12-09 利用者報告「クッキー消去すると使えなくなる」)
+- **回復経路はアプリ内に持つ**: 起動エラー画面の「保存領域を初期化してやり直す」が
+  ワーカーに reset を送ってハンドルを閉じさせてから OPFS を消して再読み込みする
+  (engine.worker.ts / client.ts resetWebStorage / App.tsx)。初期化はデータを失うので
+  確認 UI つき。別タブが保持している間は消えず、再読み込み後に別タブの案内が出る
+- 検証手順: 同一オリジンの別ページ(kamelio-node.json 等)へ遷移してワーカーを落とし、
+  両スロットにゴミを書いて戻ると破損状態を再現できる
+
+## 初回リリース済み(0.1.0、2026-12-09)
+
+- Windows インストーラ(kamelio_0.1.0_x64-setup.exe)を https://kamelio.top/updates/ で公開中。
+  latest.json は署名つきで配信され、デスクトップ版の自動更新がこれを参照する
+- updater 署名鍵は ~/.kamelio/kamelio.updater.key(公開鍵は tauri.conf.json に埋め込み済み・コミット済み)。
+  パスワードは ~/.kamelio/updater-key-password.txt。**両方を失うと更新を出せなくなる**ので利用者がバックアップを持つこと
+- サーバーの Caddy は /updates/ を配信する設定済み(/etc/caddy/Caddyfile、バックアップは Caddyfile.bak-20261209)
+- Android APK は未配布(release-input/android/ に署名済み APK を置いてリリースすると同梱される)

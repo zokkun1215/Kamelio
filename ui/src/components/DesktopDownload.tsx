@@ -40,9 +40,36 @@ export function DesktopDownloadLink() {
   }, []);
   if (runtime() !== "web" || !version) return null;
   return (
-    <div style={{ marginTop: 24, fontSize: 13 }}>
-      <a href="/updates/" target="_blank" rel="noreferrer" style={{ color: "var(--blue)" }}>
-        デスクトップ版 (v{version}) をダウンロード
+    <div
+      style={{
+        marginTop: 24,
+        padding: "14px 16px",
+        border: "1px solid var(--text-secondary)",
+        borderRadius: 12,
+        maxWidth: 340,
+        textAlign: "left",
+      }}
+    >
+      <div style={{ fontSize: 14, fontWeight: 700 }}>パソコンではデスクトップ版がおすすめです</div>
+      <p style={{ fontSize: 12, color: "var(--text-secondary)", margin: "4px 0 10px", lineHeight: "17px" }}>
+        閉じてもメッセージを受け取れて通知が届き、ブラウザの掃除でデータが消えることもありません。通信を Tor で隠せるのもデスクトップ版だけです
+      </p>
+      <a
+        href="/updates/"
+        target="_blank"
+        rel="noreferrer"
+        style={{
+          display: "inline-block",
+          background: "var(--blue)",
+          color: "#fff",
+          borderRadius: 9999,
+          padding: "8px 18px",
+          fontSize: 14,
+          fontWeight: 700,
+          textDecoration: "none",
+        }}
+      >
+        ダウンロード (v{version})
       </a>
     </div>
   );

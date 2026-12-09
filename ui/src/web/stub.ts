@@ -7,3 +7,7 @@ export function webInvoke(): Promise<unknown> {
 export function webListen(): () => void {
   return () => {};
 }
+
+export function resetWebStorage(): Promise<void> {
+  return Promise.reject("web engine is not available in this build");
+}

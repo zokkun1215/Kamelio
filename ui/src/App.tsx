@@ -3,7 +3,7 @@ import { Routes, Route, Navigate } from "react-router-dom";
 import { AppLayout } from "./components/AppLayout";
 import { useUiStore } from "./store";
 import { getLockMins, getNotifyOs, getStatus, lockApp, runtime } from "./backend";
-import { listenEngineEvent } from "./transport";
+import { listenEngineEvent, resetWebAppStorage } from "./transport";
 import { friendlyError, logFailure } from "./format";
 import { clearMediaCache } from "./components/Media";
 import { clearPostCache } from "./components/PostCard";
@@ -85,6 +85,8 @@ export default function App() {
   const setLockMinsState = useUiStore((s) => s.setLockMinsState);
   const [phase, setPhase] = React.useState<"loading" | "ready" | "error">("loading");
   const [loadError, setLoadError] = React.useState("");
+  const [confirmReset, setConfirmReset] = React.useState(false);
+  const [resetting, setResetting] = React.useState(false);
 
   // 起動時に Tauri 側の実状態(Vault の存在・ロック状態)と同期する。
   // 取得できなかったときは状態を推測せず、再試行の画面を出す。
@@ -288,6 +290,38 @@ export default function App() {
         >
           再試行
         </Button>
+        {runtime() === "web" &&
+          (confirmReset ? (
+            <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 12, maxWidth: 420 }}>
+              <span style={{ color: "var(--text-secondary)", fontSize: 14, lineHeight: "20px" }}>
+                保存領域を初期化すると、このブラウザに保存されたアカウントのデータはすべて消えます。
+                元のアカウントを使い続けるにはリカバリーフレーズが必要です。よろしいですか?
+              </span>
+              <div style={{ display: "flex", gap: 8 }}>
+                <Button variant="secondary" onClick={() => setConfirmReset(false)} disabled={resetting}>
+                  やめる
+                </Button>
+                <Button
+                  variant="primary"
+                  disabled={resetting}
+                  onClick={() => {
+                    setResetting(true);
+                    resetWebAppStorage().catch(() => setResetting(false));
+                  }}
+                >
+                  {resetting ? "初期化しています…" : "初期化してやり直す"}
+                </Button>
+              </div>
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setConfirmReset(true)}
+              style={{ background: "none", border: "none", color: "var(--text-secondary)", fontSize: 13, cursor: "pointer", textDecoration: "underline" }}
+            >
+              直らない場合: 保存領域を初期化してやり直す
+            </button>
+          ))}
       </div>
     );
   }
