@@ -324,6 +324,7 @@ pub(crate) fn sync_round(
                     refs: social::sanitize_refs(&p.attachment_refs),
                     cw: p.cw.clone(),
                     poll: p.poll.clone(),
+                    poll_known: true,
                 });
             }
             sync.cursors.push(cur);

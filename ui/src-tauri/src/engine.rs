@@ -869,6 +869,10 @@ pub struct CachedPost {
     pub cw: Option<String>,
     /// 有効な投票(制約違反は核心側で None になっている)。
     pub poll: Option<Poll>,
+    /// poll の有無が確かめ済みか。ネットワークから検証して入れたものは true。
+    /// 投票機能の前の版が保存したキャッシュは false(poll 不明と「poll が無い」を
+    /// 区別できない)で、投票の対象確認では確定扱いせず取り直す。
+    pub poll_known: bool,
 }
 
 /// 使い捨てプレキー(X25519・ML-KEM それぞれ)の在庫。消費されたら補充して
@@ -2021,9 +2025,14 @@ pub fn app_data_from_cbor(bytes: &[u8]) -> AppData {
                     .get_text("cw")
                     .filter(|x| !x.is_empty())
                     .map(|x| x.chars().take(MAX_MOD_CW_CHARS).collect()),
-                poll: p
-                    .get("poll")
-                    .and_then(|x| poll_from_cbor(x, created_at)),
+                poll: if p.get("poll").is_some() {
+                    p.get("poll").and_then(|x| poll_from_cbor(x, created_at))
+                } else {
+                    None
+                },
+                // 以前の版が保存したキャッシュには poll のキーが無い。無いものは
+                // 「poll 不明」として確定扱いしない(投票の対象確認で取り直す)。
+                poll_known: p.get("poll").is_some(),
             });
         }
     }
@@ -8316,6 +8325,7 @@ mod tests {
             refs: Vec::new(),
             cw: None,
             poll: Some(poll.clone()),
+            poll_known: true,
         });
         d.bookmarks.push(Bookmark {
             key: target.clone(),
@@ -8415,6 +8425,7 @@ mod tests {
             refs: Vec::new(),
             cw: None,
             poll: Some(poll),
+            poll_known: true,
         });
         let back = app_data_from_cbor(&app_data_to_cbor(&d));
         assert!(
@@ -8610,6 +8621,7 @@ mod tests {
                 refs: Vec::new(),
                 cw: None,
                 poll: None,
+                poll_known: true,
             });
         }
         d.messages.push(StoredMessage {

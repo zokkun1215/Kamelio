@@ -830,6 +830,20 @@ export async function votePost(key: string, choices: number[]): Promise<void> {
   }
 }
 
+/** 投票を取り消す(自分の投票の投稿を削除する。結果の表示は元に戻る)。 */
+export async function withdrawVote(key: string): Promise<void> {
+  if (inTauri()) {
+    await invoke("withdraw_vote", { target: key });
+    return;
+  }
+  const p = mock.posts.find((x) => x.key === key);
+  if (p?.poll && p.poll.my_votes.length > 0) {
+    for (const c of p.poll.my_votes) p.poll.counts[c] = Math.max(0, (p.poll.counts[c] ?? 0) - 1);
+    p.poll.total = Math.max(0, p.poll.total - 1);
+    p.poll.my_votes = [];
+  }
+}
+
 export async function reactPost(key: string, action: ReactAction): Promise<void> {
   const t = ownToggles.get(key) ?? { like: 0, repost: 0 };
   if (action === "like" || action === "unlike") t.like = Date.now();

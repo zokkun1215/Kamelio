@@ -135,9 +135,14 @@ fn dec_post(p: &Value) -> Option<CachedPost> {
             .get_text("cw")
             .filter(|x| !x.is_empty())
             .map(|x| x.chars().take(crate::engine::MAX_MOD_CW_CHARS).collect()),
-        poll: p
-            .get("poll")
-            .and_then(|x| poll_from_cbor(x, created_at)),
+        poll: if p.get("poll").is_some() {
+            p.get("poll").and_then(|x| poll_from_cbor(x, created_at))
+        } else {
+            None
+        },
+        // 以前の版が保存したキャッシュには poll のキーが無い。「poll 不明」と
+        // 区別するため確定扱いしない(投票の対象確認で取り直す)。
+        poll_known: p.get("poll").is_some(),
     })
 }
 
@@ -203,8 +208,23 @@ fn pending_notice_author(c: &social::Claim) -> Option<String> {
     }
 }
 
-fn pending_notice_trusted(trusted: &HashSet<String>, c: &social::Claim) -> bool {
-    pending_notice_author(c).is_some_and(|author| trusted.contains(&author))
+/// 待ち行列での信頼の根拠は送信端末の検証鍵。post key の名乗りは誰でも書けるため、
+/// 「フォロー中の著者を名乗る」だけでは送信者がそのアカウントの端末とは言えない
+/// (名乗りだけで枠を逃がす偽の通知を防ぐ)。フォロー中のアカウントの、手元で
+/// 知っている端末鍵からの通知だけを信頼する。未知の端末(相手の新しい端末)からの
+/// 本物の通知は未信頼扱いになるが、落とされるのではなく枠が小さいだけで、
+/// 確かめる段階で端末リストを取り直して正当に処理される。
+fn pending_notice_trusted(
+    trusted: &HashSet<(String, String)>,
+    c: &social::Claim,
+) -> bool {
+    let social::Claim::Notice(key, vk) = c else {
+        return false;
+    };
+    let Some(k) = social::parse_post_key(key) else {
+        return false;
+    };
+    trusted.contains(&(hex_encode(&k.author), vk.clone()))
 }
 
 fn drop_oldest_claim(d: &mut AppData, pred: impl Fn(&social::Claim) -> bool) {
@@ -214,11 +234,18 @@ fn drop_oldest_claim(d: &mut AppData, pred: impl Fn(&social::Claim) -> bool) {
 }
 
 fn prune_pending_claims(d: &mut AppData) {
-    let trusted: HashSet<String> = d
+    // (フォロー中のアカウント, その端末の検証鍵) の組。送信端末の鍵でしか
+    // 信頼を決めない(post key の名乗りは偽れる)。
+    let trusted: HashSet<(String, String)> = d
         .contacts
         .iter()
         .filter(|c| c.follow)
-        .map(|c| c.account_hex.clone())
+        .flat_map(|c| {
+            c.devices
+                .iter()
+                .map(|dv| (c.account_hex.clone(), dv.vk_hex.clone()))
+                .collect::<Vec<_>>()
+        })
         .collect();
     // フォロー外の同じ著者が保留を独り占めしないようにする。フォロー中の著者は
     // 連続した反応を保留できる(逆にフォロー外は1人あたり少数に限る)。
@@ -937,6 +964,44 @@ fn delete_post_with(state: &AppState, key: String, app: Option<&tauri::AppHandle
     Ok(())
 }
 
+/// 投票を取り消す。対象に投じた自分の投票の投稿をすべて削除する(削除は取消し — 
+/// 1 つ前の投票に戻るのではなく、全部取り消すのが「取り消し」の期待どおり)。
+/// 投票の投稿は一覧に出ないので、通常の削除のメニューに辿り着けない。この経路は
+/// 対象の投稿キーから自分の投票操作をたどって削除する。
+#[tauri::command(async)]
+pub fn withdraw_vote(target: String, app: tauri::AppHandle, state: tauri::State<AppState>) -> Result<(), String> {
+    withdraw_vote_with(&state, &target, Some(&app))
+}
+
+#[cfg(all(test, not(kamelio_web)))]
+pub(crate) fn withdraw_vote_core(state: &AppState, target: &str) -> Result<(), String> {
+    withdraw_vote_with(state, target, None)
+}
+
+fn withdraw_vote_with(state: &AppState, target: &str, app: Option<&tauri::AppHandle>) -> Result<(), String> {
+    let target = target.trim().to_ascii_lowercase();
+    social::parse_post_key(&target).ok_or("bad post key")?;
+    let keys: Vec<String> = {
+        let d = state.app_data.lock().map_err(|_| "lock poisoned")?;
+        let id = social::identity_of_post_key(&target);
+        d.my_vote_ops
+            .iter()
+            .filter(|o| social::identity_of_post_key(&o.target) == id)
+            .filter(|o| !social::vote_op_deleted(&d, &o.post_key))
+            .map(|o| o.post_key.clone())
+            .collect()
+    };
+    if keys.is_empty() {
+        return Err("取り消す投票がありません".into());
+    }
+    for key in keys {
+        // 既に削除済みのものは delete_post_with の側で素通りになる。
+        // 世代の確認は delete_post_with がそれぞれで行う(途中で切り替わったらそこで止まる)。
+        delete_post_with(state, key, app)?;
+    }
+    Ok(())
+}
+
 /// ノード上の投稿を削除の印で置き換える(届かなかったノードは期限切れで消える)。`nodes` は
 /// 削除を始めたアカウントのノード(世代を確かめて読んだもの — ここで読み直すと、切り替え後の
 /// アカウントのノードに元のアカウントの投稿キーを出してしまう)。
@@ -1552,14 +1617,84 @@ mod tests {
         assert!(out.pending_claims == d.pending_claims);
     }
 
+    /// post key がフォロー中の著者を名乗るだけでは信頼しない。送信端末の鍵が
+    /// そのアカウントの端末でなければ、偽の通知はフォロー外と同じ枠に入る。
     #[test]
-    fn claim_queue_notice_flood_does_not_evict_protected_lanes() {
+    fn claim_queue_trust_requires_sender_device_key() {
         let mut d = AppData::new();
         let trusted_author = "77".repeat(32);
         d.contacts.push(Contact {
             account_hex: trusted_author.clone(),
             display_name: "知人".into(),
-            devices: Vec::new(),
+            devices: vec![crate::engine::ContactDevice {
+                device_id_hex: "dd".repeat(16),
+                vk_hex: "real-device-key".into(),
+            }],
+            bio: String::new(),
+            avatar: String::new(),
+            follow: true,
+            verified_fp: String::new(),
+        });
+        // 本物の端末鍵からの通知は信頼され、洪水にあっても残る。
+        let genuine = social::Claim::Notice(
+            social::post_key_str(&trusted_author, &"dd".repeat(16), 1, &"ee".repeat(32)),
+            "real-device-key".into(),
+        );
+        queue_claims(&mut d, vec![genuine.clone()]);
+        // フォロー中の著者を名乗りながら、知らない端末鍵で送る偽の通知の洪水。
+        // 名乗りだけでは信頼されないので著者ごとの枠(少数)に絞られる。
+        queue_claims(
+            &mut d,
+            (1..40)
+                .map(|seq| {
+                    social::Claim::Notice(
+                        social::post_key_str(&trusted_author, &"dd".repeat(16), seq, &"ee".repeat(32)),
+                        "attacker-key".into(),
+                    )
+                })
+                .collect(),
+        );
+        let fake_count = d
+            .pending_claims
+            .iter()
+            .filter(|c| matches!(c, social::Claim::Notice(_, vk) if vk == "attacker-key"))
+            .count();
+        assert_eq!(
+            fake_count, MAX_PENDING_NOTICES_PER_AUTHOR,
+            "名乗りだけの偽通知は信頼の枠を逃げられない"
+        );
+        assert!(d.pending_claims.contains(&genuine));
+        // 知らない端末でも、連絡先に登録された鍵なら信頼される(新しい端末は
+        // 確かめる段階で端末リストを取り直して正当に処理される)。
+        assert!(pending_notice_trusted(
+            &[(trusted_author.clone(), "real-device-key".to_string())]
+                .into_iter()
+                .collect(),
+            &genuine
+        ));
+        assert!(!pending_notice_trusted(
+            &[(trusted_author.clone(), "real-device-key".to_string())]
+                .into_iter()
+                .collect(),
+            &social::Claim::Notice(
+                social::post_key_str(&trusted_author, &"dd".repeat(16), 2, &"ee".repeat(32)),
+                "attacker-key".into(),
+            )
+        ));
+    }
+
+    #[test]
+    fn claim_queue_notice_flood_does_not_evict_protected_lanes() {
+        let mut d = AppData::new();
+        let trusted_author = "77".repeat(32);
+        // 信頼は送信端末の検証鍵で決まる。連絡先の端末として "v" を登録しておく。
+        d.contacts.push(Contact {
+            account_hex: trusted_author.clone(),
+            display_name: "知人".into(),
+            devices: vec![crate::engine::ContactDevice {
+                device_id_hex: "dd".repeat(16),
+                vk_hex: "v".into(),
+            }],
             bio: String::new(),
             avatar: String::new(),
             follow: true,
@@ -1684,6 +1819,7 @@ mod tests {
                 end: 100,
                 multi: false,
             }),
+            poll_known: true,
         };
         assert!(is_muted(&d, &p, &me));
         p.poll = Some(kamelio_core::objects::Poll {
@@ -1711,6 +1847,7 @@ mod tests {
             refs,
             cw: None,
             poll: None,
+            poll_known: true,
         };
         let posts = vec![
             // 別の端末の自分の削除は記録する。

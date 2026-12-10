@@ -245,6 +245,7 @@ pub fn run() {
             engine::social::search_public,
             engine::social::reaction_counts,
             engine::extras::delete_post,
+            engine::extras::withdraw_vote,
             engine::extras::list_followers,
             engine::extras::list_following,
             engine::extras::pin_post,

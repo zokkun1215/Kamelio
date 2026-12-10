@@ -6,7 +6,7 @@ import { MediaGrid } from "./Media";
 import { RichText } from "./RichText";
 import { useUiStore } from "../store";
 import { fallbackOnError, friendlyError, fullDateTime, reltime } from "../format";
-import { deletePost, getPost, muteAccount, pinPost, publishModFlag, reactPost, toggleBookmark, votePost, type PostInfo } from "../backend";
+import { deletePost, getPost, muteAccount, pinPost, publishModFlag, reactPost, toggleBookmark, votePost, withdrawVote, type PostInfo } from "../backend";
 
 // DESIGN.md §4 Post Card + Action Icons 準拠
 
@@ -197,6 +197,26 @@ function PollView({ post, onChanged }: { post: PostInfo; onChanged?: () => void 
     }
   };
 
+  const withdraw = async () => {
+    if (busy || ended || poll.my_votes.length === 0) return;
+    const previous = poll;
+    const counts = poll.options.map((_, i) => poll.counts[i] ?? 0);
+    for (const c of poll.my_votes) counts[c] = Math.max(0, (counts[c] ?? 0) - 1);
+    setPoll({ ...poll, counts, total: Math.max(0, poll.total - 1), my_votes: [] });
+    setSelected([]);
+    setBusy(true);
+    try {
+      await withdrawVote(post.key);
+      onChanged?.();
+    } catch (e) {
+      setPoll(previous);
+      setSelected(previous.my_votes);
+      showToast(friendlyError(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <div
       role="group"
@@ -271,10 +291,31 @@ function PollView({ post, onChanged }: { post: PostInfo; onChanged?: () => void 
           </button>
         </div>
       )}
-      <div style={{ color: "var(--text-secondary)", fontSize: 12, marginTop: 8 }}>
-        {ended ? "投票は終了しました" : `${fullDateTime(poll.end)} に終了`}
-        {poll.multi ? "・複数選択可" : ""}
-        {showResults ? `・${poll.total} 票` : "・投票すると結果を表示"}
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, marginTop: 8 }}>
+        <div style={{ color: "var(--text-secondary)", fontSize: 12 }}>
+          {ended ? "投票は終了しました" : `${fullDateTime(poll.end)} に終了`}
+          {poll.multi ? "・複数選択可" : ""}
+          {showResults ? `・${poll.total} 票` : "・投票すると結果を表示"}
+        </div>
+        {!ended && poll.my_votes.length > 0 && (
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => void withdraw()}
+            style={{
+              background: "none",
+              border: "none",
+              color: "var(--text-secondary)",
+              fontSize: 12,
+              cursor: busy ? "default" : "pointer",
+              textDecoration: "underline",
+              padding: 0,
+              flexShrink: 0,
+            }}
+          >
+            投票を取り消す
+          </button>
+        )}
       </div>
     </div>
   );

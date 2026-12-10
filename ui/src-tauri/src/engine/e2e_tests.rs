@@ -3157,6 +3157,116 @@ fn vote_deletion_falls_back_to_previous_vote() {
     assert_eq!(poll.total, 1);
 }
 
+/// 投票の取り消しは、対象に投じた自分の投票を全部取り消す(1 つ前に戻るのではなく)。
+#[test]
+fn withdraw_vote_removes_all_own_votes() {
+    let node = start_node();
+    let a = device("votewith", &node);
+    let _ = create_account(&a, &node, "VoteWithdraw");
+    let poll = kamelio_core::objects::Poll {
+        options: vec!["甲".into(), "乙".into(), "丙".into()],
+        end: now() + 86400,
+        multi: false,
+    };
+    let post = social::publish_poll_post_core(&a.state, "取消しのテスト", poll).unwrap();
+    let key = social::cached_key(&post);
+    social::vote_post_core(&a.state, key.clone(), vec![0]).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    social::vote_post_core(&a.state, key.clone(), vec![1]).unwrap();
+    extras::withdraw_vote_core(&a.state, &key).unwrap();
+    let tl = fetch_timeline_core(&a.state).unwrap();
+    let seen = tl.iter().find(|p| p.key == key).expect("投票つき投稿");
+    let poll = seen.poll.as_ref().unwrap();
+    assert!(poll.my_votes.is_empty(), "取り消しで自分の投票は残らない");
+    assert_eq!(poll.counts, vec![0, 0, 0]);
+    assert_eq!(poll.total, 0);
+    // もう一度取り消そうとしても、取り消す投票が無い。
+    assert!(extras::withdraw_vote_core(&a.state, &key).is_err());
+    // 取り消したあと再投票できる。
+    social::vote_post_core(&a.state, key.clone(), vec![2]).unwrap();
+    let tl = fetch_timeline_core(&a.state).unwrap();
+    let seen = tl.iter().find(|p| p.key == key).expect("投票つき投稿");
+    assert_eq!(seen.poll.as_ref().unwrap().my_votes, vec![2]);
+}
+
+/// 削除の通知が投票の通知より先に処理されても、対象が未知のうちは捨てずに
+/// 試し直し、投票が届いたあとで取消しが効く(通知の届く順序は決まっていない)。
+#[test]
+fn deletion_notice_before_vote_is_retried_then_applies() {
+    let node = start_node();
+    let a = device("delrace-a", &node);
+    let b = device("delrace-b", &node);
+    let _a_hex = create_account(&a, &node, "DelRaceA");
+    let _b_hex = create_account(&b, &node, "DelRaceB");
+    let poll = kamelio_core::objects::Poll {
+        options: vec!["甲".into(), "乙".into()],
+        end: now() + 86400,
+        multi: false,
+    };
+    let post = social::publish_poll_post_core(&a.state, "削除レース", poll).unwrap();
+    let poll_key = social::cached_key(&post);
+    // B が投票してすぐ取り消す(削除)。通知はどちらも A のメールボックスに入るが、
+    // A はまだ読まない。投票には対象が手元に要るので、まず投稿を開いて取得する。
+    assert!(social::get_post_core(&b.state, poll_key.clone()).unwrap().is_some());
+    social::vote_post_core(&b.state, poll_key.clone(), vec![0]).unwrap();
+    let vote_key = {
+        let d = b.state.app_data.lock().unwrap();
+        d.my_vote_ops
+            .iter()
+            .find(|o| o.target == poll_key)
+            .expect("投票操作")
+            .post_key
+            .clone()
+    };
+    let vk_hex = with_client(&b.state, |c| {
+        Ok(hex_encode(&c.account().device().verifying_key().to_bytes()))
+    })
+    .unwrap();
+    extras::delete_post_core(&b.state, vote_key.clone()).unwrap();
+    // 削除の投稿(B の連鎖にある正本)のキーを特定する。
+    let tomb_key = {
+        let d = b.state.app_data.lock().unwrap();
+        let tomb = d
+            .timeline
+            .iter()
+            .find(|p| p.refs.iter().any(|r| r == &format!("{}{}", social::REF_DELETE, vote_key)))
+            .expect("削除の投稿");
+        social::cached_key(tomb)
+    };
+    // A の待ち行列に削除の通知「だけ」を手で入れて、投票より先に確かめる。
+    extras::queue_claims(
+        &mut a.state.app_data.lock().unwrap(),
+        vec![social::Claim::Notice(tomb_key.clone(), vk_hex.clone())],
+    );
+    let _ = social::process_claims(&a.state);
+    // 対象の投票がまだ未知なので、削除の通知は捨てられず待ち行列に残る。
+    {
+        let d = a.state.app_data.lock().unwrap();
+        assert!(
+            d.pending_claims.iter().any(|c| matches!(c, social::Claim::Notice(k, _) if *k == tomb_key)),
+            "対象未知の削除通知は試し直しに残る"
+        );
+        assert!(
+            !d.inbound.iter().any(|p| p.refs.iter().any(|r| r.starts_with(social::REF_DELETE))),
+            "まだ削除は反映されない"
+        );
+    }
+    // 投票の通知を通常どおり受け取る(投票が inbound に入る)。
+    poll_messages_core(&a.state).unwrap();
+    // 削除の通知を確かめ直すと、今度は対象があるので反映される。
+    for _ in 0..8 {
+        if !social::process_claims(&a.state) {
+            break;
+        }
+    }
+    let d = a.state.app_data.lock().unwrap();
+    let agg = social::aggregate(&d, &_a_hex);
+    let info = social::post_info(&d, &post, &_a_hex, &agg);
+    let poll = info.poll.as_ref().unwrap();
+    assert_eq!(poll.total, 0, "削除が投票より先に届いても取消しは効く");
+    assert_eq!(poll.counts, vec![0, 0]);
+}
+
 /// 通知で届いた投票は、対象が実在する poll と確かめられたものだけ inbound に残す。
 #[test]
 fn noticed_vote_to_non_poll_is_not_stored() {
