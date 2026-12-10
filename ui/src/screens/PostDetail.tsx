@@ -107,7 +107,7 @@ export function PostDetailScreen() {
       {post && (
         <>
           {ancestors.map((a) => (
-            <PostCard key={a.id} post={a} onChanged={reload} threadLine />
+            <PostCard key={a.key} post={a} onChanged={reload} threadLine />
           ))}
           <PostCard key={post.key} post={post} onChanged={reload} />
           <button
@@ -135,7 +135,7 @@ export function PostDetailScreen() {
               返信はまだありません(届いていない返信は表示されません)
             </div>
           ) : (
-            replies.map((r) => <PostCard key={r.id} post={r} onChanged={reload} />)
+            replies.map((r) => <PostCard key={r.key} post={r} onChanged={reload} />)
           )}
         </>
       )}

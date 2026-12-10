@@ -3292,7 +3292,7 @@ fn deletion_notice_before_vote_applies_immediately() {
             "削除の通知は確かめた時点で適用される(待ち行列に残らない)"
         );
         assert!(
-            d.inbound_deleted.iter().any(|x| *x == vote_id),
+            d.inbound_deleted.contains(&vote_id),
             "削除の対象は記録される"
         );
     }

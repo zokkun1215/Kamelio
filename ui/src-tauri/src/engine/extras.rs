@@ -1030,13 +1030,19 @@ pub(crate) fn withdraw_vote_core(state: &AppState, target: &str) -> Result<(), S
 fn withdraw_vote_with(state: &AppState, target: &str, app: Option<&tauri::AppHandle>) -> Result<(), String> {
     let target = target.trim().to_ascii_lowercase();
     social::parse_post_key(&target).ok_or("bad post key")?;
+    // ロック順序の規律(app_data を持ったまま client を取らない)に従い、
+    // アカウントは先に確かめる。途中で切り替わったら delete_post_with が
+    // それぞれの世代確認で止まる。
+    let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
+    let self_hex = crate::engine::with_same_client(state, gen, |c| {
+        Ok(hex_encode(&c.account().account_id()))
+    })?;
     let (keys, ended) = {
         let d = state.app_data.lock().map_err(|_| "lock poisoned")?;
+        if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
+            return Err(social::ACCOUNT_SWITCHED.into());
+        }
         let id = social::identity_of_post_key(&target);
-        let self_hex = crate::engine::with_client(state, |c| {
-            Ok(hex_encode(&c.account().account_id()))
-        })
-        .unwrap_or_default();
         let mut keys: Vec<String> = Vec::new();
         // 操作の記録(対象ごと 4 件まで)にあるもの。
         for o in d

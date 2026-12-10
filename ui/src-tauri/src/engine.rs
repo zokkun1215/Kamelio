@@ -3935,10 +3935,13 @@ fn refresh_own_posts_impl(
                 && key_ok
             {
                 // 削除済みの投稿(連番の表記ずれで pre-check をすり抜けたもの)は
-                // 置き直さず、印を置き直す側に回す。
+                // 延長せず期限切れに任せる(ノードは dl: に書かれた正確な位置以外に
+                // 印を受け付けないので、ここで印を置くことはできない)。
                 if deleted_post_ids.contains(&p.post_id) {
                     bytes = None;
                     source = None;
+                    // 消すものなので、通信の失敗として数えない。
+                    lookup_transport_failed = false;
                     break;
                 }
                 bytes = Some(b);
@@ -4074,6 +4077,7 @@ pub(crate) fn add_contact_core(state: &AppState, account_hex: &str) -> Result<()
             let devices: Vec<ContactDevice> = list
                 .devices
                 .iter()
+                .take(kamelio_client::social::MAX_LINKED_DEVICES + 3)
                 .map(|d| ContactDevice {
                     device_id_hex: hex_encode(&d.device_id),
                     vk_hex: hex_encode(&d.verify_key),
@@ -7192,7 +7196,11 @@ pub(crate) fn fetch_timeline_core(state: &AppState) -> Result<Vec<PostInfo>, Str
                 // 更新しないと、相手の新しい端末からの通知がいつまでも未信頼の
                 // 小さい枠に落ち、逆に失効した端末が信頼の枠を使い続けられる。
                 // entries は署名と巻き戻しの検査を通った最新のリスト。
-                if !r.entries.is_empty() {
+                // valid_devices が Some なら検証済みのリストがある(空を含む)。
+                // 全端末が失効した場合も反映しないと、失効済みの端末が信頼の枠を
+                // 使い続ける。上限はプロトコルの端末数に揃える(検証鍵は 1 件
+                // 数 KiB あるので、大きな上限は転送データを圧迫する)。
+                if r.valid_devices.is_some() {
                     if let Some(c) = d
                         .contacts
                         .iter_mut()
@@ -7201,7 +7209,7 @@ pub(crate) fn fetch_timeline_core(state: &AppState) -> Result<Vec<PostInfo>, Str
                         let fresh: Vec<ContactDevice> = r
                             .entries
                             .iter()
-                            .take(64)
+                            .take(kamelio_client::social::MAX_LINKED_DEVICES + 3)
                             .map(|e| ContactDevice {
                                 device_id_hex: hex_encode(&e.device_id),
                                 vk_hex: hex_encode(&e.verify_key),
@@ -7246,10 +7254,11 @@ pub(crate) fn fetch_timeline_core(state: &AppState) -> Result<Vec<PostInfo>, Str
                         // 押し出されても取消しが巻き戻らないように)。
                         let del = social::author_valid_delete_targets_pub(&p);
                         if !del.is_empty() {
-                            changed |= social::record_deletions_pub(d, &del);
+                            social::record_deletions_pub(d, &del);
                         }
                         new_posts.push(p.clone());
                         d.timeline.push(p);
+                        // 投稿の追加で必ず変更あり(削除の記録の変更もここに含まれる)。
                         changed = true;
                     }
                 }

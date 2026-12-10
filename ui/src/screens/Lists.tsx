@@ -322,7 +322,7 @@ export function ListScreen() {
           メンバーの投稿は、次のタイムラインの同期で届きます。
         </div>
       ) : (
-        posts.map((p) => <PostCard key={p.id} post={p} onChanged={load} />)
+        posts.map((p) => <PostCard key={p.key} post={p} onChanged={load} />)
       )}
     </div>
   );

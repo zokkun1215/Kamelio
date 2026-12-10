@@ -846,13 +846,17 @@ fn transfer_app_data(d: &AppData, this_device: OwnDevice) -> Zeroizing<Vec<u8>> 
     t.own_devices = d.own_devices.clone();
     t.own_devices.push(this_device);
     t.messages = d.messages.clone();
-    // 上限に収まるまで古いものから落とす(DM の履歴 → ブックマーク)。
+    // 上限に収まるまで落とす。削除の記録(inbound_deleted)はネットワークから
+    // 学び直せるので最初に落とし、利用者のデータ(DM の履歴・ブックマーク)を守る。
     loop {
         let bytes = app_data_to_cbor(&t);
         if bytes.len() <= MAX_TRANSFER_APP_BYTES {
             return bytes;
         }
-        if !t.messages.is_empty() {
+        if !t.inbound_deleted.is_empty() {
+            let drop = (t.inbound_deleted.len() / 4).max(1);
+            t.inbound_deleted.drain(..drop);
+        } else if !t.messages.is_empty() {
             let drop = (t.messages.len() / 4).max(1);
             t.messages.drain(..drop);
         } else if !t.bookmarks.is_empty() {
@@ -862,7 +866,6 @@ fn transfer_app_data(d: &AppData, this_device: OwnDevice) -> Zeroizing<Vec<u8>> 
             t.my_repost_ops.clear();
             t.my_vote_ops.clear();
             t.deleted_posts.clear();
-            t.inbound_deleted.clear();
             let bytes = app_data_to_cbor(&t);
             return if bytes.len() <= MAX_TRANSFER_APP_BYTES {
                 bytes

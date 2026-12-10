@@ -159,16 +159,18 @@ function PollView({ post, onChanged }: { post: PostInfo; onChanged?: () => void 
     setPoll(post.poll);
     setSelected(post.poll?.my_votes ?? []);
   }, [post.poll]);
+  const postKey = post.key;
   React.useEffect(() => {
     if (pollEnd === undefined) return;
     // 別の投票へ遷移してもコンポーネントが再利用されることがあるので、
     // 効き直すたびに現在時刻を入れ直す(終了済みのものに取り消しが出ないように)。
+    // たまたま同じ end を持つ別の投票への切り替えにも効くよう key でも効かせる。
     setNowSec(Math.floor(Date.now() / 1000));
     const wait = (pollEnd + 1) * 1000 - Date.now();
     if (wait <= 0) return;
     const id = window.setTimeout(() => setNowSec(Math.floor(Date.now() / 1000)), Math.min(wait, 2_147_483_647));
     return () => window.clearTimeout(id);
-  }, [pollEnd]);
+  }, [pollEnd, postKey]);
   if (!poll) return null;
 
   const ended = nowSec > poll.end;
@@ -210,17 +212,17 @@ function PollView({ post, onChanged }: { post: PostInfo; onChanged?: () => void 
     setBusy(true);
     try {
       await withdrawVote(post.key);
-      onChanged?.();
     } catch (e) {
       setPoll(previous);
       setSelected(previous.my_votes);
       showToast(friendlyError(e));
-      // 複数の票を消す途中で失敗したときはエンジン側は一部だけ消えている。
-      // 楽観の巻き戻しとずれるので、実状態に同期し直す。
-      onChanged?.();
     } finally {
       setBusy(false);
     }
+    // 同期は成否に関わらず最後に 1 度だけ行う(複数の票を消す途中で失敗した
+    // ときエンジン側は一部だけ消えているので、楽観の巻き戻しとずれる。
+    // try 内で呼ぶと onChanged の同期例外で catch に落ちて二重実行になる)。
+    onChanged?.();
   };
 
   return (

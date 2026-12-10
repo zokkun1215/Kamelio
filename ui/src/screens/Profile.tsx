@@ -233,7 +233,7 @@ export function ProfileScreen() {
         <>
           {pinned && <PostCard post={pinned} onChanged={load} pinned />}
           {list.filter((p) => p.key !== pinned?.key).map((p) => (
-            <PostCard key={p.id} post={p} onChanged={load} />
+            <PostCard key={p.key} post={p} onChanged={load} />
           ))}
         </>
       )}

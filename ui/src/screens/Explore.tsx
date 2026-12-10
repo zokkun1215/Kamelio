@@ -151,7 +151,7 @@ export function ExploreScreen() {
       ) : (
         <>
           {result.posts.map((p) => (
-            <PostCard key={p.id} post={p} />
+            <PostCard key={p.key} post={p} />
           ))}
           {asksNode(query) && !target && (
             <section>
@@ -173,7 +173,7 @@ export function ExploreScreen() {
               ) : publicOnly.length === 0 ? (
                 <p style={{ color: "var(--text-secondary)", fontSize: 13, padding: "8px 16px" }}>見つかりませんでした。</p>
               ) : (
-                publicOnly.map((p) => <PostCard key={p.id} post={p} />)
+                publicOnly.map((p) => <PostCard key={p.key} post={p} />)
               )}
               {!pub?.error && pub?.modOmitted && (
                 <p style={{ color: "var(--text-secondary)", fontSize: 13, padding: "8px 16px" }}>

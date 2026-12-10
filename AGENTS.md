@@ -623,12 +623,23 @@ social.rs。匿名性のため、誰が誰をフォロー/ミュート/リスト
   連絡先の端末リストはタイムライン同期ごとに検証済みの最新で更新する(更新しないと
   新端末が恒久的に未信頼に落ち、失効端末が信頼の枠を使い続ける)。待ち行列の間引きは
   未信頼の通知を先に落とす(フォロー外の洪水で信頼できる通知を追い出さない)
-- **削除は確かめた時点で対象の同一性を記録する**(`inbound_deleted`、4096 件まで有界に
-  Vault 永続化)。記録は著者一致(dl: の対象著者 = 削除の投稿の著者)のものだけで、
-  対象の有無に関わらない — 届く順序に関わらず取消しが効き、削除の投稿自体が
-  待ち行列やキャッシュから押し出されても取消し済みの投票・反応が復活しない。
-  削除が記録された投稿は insert_inbound で弾かれ、再通知でも入らない。
-  第三者の投稿に書かれた他人の投稿への dl: は無効で記録も受付もしない
+- **削除は確かめた時点で対象の同一性を記録する**(`inbound_deleted`、全体 4096 件・
+  **著者ごと 64 件**まで有界に Vault 永続化)。記録は著者一致(dl: の対象著者 =
+  削除の投稿の著者)のものだけで、対象の有無に関わらない — 届く順序に関わらず
+  取消しが効き、削除の投稿自体が待ち行列やキャッシュから押し出されても取消し済みの
+  投票・反応が復活しない。削除が記録された投稿は insert_inbound で弾かれ、
+  再通知でも入らない。第三者の投稿に書かれた他人の投稿への dl: は無効で記録も
+  受付もしない。**著者ごとの上限があるのは、1 人の攻撃者が自分の投稿への削除を
+  量産して全体の記録を追い出し、第三者の取消しを復活させるのを防ぐため**
+  (著者ごとに区切ると、追い出せるのは自分の分だけになる。攻撃者が自分の取消しを
+  自分で追い出して自分の票を復活させることは防げないが、それは自業自得なので受容)。
+  端末リンクの転送では inbound_deleted は学び直せる知識なので最初に間引く
+- **署名の無い削除の印(DELETED_MARKER)で署名検証済みの投稿を覆さない**。
+  印は post_id を持たない固定バイト列で、隣接するキー位置は別の投稿の正規スロットに
+  なりうる — 印を優先すると悪意あるノード 1 台の検閲になるうえ、正直な利用者が
+  隣の投稿を消すだけで投票が取れなくなる。削除の正本は署名付き dl: であり、
+  見せない判断はクライアント側の削除の記録が担う。ミラー写しの強制的な無効化は
+  プロトコル改定(post_id と著者署名を含む削除オブジェクト)の将来課題
 - 自分の投票は `VoteOp` として `my_vote_ops` に永続化し、リンク済み端末の自分の投票投稿も
   `merge_own_reaction_ops` でマージする(いいね・リポストと同じ端末間収束)。投票は publish の
   critical section 内で終了時刻と選択を再検査する
@@ -677,6 +688,8 @@ social.rs。匿名性のため、誰が誰をフォロー/ミュート/リスト
   `foreign_author_cannot_delete_others_posts_via_refs`(dl: の著者一致)、
   `same_post_id_across_authors_stays_distinct`(post_id 衝突)、
   `indeterminate_poll_survives_save_reload_cycle`(poll 不明の往復)、
+  `deletion_records_are_capped_per_author`(著者ごとの削除記録の上限)、
+  `determinate_bookmark_beats_indeterminate_timeline_copy`(確定済みブックマークの優先)、
   `noticed_vote_to_non_poll_is_not_stored`、`future_dated_poll_survives_restart`、
   `votes_with_mirrored_key_alias_converge`、`own_vote_op_matches_across_key_alias`、
   `vote_cancellation_matches_across_key_alias`、`deletion_matches_across_key_alias`、
