@@ -4,10 +4,12 @@
 ハイブリッド)の Rust ワークスペース(11 クレート)。概要書: `docs/overview.md`、
 ADR: `docs/adr/`、セキュリティレビュー: `docs/reviews/`。
 
+
 ## 運用方針
 
-- **web 版(kamelio.top)へのデプロイは自動で行わない**(2026-12-08 利用者の指示)。
+- **web 版(kamelio.top)へのデプロイは自動で行わない**。
   デプロイが必要そうな場合も、実行前に必ず確認すること。インストーラのビルドも同様に確認を取る。
+
 
 ## 検証コマンド(すべて警告ゼロが基準)
 
@@ -20,6 +22,7 @@ cargo audit                               # 依存変更時(install: cargo insta
 (ui で) npx tsc --noEmit -p . && npm run lint && npm run build
 ```
 
+
 ## セキュリティ不変条件(変更時に必ず守る)
 
 - 未信頼入力(ネットワーク・CBOR デコード)経路で panic/unwrap/expect/範囲外アクセス禁止
@@ -28,13 +31,15 @@ cargo audit                               # 依存変更時(install: cargo insta
   ノンス再使用に直結するため、あらゆる状態巻き戻しを拒否する
 - ハイブリッド署名は AND モード(Ed25519 と ML-DSA の両方が必須)
 
+
 ## 永続化規律(§15.7)
 
 送信は「暗号化 → export_state → Vault 永続化 → ネットワーク送信」の順序を守る。
 永続化前に送信すると、クラッシュ時にラチェット位置が巻き戻りメッセージ鍵が
 再利用される。CLI(`crates/kamelio-cli`)が参照実装。
 
-## 既知の設計判断事項(docs/reviews/2026-12-01-security-audit-loop.md)
+
+## 既知の設計判断事項(docs/reviews/2026-12-01-security-audit.md)
 
 - put_object は無認証(version-floor DoS は expiry キャップ 90 日で時間限定緩和)
 - メールボックスの新規登録・預け入れは無認証。ノード資源は有界化済み
@@ -42,7 +47,7 @@ cargo audit                               # 依存変更時(install: cargo insta
   期限 30 日・取得はフレーム予算内のページング)だが、シビル攻撃で上限を埋める
   ノード全体の DoS は残る。登録済み ID は回収しない(回収すると公開 ID が第三者の
   新規登録に開放され乗っ取られるため)。完全な対策(認証付き登録/PoW)は
-  将来のプロトコル課題として受容済み(2026-12-01 監査ループ 2 回目)
+  将来のプロトコル課題として受容済み(2026-12-01 の監査)
 - クライアントの相手由来状態は有界: 未関連付けセッション 16 件(LRU で追い出し、
   返信で関連付け)、参加グループ 16・名簿 32 人(鍵長検査)、既読記録 4096 件/会話、
   保留バッファ 1 MiB。スナップショットは Vault 上限(16 MiB)以内に収めて書き、
@@ -60,7 +65,7 @@ cargo audit                               # 依存変更時(install: cargo insta
   `Client::ensure_prekey_stock` を使う。補充後は publish 前に永続化すること
 - cargo audit の既知 3 件(rsa/crypto-bigint/libsqlite3-sys)はすべて
   arti-client 0.48(最新)の推移的依存。上流修正を追跡。詳細と露出評価は
-  docs/reviews/2026-12-01-security-audit-loop.md の追記参照
+  docs/reviews/2026-12-01-security-audit.md の追記参照
 - npm audit の react-router 6 系 advisory(2026-12-09 時点で v6 に修正版なし、
   v7 への破壊的アップグレードが必要)は受容。根拠: open redirect 系は入力を検証しない
   navigate/Link が前提だが、kamelio のナビゲーション入力はすべて hex 検証
@@ -73,7 +78,8 @@ cargo audit                               # 依存変更時(install: cargo insta
 - グループ制御メッセージは `handle_group_control_for_session` を使うこと
   (ヒントの手動受け渡しは取り違えリスク)
 
-## オニオンサービスによるノード公開(2026-12 実装)
+
+## オニオンサービスによるノード公開
 
 - `kamelio-node --onion <nick>`(feature `onion`)で Tor オニオンサービスとして
   公開。NAT 内・ポート開放なしで運用でき、概要書 §5/§10 の要件に適合
@@ -127,7 +133,8 @@ cargo audit                               # 依存変更時(install: cargo insta
   自ノードのアドレスは `own-node.txt`(Vault と同じディレクトリ)に記録し、
   サービス起動前でも除外する。PEX で戻ってきた自アドレスはプローブしない
 
-## ノードの起動引数は厳格(2026-12-09)
+
+## ノードの起動引数は厳格
 
 - 未知の引数は起動を拒否する(exit 2)。以前は黙って無視していたため、--register-pow 等の
   タイプミスが安全弁の外れた稼働に繋がりえた。本番ノード(kamelio.top)は --register-pow 20 で
@@ -137,6 +144,7 @@ cargo audit                               # 依存変更時(install: cargo insta
   次のトークンが `--` で始まるときの両方を exit 2 で拒否する。`--advertise --register-pow` のように
   次のフラグを値として食い違え、安全設定を黙って外さない。負数など `--` 始まりの正当な値は
   この用途にない。clap 等の依存は増やさない
+
 
 ## ノード状態の永続化(journal)
 
@@ -167,220 +175,59 @@ cargo audit                               # 依存変更時(install: cargo insta
 - 公開操作は `MailboxNode::{register, deposit, ack, delete, put_object}` を使うこと
   (`node.objects.put*` を直接呼ぶとジャーナルに残らない)
 
-## 自動ロックは無操作タイマー方式(2026-12-08 作り替え)
 
-- **マウス・キー・タッチの操作がない時間が設定時間続くとロック**(Windows のロック画面や
-  パスワードマネージャーと同じ)。以前の「ページが隠れてから計る」方式は、他のアプリへの
-  切り替えでは OS 上ウィンドウが「表示中」のままで visibilitychange が発火せず、
-  事実上ほとんど働いていなかった(2026-12-08 利用者報告)
-- 実装(App.tsx): pointerdown/pointermove/keydown/wheel/touchstart を活動として記録し、
-  15 秒おきの interval で期限を確認。隠れているページでタイマーが間引かれても経過は
-  実時間で測るので正しさは変わらず、開き直し時の入力でも必ず発火する
-- **期限切れ後の最初の操作は活動に数えず先にロック**し、fire() の時点を新しい活動起点にする
-  (さもないとロック解除後の最初の入力で即再ロックされる無限ループになる)
-- デスクトップのバックエンド・トレイタイマー(close で隠した場合)は併存。操作検知より
-  厳しい方向にしか働かないので残してある
-- 任意設定 `lock_on_close`(既定 off): オンにすると閉じるボタンでトレイに隠した時点で即ロック
-  (デスクトップのみ。ブラウザ版はタブを閉じれば必ずロックされるため対象外)。CBOR キー "lco" で永続化
+## ノード運用機能
 
-## 動画添付の非対応化(2026-12-08)
+- `--register-pow <bits>`: 新規登録に計算証明(`kamelio_delivery::pow`)を要求。
+  ノード発行チャレンジとメールボックス ID に束縛。Register の任意フィールド
+  (`pchallenge`/`pexpiry`/`pnonce`)なので旧ノードは無視する。クライアントは
+  `PowRequired(n)` を受けて自動で解き直す(20 ビット超の要求には応じない。1 回の探索は 15 秒で打ち切り、新しいチャレンジで最大 4 回)
+- `--deny-list <file>`: 運用者の配信拒否(§23.4)。アカウント ID(全公開物)か投稿キー。
+  保管物を TTL 内で隔離し(ジャーナルに隔離状態を記録 — 拒否解除で期限内のものは戻る)、
+  put を `Denied` で拒否、Get/List にも出さない。1 分ごとに再読込
+- PoW の上限はノード・クライアントとも 20 ビット(チャレンジ 60 秒・無通信切断 30 秒の内に
+  遅い端末でも解ける範囲。両者は必ず同じ値にする — ノードが上回ると誰も登録できない)
+- 公式ノードの更新は手元の `ui` で `npm run deploy:node` / `deploy:web` / `deploy` / `deploy:check`
+  (`ui/scripts/deploy.mjs`。SSH でサーバーの `deploy/update-node.sh` を呼ぶ。接続先は環境変数
+  `KAMELIO_SSH`・`KAMELIO_SSH_KEY`・`KAMELIO_NODE`、既定は公式ノードと `~/.ssh/kamelio.key`)。
+  サーバー側の本体は `deploy/update-node.sh`(手順は `docs/update-node.md`)。**サーバーのソースは
+  `git pull` だけで更新する**(2026-12-07、アーカイブで上書きしたソースが pull とぶつかった)。
+  サーバーは読み取り専用の Deploy key で GitHub から取り込む。更新後は手元から
+  `cargo run -p kamelio-net --example checknode -- <ノード>`(読み取りだけ)で対応機能を確かめる
+- Oracle Cloud での公式ノード: `docs/deploy-oracle.md`・`deploy/`。**アプリのシードは
+  IP リテラルか .onion のみ**(`NodeAddr::parse` が DNS 名を受け付けない)
+- **稼働中の公式ノード(2026-12-06 起動)**: `168.138.222.165:9393` /
+  `htglwukw33liftvyseuypeaseutwacxpucgru27n2slxu3z27bu2hrad.onion:9393`
+  — Oracle Always Free、`BUILTIN_SEEDS` 焼き込み済み、PoW 20 有効(PoW 非対応の
+  古いアプリは登録不可)。台帳は docs/official-node.md「稼働中の公式ノード」
 
-- **動画(MP4・WebM)は添付して送れなくなった**(利用者の判断。ノードの容量を圧迫するため)。
-  prepareMedia は内容 sniff で動画を検出して選択時点で断り、accept にも動画を含めない。
-  エンジンの sniff/参照形式は触っていない — **受信済み・他人から届く動画の再生は残す**
-  (送れないだけで、読めなくはしない)。再び有効にする場合は prepareMedia と accept の戻しでよい
 
-## Firefox で画像添付が断続的に失敗する問題(2026-12-09 調査・修正)
+## タイムライン連鎖・招待・PoW/deny-list の基礎設計
 
-- 報告された間欠的な失敗の最有力な原因は、旧 `prepareImage` が **ファイル全体を base64 文字列に
-  読み込み、`Image` 要素でフル解像度デコードしてから canvas で縮小し、`toDataURL` の結果を検査せずに
-  返していた**構造。1 億〜2 億画素級のスマホ写真では base64 文字列・画像要素・デコード済み
-  ビットマップが重なり、Firefox でメモリや画像サーフェスの制約により decode/draw/encode が
-  環境依存で失敗しうる。Firefox 159.0.1 headless で 16000x12000 JPEG を試した限りでは旧経路も
-  成功した(確定的な最小症例ではない)が、サイズ依存・間欠的という報告と一致する構造的欠陥だった
-- 修正は `ui/src/image-prepare.ts`(表示側の `Media.tsx` からは再エクスポート)。`ui/src/image-metadata.ts`
-  で JPEG/PNG/GIF/WebP のヘッダーから寸法と JPEG EXIF orientation を読み、**UA 文字列ではなく
-  実画像による機能検出**で `createImageBitmap` の resize と EXIF 適用を確かめる。対応環境では
-  Blob から `createImageBitmap` に直接縮小させ、2048 → 1024 → 512 の長辺で段階的に再試行する
-  (失敗するより低解像度でも送れる方を優先)。非対応・失敗時は Object URL + `Image` + canvas に
-  落とす。ブラウザが EXIF 回転を適用しないと検出した場合だけ canvas transform で補正し、二重回転を避ける
-- エンコードは `toBlob` を優先し `toDataURL` に落とす。空・不正な data URL は失敗とみなす。
-  JPEG へ合成するときは canvas を先に不透明の白で塗る。さらに `drawImage` が例外なく無描画に
-  なる故障(Firefox のメモリ・ラスター制約)で白紙の valid JPEG を送らないよう、出力 canvas は
-  1 回だけ描いて 1 回だけ読む。白一色でなければ出力自体で描画を検証済みとして受理する。
-  全体が pure white のときだけ、出力と同じ寸法の probe canvas を sentinel 色 `#ff00ff` で塗って
-  同じ描画を 1 回行い、sentinel のままなら無描画または完全に不可視の入力、sentinel 以外に
-  白系と両立しない画素があれば出力側だけの間欠的な無描画とみなして失敗にする。probe 上で
-  白系と両立する画素だけなら入力が白系なので、出力を描き直さず受理する。**全面透明な PNG/GIF/WebP
-  は送信する意味がない不可視入力なので失敗になる**。失敗は日本語で
-  「対応していない形式か、ファイルが壊れている可能性があります」「画像が大きすぎるか、
-  メモリが不足している可能性があります」などにし、friendlyError がそのまま利用者に出せる。
-  フォールバック理由は `reportQuiet(..., "debug")` に残す
-- 小さな PNG/GIF/WebP のそのまま送る経路と GIF のアニメーション保持は残すが、pass-through でも
-  長辺 256 までの probe canvas に描いて alpha 非ゼロの有無を調べ、完全に不可視な画像は拒否する。
-  元ファイルは無変換で返し、アニメーションは先頭フレームで判定する。probe の作成・描画・読み取りが
-  例外などで判定できないときは検査基盤の失敗で正常な添付を落とさないため従来どおり通す。
-  `ui/scripts/test-image-metadata.mjs` は `node --test scripts/test-image-metadata.mjs` で実行
-  (ヘッダー解析・EXIF・縮小寸法の回帰テスト)
+- タイムライン: 著者・端末ごとの同期位置(FeedCursor)を Vault に保存し新着だけを
+  取得する。キーは 著者(32)‖端末(16)‖連番BE(8) の 56 バイトで、ノードは POST の
+  キー長を 56 に限定する(ごみキーで一覧を汚せない)。連鎖判定: Accept/Rebase(欠落
+  越え)/Skip(再掲)/Fork(二重署名、同期停止)。Err(確かめられない)は飛ばさず止める
+  — 欠落と決めつけると後続で起点が書き換わり永久に取りこぼす
+- ListObjects の start は inclusive。ページングは最後のキーに 0x00 を足して進める。
+  古いノードは start を無視するので、クライアントは範囲外を捨て、進めないと分かったら止める
+- **アプリデータの CBOR は Vault ペイロード上限(16 MiB)で読む**。既定 4 MiB だと
+  履歴が増えた Vault が読めず空で上書きされる(損失)。書き込み側は persist 時に
+  enforce_cbor_budget(8 MiB)でタイムライン→グループ→DM の順に古いものを間引く
+- ブロック: セッションの検証鍵指紋(blocked_vks)に加えて session_peer_account の
+  アカウント関連付けでも判定する(開始側セッションは鍵束縛が無いことがあるため)。
+  相手の新規端末は止められない(受信時にアカウントを特定できない。既知の限界)
+- 招待リンク: kamelio://add?a=<id>&n=<node>。リンクのノードは探索専用(lookup_nodes)
+  — 自分の接続先・配送先にはしない。実際に相手を見つけられた場合だけ保存する
+- PoW 登録: SHA-256 先頭ビット、チャレンジはノード発行(事前計算防止)・ID 束縛
+  (流用防止)。クライアントは 15 秒×4 回まで。ノード側エラー文字列のパースに依存
+  している(PowRequired(n) — 型つきエラーは将来のプロトコル課題)
+- deny-list: 対象は TTL 内で隔離し、隔離状態をジャーナルに残す。拒否解除では期限内の
+  ものを配信へ戻し、期限切れは通常どおり落ちる。追記に失敗したら肥大条件を待たず
+  コンパクション(再起動後も同じ隔離状態を再現するため)
 
-## 招待リンクの https URL 化(2026-12-08)
 
-- 招待リンクは `https://kamelio.top/#/add?a=<ID>&n=<ノード>` 形式で発行する
-  (getInviteLink がフロント側で包む。web 版では自分のオリジンを使う)。
-  `#` 以降はサーバーに送られないので kamelio.top にはアカウント ID が見えない
-- `/add` ルート(Add.tsx)は正規の kamelio:// 形式に組み直して `/u/<encodeURIComponent>` に
-  リダイレクトするだけ(ユーザーページがリンクの解釈とフォロー導線を持つ)。
-  未オンボーディング/ロック中は App 側が先に画面を出すが、URL は変わらないので
-  終わるとそのまま /add に戻る(退避は不要)。オンボーディングには招待経由のヒントを出す
-- parse_invite は https://...(/#)/add? 形式も受け付ける(検索欄への貼り付け互換。
-  kamelio:// 形式も引き続き有効)
-- 残課題: デスクトップアプリへの kamelio:// プロトコル登録(OS 連携)は未実装
-
-## DM/グループメッセージの通知(2026-12-08)
-
-- メッセージ受信で通知を出す(これまで投稿系だけで DM/グループには無かった)。
-  会話ごとに 1 件で、id は `dm:{peer_hex}` / `gmsg:{group_hex}`。新しい発言が来たら
-  同じ id を消して入れ直す(push_notif は id 重複を捨てるので更新には retain が必要)
-- 仮の印("unknown:")の相手は actor を空にする(未検証のアカウント帰属を見せない)。
-  ブロックした相手のグループ発言は記録自体しないので通知も無い
-- クリック遷移: dm → /messages、group* → /groups(既存)
-
-## 既読マークの設計(2026-12-08 決定・実装)
-
-- **時刻の水位(watermark)方式**: 会話ごとに「時刻 T まで読んだ」を送り合う。
-  送信者は自分のメッセージの at が相手の水位以下なら既読と表示。グループでは
-  メンバーごとの水位を保持し「既読 n」(現在の自分以外のメンバーのうち、水位が
-  メッセージ at 以上の人数)を出す。退出・除去されたメンバーは数えない
-- 運ばれ方: DM では AppMeta に `wm` を足し、本文なしのメタだけのメッセージを
-  通常の E2EE 経路で送る(v1 の既存フィールドと同じ寛容な拡張)。グループでは
-  下記の平文エンベロープ `{t:"read", wm}` を通常の Sender Keys 経路で送る。
-  制御メッセージは履歴に記録せず、アプリ内通知・OS 通知も出さない。永続化規律は
-  通常メッセージと同じ(暗号化 → Vault 永続化 → 配送)
-- 送信タイミング: 会話画面を開いた時・開いている間に新着があった時。エンジン内の
-  プロセスメモリで会話ごとに 60 秒に 1 回まで間引く。水位は「見た相手の発言の
-  最大 at」で、壁時計そのものは使わない。更新は比較と max だけ(加算しない)
-- 保存: `dm_read`(peer → 水位)と `group_read`(group → member → 水位)を Vault に
-  永続化。両方とも単調増加。DM はフォロー外を受け付けるので、連絡先か端末リストで
-  確かめた送信者だけを `dm_read` に記録し、さらに 256 件 LRU で有界化する(見知らぬ送信者に
-  保存領域を埋めさせない)。確かめる前の水位は `unverified_dm_reads`(CBOR `udr`、256 件)に
-  検証待ちとして残し、DmSender クレームの検証後に `dm_read` へ移す。グループは
-  16 グループ・32 人で有界化する
-- 設定 `read_receipts`(既定オン)で送信だけ止められる。オフでも受信水位の記録と
-  相手から届いた既読表示は続く。既読はオンライン活動を会話相手に明かすため、
-  設定画面にその注意を出す
-- 旧クライアントとの関係: DM の水位は AppMeta なので旧クライアントでは無視される。
-  グループの制御エンベロープは先頭が 0xFF で valid UTF-8 ではないため旧クライアントでは
-  表示されず落ちる(設計時に許容していた制御文の一時表示も起きない)
-- 既読制御は `PollResult.received`(新着本文の件数)に入れない。代わりに
-  `read_receipts_advanced` を立て、フロントはこれでも dmVersion を進めるが
-  トーストの件数には使わない。送信側は「前回送れた水位より進んだときだけ」送り、
-  送信成功後にだけその水位を記録する(間引き時刻の前に水位を確かめる)
-- 受信した水位は `now + MAX_CLOCK_SKEW_SECS` に丸める。グループでは現在の名簿にいる
-  自分以外のメンバーからの水位だけを記録し、名簿更新・メンバー除去のたびに
-  `group_read` を現行名簿へ剪定する(外れたメンバーが 32 人枠を占有しないように)
-
-## グループ平文エンベロープと返信(2026-12-09 実装)
-
-- グループの新規送信は常に版管理つきエンベロープ。先頭 3 バイト `0xFF 'K' '1'` の後に
-  CBOR マップ `{v:1, t:"msg"|"read"}` を置く。msg は `id`(乱数 8 バイトの hex 16 文字)、
-  `body`、任意の `re`(返信参照)を持つ。先頭が合わなければ従来どおり valid UTF-8 だけを
-  平文として扱うので、新旧混在を受けられる。攻撃者入力なので CBOR は上限つきデコードで
-  型・長さ(mid・本文 8192 バイト・抜粋 140 文字)を確かめ、壊れたものは捨てる
-- `id`(mid)は Sender Keys の平文に入るため全メンバーで同じになり、返信参照に使える
-  (DM の外側メッセージ ID は端末ごとに違うので使わない)。返信の `re` には参照先の
-  sender/mid/抜粋/at のスナップショットを入れる。参照先が手元の履歴になくても送受でき、
-  履歴にあれば表示は埋め込み抜粋でなくローカルの原文を使う(悪意あるメンバーの偽造抜粋対策)
-- 旧平文には mid がないため UI は返信アクションを出さない。Vault のグループ履歴にも
-  mid/re を保存し、古いクライアントの CBOR デコードが未知キーを読み飛ばす既存の寛容さに乗る
-- mid はメンバーが使い回せるので、返信送信時の指定は手元の履歴 ID、表示時のローカル解決は
-  sender+mid の組に束縛する。同じ sender+mid の重複受信は無視し、一意に解けないときは
-  埋め込みスナップショットを表示する(攻撃者の本文へ誤解決しない)
-
-## DM/グループ本文の文字数上限(2026-12-09 決定・実装)
-
-- **利用者向けの上限は 1000 文字(拡張書記素クラスタ)**。絵文字の国旗・肌色・ZWJ 連結や
-  結合文字を利用者の感覚どおり 1 文字として数える。フロントは `ui/src/graphemes.ts`
-  (`Intl.Segmenter`)を投稿画面・DM・グループで共用し、残り 20 文字で「残り n 文字」、
-  超過で赤い「n 文字オーバー」を出して送信できなくする
-- エンジンは送信前に二重に検査する: 書記素 1000 文字(`unicode-segmentation` 1.13.3(固定)、
-  2026-06-01 公開の安定版)と、平文本文 8192 バイトの硬性上限。ZWJ 連鎖では 1 書記素が
-  数十バイトになるため文字数だけでは足りない。エラーは日本語
-  「メッセージが長すぎます(1000 文字まで)」などで返す
-- **既読制御・返信スナップショットは利用者の文字数枠に入れない**。DM の既読水位は本文なしの
-  AppMeta、グループの `{t:"read"}` は body を持たない。返信 `re` の抜粋は別フィールドで
-  140 文字に制限され、検査対象は利用者が書いた `body` だけ
-- 受信側は後方互換のため本文 8192 バイトの従来どおりの上限で読む(旧クライアントの
-  1000 文字超のメッセージを読めなくしない)。新規送信だけを 1000 書記素に締める
-
-## OS レベルの通知(2026-12-09 実装)
-
-- エンジンは Vault 永続化に成功した範囲で新しいアプリ内通知(push_notif 経由の全種類)を
-  集め、`os_notifications` イベントでフロントへ渡す。デスクトップ/Android は
-  `tauri-plugin-notification`、ブラウザ版は Web Notification API を App.tsx の 1 箇所で呼ぶ。
-  webview はトレイに隠れていても生きている前提。wasm 側は shim の Emitter が Worker から
-  メインスレッドへイベントを中継する
-- 設定は `notify_os`(通知を表示。既定オン)と `notify_body`(通知に本文を表示。既定オン)。
-  本文を隠すときは「新しいメッセージ」「新しい通知」だけにする。ブラウザの通知許可は
-  利用者操作の中でしか求められないため、通知が有効なら最初の入力で 1 回だけ求める
-- 待ち行列には表示文ではなくアプリ内通知を入れ、drain 時点の `notify_os`・`notify_body`・
-  ミュート/ブロックで評価して表示文を組み立てる。収集時に本文を焼き込まない
-  (後から本文を隠す・ミュートにしても古い表示文が出ないように)
-- 同じ通知 id(会話ごとの `dm:{peer}`・`gmsg:{group}` など)はフロント側で数秒おさえ、
-  連投で OS 通知を連発しない。通知タップでの画面遷移はプラグイン差が大きいので入れず、
-  ブラウザでは window.focus() だけ行う
-- 権限: capabilities/default.json に `notification:default` を忘れない。
-  デスクトップの依存は tauri-plugin-notification 2.3.3(Rust 1.77.2。プロジェクト MSRV 1.89 より古い)
-
-## グループ招待の承認制(2026-12-08)
-
-- **招待は自動参加しない**。受信すると `pending_group_invites`(Vault 永続)に入り、
-  一覧にも出ずシードも配らない。利用者が承認すると mark_seed_pending で配布が始まり
-  一覧に出る。拒否は退出と同じ片付け(leave_group_core: 作成者への通知・墓標・履歴破棄)
-  で、作成者が名簿から外せば以後のメッセージは読めない。
-  コマンド: list_group_invites / accept_group_invite / decline_group_invite
-- **未関連付けセッションでも配布を処理する**(kamelio-client を修正。以前は
-  「返信済みの相手」からの招待しか届かなかった)。関連付けはチャネル相手のアカウントとの
-  一致確かめでしかなく、新規招待の署名検証と作成者鍵の束縛は KIKA 認証済みのチャネル鍵に
-  対して行うので安全性は変わらない。既知グループは名簿登録鍵のみ受理で据え置き。
-  GroupEvent::Invited は inviter を運ぶ
-- **招待者の検証**: 関連付け済み・連絡先なら確かめ済み。返信前の相手なら
-  Claim::GroupInviter(グループ, アカウント, 鍵)を行列に入れ、端末リストで照合してから
-  verified=true。未確かの招待カードには成り済まし警告を出す(確認は拒否しない。利用者が決める)
-- グループのメッセージには発言者のアバターを出す(MemberInfo の avatar を使う)
-
-## グループメッセージングの UI 統合(2026-12-03)
-
-- エンジンコマンド: create_group/list_groups/invite_to_group/send_group_message/
-  get_group_messages。グループの暗号状態はクライアントスナップショット(Vault)に
-  入るため永続化規律は DM と同じ「組み立て → persist_vault → 配送」
-- **招待は新メンバーにシードつき配布(roster_only=false)、既存メンバーに名簿更新
-  (roster_only=true)を送る**。名簿更新を怠ると既存メンバーが新メンバーの署名を
-  検証できない
-- **招待された側は自分のシードを配布しないと他メンバーに検証してもらえない**。
-  Invited イベントで `pending_seed_groups`(Vault 永続)にフラグを立て、
-  poll 末尾の `process_pending_seed_distributions` で配布する
-- 発見は `discover_peer_devices`(send_dm と共用。PeerJob に vk_bytes を持つ)
-- **開始側セッションの鍵束縛**: KIKA の開始側は相手の検証鍵をトランスクリプト
-  から得られないため、束縛がないと相手からのグループ制御を処理できない。
-  暗号化時に `bind_job_session_vks` で端末リスト検証済みの鍵を束縛する(冪等。
-  send_dm でも行う — DM 開始済みの相手から招待が来る経路)
-- **シード配布の再送**: 招待された側は `pending_seed_groups`(構造体、Vault
-  永続)で管理。名簿更新との順序逆転で受信側が捨てることがあるため、全員への
-  配布成功を 8 ラウンド重ねてから完了とする(重複配布は受信側で no-op と
-  kamelio-group が保証)。間隔は未成功時 15 分・成功後 1 時間、7 日で打ち切り
-  (それまでにオンラインに戻らないメンバーは v1 では回復できず再招待が必要)
-- v1 の限界(ライブラリ由来): 配布の順序逆転は処理できない(再送で緩和するのみ)。
-  作成者のみがメンバー管理できる。UI からの除去・退出は未配線
-- 既存メンバーへの名簿更新は招待時の一度きり(相手の発見に失敗すると届かない)。
-  メールボックスは store-and-forward なので相手がオフラインなだけなら問題ないが、
-  発見自体に失敗した場合は**同じ相手を再招待**すると再送される(既メンバーの
-  追加はスキップされるが配布は送られる設計)
-- 既知の残課題: 暗号化ループが途中で失敗した場合、成功分のセッション状態は
-  進んだまま永続化されずに次の操作を待つ(send_dm 由来の既存パターン。
-  クラッシュが挟まるとラチェット巻き戻りの窓がある。将来的には部分失敗でも
-  即座に永続化する)
-
-## タイムライン同期・ブロック・招待(2026-12-05)
+## タイムライン同期・ブロック・招待
 
 - タイムラインは著者・端末ごとの同期位置 `FeedCursor`(Vault 永続)から新着だけを取る。
   キーの存在は `ListObjects` の `start`(任意フィールド。古いノードは無視して先頭から
@@ -410,56 +257,8 @@ cargo audit                               # 依存変更時(install: cargo insta
   結果を捨てる(別アカウントの Vault に混ぜない)。取得の失敗(通信)は欠落と区別し、
   欠落扱いで飛ばさない(次回に再試行)
 
-## ノード運用機能(2026-12-05)
 
-- `--register-pow <bits>`: 新規登録に計算証明(`kamelio_delivery::pow`)を要求。
-  ノード発行チャレンジとメールボックス ID に束縛。Register の任意フィールド
-  (`pchallenge`/`pexpiry`/`pnonce`)なので旧ノードは無視する。クライアントは
-  `PowRequired(n)` を受けて自動で解き直す(20 ビット超の要求には応じない。1 回の探索は 15 秒で打ち切り、新しいチャレンジで最大 4 回)
-- `--deny-list <file>`: 運用者の配信拒否(§23.4)。アカウント ID(全公開物)か投稿キー。
-  保管物を TTL 内で隔離し(ジャーナルに隔離状態を記録 — 拒否解除で期限内のものは戻る)、
-  put を `Denied` で拒否、Get/List にも出さない。1 分ごとに再読込
-- PoW の上限はノード・クライアントとも 20 ビット(チャレンジ 60 秒・無通信切断 30 秒の内に
-  遅い端末でも解ける範囲。両者は必ず同じ値にする — ノードが上回ると誰も登録できない)
-- 公式ノードの更新は手元の `ui` で `npm run deploy:node` / `deploy:web` / `deploy` / `deploy:check`
-  (`ui/scripts/deploy.mjs`。SSH でサーバーの `deploy/update-node.sh` を呼ぶ。接続先は環境変数
-  `KAMELIO_SSH`・`KAMELIO_SSH_KEY`・`KAMELIO_NODE`、既定は公式ノードと `~/.ssh/kamelio.key`)。
-  サーバー側の本体は `deploy/update-node.sh`(手順は `docs/update-node.md`)。**サーバーのソースは
-  `git pull` だけで更新する**(2026-12-07、アーカイブで上書きしたソースが pull とぶつかった)。
-  サーバーは読み取り専用の Deploy key で GitHub から取り込む。更新後は手元から
-  `cargo run -p kamelio-net --example checknode -- <ノード>`(読み取りだけ)で対応機能を確かめる
-- Oracle Cloud での公式ノード: `docs/deploy-oracle.md`・`deploy/`。**アプリのシードは
-  IP リテラルか .onion のみ**(`NodeAddr::parse` が DNS 名を受け付けない)
-- **稼働中の公式ノード(2026-12-06 起動)**: `168.138.222.165:9393` /
-  `htglwukw33liftvyseuypeaseutwacxpucgru27n2slxu3z27bu2hrad.onion:9393`
-  — Oracle Always Free、`BUILTIN_SEEDS` 焼き込み済み、PoW 20 有効(PoW 非対応の
-  古いアプリは登録不可)。台帳は docs/official-node.md「稼働中の公式ノード」
-
-## フェーズ 0/1(タイムライン同期・ブロック・招待リンク・PoW・deny-list)の設計
-
-- タイムライン: 著者・端末ごとの同期位置(FeedCursor)を Vault に保存し新着だけを
-  取得する。キーは 著者(32)‖端末(16)‖連番BE(8) の 56 バイトで、ノードは POST の
-  キー長を 56 に限定する(ごみキーで一覧を汚せない)。連鎖判定: Accept/Rebase(欠落
-  越え)/Skip(再掲)/Fork(二重署名、同期停止)。Err(確かめられない)は飛ばさず止める
-  — 欠落と決めつけると後続で起点が書き換わり永久に取りこぼす
-- ListObjects の start は inclusive。ページングは最後のキーに 0x00 を足して進める。
-  古いノードは start を無視するので、クライアントは範囲外を捨て、進めないと分かったら止める
-- **アプリデータの CBOR は Vault ペイロード上限(16 MiB)で読む**。既定 4 MiB だと
-  履歴が増えた Vault が読めず空で上書きされる(損失)。書き込み側は persist 時に
-  enforce_cbor_budget(8 MiB)でタイムライン→グループ→DM の順に古いものを間引く
-- ブロック: セッションの検証鍵指紋(blocked_vks)に加えて session_peer_account の
-  アカウント関連付けでも判定する(開始側セッションは鍵束縛が無いことがあるため)。
-  相手の新規端末は止められない(受信時にアカウントを特定できない。既知の限界)
-- 招待リンク: kamelio://add?a=<id>&n=<node>。リンクのノードは探索専用(lookup_nodes)
-  — 自分の接続先・配送先にはしない。実際に相手を見つけられた場合だけ保存する
-- PoW 登録: SHA-256 先頭ビット、チャレンジはノード発行(事前計算防止)・ID 束縛
-  (流用防止)。クライアントは 15 秒×4 回まで。ノード側エラー文字列のパースに依存
-  している(PowRequired(n) — 型つきエラーは将来のプロトコル課題)
-- deny-list: 対象は TTL 内で隔離し、隔離状態をジャーナルに残す。拒否解除では期限内の
-  ものを配信へ戻し、期限切れは通常どおり落ちる。追記に失敗したら肥大条件を待たず
-  コンパクション(再起動後も同じ隔離状態を再現するため)
-
-## SNS 機能の拡張(2026-12-06: 返信・反応・通知・添付・端末リンク)
+## SNS 機能: 返信・反応・通知・添付・端末リンク
 
 エンジンは `ui/src-tauri/src/engine/` のサブモジュールに分けた(`social.rs` 投稿の拡張・
 通知・ユーザーページ・検索、`media.rs` 添付、`devices.rs` 複数端末とリンク、
@@ -527,7 +326,8 @@ cargo audit                               # 依存変更時(install: cargo insta
   (画面に実機とモックの二重経路を持たない)。`format.ts` の時刻関数は**秒**を受け取る
   (以前 `*1000` して渡していた箇所があり日付が壊れていた)
 
-## みんなの投稿(2026-12-07)
+
+## みんなの投稿
 
 - 投稿者が掲載を選んだ投稿は `PublicPost.visibility = "listed"`(署名の内側。第三者は他人の投稿を
   載せられない)。アプリの設定 `list_publicly`(Vault の `lpub`、**既定でオン**)で決まり、
@@ -558,7 +358,7 @@ cargo audit                               # 依存変更時(install: cargo insta
   先頭ページを取り直してから返信を集める
 - 既知の限界: アカウントは無料で作れるので、多数アカウントの連投は著者あたりの上限と deny-list で
   抑えるだけ。一覧はノードごと(別ノードの投稿は混ざらない)
-- **表示名が身元公開の前提**(2026-12-08 に利用者報告で判明): エンジンの周期再公開は
+- **表示名が身元公開の前提**(2026-12-08 に報告で判明): エンジンの周期再公開は
   `profile_name` が空だと丸ごとスキップする(無駄な通信を出さない設計)ため、名前を一度も
   設定しなかったアカウントはルート鍵・端末リストがノードに届かず、「みんな」に投稿しても
   ノードが署名を確かめられず永遠に載らない。対策としてアカウント作成時は名前の入力を必須化
@@ -568,7 +368,8 @@ cargo audit                               # 依存変更時(install: cargo insta
   **すでに名前なしで作ってしまった利用者は、プロフィール画面で名前を一度設定すれば
   公開が始まり以後の投稿が載る**
 
-## Twitter 相当の機能(2026-12-07: 削除・メンション・引用・フォロワー・スレッド・固定・ヘッダー・ミュート・リスト・おすすめ・検索・反応数・動画)
+
+## Twitter 相当の機能(削除・メンション・引用・ミュート・リスト・検索など)
 
 本体は `ui/src-tauri/src/engine/extras.rs`(削除・フォロワー・固定/ヘッダー・ミュート・リスト・おすすめ)と
 social.rs。匿名性のため、誰が誰をフォロー/ミュート/リストに入れたかはノードに置かない。
@@ -712,182 +513,302 @@ social.rs。匿名性のため、誰が誰をフォロー/ミュート/リスト
 - e2e: `e2e_notices_followers_delete_and_pin`(非フォロワーの反応通知・数・検索・フォロー/解除・削除・固定)、
   `e2e_repin_keeps_like_counts_in_profile_data`(再固定後の反応数)
 
-## 自動更新とリリース(2026-12-09 実装)
 
-- **Windows デスクトップ**: `tauri-plugin-updater` を使う。`https://kamelio.top/updates/latest.json`
-  を起動時と 24 時間ごとに確認し、新しい版があればバックグラウンドでダウンロードと署名検証まで行う。
-  インストールは利用者が「再起動して適用」を選んだときだけ。確認・ダウンロードの失敗は
-  コンソールに debug レベルで残すだけで、利用者に出さない(次回の確認に委ねる)。UI は
-  `ui/src/updates.ts` と `ui/src/components/UpdateNotice.tsx`、設定画面に現在版と「今すぐ確認」がある
-- **Android**: updater プラグインはモバイル非対応なので登録しない(`cfg(not(any(target_os = "android", target_os = "ios")))`)。
-  Android はフロントで `latest.json` を取り semver 比較だけ行い、案内とブラウザで開く導線を出す。
-  アプリ内インストールはしない。`android_url` が manifest にあればその APK、なければ `/updates/` の
-  ダウンロードページを開く
-- **ブラウザ版**: 更新機構なし。`dist-web` はデプロイで常に最新。updater/opener は動的 import で、
-  web/mock 実行時には読み込まない。コマンド一致テストを維持するためエンジンコマンドは増やしていない
-- `latest.json` は Tauri updater v2 の静的 JSON。`platforms.windows-x86_64.signature/url` に加えて、
-  kamelio 独自の任意フィールド `android_url` を置ける(Tauri updater は未知フィールドを無視する)。
-  **signature と pubkey は base64 化した minisign box**(updater が base64 デコードして
-  minisign の untrusted comment ごと読む)。現在の tauri signer が作る `.sig` / `.pub` は既にその
-  base64 文字列なので内容をそのまま使い、平文の minisign box だけを base64 化する。base64 を二重に
-  かけないこと。release.mjs が両形式を正規化してこの形で作る。`requireSignedVersion: true` なので、署名は必ず `--app-version` で manifest の版に束縛する
-- 署名検証を有効にするには `ui/src-tauri/tauri.conf.json` の `plugins.updater.pubkey` に実際の公開鍵が必要。
-  実装時点は `KAMELIO_UPDATER_PUBLIC_KEY_PLACEHOLDER` のままなので、開発ビルドでは更新確認は静かに失敗する
-  (仕様どおり無視される)。初回リリース時に `npm run release` が鍵を生成し、正しい値へ書き換える。
-  公開鍵の変更はリリース後にコミットする
-- 秘密鍵は既定 `~/.kamelio/kamelio.updater.key`(公開鍵は `.pub`)。パスワード付きで保管し、絶対に
-  リポジトリへ入れない。`.gitignore` に `*.updater.key` / `*.updater.key.pub` / `ui/release-dist/` /
-  `ui/release-input/` を登録済み。紛失すると既存利用者へ署名付き更新を配れない
-- 依存版は `ui/src-tauri` の `rust-version = "1.89"` を壊しにくい `tauri-plugin-updater 2.12.0` /
-  `tauri-plugin-opener 2.5.5` に固定する。updater は `default-features = false` + `rustls-tls` /
-  `system-proxy` で、legacy zip 対応だけを外している(v2 の Windows 更新は zip ではなく署名済み
-  installer 本体を配る。zip crate の既知脆弱性を依存に入れない)
+## 分散モデレーション基盤
 
-### リリース手順(実行前に利用者へ確認)
-
-1. `ui/package.json`・`ui/package-lock.json`・`ui/src-tauri/tauri.conf.json`・
-   `ui/src-tauri/Cargo.toml` の version を同じ semver に上げる。release.mjs は揃っていないと止まる
-2. 必要ならリリースノートを用意し、手元の `ui` で `npm run release -- --notes-file <path>`。
-   ノートを省略すると `kamelio X.Y.Z を公開しました。` になる。`--skip-upload` でローカル生成だけにできる
-3. 初回は対話的に `tauri signer generate` を実行し、秘密鍵へパスワードを付ける。2 回目以降は
-   `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` を使うか対話入力する
-4. Windows インストーラは `tauri build --bundles nsis` が署名付きで作る。`createUpdaterArtifacts: true` は v2 では通常のインストーラ本体(`bundle/nsis/*-setup.exe`)に
-   直接 `.sig` を作る。`nsis-updater` と `*-setup.nsis.zip` は legacy の `v1Compatible` 用なので使わない(updater の zip feature は
-   脆弱性のある zip crate を引くため無効化してある)。`.sig` が無いか版に束縛されていない場合は `tauri signer sign --app-version` で作り直す
-5. Android APK を配る場合は、別途署名済み APK を `ui/release-input/android/` に 1 つ置いてから
-   release.mjs を実行する(Android の署名設定はこのスクリプトでは扱わない)。見つかれば
-   `kamelio_<version>_android.apk` として同梱し、`android_url` とダウンロードページに載る
-6. アップロードは SSH で `/tmp` に送り、`/opt/kamelio/updates` を丸ごと入れ替える
-   (前の版は `/opt/kamelio/updates.prev`)。接続情報は deploy.mjs と同じく
-   `ui/scripts/deploy.local.json` / `KAMELIO_SSH` / `KAMELIO_SSH_KEY`
-
-### /updates/ の公開設定(サーバーでは初回だけ)
-
-現在の公開 HTTPS は Caddy なので、通常は `/etc/caddy/Caddyfile` を次の形にする
-(`handle_path` が `/updates` を削ってから `/opt/kamelio/updates` を見る):
-
-```caddy
-kamelio.top {
-    redir /updates /updates/ 308
-    handle_path /updates/* {
-        root * /opt/kamelio/updates
-        file_server
-        header Access-Control-Allow-Origin "*"
-        header /latest.json Cache-Control "no-store"
-    }
-
-    reverse_proxy 127.0.0.1:9393
-}
-```
-
-反映は `sudo systemctl reload caddy`。CORS は Android WebView からの `fetch` のために必要
-(Windows の updater は Rust 側なので CORS を見ない)。
-
-nginx で配る場合の相当設定(Caddy と 443 を同時に使わない):
-
-```nginx
-location = /updates { return 301 /updates/; }
-location /updates/ {
-    root /opt/kamelio;
-    add_header Access-Control-Allow-Origin "*" always;
-    autoindex off;
-    try_files $uri $uri/ =404;
-}
-location /updates/latest.json {
-    root /opt/kamelio;
-    add_header Access-Control-Allow-Origin "*" always;
-    add_header Cache-Control "no-store" always;
-    try_files $uri =404;
-}
-# それ以外は既存どおり kamelio-node へ reverse proxy する
-```
-
-設定後は `curl -i https://kamelio.top/updates/latest.json` が JSON を返すことを確かめる。
-release.mjs の公開確認が失敗する場合は、ファイルのアップロードより先にこの配信設定が必要。
-
-## ブラウザ版・Android 版(2026-12-06)
-
-1 つのエンジン(`ui/src-tauri/src` の `app.rs` と `engine/`)を 3 つの形で配る。
-
-- **デスクトップ**: Tauri。`lib.rs` が `mod engine; mod platform; include!("app.rs")` と
-  `run()`(Builder)を持ち、`main.rs` は `kamelio_app_host_lib::run()` を呼ぶだけ
-- **Android**: 同じ `lib.rs`(`#[cfg_attr(mobile, tauri::mobile_entry_point)]`)。
-  `ui/src-tauri/gen/android` は `npx tauri android init` の生成物。ビルドは
-  `npx tauri android build --apk --target aarch64 --target x86_64`(環境変数 ANDROID_HOME・
-  NDK_HOME・JAVA_HOME が必要)。Tor の保存先は Android に既定が無いので
-  `kamelio_tor::tor::set_storage_root(<データ>/tor)` を `cfg(mobile)` で設定する
-  (デスクトップで呼ぶと既存のオニオンサービスの鍵の場所が変わりアドレスが変わる)
-- **ブラウザ版**: `ui/src-web`(独立ワークスペース、wasm32)が `#[path]` で engine.rs を、
-  `include!` で app.rs を取り込み、WebAssembly にして Web Worker で動かす
-  (`npm run build:web` → `ui/dist-web`)。共有コードの `tauri::{State, AppHandle, Manager,
-  command}` は `tauri = { package = "kamelio-tauri-shim" }` の代替が解決する
-  (`#[command]` は JSON 引数の包み `__web_cmd_<名前>` を生成、`generate_handler!` が振り分け)
-
-共有コードの約束:
-
-- **ファイル・時刻・スレッド・ノード接続は必ず `crate::platform` を通す**(`std::fs`・
-  `SystemTime::now`・`thread::spawn`・`NodeClient::connect` を直接使わない)。ネイティブは
-  `ui/src-tauri/src/platform.rs`、ブラウザ版は `ui/src-web/src/platform.rs`(同じ名前・型)。
-  `std::time::Instant` は wasm32 で panic するので、コアクレートは `web_time::Instant`
-- ブラウザ版だけの分岐は `#[cfg(kamelio_web)]`(src-web の build.rs が立てる。wasm32 か
-  どうかではない)。ノードホスティング(`engine/hosting.rs`)はネイティブのみで、ブラウザ版は
-  engine.rs の代替(`supported: false`)。engine のテストは `cfg(all(test, not(kamelio_web)))`
-- engine の子モジュールは `#[path = "engine/x.rs"]` で明示する(`#[path]` で取り込まれた
-  ファイルは子モジュールの探索位置が変わる)
-- `spawn` はブラウザ版では後回しのキュー(コマンドの応答後に `kamelio_run_deferred` が実行)。
-  `thread::scope` の並行処理は `cfg(kamelio_web)` で逐次にする
-
-ブラウザ版の設計:
-
-- **保存**: OPFS のファイル 2 つ(`store-a.bin`/`store-b.bin`)を Worker が同期アクセス
-  ハンドルで開き、Rust 側が追記型の仮想ファイルシステムにする(記録ごとに SHA-256 の
-  検査値、壊れた末尾は切り詰め、肥大したら反対側に書き直して見出しで切り替え)。
-  **書き込みは flush の成功を確かめてから返す**(永続化規律)。同期ハンドルは同時に 1 つしか
-  開けないので 2 つ目のタブは起動しない(単一インスタンスの保証)。OPFS は安全な
-  コンテキスト(HTTPS か localhost)でしか使えない
-- **通信**: ノードは同じポートで HTTP/1.1 も受ける(`kamelio_net::http`。先頭バイトが英大文字
-  なら HTTP、フレームは長さ 2 MiB 以下なので先頭 0x00)。`POST /rpc` の本文と応答は TCP と
-  同じフレーム 1 つ。Worker は同期 XHR(Content-Type なしの単純リクエスト)で呼ぶ。
-  HTTPS のページから http:// のノードは呼べないので、配信元ノードが `--gateway` で中継する
-  (`/rpc?to=IP:ポート`。中継先は公開 IP のみ、本文は Request として検査してから送る)。
-  `GET /kamelio-node.json` で中継の可否・分離モード・`--advertise` のアドレスを知らせ、
-  ブラウザ版は配信元ノードをシードにする
-- **Tor は使えない**(onion/strict は選べない。.onion のノードには接続しない)。ノードにもなれない
-- 配信: `kamelio-node <addr> --web-root ui/dist-web [--gateway]`。本番は HTTPS の
-  リバースプロキシの後ろに置く(OPFS と混在コンテンツの制約)。プロキシは同じホストに置く
-  (送信元ごとの同時接続上限 16 はループバックだけ対象外。別ホストのプロキシだと全利用者が
-  1 つの送信元として数えられる)。**ブラウザ版は配信元が
-  JS を差し替えられる**(Web で E2EE を配る一般的な限界)。信頼できるノードから開くこと
-- **検証**: `kamelio-node 127.0.0.1:9494 --web-root ui/dist-web --gateway-private --web-isolated`
-  (`--web-isolated` で公式シードを使わない — 付け忘れると検証が公式ノードに届く)。
-  Chrome を `--headless=new --remote-debugging-port=… --user-data-dir=<一時>` で開いて CDP で
-  操作する(Edge は新しいプロファイルでも Windows のアカウントで自動サインインするので避ける)。
-  localStorage の `kamelio-debug` を `"1"` にすると `__kamelioDebug.invoke(cmd, args)` で
-  コマンドを直接呼べる
-- 必要なツール: rustup の `wasm32-unknown-unknown` と `wasm-bindgen-cli 0.2.130`
-  (Cargo.toml の wasm-bindgen と同じ版)。PATH 先頭の別の Rust に wasm32 が無いことがある。
-  `rustup run stable cargo` でも cargo は PATH の rustc を呼ぶので、`scripts/build-wasm.mjs` は
-  `rustup which` で stable の cargo と rustc を求め、`RUSTC` で rustc を明示する。別の rustc で
-  途中まで作った `ui/src-web/target` が残ると E0514(incompatible version of rustc)になるので消す
-
-既知の限界: 連絡先でない相手からの DM は、相手を連絡先に足すまで会話一覧に出ない
-(送信者のアカウントを受信時に特定できないため。仮の印 `unknown:<端末鍵>` で保存し、
-連絡先に足したときに会話へ移す。以前は再起動で消えていた)。
-
-## Windows/git-bash 注意
-
-- **PATH 上で `C:\Program Files\Rust stable MSVC 1.96\bin` のスタンドアロン rustc が
-  rustup より先に来る**ため、素の `cargo` は rustc 1.96 を使う。これは wasm32 ターゲットを
-  持たず、wasm ビルドが「can't find crate for core/std」で失敗する。ホスト向けビルドは
-  通るので気付きにくい。wasm ビルド・web デプロイ時は必ず:
-  `RUSTC="C:\Users\zokku\.rustup\toolchains\stable-x86_64-pc-windows-msvc\bin\rustc.exe" rustup run stable cargo ...`
-  (rustup の stable = 1.100.1。wasm32 ターゲットはこちらにのみインストール済み)
+- 仕様は `docs/spec/moderation.md`。オブジェクト種別は `objkind::MOD_LIST = 8`
+  (key = account_id 32B)と `objkind::MOD_FLAG = 9`
+  (key = account_id 32B || SHA-256(envelope) 32B)。ノードは意味を理解しないが、
+  ModFlag についてはキー長・内容ハッシュの一致・版 1 固定だけを検査し、
+  同一内容の再公開を期限延長として扱う immutable 経路に入れる
+- `PublicPost` は任意 `cw` を持つ。未知の body キーは意味づけせず `extra_fields`
+  に保持し、deterministic 再エンコードの署名入力を変えないこと(落とすと将来の
+  正当な投稿の署名検証に失敗する)
+- ModList はルート鍵署名。v1 実装では add/del を累積した編集操作集合を各版に
+  保持し、現状態は累積 add から累積 del を引く(del 優先)。一度 del に入った対象は
+  再 add しても効かないため、自分のリストでは入力エラーにする。容量 4096 は
+  累積表現を載せる各版の上限であり、実質そのリスト全体の操作数上限になる
+- `Client::prepare_mod_list_update` / `prepare_mod_list_renewal` は状態と seq を
+  前進させる。`distribute_mod_list` の前に必ず export_state → Vault 永続化を
+  完了させること(§15.7)。変更のない更新は `Ok(None)`
+- ModFlag は端末鍵署名(ルート鍵の用途を広げない)。検証は対象アカウントの
+  検証済み端末リストに対して `verify_mod_flag_with_device_list` で行う。
+  `fetch_verified_mod_flags` は端末リスト取得・署名検証・新しい順 4096 件までをまとめる。
+  取得は 1 件 8 KiB・総受信 32 MiB で有界化し、不正で捨てるオブジェクトも受信バイトに計上する
+- 表示判定は UI 非依存の `apply_moderation`。入力のフラグは直接フォローだけの
+  信頼集合に絞り、署名検証済みのものだけを渡す。優先度は自分のブロック →
+  購読 ModList → cw → 投稿フラグ → アカウントフラグ
+- エンジン統合は `ui/src-tauri/src/engine/moderation.rs`。判定はキャッシュに
+  焼き付けず、`visible_post_info` が表示経路ごとに Vault 内の購読状態・検証済み
+  フラグ・CW から再計算する。Hidden は一覧から落とし、Fold は `PostInfo.moderation`
+  に乗せる。タイムライン同期ではフォロー中アカウントの ModFlag を端末リストで
+  検証して Vault に保持する(著者あたり 1024・全体 4096、新しい順。フォローを
+  外した著者の分は信頼集合から外れるので保持しない)
+- 購読先は Vault AppData に 32 件まで保存する。購読先の ModList は全応答ノードの
+  うち最も新しい検証済み版を選び、同じ seq で内容が違うものは競合として採用しない。
+  v1 は累積表現なので最新版だけから現状態を再構成できる。巻き戻しゲートを通した版だけを
+  Vault に書き、ネットワーク待ちの後は世代を確認してから書く
+- 自分の ModList の更新は `prepare_mod_list_update` → export_state → Vault 永続化 →
+  `distribute_mod_list`。変更はバックグラウンドで公開し、失敗しても定期の
+  `prepare_mod_list_renewal` が現状態全体を載せた新版で追いつかせる。ModFlag は
+  不変でクライアント状態を進めないが、公開操作なので同じく永続化してから put する
+- 埋め込みノードへの deny 適用は自分のノードだけ。account は従来どおりキー接頭辞、
+  post は post_id の別名空間で照合する(`post_id` は投稿者が任意に選べるので、
+  32 バイトの生値をアカウント ID の接頭辞に混ぜてはいけない。混ぜると投稿 1 件の
+  deny が他人のアカウント deny に化ける)。既知の設計判断として仕様にも明記した。
+  差分がないときは `set_denied_objects` を呼ばない
+- UI は composer の「閲覧注意」、PostCard の折りたたみ/フラグ作成、設定の
+  ModList 管理セクション。フラグは公開発言であることを確認文に出し、自分の投稿には
+  メニューを出さない
 
 
+## いいね・リポストの端末間収束
 
-- ヒアドキュメントはファイルを途中で切ることがある。パッチは write ツールで
-  スクリプトを書いて python で実行する
-- バッククォートはシェルに解釈される。パッチ文字列に含めないかシングルクォートで囲む
+- 反応の手元の状態は `my_like_ops` / `my_repost_ops`(対象ごとの最終操作。`ReactionOp`
+  = 対象・on/off・スタンプ(投稿時刻, 連番, 端末))。以前の `my_likes` / `my_reposts`
+  (キーだけの一覧)は CBOR 読み込み時に時刻 0 の「つけた」操作として移行する
+  (本物の操作は必ず時刻を持つのでそちらが勝つ)
+- いいね・リポストは署名つき公開投稿の参照なので、リンク済みの他端末の操作も
+  タイムライン同期で届く。同期適用のたびに自分の投稿(timeline+inbound)を走査して
+  操作をマージし(`social::merge_own_reaction_ops`)、スタンプの新しい操作が勝つ
+  (ノードの反応集計と同じ順序。同値は端末の順で決めうち)。これで端末間で状態が
+  収束し、別端末でもういいね済みの投稿を重ねていいねできない(no-op になる)
+- ローカルの反応は publish の critical section 内で投稿のスタンプつきでマージする
+  (`PostLocalUpdate` は `&CachedPost` を受け取る)
+- 操作は投稿とは独立に永続化するので、キャッシュ(MAX_TIMELINE_CACHE 件)から
+  反応の投稿が落ちても状態は残る。上限 MAX_REACTIONS 件/種類で古いスタンプから落ちる
+- 既知の受容: 解除された端末の操作は既にマージ済みなら残る(履歴を持たないので
+  1 つ前の操作には戻せない。投稿は端末リストから外れると掃除されるが操作の状態は残る)
+
+
+## 投票
+
+- 仕様は `docs/spec/poll.md`。投票定義は公開投稿 body の署名済み `poll` キー
+  (選択肢 2〜4 件・各 50 字以内・空/重複なし、`end` は `created_at` より後かつ 14 日以内)。
+  制約違反は意味的に無効だが、wire 値は `extra_fields` に残して再エンコード時の署名入力を変えない
+- 投票は空本文の公開投稿で `vt:<投稿キー>:<選択>` を参照する。選択は 0 始まり、昇順・重複なしの
+  カンマ区切り。参照の解析は厳格に行い、不正形式は投票として数えない。
+  **本文のある投稿の `vt:` は集計しない**(投稿形状の強制)。`<投稿キー>` は対象の
+  canonical key(連番の leading zero 拒否、投票発行時は見つけた投稿の実キーを使う)
+- 集計はクライアント側。アカウントごとに**署名済み `(created_at, device_sequence)`**
+  のスタンプ順で最後の一票だけを数える(表示用 clamp 時刻・ノード key 連番は使わない。
+  CachedPost は両方を保持し、Vault の旧データは ca=at・ds=key_seq-1 で補完)。
+  終了時刻ちょうどは有効・超過は無効。単一選択の投票で複数選択、範囲外の選択は除外する。
+  永続化時の poll 再検証も署名済み created_at で行う
+- **削除は取消し**(いいねと同じ意味)。VoteOp は投票投稿の post key を持ち、
+  その投稿が `dl:` で削除されたら自分の集計からも外れる。VoteOp は対象ごと最新 4 件まで保持し、
+  最新が削除・end 超過・不正なら 1 つ前の有効投票に戻る。Vault の旧 VoteOp(post key なし)は
+  削除連動できないため引き継がない(読み捨て。再投票すればよい)
+- 通知経路の投票フラッド対策: vt: 通知は対象が実在する poll と確かめたものだけ inbound に入れる。
+  inbound は投票レーン(著者×対象・対象ごと・総数の cap)と非投票を分け、投票洪水で他の反応を
+  押し出さない。pending_claims もフォロー外の notice 著者ごと・未知 notice 総数を制限し、
+  follow/DM/招待のレーンを守る(「クライアントの相手由来状態は有界」の延長)
+- 自分の投票は `VoteOp` として `my_vote_ops` に永続化し、リンク済み端末の自分の投票投稿も
+  `merge_own_reaction_ops` でマージする(いいね・リポストと同じ端末間収束)。投票は publish の
+  critical section 内で終了時刻と選択を再検査する
+- 投票だけの投稿はタイムライン一覧に出さない。結果は自分が投票するまで隠し、終了後は結果だけを表示する。
+  返信・引用には投票を載せず、投票つき投稿は編集できない。ミュート語句は本文だけでなく投票選択肢にも適用する
+- ブックマークは poll・署名済みスタンプを保存する。poll 不明の旧ブックマークは確定扱いせず、
+  表示・投票ともにまずネットワークから取り直す(届かなければ表示だけ写しに戻る)
+- **受容リスク(docs/spec/poll.md「信頼モデルと限界」)**: created_at は署名者の
+  自己申告で、改造クライアントは backdating・終了前署名の遅延公開で締切を実質破れる
+  (受信時刻証明がない分散システムの限界)。「1 アカウント 1 票」はシビルに対して成立せず、
+  集計は信頼グラフ内で同期できた範囲の目安。コードでは対策せず、仕様書に正直に記載して受容
+- 回帰テスト: `votes_converge_across_linked_devices`、
+  `votes_count_latest_valid_action_per_account`、
+  `votes_multi_selection_and_own_operation_overlay`、
+  `vote_ops_and_cached_poll_roundtrip`、`poll_validation_bounds`、
+  `public_post_poll_encoding_and_lenient_decode`、`muted_words_include_poll_options`、
+  `votes_order_by_signed_device_sequence_not_key_seq`、
+  `own_vote_deletion_and_after_end_operations_fall_back`、`votes_ignore_non_empty_body`、
+  `inbound_vote_quotas_keep_lanes_bounded`、`inbound_vote_lane_prefers_followed_authors`、
+  `claim_queue_notice_flood_does_not_evict_protected_lanes`、
+  `legacy_bookmark_marks_poll_unknown_and_legacy_vote_op_is_dropped`、
+  `vote_reference_uses_canonical_post_key`、`vote_deletion_falls_back_to_previous_vote`、
+  `noticed_vote_to_non_poll_is_not_stored`、`future_dated_poll_survives_restart`
+
+
+## グループメッセージングの UI 統合
+
+- エンジンコマンド: create_group/list_groups/invite_to_group/send_group_message/
+  get_group_messages。グループの暗号状態はクライアントスナップショット(Vault)に
+  入るため永続化規律は DM と同じ「組み立て → persist_vault → 配送」
+- **招待は新メンバーにシードつき配布(roster_only=false)、既存メンバーに名簿更新
+  (roster_only=true)を送る**。名簿更新を怠ると既存メンバーが新メンバーの署名を
+  検証できない
+- **招待された側は自分のシードを配布しないと他メンバーに検証してもらえない**。
+  Invited イベントで `pending_seed_groups`(Vault 永続)にフラグを立て、
+  poll 末尾の `process_pending_seed_distributions` で配布する
+- 発見は `discover_peer_devices`(send_dm と共用。PeerJob に vk_bytes を持つ)
+- **開始側セッションの鍵束縛**: KIKA の開始側は相手の検証鍵をトランスクリプト
+  から得られないため、束縛がないと相手からのグループ制御を処理できない。
+  暗号化時に `bind_job_session_vks` で端末リスト検証済みの鍵を束縛する(冪等。
+  send_dm でも行う — DM 開始済みの相手から招待が来る経路)
+- **シード配布の再送**: 招待された側は `pending_seed_groups`(構造体、Vault
+  永続)で管理。名簿更新との順序逆転で受信側が捨てることがあるため、全員への
+  配布成功を 8 ラウンド重ねてから完了とする(重複配布は受信側で no-op と
+  kamelio-group が保証)。間隔は未成功時 15 分・成功後 1 時間、7 日で打ち切り
+  (それまでにオンラインに戻らないメンバーは v1 では回復できず再招待が必要)
+- v1 の限界(ライブラリ由来): 配布の順序逆転は処理できない(再送で緩和するのみ)。
+  作成者のみがメンバー管理できる。UI からの除去・退出は未配線
+- 既存メンバーへの名簿更新は招待時の一度きり(相手の発見に失敗すると届かない)。
+  メールボックスは store-and-forward なので相手がオフラインなだけなら問題ないが、
+  発見自体に失敗した場合は**同じ相手を再招待**すると再送される(既メンバーの
+  追加はスキップされるが配布は送られる設計)
+- 既知の残課題: 暗号化ループが途中で失敗した場合、成功分のセッション状態は
+  進んだまま永続化されずに次の操作を待つ(send_dm 由来の既存パターン。
+  クラッシュが挟まるとラチェット巻き戻りの窓がある。将来的には部分失敗でも
+  即座に永続化する)
+
+
+## グループ招待の承認制
+
+- **招待は自動参加しない**。受信すると `pending_group_invites`(Vault 永続)に入り、
+  一覧にも出ずシードも配らない。利用者が承認すると mark_seed_pending で配布が始まり
+  一覧に出る。拒否は退出と同じ片付け(leave_group_core: 作成者への通知・墓標・履歴破棄)
+  で、作成者が名簿から外せば以後のメッセージは読めない。
+  コマンド: list_group_invites / accept_group_invite / decline_group_invite
+- **未関連付けセッションでも配布を処理する**(kamelio-client を修正。以前は
+  「返信済みの相手」からの招待しか届かなかった)。関連付けはチャネル相手のアカウントとの
+  一致確かめでしかなく、新規招待の署名検証と作成者鍵の束縛は KIKA 認証済みのチャネル鍵に
+  対して行うので安全性は変わらない。既知グループは名簿登録鍵のみ受理で据え置き。
+  GroupEvent::Invited は inviter を運ぶ
+- **招待者の検証**: 関連付け済み・連絡先なら確かめ済み。返信前の相手なら
+  Claim::GroupInviter(グループ, アカウント, 鍵)を行列に入れ、端末リストで照合してから
+  verified=true。未確かの招待カードには成り済まし警告を出す(確認は拒否しない。利用者が決める)
+- グループのメッセージには発言者のアバターを出す(MemberInfo の avatar を使う)
+
+
+## 既読マークの設計
+
+- **時刻の水位(watermark)方式**: 会話ごとに「時刻 T まで読んだ」を送り合う。
+  送信者は自分のメッセージの at が相手の水位以下なら既読と表示。グループでは
+  メンバーごとの水位を保持し「既読 n」(現在の自分以外のメンバーのうち、水位が
+  メッセージ at 以上の人数)を出す。退出・除去されたメンバーは数えない
+- 運ばれ方: DM では AppMeta に `wm` を足し、本文なしのメタだけのメッセージを
+  通常の E2EE 経路で送る(v1 の既存フィールドと同じ寛容な拡張)。グループでは
+  下記の平文エンベロープ `{t:"read", wm}` を通常の Sender Keys 経路で送る。
+  制御メッセージは履歴に記録せず、アプリ内通知・OS 通知も出さない。永続化規律は
+  通常メッセージと同じ(暗号化 → Vault 永続化 → 配送)
+- 送信タイミング: 会話画面を開いた時・開いている間に新着があった時。エンジン内の
+  プロセスメモリで会話ごとに 60 秒に 1 回まで間引く。水位は「見た相手の発言の
+  最大 at」で、壁時計そのものは使わない。更新は比較と max だけ(加算しない)
+- 保存: `dm_read`(peer → 水位)と `group_read`(group → member → 水位)を Vault に
+  永続化。両方とも単調増加。DM はフォロー外を受け付けるので、連絡先か端末リストで
+  確かめた送信者だけを `dm_read` に記録し、さらに 256 件 LRU で有界化する(見知らぬ送信者に
+  保存領域を埋めさせない)。確かめる前の水位は `unverified_dm_reads`(CBOR `udr`、256 件)に
+  検証待ちとして残し、DmSender クレームの検証後に `dm_read` へ移す。グループは
+  16 グループ・32 人で有界化する
+- 設定 `read_receipts`(既定オン)で送信だけ止められる。オフでも受信水位の記録と
+  相手から届いた既読表示は続く。既読はオンライン活動を会話相手に明かすため、
+  設定画面にその注意を出す
+- 旧クライアントとの関係: DM の水位は AppMeta なので旧クライアントでは無視される。
+  グループの制御エンベロープは先頭が 0xFF で valid UTF-8 ではないため旧クライアントでは
+  表示されず落ちる(設計時に許容していた制御文の一時表示も起きない)
+- 既読制御は `PollResult.received`(新着本文の件数)に入れない。代わりに
+  `read_receipts_advanced` を立て、フロントはこれでも dmVersion を進めるが
+  トーストの件数には使わない。送信側は「前回送れた水位より進んだときだけ」送り、
+  送信成功後にだけその水位を記録する(間引き時刻の前に水位を確かめる)
+- 受信した水位は `now + MAX_CLOCK_SKEW_SECS` に丸める。グループでは現在の名簿にいる
+  自分以外のメンバーからの水位だけを記録し、名簿更新・メンバー除去のたびに
+  `group_read` を現行名簿へ剪定する(外れたメンバーが 32 人枠を占有しないように)
+
+
+## グループ平文エンベロープと返信
+
+- グループの新規送信は常に版管理つきエンベロープ。先頭 3 バイト `0xFF 'K' '1'` の後に
+  CBOR マップ `{v:1, t:"msg"|"read"}` を置く。msg は `id`(乱数 8 バイトの hex 16 文字)、
+  `body`、任意の `re`(返信参照)を持つ。先頭が合わなければ従来どおり valid UTF-8 だけを
+  平文として扱うので、新旧混在を受けられる。攻撃者入力なので CBOR は上限つきデコードで
+  型・長さ(mid・本文 8192 バイト・抜粋 140 文字)を確かめ、壊れたものは捨てる
+- `id`(mid)は Sender Keys の平文に入るため全メンバーで同じになり、返信参照に使える
+  (DM の外側メッセージ ID は端末ごとに違うので使わない)。返信の `re` には参照先の
+  sender/mid/抜粋/at のスナップショットを入れる。参照先が手元の履歴になくても送受でき、
+  履歴にあれば表示は埋め込み抜粋でなくローカルの原文を使う(悪意あるメンバーの偽造抜粋対策)
+- 旧平文には mid がないため UI は返信アクションを出さない。Vault のグループ履歴にも
+  mid/re を保存し、古いクライアントの CBOR デコードが未知キーを読み飛ばす既存の寛容さに乗る
+- mid はメンバーが使い回せるので、返信送信時の指定は手元の履歴 ID、表示時のローカル解決は
+  sender+mid の組に束縛する。同じ sender+mid の重複受信は無視し、一意に解けないときは
+  埋め込みスナップショットを表示する(攻撃者の本文へ誤解決しない)
+
+
+## DM/グループ本文の文字数上限
+
+- **利用者向けの上限は 1000 文字(拡張書記素クラスタ)**。絵文字の国旗・肌色・ZWJ 連結や
+  結合文字を利用者の感覚どおり 1 文字として数える。フロントは `ui/src/graphemes.ts`
+  (`Intl.Segmenter`)を投稿画面・DM・グループで共用し、残り 20 文字で「残り n 文字」、
+  超過で赤い「n 文字オーバー」を出して送信できなくする
+- エンジンは送信前に二重に検査する: 書記素 1000 文字(`unicode-segmentation` 1.13.3(固定)、
+  2026-06-01 公開の安定版)と、平文本文 8192 バイトの硬性上限。ZWJ 連鎖では 1 書記素が
+  数十バイトになるため文字数だけでは足りない。エラーは日本語
+  「メッセージが長すぎます(1000 文字まで)」などで返す
+- **既読制御・返信スナップショットは利用者の文字数枠に入れない**。DM の既読水位は本文なしの
+  AppMeta、グループの `{t:"read"}` は body を持たない。返信 `re` の抜粋は別フィールドで
+  140 文字に制限され、検査対象は利用者が書いた `body` だけ
+- 受信側は後方互換のため本文 8192 バイトの従来どおりの上限で読む(旧クライアントの
+  1000 文字超のメッセージを読めなくしない)。新規送信だけを 1000 書記素に締める
+
+
+## DM/グループメッセージの通知
+
+- メッセージ受信で通知を出す(これまで投稿系だけで DM/グループには無かった)。
+  会話ごとに 1 件で、id は `dm:{peer_hex}` / `gmsg:{group_hex}`。新しい発言が来たら
+  同じ id を消して入れ直す(push_notif は id 重複を捨てるので更新には retain が必要)
+- 仮の印("unknown:")の相手は actor を空にする(未検証のアカウント帰属を見せない)。
+  ブロックした相手のグループ発言は記録自体しないので通知も無い
+- クリック遷移: dm → /messages、group* → /groups(既存)
+
+
+## OS レベルの通知
+
+- エンジンは Vault 永続化に成功した範囲で新しいアプリ内通知(push_notif 経由の全種類)を
+  集め、`os_notifications` イベントでフロントへ渡す。デスクトップ/Android は
+  `tauri-plugin-notification`、ブラウザ版は Web Notification API を App.tsx の 1 箇所で呼ぶ。
+  webview はトレイに隠れていても生きている前提。wasm 側は shim の Emitter が Worker から
+  メインスレッドへイベントを中継する
+- 設定は `notify_os`(通知を表示。既定オン)と `notify_body`(通知に本文を表示。既定オン)。
+  本文を隠すときは「新しいメッセージ」「新しい通知」だけにする。ブラウザの通知許可は
+  利用者操作の中でしか求められないため、通知が有効なら最初の入力で 1 回だけ求める
+- 待ち行列には表示文ではなくアプリ内通知を入れ、drain 時点の `notify_os`・`notify_body`・
+  ミュート/ブロックで評価して表示文を組み立てる。収集時に本文を焼き込まない
+  (後から本文を隠す・ミュートにしても古い表示文が出ないように)
+- 同じ通知 id(会話ごとの `dm:{peer}`・`gmsg:{group}` など)はフロント側で数秒おさえ、
+  連投で OS 通知を連発しない。通知タップでの画面遷移はプラグイン差が大きいので入れず、
+  ブラウザでは window.focus() だけ行う
+- 権限: capabilities/default.json に `notification:default` を忘れない。
+  デスクトップの依存は tauri-plugin-notification 2.3.3(Rust 1.77.2。プロジェクト MSRV 1.89 より古い)
+
+
+## フォロー外からの DM の受け付け
+
+- 送り側は DM の AppMeta に自分のアカウントを添える(`sacct`、欄 "sa")。名乗りは信用しない
+- 受け側は連絡先でない送信者について `Claim::DmSender` を行列に入れ、フォロー通知と同じ
+  仕組み(process_claims)で**送信端末の鍵が名乗ったアカウントの期限内の端末リストに載って
+  いるか確かめてから** `sender_map`(Vault 永続、上限 64)に記録し、仮の印(`unknown:`+端末鍵
+  短縮)で届いていたメッセージをそのアカウントの会話に移す。確かめられないものは仮の印のまま
+  (会話一覧には出ない)
+- 設定 `dm_open`(Vault の `dmopen`、**既定でオン**)。オフなら連絡先でない相手の DM は記録
+  しない(仮の印にも残さない。これから届くものにだけ効く)。確かめ済みの送信者・連絡先は影響なし
+- 返信は連絡先でなくても送れる(send_dm は連絡先ではなくノードの端末リストで探索する)。
+  会話一覧は sender_map の相手も出す(表示名は確かめた時点のもの。連絡先になればそちら優先)
+- アカウント作成時は名前の入力が必須(オンボーディング)。名前が無いと身元の再公開を周期処理が
+  省く設計のため、ルート鍵・端末リストがノードに届かず「みんな」に投稿しても載らない
+  (詳細は「みんなの投稿」節)
+
+
+## 招待リンクの https URL 化
+
+- 招待リンクは `https://kamelio.top/#/add?a=<ID>&n=<ノード>` 形式で発行する
+  (getInviteLink がフロント側で包む。web 版では自分のオリジンを使う)。
+  `#` 以降はサーバーに送られないので kamelio.top にはアカウント ID が見えない
+- `/add` ルート(Add.tsx)は正規の kamelio:// 形式に組み直して `/u/<encodeURIComponent>` に
+  リダイレクトするだけ(ユーザーページがリンクの解釈とフォロー導線を持つ)。
+  未オンボーディング/ロック中は App 側が先に画面を出すが、URL は変わらないので
+  終わるとそのまま /add に戻る(退避は不要)。オンボーディングには招待経由のヒントを出す
+- parse_invite は https://...(/#)/add? 形式も受け付ける(検索欄への貼り付け互換。
+  kamelio:// 形式も引き続き有効)
+- 残課題: デスクトップアプリへの kamelio:// プロトコル登録(OS 連携)は未実装
+
 
 ## UI(ui/)
 
@@ -1011,23 +932,108 @@ advance_profile_version、端末リストは Vault 内で単調増加管理す�
 未実装の機能があれば、空状態または「準備中」表示で正直に示す
 (2026-12-06 時点で「準備中」表示は無い)。
 
-## フォロー外からの DM の受け付け(2026-12-08)
 
-- 送り側は DM の AppMeta に自分のアカウントを添える(`sacct`、欄 "sa")。名乗りは信用しない
-- 受け側は連絡先でない送信者について `Claim::DmSender` を行列に入れ、フォロー通知と同じ
-  仕組み(process_claims)で**送信端末の鍵が名乗ったアカウントの期限内の端末リストに載って
-  いるか確かめてから** `sender_map`(Vault 永続、上限 64)に記録し、仮の印(`unknown:`+端末鍵
-  短縮)で届いていたメッセージをそのアカウントの会話に移す。確かめられないものは仮の印のまま
-  (会話一覧には出ない)
-- 設定 `dm_open`(Vault の `dmopen`、**既定でオン**)。オフなら連絡先でない相手の DM は記録
-  しない(仮の印にも残さない。これから届くものにだけ効く)。確かめ済みの送信者・連絡先は影響なし
-- 返信は連絡先でなくても送れる(send_dm は連絡先ではなくノードの端末リストで探索する)。
-  会話一覧は sender_map の相手も出す(表示名は確かめた時点のもの。連絡先になればそちら優先)
-- アカウント作成時は名前の入力が必須(オンボーディング)。名前が無いと身元の再公開を周期処理が
-  省く設計のため、ルート鍵・端末リストがノードに届かず「みんな」に投稿しても載らない
-  (2026-12-08 に利用者報告で判明。詳細は「みんなの投稿」節)
+## ブラウザ版・Android 版
 
-## トレイ常駐・自動ロック・Tor ステータス(2026-12-08)
+1 つのエンジン(`ui/src-tauri/src` の `app.rs` と `engine/`)を 3 つの形で配る。
+
+- **デスクトップ**: Tauri。`lib.rs` が `mod engine; mod platform; include!("app.rs")` と
+  `run()`(Builder)を持ち、`main.rs` は `kamelio_app_host_lib::run()` を呼ぶだけ
+- **Android**: 同じ `lib.rs`(`#[cfg_attr(mobile, tauri::mobile_entry_point)]`)。
+  `ui/src-tauri/gen/android` は `npx tauri android init` の生成物。ビルドは
+  `npx tauri android build --apk --target aarch64 --target x86_64`(環境変数 ANDROID_HOME・
+  NDK_HOME・JAVA_HOME が必要)。Tor の保存先は Android に既定が無いので
+  `kamelio_tor::tor::set_storage_root(<データ>/tor)` を `cfg(mobile)` で設定する
+  (デスクトップで呼ぶと既存のオニオンサービスの鍵の場所が変わりアドレスが変わる)
+- **ブラウザ版**: `ui/src-web`(独立ワークスペース、wasm32)が `#[path]` で engine.rs を、
+  `include!` で app.rs を取り込み、WebAssembly にして Web Worker で動かす
+  (`npm run build:web` → `ui/dist-web`)。共有コードの `tauri::{State, AppHandle, Manager,
+  command}` は `tauri = { package = "kamelio-tauri-shim" }` の代替が解決する
+  (`#[command]` は JSON 引数の包み `__web_cmd_<名前>` を生成、`generate_handler!` が振り分け)
+
+共有コードの約束:
+
+- **ファイル・時刻・スレッド・ノード接続は必ず `crate::platform` を通す**(`std::fs`・
+  `SystemTime::now`・`thread::spawn`・`NodeClient::connect` を直接使わない)。ネイティブは
+  `ui/src-tauri/src/platform.rs`、ブラウザ版は `ui/src-web/src/platform.rs`(同じ名前・型)。
+  `std::time::Instant` は wasm32 で panic するので、コアクレートは `web_time::Instant`
+- ブラウザ版だけの分岐は `#[cfg(kamelio_web)]`(src-web の build.rs が立てる。wasm32 か
+  どうかではない)。ノードホスティング(`engine/hosting.rs`)はネイティブのみで、ブラウザ版は
+  engine.rs の代替(`supported: false`)。engine のテストは `cfg(all(test, not(kamelio_web)))`
+- engine の子モジュールは `#[path = "engine/x.rs"]` で明示する(`#[path]` で取り込まれた
+  ファイルは子モジュールの探索位置が変わる)
+- `spawn` はブラウザ版では後回しのキュー(コマンドの応答後に `kamelio_run_deferred` が実行)。
+  `thread::scope` の並行処理は `cfg(kamelio_web)` で逐次にする
+
+ブラウザ版の設計:
+
+- **保存**: OPFS のファイル 2 つ(`store-a.bin`/`store-b.bin`)を Worker が同期アクセス
+  ハンドルで開き、Rust 側が追記型の仮想ファイルシステムにする(記録ごとに SHA-256 の
+  検査値、壊れた末尾は切り詰め、肥大したら反対側に書き直して見出しで切り替え)。
+  **書き込みは flush の成功を確かめてから返す**(永続化規律)。同期ハンドルは同時に 1 つしか
+  開けないので 2 つ目のタブは起動しない(単一インスタンスの保証)。OPFS は安全な
+  コンテキスト(HTTPS か localhost)でしか使えない
+- **通信**: ノードは同じポートで HTTP/1.1 も受ける(`kamelio_net::http`。先頭バイトが英大文字
+  なら HTTP、フレームは長さ 2 MiB 以下なので先頭 0x00)。`POST /rpc` の本文と応答は TCP と
+  同じフレーム 1 つ。Worker は同期 XHR(Content-Type なしの単純リクエスト)で呼ぶ。
+  HTTPS のページから http:// のノードは呼べないので、配信元ノードが `--gateway` で中継する
+  (`/rpc?to=IP:ポート`。中継先は公開 IP のみ、本文は Request として検査してから送る)。
+  `GET /kamelio-node.json` で中継の可否・分離モード・`--advertise` のアドレスを知らせ、
+  ブラウザ版は配信元ノードをシードにする
+- **Tor は使えない**(onion/strict は選べない。.onion のノードには接続しない)。ノードにもなれない
+- 配信: `kamelio-node <addr> --web-root ui/dist-web [--gateway]`。本番は HTTPS の
+  リバースプロキシの後ろに置く(OPFS と混在コンテンツの制約)。プロキシは同じホストに置く
+  (送信元ごとの同時接続上限 16 はループバックだけ対象外。別ホストのプロキシだと全利用者が
+  1 つの送信元として数えられる)。**ブラウザ版は配信元が
+  JS を差し替えられる**(Web で E2EE を配る一般的な限界)。信頼できるノードから開くこと
+- **検証**: `kamelio-node 127.0.0.1:9494 --web-root ui/dist-web --gateway-private --web-isolated`
+  (`--web-isolated` で公式シードを使わない — 付け忘れると検証が公式ノードに届く)。
+  Chrome を `--headless=new --remote-debugging-port=… --user-data-dir=<一時>` で開いて CDP で
+  操作する(Edge は新しいプロファイルでも Windows のアカウントで自動サインインするので避ける)。
+  localStorage の `kamelio-debug` を `"1"` にすると `__kamelioDebug.invoke(cmd, args)` で
+  コマンドを直接呼べる
+- 必要なツール: rustup の `wasm32-unknown-unknown` と `wasm-bindgen-cli 0.2.130`
+  (Cargo.toml の wasm-bindgen と同じ版)。PATH 先頭の別の Rust に wasm32 が無いことがある。
+  `rustup run stable cargo` でも cargo は PATH の rustc を呼ぶので、`scripts/build-wasm.mjs` は
+  `rustup which` で stable の cargo と rustc を求め、`RUSTC` で rustc を明示する。別の rustc で
+  途中まで作った `ui/src-web/target` が残ると E0514(incompatible version of rustc)になるので消す
+
+既知の限界: 連絡先でない相手からの DM は、相手を連絡先に足すまで会話一覧に出ない
+(送信者のアカウントを受信時に特定できないため。仮の印 `unknown:<端末鍵>` で保存し、
+連絡先に足したときに会話へ移す。以前は再起動で消えていた)。
+
+
+## ブラウザ版の保存領域とサイトデータ消去
+
+- OPFS の同期アクセスハンドルは排他: ワーカーが保持している間は JS の removeEntry でも
+  ブラウザのサイトデータ消去でもファイルを消せない(NoModificationAllowedError)。
+  消去はブラウザ・タイミング次第で不完全な残骸(片方だけ残る・中身が壊れる)を残しうる
+- 残骸で両スロットの見出しが読めないと pick_slot が STORE_DAMAGED で起動を断る
+  (黙って初期化するとアカウントを失うため)。この状態はブラウザの消去では回復できず
+  利用者が詰む(「クッキーを消去すると使えなくなる」という報告があった)
+- **回復経路はアプリ内に持つ**: 起動エラー画面の「保存領域を初期化してやり直す」が
+  ワーカーに reset を送ってハンドルを閉じさせてから OPFS を消して再読み込みする
+  (engine.worker.ts / client.ts resetWebStorage / App.tsx)。初期化はデータを失うので
+  確認 UI つき。別タブが保持している間は消えず、再読み込み後に別タブの案内が出る
+- 検証手順: 同一オリジンの別ページ(kamelio-node.json 等)へ遷移してワーカーを落とし、
+  両スロットにゴミを書いて戻ると破損状態を再現できる
+
+
+## Windows/git-bash 注意
+
+- **PATH 上で `C:\Program Files\Rust stable MSVC 1.96\bin` のスタンドアロン rustc が
+  rustup より先に来る**ため、素の `cargo` は rustc 1.96 を使う。これは wasm32 ターゲットを
+  持たず、wasm ビルドが「can't find crate for core/std」で失敗する。ホスト向けビルドは
+  通るので気付きにくい。wasm ビルド・web デプロイ時は必ず:
+  `RUSTC="C:\Users\zokku\.rustup\toolchains\stable-x86_64-pc-windows-msvc\bin\rustc.exe" rustup run stable cargo ...`
+  (rustup の stable = 1.100.1。wasm32 ターゲットはこちらにのみインストール済み)
+
+- ヒアドキュメントはファイルを途中で切ることがある。パッチは write ツールで
+  スクリプトを書いて python で実行する
+- バッククォートはシェルに解釈される。パッチ文字列に含めないかシングルクォートで囲む
+
+
+## トレイ常駐・自動ロック・Tor ステータス
 
 - **閉じるボタンは終了ではなくトレイに隠す**(デスクトップのみ。ノードのホスティングを維持するため)。
   lib.rs の `on_window_event` で CloseRequested を intercept(`WebviewWindow` には
@@ -1054,7 +1060,25 @@ advance_profile_version、端末リストは Vault 内で単調増加管理す�
 - **コマンド登録は ui/src-tauri/src/lib.rs と ui/src-web/src/lib.rs の両方に要る**
   (忘れると wasm ビルドの dead_code 警告で気づくが、ブラウザ版では呼び出し時に失敗する)
 
-## ロック画面でのアカウント切り替え(2026-12-08)
+
+## 自動ロックは無操作タイマー方式
+
+- **マウス・キー・タッチの操作がない時間が設定時間続くとロック**(Windows のロック画面や
+  パスワードマネージャーと同じ)。以前の「ページが隠れてから計る」方式は、他のアプリへの
+  切り替えでは OS 上ウィンドウが「表示中」のままで visibilitychange が発火せず、
+  事実上ほとんど働いていなかった
+- 実装(App.tsx): pointerdown/pointermove/keydown/wheel/touchstart を活動として記録し、
+  15 秒おきの interval で期限を確認。隠れているページでタイマーが間引かれても経過は
+  実時間で測るので正しさは変わらず、開き直し時の入力でも必ず発火する
+- **期限切れ後の最初の操作は活動に数えず先にロック**し、fire() の時点を新しい活動起点にする
+  (さもないとロック解除後の最初の入力で即再ロックされる無限ループになる)
+- デスクトップのバックエンド・トレイタイマー(close で隠した場合)は併存。操作検知より
+  厳しい方向にしか働かないので残してある
+- 任意設定 `lock_on_close`(既定 off): オンにすると閉じるボタンでトレイに隠した時点で即ロック
+  (デスクトップのみ。ブラウザ版はタブを閉じれば必ずロックされるため対象外)。CBOR キー "lco" で永続化
+
+
+## ロック画面でのアカウント切り替え
 
 - Unlock.tsx で `list_accounts` を取り、アカウントが 2 つ以上あればパスワード欄の上に
   選択肢(先頭 12 桁 + 「現在」印)を出す。アクティブでないものが選ばれていれば
@@ -1069,7 +1093,8 @@ advance_profile_version、端末リストは Vault 内で単調増加管理す�
   update_profile で公開を試みた後(成否に関わらず。名前は公開前に永続化される)。
   既存インストールでも各アカウントを一度開けば埋まる。空なら 16 進だけを出す
 
-## 通信モードの送信遅延の配線(2026-12-08)
+
+## 通信モードの送信遅延の配線
 
 - これまで Standard/Relay は実質同じ動作だった(直接通信は未実装、遅延も未配線)。
   `apply_mode_delay`(engine.rs)を `connect_node` に入れ、モード別のランダム遅延を実際にかけるようにした
@@ -1078,12 +1103,69 @@ advance_profile_version、端末リストは Vault 内で単調増加管理す�
 - wasm では thread::sleep が使えないので遅延なし(ゲートウェイ経由で経路がそもそも異なる)
 - 設定画面の説明文も実態に合わせた(リレー=最大 0.5 秒の遅延と引き換えにタイミング分析耐性)
 
-## ホームの手動更新ボタン(2026-12-08)
+
+## ホームの手動更新ボタン
 
 - ヘッダー右上に refresh アイコン。タップで即座に取り直し、読み込み中は回転(spinning クラス)。
   定期ポーリング(フォロー中 30 秒/みんな 60 秒)は従来どおり併存
 
-## タイムライン・メディア取得のバッチ化(2026-12-09。ステージ 1-2)
+
+## ホームタブ・返信タブ・会話未読
+
+- ホームの「フォロー中 / みんな」は zustand の `homeTab` に置く。詳細画面への遷移で
+  Home がアンマウントされても残り、ロック・アカウント切り替えの `resetSession` で初期化する
+  (セッション内だけの UI 状態なので Vault には保存しない)
+- プロフィール/ユーザーページの「投稿 / 返信」は表示時に `PostInfo.reply_to` の有無で分ける。
+  返信も同じ公開投稿なのでエンジンの取得・同期は分けない。固定投稿は「投稿」タブの上部に出す
+- 「みんな」の返信フィルタは表示時フィルタ(ページングカーソルは生の一覧に対して進める。
+  フィルタ済み表示だけでページを進めると返信ばかりのページで自然に読み進められない)。
+  設定は Vault の `public_hide_replies`(CBOR キー `phr`、既定 false)に保存し、
+  `get/set_public_hide_replies` をネイティブ・ブラウザ両方に登録する
+- DM/グループの未読は「最後に開いた時刻」を Vault 永続化したもので判定する。
+  `dm_opened`・`group_opened`(CBOR `dmopened`・`gopened`)はそれぞれ LRU 256 件。
+  未読に数えるのは他人からの発言だけで、自分の発言・ブロック/ミュートした相手の発言では立たない
+- 会話を開く既存の `mark_dm_read` / `mark_group_read` で既読化も行う。既読水位の送信設定が
+  オフでも「開いた」記録は更新する(送信可否と手元の既読状態は別)。開いた時刻は
+  `max(現在時刻, 相手の最新発言 at)`。わずかに未来の at を持つ受信済み発言が、開いた直後に
+  未読へ戻るのを防ぐため。変化があるときだけ Vault を書く
+- バッジは新コマンドを増やさず `get_badges` を `{notifications, dm, groups}` に拡張する。
+  DM/グループは未読会話数。行にはドット、デスクトップ/モバイルのナビには既存 Badge で出す
+
+
+## 読み込み高速化と並行性の作り替え
+
+「読み込みが遅い」報告を受けた徹底レビューで特定したボトルネックへの対策。
+いずれもセキュリティ不変条件を維持したまま行った:
+
+- **Vault 鍵キャッシュ**: `VaultKey`(マスター鍵を Zeroizing 保持)を unlock 時に
+  1 度だけ Argon2id で導出し、以後の persist は write_salt+HKDF のみ(100〜1000 倍高速)。
+  書き込み鍵の一意性は write_salt が乱数なので変わらず保たれる。ロック時に破棄
+- **空ポーリングで persist しない**: 受信・クレームがあったときだけ persist_vault_locked
+  (§15.7 の persist→ack 順序は維持)。未読 0 の mark_notifications_read も同様
+- **client ロックをネットワーク I/O に持ち越さない**: 鍵・宛先・セッション世代を
+  ロック下で導き、接続・送受信はロックを手放して並行実施。結果の適用は
+  `with_same_client(state, gen, ...)` で世代を照合(切り替わっていたら捨てる。
+  ack していないので戻ったとき再取得できる)。復号適用は persist_lock 下で一括
+- **device list / root key キャッシュ**: root key はアカウント ID=SHA-256(鍵)の
+  自己証明で不変なので恒久キャッシュ可。device list は TTL 30 秒・256 件。
+  巻き戻しゲート(accept_device_list_gate)はキャッシュ投入前に必ず通す。
+  `require_device` がキャッシュになければ新規端末の可能性があるため取り直す。
+  失効の反映は最大 30 秒遅れる(ポーリング間隔以下で受容)
+- **Standard/Relay の Tor 遅延回避**: 直通ノードが 1 つでも応答すれば自動発見の
+  .onion ノードへの接続(=Tor ブートストラップ待ち)を行わない。手動設定の
+  .onion・直通全滅時・Onion/Strict モードでは従来どおり Tor を使う
+- **web worker**: コマンドごとの同期 run_deferred を 50ms のデバウンス化、
+  XHR タイムアウト 60s→10s、openStorage/init 並列化、assets/ は内容ハッシュ付きなので
+  immutable 長期キャッシュ(index.html は no-cache のまま)
+- **フロントエンド**: 引用・返信先の投稿キャッシュ(200 件 FIFO・失敗は再試行・
+  ロックで消去)、画面内に入ったメディアだけ取得(useInView)、チャット表示中は
+  ポーリング 8 秒/非表示 15 秒で Conversation 側の二重ポーリングを廃止、
+  get_replies の全公開 TL 同期は 30 秒に 1 回まで
+- **グループ退出の通知は作成者だけに**(非作成者の場合): 名簿の権威は作成者で、
+  メンバーは作成者の再配布で知るので全員探索は不要だった
+
+
+## タイムライン・メディア取得のバッチ化
 
 投稿 1 件 = 1 往復・画像 1 枚 = 2〜5 往復だった逐次構造を、バッチプロトコルと
 フェーズ化同期で解消した(ブラウザ版は全通信がシリアルなため特に効く)。
@@ -1124,7 +1206,7 @@ advance_profile_version、端末リストは Vault 内で単調増加管理す�
 - 検証済みでない欠損 + incomplete(ノードの途切れ・バジェット省略)は Err として
   カーソルを進めない(恒久的な欠損にしない。元の fetch_post の意味論と同じ)
 
-### レビューループで見つかった不変条件(2026-12-09。再犯防止)
+### まとめ取りの不変条件
 
 - **新規取得した端末リストにも期限切れチェックが要る**(キャッシュ経由だけでなく)。
   期限切れリストの端末の新しい投稿は受け付けず、valid_devices にも載せない
@@ -1135,142 +1217,158 @@ advance_profile_version、端末リストは Vault 内で単調増加管理す�
   単発経路で確かめ直すか Err 扱いにする。「無い」と決めつけない
 
 
-## 敵対的レビュー(2026-12-08。未コミット全差分)
+## 動画添付の非対応化
 
-未コミットの全差分(28 ファイル約 2200 行)を敵対的にレビューし、重要な問題 2 件を修正:
+- **動画(MP4・WebM)は添付して送れなくなった**(ノードの容量を圧迫するため)。
+  prepareMedia は内容 sniff で動画を検出して選択時点で断り、accept にも動画を含めない。
+  エンジンの sniff/参照形式は触っていない — **受信済み・他人から届く動画の再生は残す**
+  (送れないだけで、読めなくはしない)。再び有効にする場合は prepareMedia と accept の戻しでよい
 
-- **index.html の meta/OG 説明文に中国語「端到端暗号化」が混入**していた(日本語は
-  「エンドツーエンド暗号化」)。利用者向けの顔なので修正済み
-- **承認待ちグループの発言が記録・通知されていた**: 招待はライブラリ層で暗号的に
-  join 済みのため、承認前でも発言が復号できてしまい、そのまま保存枠(上限で古い
-  履歴が押し出される共有上限)と通知を見知らぬ招待者に埋められうる状態だった。
-  承認待ち(pending_group_invites にある)グループの発言は記録も通知もしないように
-  修正。招待カードの「参加すると以後のメッセージを読み書きできます」と一致する
 
-レビューで問題ないと確認した主な経路: ライブラリの招待受理(暗号束縛・トゥーム
-ストーン・上限)、クレーム検証(DmSender/GroupInviter は devices.txt 照合で失敗時は
-検証しない方向)、送信者解決(unknown: タグ・移行・上限)、ロック系(lock_on_close・
-無操作タイマー・トレイ)、遅延配線、parse_invite(https 形式はペイロードの検査が
-共通なので経路依存の弱さは無い)、Media sniff、Add/Unlock/Groups/Settings/Conversation/
-Notifications/Onboarding/Toggle、永続化の有界化。テストは強化方向のみ。
+## 画像添付の縮小・検査パイプライン
 
-既知の受容トレードオフ(修正しない判断):
-- 招待を「断る」とトゥームストーンで以後の再招待も受け付けない(嫌がらせの再招待を
-  防ぐライブラリ設計と一致)。UI に解除経路はない
-- 検証前の招待者表示は警告文でカバー。ロック画面で放置すると無操作タイマーが再度
-  発火するが、ロック済みへの再ロックは冪等で害はない
-- 容量枯渇の残課題(受容): 招待はライブラリ層で即座に暗号 join するため、見知らぬ
-  相手からの招待スパムでグループ上限(16)が埋まりうる。利用者は UI から「断る」で
-  回復できる(断るとトゥームストーンで枠も解放)。抜本策は join を承認まで遅らせる
-  ライブラリ再設計になり、招待の再鍵意味論を伴う大工事なので現時点では受容
-- レビューで依存も更新: serde_json 1.0.154 → 1.0.157(RUSTSEC-2026-0649/0650。
-  信頼できない JSON のパースでスタックオーバーフローしうる)、pin-project-lite
-  (yanked 版を解消)。cargo audit は既知の arti 推移的 3 件のみに戻った
-- 同じくレビューで kamelio-net/tests/group_system.rs のコンパイル破損を修正
-  (GroupEvent::Invited の inviter フィールド追加に追従していなかった。
-  cargo test --workspace が通らない状態だった)
+- 報告された間欠的な失敗の最有力な原因は、旧 `prepareImage` が **ファイル全体を base64 文字列に
+  読み込み、`Image` 要素でフル解像度デコードしてから canvas で縮小し、`toDataURL` の結果を検査せずに
+  返していた**構造。1 億〜2 億画素級のスマホ写真では base64 文字列・画像要素・デコード済み
+  ビットマップが重なり、Firefox でメモリや画像サーフェスの制約により decode/draw/encode が
+  環境依存で失敗しうる。Firefox 159.0.1 headless で 16000x12000 JPEG を試した限りでは旧経路も
+  成功した(確定的な最小症例ではない)が、サイズ依存・間欠的という報告と一致する構造的欠陥だった
+- 修正は `ui/src/image-prepare.ts`(表示側の `Media.tsx` からは再エクスポート)。`ui/src/image-metadata.ts`
+  で JPEG/PNG/GIF/WebP のヘッダーから寸法と JPEG EXIF orientation を読み、**UA 文字列ではなく
+  実画像による機能検出**で `createImageBitmap` の resize と EXIF 適用を確かめる。対応環境では
+  Blob から `createImageBitmap` に直接縮小させ、2048 → 1024 → 512 の長辺で段階的に再試行する
+  (失敗するより低解像度でも送れる方を優先)。非対応・失敗時は Object URL + `Image` + canvas に
+  落とす。ブラウザが EXIF 回転を適用しないと検出した場合だけ canvas transform で補正し、二重回転を避ける
+- エンコードは `toBlob` を優先し `toDataURL` に落とす。空・不正な data URL は失敗とみなす。
+  JPEG へ合成するときは canvas を先に不透明の白で塗る。さらに `drawImage` が例外なく無描画に
+  なる故障(Firefox のメモリ・ラスター制約)で白紙の valid JPEG を送らないよう、出力 canvas は
+  1 回だけ描いて 1 回だけ読む。白一色でなければ出力自体で描画を検証済みとして受理する。
+  全体が pure white のときだけ、出力と同じ寸法の probe canvas を sentinel 色 `#ff00ff` で塗って
+  同じ描画を 1 回行い、sentinel のままなら無描画または完全に不可視の入力、sentinel 以外に
+  白系と両立しない画素があれば出力側だけの間欠的な無描画とみなして失敗にする。probe 上で
+  白系と両立する画素だけなら入力が白系なので、出力を描き直さず受理する。**全面透明な PNG/GIF/WebP
+  は送信する意味がない不可視入力なので失敗になる**。失敗は日本語で
+  「対応していない形式か、ファイルが壊れている可能性があります」「画像が大きすぎるか、
+  メモリが不足している可能性があります」などにし、friendlyError がそのまま利用者に出せる。
+  フォールバック理由は `reportQuiet(..., "debug")` に残す
+- 小さな PNG/GIF/WebP のそのまま送る経路と GIF のアニメーション保持は残すが、pass-through でも
+  長辺 256 までの probe canvas に描いて alpha 非ゼロの有無を調べ、完全に不可視な画像は拒否する。
+  元ファイルは無変換で返し、アニメーションは先頭フレームで判定する。probe の作成・描画・読み取りが
+  例外などで判定できないときは検査基盤の失敗で正常な添付を落とさないため従来どおり通す。
+  `ui/scripts/test-image-metadata.mjs` は `node --test scripts/test-image-metadata.mjs` で実行
+  (ヘッダー解析・EXIF・縮小寸法の回帰テスト)
 
-## 読み込み高速化と並行性の作り替え(2026-12-08 Wave 1-3)
 
-「読み込みが遅い」報告を受けた徹底レビューで特定したボトルネックへの対策。
-いずれもセキュリティ不変条件を維持したまま行った:
+## 自動更新とリリース
 
-- **Vault 鍵キャッシュ**: `VaultKey`(マスター鍵を Zeroizing 保持)を unlock 時に
-  1 度だけ Argon2id で導出し、以後の persist は write_salt+HKDF のみ(100〜1000 倍高速)。
-  書き込み鍵の一意性は write_salt が乱数なので変わらず保たれる。ロック時に破棄
-- **空ポーリングで persist しない**: 受信・クレームがあったときだけ persist_vault_locked
-  (§15.7 の persist→ack 順序は維持)。未読 0 の mark_notifications_read も同様
-- **client ロックをネットワーク I/O に持ち越さない**: 鍵・宛先・セッション世代を
-  ロック下で導き、接続・送受信はロックを手放して並行実施。結果の適用は
-  `with_same_client(state, gen, ...)` で世代を照合(切り替わっていたら捨てる。
-  ack していないので戻ったとき再取得できる)。復号適用は persist_lock 下で一括
-- **device list / root key キャッシュ**: root key はアカウント ID=SHA-256(鍵)の
-  自己証明で不変なので恒久キャッシュ可。device list は TTL 30 秒・256 件。
-  巻き戻しゲート(accept_device_list_gate)はキャッシュ投入前に必ず通す。
-  `require_device` がキャッシュになければ新規端末の可能性があるため取り直す。
-  失効の反映は最大 30 秒遅れる(ポーリング間隔以下で受容)
-- **Standard/Relay の Tor 遅延回避**: 直通ノードが 1 つでも応答すれば自動発見の
-  .onion ノードへの接続(=Tor ブートストラップ待ち)を行わない。手動設定の
-  .onion・直通全滅時・Onion/Strict モードでは従来どおり Tor を使う
-- **web worker**: コマンドごとの同期 run_deferred を 50ms のデバウンス化、
-  XHR タイムアウト 60s→10s、openStorage/init 並列化、assets/ は内容ハッシュ付きなので
-  immutable 長期キャッシュ(index.html は no-cache のまま)
-- **フロントエンド**: 引用・返信先の投稿キャッシュ(200 件 FIFO・失敗は再試行・
-  ロックで消去)、画面内に入ったメディアだけ取得(useInView)、チャット表示中は
-  ポーリング 8 秒/非表示 15 秒で Conversation 側の二重ポーリングを廃止、
-  get_replies の全公開 TL 同期は 30 秒に 1 回まで
-- **グループ退出の通知は作成者だけに**(非作成者の場合): 名簿の権威は作成者で、
-  メンバーは作成者の再配布で知るので全員探索は不要だった
+- **Windows デスクトップ**: `tauri-plugin-updater` を使う。`https://kamelio.top/updates/latest.json`
+  を起動時と 24 時間ごとに確認し、新しい版があればバックグラウンドでダウンロードと署名検証まで行う。
+  インストールは利用者が「再起動して適用」を選んだときだけ。確認・ダウンロードの失敗は
+  コンソールに debug レベルで残すだけで、利用者に出さない(次回の確認に委ねる)。UI は
+  `ui/src/updates.ts` と `ui/src/components/UpdateNotice.tsx`、設定画面に現在版と「今すぐ確認」がある
+- **Android**: updater プラグインはモバイル非対応なので登録しない(`cfg(not(any(target_os = "android", target_os = "ios")))`)。
+  Android はフロントで `latest.json` を取り semver 比較だけ行い、案内とブラウザで開く導線を出す。
+  アプリ内インストールはしない。`android_url` が manifest にあればその APK、なければ `/updates/` の
+  ダウンロードページを開く
+- **ブラウザ版**: 更新機構なし。`dist-web` はデプロイで常に最新。updater/opener は動的 import で、
+  web/mock 実行時には読み込まない。コマンド一致テストを維持するためエンジンコマンドは増やしていない
+- `latest.json` は Tauri updater v2 の静的 JSON。`platforms.windows-x86_64.signature/url` に加えて、
+  kamelio 独自の任意フィールド `android_url` を置ける(Tauri updater は未知フィールドを無視する)。
+  **signature と pubkey は base64 化した minisign box**(updater が base64 デコードして
+  minisign の untrusted comment ごと読む)。現在の tauri signer が作る `.sig` / `.pub` は既にその
+  base64 文字列なので内容をそのまま使い、平文の minisign box だけを base64 化する。base64 を二重に
+  かけないこと。release.mjs が両形式を正規化してこの形で作る。`requireSignedVersion: true` なので、署名は必ず `--app-version` で manifest の版に束縛する
+- 署名検証を有効にするには `ui/src-tauri/tauri.conf.json` の `plugins.updater.pubkey` に実際の公開鍵が必要。
+  実装時点は `KAMELIO_UPDATER_PUBLIC_KEY_PLACEHOLDER` のままなので、開発ビルドでは更新確認は静かに失敗する
+  (仕様どおり無視される)。初回リリース時に `npm run release` が鍵を生成し、正しい値へ書き換える。
+  公開鍵の変更はリリース後にコミットする
+- 秘密鍵は既定 `~/.kamelio/kamelio.updater.key`(公開鍵は `.pub`)。パスワード付きで保管し、絶対に
+  リポジトリへ入れない。`.gitignore` に `*.updater.key` / `*.updater.key.pub` / `ui/release-dist/` /
+  `ui/release-input/` を登録済み。紛失すると既存利用者へ署名付き更新を配れない
+- 依存版は `ui/src-tauri` の `rust-version = "1.89"` を壊しにくい `tauri-plugin-updater 2.12.0` /
+  `tauri-plugin-opener 2.5.5` に固定する。updater は `default-features = false` + `rustls-tls` /
+  `system-proxy` で、legacy zip 対応だけを外している(v2 の Windows 更新は zip ではなく署名済み
+  installer 本体を配る。zip crate の既知脆弱性を依存に入れない)
 
-## 監査対応(2026-12-08 追加)
+### リリース手順(実行前に必ず確認を取ること)
 
-- serde_json はワークスペース・ui/src-tauri **両方の lock** で 1.0.157 へ
-  (RUSTSEC-2026-0649/0650/0659。片方だけ更新しないこと)
-- zbus/zvariant 系の unmaintained 警告は tauri-plugin-single-instance の推移的依存
-  (Linux の D-Bus 経由のみで Windows/Android には入らない)。修正版なしのため受容
+1. `ui/package.json`・`ui/package-lock.json`・`ui/src-tauri/tauri.conf.json`・
+   `ui/src-tauri/Cargo.toml` の version を同じ semver に上げる。release.mjs は揃っていないと止まる
+2. 必要ならリリースノートを用意し、手元の `ui` で `npm run release -- --notes-file <path>`。
+   ノートを省略すると `kamelio X.Y.Z を公開しました。` になる。`--skip-upload` でローカル生成だけにできる
+3. 初回は対話的に `tauri signer generate` を実行し、秘密鍵へパスワードを付ける。2 回目以降は
+   `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` を使うか対話入力する
+4. Windows インストーラは `tauri build --bundles nsis` が署名付きで作る。`createUpdaterArtifacts: true` は v2 では通常のインストーラ本体(`bundle/nsis/*-setup.exe`)に
+   直接 `.sig` を作る。`nsis-updater` と `*-setup.nsis.zip` は legacy の `v1Compatible` 用なので使わない(updater の zip feature は
+   脆弱性のある zip crate を引くため無効化してある)。`.sig` が無いか版に束縛されていない場合は `tauri signer sign --app-version` で作り直す
+5. Android APK を配る場合は、別途署名済み APK を `ui/release-input/android/` に 1 つ置いてから
+   release.mjs を実行する(Android の署名設定はこのスクリプトでは扱わない)。見つかれば
+   `kamelio_<version>_android.apk` として同梱し、`android_url` とダウンロードページに載る
+6. アップロードは SSH で `/tmp` に送り、`/opt/kamelio/updates` を丸ごと入れ替える
+   (前の版は `/opt/kamelio/updates.prev`)。接続情報は deploy.mjs と同じく
+   `ui/scripts/deploy.local.json` / `KAMELIO_SSH` / `KAMELIO_SSH_KEY`
 
-## ホームタブ・返信タブ・会話未読(2026-12-09 実装)
+### /updates/ の公開設定(サーバーでは初回だけ)
 
-- ホームの「フォロー中 / みんな」は zustand の `homeTab` に置く。詳細画面への遷移で
-  Home がアンマウントされても残り、ロック・アカウント切り替えの `resetSession` で初期化する
-  (セッション内だけの UI 状態なので Vault には保存しない)
-- プロフィール/ユーザーページの「投稿 / 返信」は表示時に `PostInfo.reply_to` の有無で分ける。
-  返信も同じ公開投稿なのでエンジンの取得・同期は分けない。固定投稿は「投稿」タブの上部に出す
-- 「みんな」の返信フィルタは表示時フィルタ(ページングカーソルは生の一覧に対して進める。
-  フィルタ済み表示だけでページを進めると返信ばかりのページで自然に読み進められない)。
-  設定は Vault の `public_hide_replies`(CBOR キー `phr`、既定 false)に保存し、
-  `get/set_public_hide_replies` をネイティブ・ブラウザ両方に登録する
-- DM/グループの未読は「最後に開いた時刻」を Vault 永続化したもので判定する。
-  `dm_opened`・`group_opened`(CBOR `dmopened`・`gopened`)はそれぞれ LRU 256 件。
-  未読に数えるのは他人からの発言だけで、自分の発言・ブロック/ミュートした相手の発言では立たない
-- 会話を開く既存の `mark_dm_read` / `mark_group_read` で既読化も行う。既読水位の送信設定が
-  オフでも「開いた」記録は更新する(送信可否と手元の既読状態は別)。開いた時刻は
-  `max(現在時刻, 相手の最新発言 at)`。わずかに未来の at を持つ受信済み発言が、開いた直後に
-  未読へ戻るのを防ぐため。変化があるときだけ Vault を書く
-- バッジは新コマンドを増やさず `get_badges` を `{notifications, dm, groups}` に拡張する。
-  DM/グループは未読会話数。行にはドット、デスクトップ/モバイルのナビには既存 Badge で出す
+現在の公開 HTTPS は Caddy なので、通常は `/etc/caddy/Caddyfile` を次の形にする
+(`handle_path` が `/updates` を削ってから `/opt/kamelio/updates` を見る):
 
-## 最終レビュー対応(2026-12-09)
+```caddy
+kamelio.top {
+    redir /updates /updates/ 308
+    handle_path /updates/* {
+        root * /opt/kamelio/updates
+        file_server
+        header Access-Control-Allow-Origin "*"
+        header /latest.json Cache-Control "no-store"
+    }
 
-- 画像添付のフォールバック縮小: `drawAndEncode` はデコード寸法ではなく出力寸法へスケールして描く。
-  EXIF 5〜8 の手動補正では入れ替わった描画寸法を `applyExifTransform` に渡す。
-  `getContext("2d")` が失敗した場合も ImageBitmap の close と Object URL 解放が行われるよう、
-  コンテキスト取得から try/finally の内側に入れた。Firefox/Chrome headless で
-  `createImageBitmap` を無効化したフォールバック経路について、4096x3072 の大画像と
-  EXIF orientation=6 の大画像が 512x384 / 384x512 に全体縮小され、象限の色で切り抜きでないことを確認した
-- 既読水位は trailing edge を持つ。間引き中に進んだ水位・送信に失敗した水位はプロセス内の
-  DM/グループ別 pending(LRU 256 件、永続化しない)に max だけを残し、poll 末尾で間引き期間が
-  明けたものを DM/グループそれぞれ 4 件まで新しい順に送り、残りは次回以降の poll に回す。
-  送信に成功したときだけ送信時刻・送信済み水位を記録して pending を消す。
-  既読オフでは送らず、オフの時点で pending も捨てる(後でオンに戻したとき過去の活動をまとめて明かさない)。
-  回帰テストは DM・グループとも「間引き中に水位が進む → 新着なしの poll で trailing edge 送信」
-- グループ送信で一部端末への梱包に失敗しても、永続化後に組み立てできた分は配送する。
-  失敗報告は暗号化失敗件数・配送失敗件数・送信済み端末数を分ける。端末を 1 件も発見
-  できなかった場合は暗号化/配送失敗と混ぜずに発見失敗として返す
-- 更新まわり: Android の manifest 取得は desktop と同じく 15 秒で打ち切る。release.mjs は
-  署名の trusted comment を base64 形式/平文形式のどちらからも読み、タブ区切りの
-  `version:` フィールドを完全一致で見る(前方一致で 1.2.3 と 1.2.30 を取り違えない)。
-  現在の tauri signer は `.sig`/`.pub` 自体を base64 で書くため、manifest/config に入れる値は
-  minisign box 1 回分の base64 へ正規化し、二重 base64 を避ける。
-  公開確認は version・対象 platform の url/signature・android_url が今回作った内容と一致するまで
-  検査し、合わなければ失敗にする。APK は zip の中央ディレクトリに AndroidManifest.xml があることを
-  確かめる軽量チェックを行い、package/versionCode/署名証明書は aapt/apksigner などでの人手確認が
-  必要な旨を出力する
+    reverse_proxy 127.0.0.1:9393
+}
+```
 
-### 設計受容(2026-12-09)
+反映は `sudo systemctl reload caddy`。CORS は Android WebView からの `fetch` のために必要
+(Windows の updater は Rust 側なので CORS を見ない)。
 
-- 時計の進んだ送信者の発言では `opened` が最大でも時計ずれ許容内の未来になり、その間の新着未読が
-  抑制されうる。ただし比較時にクランプすると `opened` は実時刻のまま未来時刻の発言が残り、
-  既読化直後に同じ発言が再び未読へ戻る。したがって現行の `max(now, latest)` を受容する
-- Android 更新の `latest.json` は署名されず、サーバー侵害時は任意 APK への誘導が可能。
-  ただし Android パッケージマネージャーの署名連続性強制により、別署名の APK で既存アプリを
-  サイレント置換することはできない。案内のみの仕様として受容し、利用者が署名元を確認すべき旨を
-  ダウンロードページに記載する方針とする
-- 更新チェックは通信モード(Standard/Relay/Onion/Strict)に関わらず kamelio.top へ直接接続し、
-  Tor を通さない。更新確認通信はメッセージングとは別経路で、kamelio.top と経路途中には
-  その時刻・IP アドレスから利用者の更新確認が見えることをプライバシー上の注意として受容する
+nginx で配る場合の相当設定(Caddy と 443 を同時に使わない):
 
-## レビュー指摘対応(2026-12-09)
+```nginx
+location = /updates { return 301 /updates/; }
+location /updates/ {
+    root /opt/kamelio;
+    add_header Access-Control-Allow-Origin "*" always;
+    autoindex off;
+    try_files $uri $uri/ =404;
+}
+location /updates/latest.json {
+    root /opt/kamelio;
+    add_header Access-Control-Allow-Origin "*" always;
+    add_header Cache-Control "no-store" always;
+    try_files $uri =404;
+}
+# それ以外は既存どおり kamelio-node へ reverse proxy する
+```
+
+設定後は `curl -i https://kamelio.top/updates/latest.json` が JSON を返すことを確かめる。
+release.mjs の公開確認が失敗する場合は、ファイルのアップロードより先にこの配信設定が必要。
+
+
+## リリースの状態(0.1.0)
+
+- Windows インストーラ(kamelio_0.1.0_x64-setup.exe)を https://kamelio.top/updates/ で公開中。
+  latest.json は署名つきで配信され、デスクトップ版の自動更新がこれを参照する
+- updater 署名鍵は ~/.kamelio/kamelio.updater.key(公開鍵は tauri.conf.json に埋め込み済み・コミット済み)。
+  パスワードは ~/.kamelio/updater-key-password.txt。**両方を失うと更新を出せなくなる**ので利用者がバックアップを持つこと
+- サーバーの Caddy は /updates/ を配信する設定済み(/etc/caddy/Caddyfile、バックアップは Caddyfile.bak-20261209)
+- Android APK は未配布(release-input/android/ に署名済み APK を置いてリリースすると同梱される)
+
+
+## 実装メモ(不変条件と受容した設計)
+
+レビューで確立した不変条件と判断の記録。エンジンまわりの変更ではここに挙がっている
+境界規律(世代・persist_lock・検査)を破らないこと。
+
+### 既読水位・画像添付・キャッシュの検査
 
 - **フォロー外 DM の初回既読**: DM の既読水位メタにも本文つき DM と同じ `sacct`
   (CBOR `sa`)を載せる。受信側は名乗りをそのまま信用せず、送信者未解決なら水位を
@@ -1312,7 +1410,51 @@ Notifications/Onboarding/Toggle、永続化の有界化。テストは強化方�
   4 件まで。pending は末尾ほど新しいため逆順に見て最近の会話を優先し、残りは次回以降に送る。
   回帰テスト: `e2e_dm_read_watermark_flush_is_limited_per_poll`
 
-## レビュー ラウンド 4 対応(2026-12-09)
+- 画像添付のフォールバック縮小: `drawAndEncode` はデコード寸法ではなく出力寸法へスケールして描く。
+  EXIF 5〜8 の手動補正では入れ替わった描画寸法を `applyExifTransform` に渡す。
+  `getContext("2d")` が失敗した場合も ImageBitmap の close と Object URL 解放が行われるよう、
+  コンテキスト取得から try/finally の内側に入れた。Firefox/Chrome headless で
+  `createImageBitmap` を無効化したフォールバック経路について、4096x3072 の大画像と
+  EXIF orientation=6 の大画像が 512x384 / 384x512 に全体縮小され、象限の色で切り抜きでないことを確認した
+- 既読水位は trailing edge を持つ。間引き中に進んだ水位・送信に失敗した水位はプロセス内の
+  DM/グループ別 pending(LRU 256 件、永続化しない)に max だけを残し、poll 末尾で間引き期間が
+  明けたものを DM/グループそれぞれ 4 件まで新しい順に送り、残りは次回以降の poll に回す。
+  送信に成功したときだけ送信時刻・送信済み水位を記録して pending を消す。
+  既読オフでは送らず、オフの時点で pending も捨てる(後でオンに戻したとき過去の活動をまとめて明かさない)。
+  回帰テストは DM・グループとも「間引き中に水位が進む → 新着なしの poll で trailing edge 送信」
+- グループ送信で一部端末への梱包に失敗しても、永続化後に組み立てできた分は配送する。
+  失敗報告は暗号化失敗件数・配送失敗件数・送信済み端末数を分ける。端末を 1 件も発見
+  できなかった場合は暗号化/配送失敗と混ぜずに発見失敗として返す
+- 更新まわり: Android の manifest 取得は desktop と同じく 15 秒で打ち切る。release.mjs は
+  署名の trusted comment を base64 形式/平文形式のどちらからも読み、タブ区切りの
+  `version:` フィールドを完全一致で見る(前方一致で 1.2.3 と 1.2.30 を取り違えない)。
+  現在の tauri signer は `.sig`/`.pub` 自体を base64 で書くため、manifest/config に入れる値は
+  minisign box 1 回分の base64 へ正規化し、二重 base64 を避ける。
+  公開確認は version・対象 platform の url/signature・android_url が今回作った内容と一致するまで
+  検査し、合わなければ失敗にする。APK は zip の中央ディレクトリに AndroidManifest.xml があることを
+  確かめる軽量チェックを行い、package/versionCode/署名証明書は aapt/apksigner などでの人手確認が
+  必要な旨を出力する
+- **GIF 上限は内容 sniff**: `prepareMedia` は MIME ではなく `readMetadata(file)` の
+  `format === "gif"` で論理画面 2048 上限を適用する。MIME を `image/png` 等と偽った GIF は
+  上限を回避できない。ブラウザ回帰に `huge-gif-wrong-mime-rejected` を追加。既読 flush の
+  テスト hook は DM の暗号化直前 critical section に移し、最初の policy 確認ではなく最後の
+  再確認が independent に止めることを検証する
+- **pass-through 可視性検査は原寸**: 長辺 256 への縮小 probe は疎らな低 alpha ピクセルを丸め落とすため、
+  2048x2048 を上限とするタイルに分け、各タイルは拡大縮小せず原寸で描いて alpha を読む。
+  1 ピクセルでも alpha が非ゼロなら pass-through を許可し、全ピクセル 0 のときだけ拒否する。
+  検査基盤の例外時は従来どおり fail-open。ブラウザ回帰に `single-pixel-2048-pass-through` を追加
+- **prepareMedia の GIF 直返しも検査**: 5 MiB 以下の GIF はアニメーション保持のため無変換で返すが、
+  返す前に同じ可視性検査を通す(先頭フレーム判定)。全面透明 GIF は拒否し、可視 GIF は無変換で受理する。
+  デコード不能な GIF は可視性を確かめられず受信側でも描けないため、pass-through 静止画と同じく拒否する。
+  ブラウザ回帰に `transparent-gif-media-rejected` / `visible-gif-media-pass-through` を追加
+
+- **GIF の論理画面サイズを制限**: `prepareMedia` は pass-through/可視性検査の前に
+  `parseImageMetadata` で GIF の論理画面を読み、幅・高さのどちらかが 2048 を超えれば
+  「GIF の画面サイズが大きすぎます(2048×2048 まで)」で拒否する。巨大論理画面の GIF は
+  縮小 transcode でも browser 側の full decode メモリを抑えられないため、transcode へ回さない。
+  ブラウザ回帰に `huge-gif-media-rejected`(65535x65535 の論理画面)を追加
+
+### 世代境界と永続化の原子化
 
 - **既読 off の即時破棄を setter 側で確定**: `set_read_receipts_core` は世代・viewer の確定から
   設定更新・その viewer の DM/グループ pending 破棄・Vault 永続化までを同じ persist_lock
@@ -1334,17 +1476,6 @@ Notifications/Onboarding/Toggle、永続化の有界化。テストは強化方�
   世代を `send_dm_read_receipt` / `send_group_read_core` へ引き渡し、DM では `with_same_client`、
   グループでは `send_group_envelope_with_gen` の最初の確定で世代を照合する。poll の trailing edge も
   flush 開始時に確定した世代を各送信へ渡す。回帰テスト: `note_opened_write_is_dropped_after_generation_changes`
-- **pass-through 可視性検査は原寸**: 長辺 256 への縮小 probe は疎らな低 alpha ピクセルを丸め落とすため、
-  2048x2048 を上限とするタイルに分け、各タイルは拡大縮小せず原寸で描いて alpha を読む。
-  1 ピクセルでも alpha が非ゼロなら pass-through を許可し、全ピクセル 0 のときだけ拒否する。
-  検査基盤の例外時は従来どおり fail-open。ブラウザ回帰に `single-pixel-2048-pass-through` を追加
-- **prepareMedia の GIF 直返しも検査**: 5 MiB 以下の GIF はアニメーション保持のため無変換で返すが、
-  返す前に同じ可視性検査を通す(先頭フレーム判定)。全面透明 GIF は拒否し、可視 GIF は無変換で受理する。
-  デコード不能な GIF は可視性を確かめられず受信側でも描けないため、pass-through 静止画と同じく拒否する。
-  ブラウザ回帰に `transparent-gif-media-rejected` / `visible-gif-media-pass-through` を追加
-
-## レビュー ラウンド 5 対応(2026-12-09)
-
 - **既読 flush は snapshot を信用しない**: `flush_pending_read_receipts` は各送信の前に
   persist_lock 下で世代と `read_receipts` を再確認し、off または世代不一致なら残りの
   snapshot へ進まない。さらに DM/グループの既読送信には `SendPolicy::ReadReceipt` を付し、
@@ -1356,24 +1487,6 @@ Notifications/Onboarding/Toggle、永続化の有界化。テストは強化方�
   DM/グループ pending 既読も捨てる。pending は永続化しない best-effort 状態で、次に会話を
   開いた通常経路で再送できる。他 viewer の pending は消さない。回帰テスト:
   `lock_and_account_switch_discard_pending_read_watermark`
-- **GIF の論理画面サイズを制限**: `prepareMedia` は pass-through/可視性検査の前に
-  `parseImageMetadata` で GIF の論理画面を読み、幅・高さのどちらかが 2048 を超えれば
-  「GIF の画面サイズが大きすぎます(2048×2048 まで)」で拒否する。巨大論理画面の GIF は
-  縮小 transcode でも browser 側の full decode メモリを抑えられないため、transcode へ回さない。
-  ブラウザ回帰に `huge-gif-media-rejected`(65535x65535 の論理画面)を追加
-
-## レビュー ラウンド 7 対応(2026-12-09)
-
-- **グループ招待の名簿変更は原子バッチ**: `GroupSession::add_members` / `Client::group_add_members` を追加し、追加予定エントリの鍵形式・重複・`members.len() + new_entries <= MAX_GROUP_MEMBERS`・エポックの桁あふれを状態変更の前にすべて検査する。招待側でも発見済み端末から新規エントリを先に確定し、満杯なら 1 件も追加しない。部分適用のロールバックはラチェット/Sender Keys の巻き戻しになりノンス再使用の危険があるため採らず、失敗しうる条件を変更前に排除する。中間エポックは配布を挟まず観測できないので、バッチでは追加件数分まとめて進める。29/32・30/32・32/32 境界は kamelio-group の単体テスト、満杯招待が名簿とエポックを変えないことは `group_invite_at_capacity_leaves_roster_and_epoch_unchanged` で確認する。
-- **端末リンク転送は登録が残る端末にだけ再送**: `process_pending_link_transfers` は pending 読み出し時と deposit 直前の両方で `own_devices` を確認する。端末リスト競合で登録が外れた端末は自分の端末として扱えないため、pending は残さず除去する(再送しないだけ残すと、後から悪意ある/古い一覧へ戻ったときに root entropy の再送が再開しうる)。解除済み・期限切れ・ロック/世代不一致の停止条件は従来どおり。スナップショットには master を含めず、deposit 直前の確認でだけ `Zeroizing` ごと写す。回帰テスト: `pending_link_transfer_is_not_resent_after_device_registration_is_lost`。
-- **最初の network commit 直前の世代確認を全送信経路に統一**: Vault 永続化後も、最初の deposit/put_object は commit 点なので、その直前に `ensure_generation_current` を挟む。対象は DM(既存)、グループ本文/既読、退出通知、`send_app_meta`、公開投稿 `publish_post_with`、招待/除去/リンク confirm(既存)。最初の commit が出た後の個別宛先失敗は、従来どおり部分配送として pending/エラー文言で扱う。世代不一致で止まった送信は network commit していない。`delete_post_with` の tombstone 後 bookkeeping も persist_lock 取得直後に世代を再確認し、不一致なら旧アカウントの後始末を新しい世代へ混ぜない。
-- **pending シード配布は端末単位の名簿不変を確認**: 発見前の `(account, device)` 名簿と critical section 内の現在名簿を比較し、変わっていれば暗号化も last_attempt 更新もせず pending を残して次回やり直す。rounds は、名簿が変わっていないことを前提に「現在名簿の全アカウントへ少なくとも 1 端末ずつ届いた」成功ラウンドだけ進める(アカウント単位。個別端末の欠損は発見エラーまたは配送失敗として成功扱いにしない)。回帰テスト: `pending_seed_distribution_retries_when_roster_changes_during_discovery`。
-- **反応のローカル状態は投稿確定と 1 トランザクション**: いいね/リポスト状態の変更を `publish_post_with` の critical section に移し、投稿連鎖・pending・my_likes/my_reposts を同じ Vault 永続化に載せる。publish が確定前に失敗した場合は mutation 自体が実行されず、確定後の配布失敗ではロールバックしない(連鎖とローカル状態を矛盾させない)。アカウント切り替え後に別アカウントへ rollback を書く経路は廃止。回帰テスト: `reaction_generation_boundary_does_not_mutate_local_state`。
-- **`PendingLinkTransfer.master` は `Zeroizing<[u8; 32]>`**: CBOR encode/decode の境界だけ一時的に bytes 化し、Vault 内の保持は Zeroizing。再送スナップショットの丸ごと clone をやめ、master の写しは実際に送る試行 1 回分だけに最小化した。
-- **未送信 DM を履歴で区別**: `StoredMessage.unsent`/`MessageInfo.unsent` を追加。自分の DM は永続化時点では unsent=true で記録し、相手側の少なくとも 1 つの配送先へ deposit できたら同じ世代のまま sent に更新する。世代不一致で最初の commit 前に止めた場合や全配送先失敗では unsent のまま残り、UI は時刻の代わりに「未送信」と表示する。既存 Vault のメッセージは CBOR `uns` を持たないので sent 扱い(後方互換)。送信成功後〜 sent 簿記前のクラッシュでは未送信に見えることがあるが、これは誤って送信済みに見せるより安全側で、outbox 再送機構は今回の範囲外。回帰テスト: `dm_generation_boundary_leaves_message_marked_unsent`。
-
-## レビュー ラウンド 6 対応(2026-12-09)
-
 - **送信系の世代境界と atomic 永続化**: `send_dm_core` は開始時に persist_lock 下で世代・
   自分のアカウント/端末・接続先・`device_revoked` を確定し、ピア発見後は世代確認 →
   `with_same_client` での暗号化 → 履歴追加 → `persist_vault_locked` を 1 つの critical section
@@ -1410,7 +1523,28 @@ Notifications/Onboarding/Toggle、永続化の有界化。テストは強化方�
   テスト hook は DM の暗号化直前 critical section に移し、最初の policy 確認ではなく最後の
   再確認が independent に止めることを検証する
 
-## レビュー ラウンド 8 対応(2026-12-09)
+- **反応連打で後の操作が捨てられる問題**: react_post の事前 no-op 判定を廃止し、
+  publish の critical section 内の再検査だけを権威にした。事前判定は直前の操作の確定を
+  待たずに古い状態を読み、連打時の付け直しを黙って捨てていた。世代検査は publish 側に
+  あるので失われない
+- **グループ除去のクラッシュ窓**: 除去の critical section で悲観的に必ず
+  mark_seed_pending し、残るメンバーへの配布が全部成功したときだけ外す。永続化と配布の
+  間でクラッシュしても pending が残り、再配布で新しい名簿が伝播する。除去通知
+  (外した側への removed=true)は再配布の対象外: 失敗してもクリア判定に入れない
+  (受容: 通知が届かなくても外された側はエポックが進んでおり新しいメッセージを
+  読めない。能動的な通知だけが失われうる)
+- **外部リンク警告ダイアログ**: ESC クローズとフォーカス管理を追加(開いたら
+  キャンセルにフォーカス、閉じたら元の要素へ戻す)
+
+### 招待・端末リンク・反応のトランザクション
+
+- **グループ招待の名簿変更は原子バッチ**: `GroupSession::add_members` / `Client::group_add_members` を追加し、追加予定エントリの鍵形式・重複・`members.len() + new_entries <= MAX_GROUP_MEMBERS`・エポックの桁あふれを状態変更の前にすべて検査する。招待側でも発見済み端末から新規エントリを先に確定し、満杯なら 1 件も追加しない。部分適用のロールバックはラチェット/Sender Keys の巻き戻しになりノンス再使用の危険があるため採らず、失敗しうる条件を変更前に排除する。中間エポックは配布を挟まず観測できないので、バッチでは追加件数分まとめて進める。29/32・30/32・32/32 境界は kamelio-group の単体テスト、満杯招待が名簿とエポックを変えないことは `group_invite_at_capacity_leaves_roster_and_epoch_unchanged` で確認する。
+- **端末リンク転送は登録が残る端末にだけ再送**: `process_pending_link_transfers` は pending 読み出し時と deposit 直前の両方で `own_devices` を確認する。端末リスト競合で登録が外れた端末は自分の端末として扱えないため、pending は残さず除去する(再送しないだけ残すと、後から悪意ある/古い一覧へ戻ったときに root entropy の再送が再開しうる)。解除済み・期限切れ・ロック/世代不一致の停止条件は従来どおり。スナップショットには master を含めず、deposit 直前の確認でだけ `Zeroizing` ごと写す。回帰テスト: `pending_link_transfer_is_not_resent_after_device_registration_is_lost`。
+- **最初の network commit 直前の世代確認を全送信経路に統一**: Vault 永続化後も、最初の deposit/put_object は commit 点なので、その直前に `ensure_generation_current` を挟む。対象は DM(既存)、グループ本文/既読、退出通知、`send_app_meta`、公開投稿 `publish_post_with`、招待/除去/リンク confirm(既存)。最初の commit が出た後の個別宛先失敗は、従来どおり部分配送として pending/エラー文言で扱う。世代不一致で止まった送信は network commit していない。`delete_post_with` の tombstone 後 bookkeeping も persist_lock 取得直後に世代を再確認し、不一致なら旧アカウントの後始末を新しい世代へ混ぜない。
+- **pending シード配布は端末単位の名簿不変を確認**: 発見前の `(account, device)` 名簿と critical section 内の現在名簿を比較し、変わっていれば暗号化も last_attempt 更新もせず pending を残して次回やり直す。rounds は、名簿が変わっていないことを前提に「現在名簿の全アカウントへ少なくとも 1 端末ずつ届いた」成功ラウンドだけ進める(アカウント単位。個別端末の欠損は発見エラーまたは配送失敗として成功扱いにしない)。回帰テスト: `pending_seed_distribution_retries_when_roster_changes_during_discovery`。
+- **反応のローカル状態は投稿確定と 1 トランザクション**: いいね/リポスト状態の変更を `publish_post_with` の critical section に移し、投稿連鎖・pending・my_likes/my_reposts を同じ Vault 永続化に載せる。publish が確定前に失敗した場合は mutation 自体が実行されず、確定後の配布失敗ではロールバックしない(連鎖とローカル状態を矛盾させない)。アカウント切り替え後に別アカウントへ rollback を書く経路は廃止。回帰テスト: `reaction_generation_boundary_does_not_mutate_local_state`。
+- **`PendingLinkTransfer.master` は `Zeroizing<[u8; 32]>`**: CBOR encode/decode の境界だけ一時的に bytes 化し、Vault 内の保持は Zeroizing。再送スナップショットの丸ごと clone をやめ、master の写しは実際に送る試行 1 回分だけに最小化した。
+- **未送信 DM を履歴で区別**: `StoredMessage.unsent`/`MessageInfo.unsent` を追加。自分の DM は永続化時点では unsent=true で記録し、相手側の少なくとも 1 つの配送先へ deposit できたら同じ世代のまま sent に更新する。世代不一致で最初の commit 前に止めた場合や全配送先失敗では unsent のまま残り、UI は時刻の代わりに「未送信」と表示する。既存 Vault のメッセージは CBOR `uns` を持たないので sent 扱い(後方互換)。送信成功後〜 sent 簿記前のクラッシュでは未送信に見えることがあるが、これは誤って送信済みに見せるより安全側で、outbox 再送機構は今回の範囲外。回帰テスト: `dm_generation_boundary_leaves_message_marked_unsent`。
 
 - **Vault CBOR 境界の秘密は Zeroizing で伝搬**: `app_data_to_cbor` / `enforce_cbor_budget` は
   `Zeroizing<Vec<u8>>` を返し、アプリデータのルート Value ツリーも `Zeroizing` で保持して
@@ -1437,152 +1571,46 @@ Notifications/Onboarding/Toggle、永続化の有界化。テストは強化方�
   unfollow 通知を spawn する(送信側でも従来どおり世代を照合)。回帰テスト:
   `contact_mutation_generation_boundary`
 
-## ブラウザ版の保存領域とサイトデータ消去(2026-12-09)
+### 受容した設計判断
 
-- OPFS の同期アクセスハンドルは排他: ワーカーが保持している間は JS の removeEntry でも
-  ブラウザのサイトデータ消去でもファイルを消せない(NoModificationAllowedError)。
-  消去はブラウザ・タイミング次第で不完全な残骸(片方だけ残る・中身が壊れる)を残しうる
-- 残骸で両スロットの見出しが読めないと pick_slot が STORE_DAMAGED で起動を断る
-  (黙って初期化するとアカウントを失うため)。この状態はブラウザの消去では回復できず
-  利用者が詰む(2026-12-09 利用者報告「クッキー消去すると使えなくなる」)
-- **回復経路はアプリ内に持つ**: 起動エラー画面の「保存領域を初期化してやり直す」が
-  ワーカーに reset を送ってハンドルを閉じさせてから OPFS を消して再読み込みする
-  (engine.worker.ts / client.ts resetWebStorage / App.tsx)。初期化はデータを失うので
-  確認 UI つき。別タブが保持している間は消えず、再読み込み後に別タブの案内が出る
-- 検証手順: 同一オリジンの別ページ(kamelio-node.json 等)へ遷移してワーカーを落とし、
-  両スロットにゴミを書いて戻ると破損状態を再現できる
+- 時計の進んだ送信者の発言では `opened` が最大でも時計ずれ許容内の未来になり、その間の新着未読が
+  抑制されうる。ただし比較時にクランプすると `opened` は実時刻のまま未来時刻の発言が残り、
+  既読化直後に同じ発言が再び未読へ戻る。したがって現行の `max(now, latest)` を受容する
+- Android 更新の `latest.json` は署名されず、サーバー侵害時は任意 APK への誘導が可能。
+  ただし Android パッケージマネージャーの署名連続性強制により、別署名の APK で既存アプリを
+  サイレント置換することはできない。案内のみの仕様として受容し、利用者が署名元を確認すべき旨を
+  ダウンロードページに記載する方針とする
+- 更新チェックは通信モード(Standard/Relay/Onion/Strict)に関わらず kamelio.top へ直接接続し、
+  Tor を通さない。更新確認通信はメッセージングとは別経路で、kamelio.top と経路途中には
+  その時刻・IP アドレスから利用者の更新確認が見えることをプライバシー上の注意として受容する
 
-## 初回リリース済み(0.1.0、2026-12-09)
+- 招待を「断る」とトゥームストーンで以後の再招待も受け付けない(嫌がらせの再招待を
+  防ぐライブラリ設計と一致)。UI に解除経路はない
+- 検証前の招待者表示は警告文でカバー。ロック画面で放置すると無操作タイマーが再度
+  発火するが、ロック済みへの再ロックは冪等で害はない
+- 容量枯渇の残課題(受容): 招待はライブラリ層で即座に暗号 join するため、見知らぬ
+  相手からの招待スパムでグループ上限(16)が埋まりうる。利用者は UI から「断る」で
+  回復できる(断るとトゥームストーンで枠も解放)。抜本策は join を承認まで遅らせる
+  ライブラリ再設計になり、招待の再鍵意味論を伴う大工事なので現時点では受容
 
-- Windows インストーラ(kamelio_0.1.0_x64-setup.exe)を https://kamelio.top/updates/ で公開中。
-  latest.json は署名つきで配信され、デスクトップ版の自動更新がこれを参照する
-- updater 署名鍵は ~/.kamelio/kamelio.updater.key(公開鍵は tauri.conf.json に埋め込み済み・コミット済み)。
-  パスワードは ~/.kamelio/updater-key-password.txt。**両方を失うと更新を出せなくなる**ので利用者がバックアップを持つこと
-- サーバーの Caddy は /updates/ を配信する設定済み(/etc/caddy/Caddyfile、バックアップは Caddyfile.bak-20261209)
-- Android APK は未配布(release-input/android/ に署名済み APK を置いてリリースすると同梱される)
+### その他の修正と依存の更新
 
-## 分散モデレーション基盤(2026-12-10 実装)
+- **index.html の meta/OG 説明文に中国語「端到端暗号化」が混入**していた(日本語は
+  「エンドツーエンド暗号化」)。利用者向けの顔なので修正済み
+- **承認待ちグループの発言が記録・通知されていた**: 招待はライブラリ層で暗号的に
+  join 済みのため、承認前でも発言が復号できてしまい、そのまま保存枠(上限で古い
+  履歴が押し出される共有上限)と通知を見知らぬ招待者に埋められうる状態だった。
+  承認待ち(pending_group_invites にある)グループの発言は記録も通知もしないように
+  修正。招待カードの「参加すると以後のメッセージを読み書きできます」と一致する
 
-- 仕様は `docs/spec/moderation.md`。オブジェクト種別は `objkind::MOD_LIST = 8`
-  (key = account_id 32B)と `objkind::MOD_FLAG = 9`
-  (key = account_id 32B || SHA-256(envelope) 32B)。ノードは意味を理解しないが、
-  ModFlag についてはキー長・内容ハッシュの一致・版 1 固定だけを検査し、
-  同一内容の再公開を期限延長として扱う immutable 経路に入れる
-- `PublicPost` は任意 `cw` を持つ。未知の body キーは意味づけせず `extra_fields`
-  に保持し、deterministic 再エンコードの署名入力を変えないこと(落とすと将来の
-  正当な投稿の署名検証に失敗する)
-- ModList はルート鍵署名。v1 実装では add/del を累積した編集操作集合を各版に
-  保持し、現状態は累積 add から累積 del を引く(del 優先)。一度 del に入った対象は
-  再 add しても効かないため、自分のリストでは入力エラーにする。容量 4096 は
-  累積表現を載せる各版の上限であり、実質そのリスト全体の操作数上限になる
-- `Client::prepare_mod_list_update` / `prepare_mod_list_renewal` は状態と seq を
-  前進させる。`distribute_mod_list` の前に必ず export_state → Vault 永続化を
-  完了させること(§15.7)。変更のない更新は `Ok(None)`
-- ModFlag は端末鍵署名(ルート鍵の用途を広げない)。検証は対象アカウントの
-  検証済み端末リストに対して `verify_mod_flag_with_device_list` で行う。
-  `fetch_verified_mod_flags` は端末リスト取得・署名検証・新しい順 4096 件までをまとめる。
-  取得は 1 件 8 KiB・総受信 32 MiB で有界化し、不正で捨てるオブジェクトも受信バイトに計上する
-- 表示判定は UI 非依存の `apply_moderation`。入力のフラグは直接フォローだけの
-  信頼集合に絞り、署名検証済みのものだけを渡す。優先度は自分のブロック →
-  購読 ModList → cw → 投稿フラグ → アカウントフラグ
-- エンジン統合は `ui/src-tauri/src/engine/moderation.rs`。判定はキャッシュに
-  焼き付けず、`visible_post_info` が表示経路ごとに Vault 内の購読状態・検証済み
-  フラグ・CW から再計算する。Hidden は一覧から落とし、Fold は `PostInfo.moderation`
-  に乗せる。タイムライン同期ではフォロー中アカウントの ModFlag を端末リストで
-  検証して Vault に保持する(著者あたり 1024・全体 4096、新しい順。フォローを
-  外した著者の分は信頼集合から外れるので保持しない)
-- 購読先は Vault AppData に 32 件まで保存する。購読先の ModList は全応答ノードの
-  うち最も新しい検証済み版を選び、同じ seq で内容が違うものは競合として採用しない。
-  v1 は累積表現なので最新版だけから現状態を再構成できる。巻き戻しゲートを通した版だけを
-  Vault に書き、ネットワーク待ちの後は世代を確認してから書く
-- 自分の ModList の更新は `prepare_mod_list_update` → export_state → Vault 永続化 →
-  `distribute_mod_list`。変更はバックグラウンドで公開し、失敗しても定期の
-  `prepare_mod_list_renewal` が現状態全体を載せた新版で追いつかせる。ModFlag は
-  不変でクライアント状態を進めないが、公開操作なので同じく永続化してから put する
-- 埋め込みノードへの deny 適用は自分のノードだけ。account は従来どおりキー接頭辞、
-  post は post_id の別名空間で照合する(`post_id` は投稿者が任意に選べるので、
-  32 バイトの生値をアカウント ID の接頭辞に混ぜてはいけない。混ぜると投稿 1 件の
-  deny が他人のアカウント deny に化ける)。既知の設計判断として仕様にも明記した。
-  差分がないときは `set_denied_objects` を呼ばない
-- UI は composer の「閲覧注意」、PostCard の折りたたみ/フラグ作成、設定の
-  ModList 管理セクション。フラグは公開発言であることを確認文に出し、自分の投稿には
-  メニューを出さない
+- 依存の更新: serde_json 1.0.154 → 1.0.157(RUSTSEC-2026-0649/0650。
+  信頼できない JSON のパースでスタックオーバーフローしうる)、pin-project-lite
+  (yanked 版を解消)。cargo audit は既知の arti 推移的 3 件のみに戻った
+- kamelio-net/tests/group_system.rs のコンパイル破損を修正
+  (GroupEvent::Invited の inviter フィールド追加に追従していなかった。
+  cargo test --workspace が通らない状態だった)
 
-## いいね・リポストの端末間収束(2026-12-10 実装)
-
-- 反応の手元の状態は `my_like_ops` / `my_repost_ops`(対象ごとの最終操作。`ReactionOp`
-  = 対象・on/off・スタンプ(投稿時刻, 連番, 端末))。以前の `my_likes` / `my_reposts`
-  (キーだけの一覧)は CBOR 読み込み時に時刻 0 の「つけた」操作として移行する
-  (本物の操作は必ず時刻を持つのでそちらが勝つ)
-- いいね・リポストは署名つき公開投稿の参照なので、リンク済みの他端末の操作も
-  タイムライン同期で届く。同期適用のたびに自分の投稿(timeline+inbound)を走査して
-  操作をマージし(`social::merge_own_reaction_ops`)、スタンプの新しい操作が勝つ
-  (ノードの反応集計と同じ順序。同値は端末の順で決めうち)。これで端末間で状態が
-  収束し、別端末でもういいね済みの投稿を重ねていいねできない(no-op になる)
-- ローカルの反応は publish の critical section 内で投稿のスタンプつきでマージする
-  (`PostLocalUpdate` は `&CachedPost` を受け取る)
-- 操作は投稿とは独立に永続化するので、キャッシュ(MAX_TIMELINE_CACHE 件)から
-  反応の投稿が落ちても状態は残る。上限 MAX_REACTIONS 件/種類で古いスタンプから落ちる
-- 既知の受容: 解除された端末の操作は既にマージ済みなら残る(履歴を持たないので
-  1 つ前の操作には戻せない。投稿は端末リストから外れると掃除されるが操作の状態は残る)
-
-## R9 Minor 対応(2026-12-10)
-
-- **反応連打で後の操作が捨てられる問題**: react_post の事前 no-op 判定を廃止し、
-  publish の critical section 内の再検査だけを権威にした。事前判定は直前の操作の確定を
-  待たずに古い状態を読み、連打時の付け直しを黙って捨てていた。世代検査は publish 側に
-  あるので失われない
-- **グループ除去のクラッシュ窓**: 除去の critical section で悲観的に必ず
-  mark_seed_pending し、残るメンバーへの配布が全部成功したときだけ外す。永続化と配布の
-  間でクラッシュしても pending が残り、再配布で新しい名簿が伝播する。除去通知
-  (外した側への removed=true)は再配布の対象外: 失敗してもクリア判定に入れない
-  (受容: 通知が届かなくても外された側はエポックが進んでおり新しいメッセージを
-  読めない。能動的な通知だけが失われうる)
-- **外部リンク警告ダイアログ**: ESC クローズとフォーカス管理を追加(開いたら
-  キャンセルにフォーカス、閉じたら元の要素へ戻す)
-
-## 投票(2026-12-11 実装 / R1 レビュー対応で修正)
-
-- 仕様は `docs/spec/poll.md`。投票定義は公開投稿 body の署名済み `poll` キー
-  (選択肢 2〜4 件・各 50 字以内・空/重複なし、`end` は `created_at` より後かつ 14 日以内)。
-  制約違反は意味的に無効だが、wire 値は `extra_fields` に残して再エンコード時の署名入力を変えない
-- 投票は空本文の公開投稿で `vt:<投稿キー>:<選択>` を参照する。選択は 0 始まり、昇順・重複なしの
-  カンマ区切り。参照の解析は厳格に行い、不正形式は投票として数えない。
-  **本文のある投稿の `vt:` は集計しない**(投稿形状の強制)。`<投稿キー>` は対象の
-  canonical key(連番の leading zero 拒否、投票発行時は見つけた投稿の実キーを使う)
-- 集計はクライアント側。アカウントごとに**署名済み `(created_at, device_sequence)`**
-  のスタンプ順で最後の一票だけを数える(表示用 clamp 時刻・ノード key 連番は使わない。
-  CachedPost は両方を保持し、Vault の旧データは ca=at・ds=key_seq-1 で補完)。
-  終了時刻ちょうどは有効・超過は無効。単一選択の投票で複数選択、範囲外の選択は除外する。
-  永続化時の poll 再検証も署名済み created_at で行う
-- **削除は取消し**(いいねと同じ意味)。VoteOp は投票投稿の post key を持ち、
-  その投稿が `dl:` で削除されたら自分の集計からも外れる。VoteOp は対象ごと最新 4 件まで保持し、
-  最新が削除・end 超過・不正なら 1 つ前の有効投票に戻る。Vault の旧 VoteOp(post key なし)は
-  削除連動できないため引き継がない(読み捨て。再投票すればよい)
-- 通知経路の投票フラッド対策: vt: 通知は対象が実在する poll と確かめたものだけ inbound に入れる。
-  inbound は投票レーン(著者×対象・対象ごと・総数の cap)と非投票を分け、投票洪水で他の反応を
-  押し出さない。pending_claims もフォロー外の notice 著者ごと・未知 notice 総数を制限し、
-  follow/DM/招待のレーンを守る(「クライアントの相手由来状態は有界」の延長)
-- 自分の投票は `VoteOp` として `my_vote_ops` に永続化し、リンク済み端末の自分の投票投稿も
-  `merge_own_reaction_ops` でマージする(いいね・リポストと同じ端末間収束)。投票は publish の
-  critical section 内で終了時刻と選択を再検査する
-- 投票だけの投稿はタイムライン一覧に出さない。結果は自分が投票するまで隠し、終了後は結果だけを表示する。
-  返信・引用には投票を載せず、投票つき投稿は編集できない。ミュート語句は本文だけでなく投票選択肢にも適用する
-- ブックマークは poll・署名済みスタンプを保存する。poll 不明の旧ブックマークは確定扱いせず、
-  表示・投票ともにまずネットワークから取り直す(届かなければ表示だけ写しに戻る)
-- **受容リスク(R1 M1/M5、docs/spec/poll.md「信頼モデルと限界」)**: created_at は署名者の
-  自己申告で、改造クライアントは backdating・終了前署名の遅延公開で締切を実質破れる
-  (受信時刻証明がない分散システムの限界)。「1 アカウント 1 票」はシビルに対して成立せず、
-  集計は信頼グラフ内で同期できた範囲の目安。コードでは対策せず、仕様書に正直に記載して受容
-- 回帰テスト: `votes_converge_across_linked_devices`、
-  `votes_count_latest_valid_action_per_account`、
-  `votes_multi_selection_and_own_operation_overlay`、
-  `vote_ops_and_cached_poll_roundtrip`、`poll_validation_bounds`、
-  `public_post_poll_encoding_and_lenient_decode`、`muted_words_include_poll_options`、
-  R1 追加: `votes_order_by_signed_device_sequence_not_key_seq`、
-  `own_vote_deletion_and_after_end_operations_fall_back`、`votes_ignore_non_empty_body`、
-  `inbound_vote_quotas_keep_lanes_bounded`、`inbound_vote_lane_prefers_followed_authors`、
-  `claim_queue_notice_flood_does_not_evict_protected_lanes`、
-  `legacy_bookmark_marks_poll_unknown_and_legacy_vote_op_is_dropped`、
-  `vote_reference_uses_canonical_post_key`、`vote_deletion_falls_back_to_previous_vote`、
-  `noticed_vote_to_non_poll_is_not_stored`、`future_dated_poll_survives_restart`
+- serde_json はワークスペース・ui/src-tauri **両方の lock** で 1.0.157 へ
+  (RUSTSEC-2026-0649/0650/0659。片方だけ更新しないこと)
+- zbus/zvariant 系の unmaintained 警告は tauri-plugin-single-instance の推移的依存
+  (Linux の D-Bus 経由のみで Windows/Android には入らない)。修正版なしのため受容

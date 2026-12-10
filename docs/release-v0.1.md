@@ -51,4 +51,4 @@
 
 README の「アプリ(Tauri 版)の動かし方」を参照。
 依存の既知脆弱性 3 件は arti-client 0.48(最新)の推移的依存で、
-露出評価は docs/reviews/2026-12-01-security-audit-loop.md を参照。
+露出評価は docs/reviews/2026-12-01-security-audit.md を参照。

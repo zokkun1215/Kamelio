@@ -86,5 +86,5 @@ kamelio のオブジェクトには自己証明の構造が既にある:
 
 ## 参考
 
-- `docs/reviews/2026-12-01-security-audit-loop.md` — version-floor DoS の原報告
-- `docs/reviews/2026-12-01-security-audit-loop-2.md` — 追加の緩和実装
+- `docs/reviews/2026-12-01-security-audit.md` — version-floor DoS の原報告
+- `docs/reviews/2026-12-01-security-audit-2.md` — 追加の緩和実装
