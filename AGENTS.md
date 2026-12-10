@@ -1441,9 +1441,11 @@ location /updates/latest.json {
 release.mjs の公開確認が失敗する場合は、ファイルのアップロードより先にこの配信設定が必要。
 
 
-## リリースの状態(0.1.0)
+## リリースの状態(0.2.0)
 
-- Windows インストーラ(kamelio_0.1.0_x64-setup.exe)を https://kamelio.top/updates/ で公開中。
+- Windows インストーラ(kamelio_0.2.0_x64-setup.exe)を https://kamelio.top/updates/ で公開中。
+  0.2.0 は投票・分散モデレーション・いいね/リポストの端末間収束を含む最初の機能リリース
+  (0.1.0 からの更新。前の版はサーバーの /opt/kamelio/updates.prev)
   latest.json は署名つきで配信され、デスクトップ版の自動更新がこれを参照する
 - updater 署名鍵は ~/.kamelio/kamelio.updater.key(公開鍵は tauri.conf.json に埋め込み済み・コミット済み)。
   パスワードは ~/.kamelio/updater-key-password.txt。**両方を失うと更新を出せなくなる**ので利用者がバックアップを持つこと
