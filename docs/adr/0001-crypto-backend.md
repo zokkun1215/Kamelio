@@ -1,7 +1,7 @@
 # ADR 0001: Camellia-256/GCM の実装バックエンド選定
 
 - ステータス: 採用済み
-- 日付: 2025-01(実装時)
+- 日付: 2026-12(実装時)
 - 対象: `kamelio-crypto` の AEAD 実装
 
 ## コンテキスト
@@ -52,7 +52,7 @@ aes_gcm::AesGcm<Cipher, NonceSize, TagSize = U16>
   (TLS 等では Camellia-CBC か AES-GCM が一般的)。これは概要書 §12 の
   意図的な設計判断であり、相互運用性よりもアルゴリズム多様性
   (AES への集中リスクの回避)を取ったものと解釈している
-- 将来、CryptoNight 側で Camellia-GCM 専用クレートが出た場合は移行を検討する
+- 将来、RustCrypto 側で Camellia-GCM 専用クレートが出た場合は移行を検討する
 
 ## 却下した代替案
 
