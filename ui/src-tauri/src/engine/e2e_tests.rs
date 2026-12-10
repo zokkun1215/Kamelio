@@ -3070,6 +3070,131 @@ fn votes_converge_across_linked_devices() {
     assert_eq!(poll.total, 1, "1 アカウント 1 票だけ数える");
 }
 
+/// 連番だけを変えた参照で投票しても、実際に見つけた投稿の canonical key を
+/// 公開する投票参照に使う。
+#[test]
+fn vote_reference_uses_canonical_post_key() {
+    let node = start_node();
+    let a = device("votecanon", &node);
+    let _ = create_account(&a, &node, "VoteCanon");
+    let poll = kamelio_core::objects::Poll {
+        options: vec!["甲".into(), "乙".into()],
+        end: now() + 86400,
+        multi: false,
+    };
+    let post = social::publish_poll_post_core(&a.state, "canonical のテスト", poll).unwrap();
+    let key = social::cached_key(&post);
+    let parsed = social::parse_post_key(&key).unwrap();
+    let wrong_seq_key = social::post_key_str(
+        &hex_encode(&parsed.author),
+        &hex_encode(&parsed.device),
+        parsed.key_seq + 1,
+        &hex_encode(&parsed.post_id),
+    );
+    social::vote_post_core(&a.state, wrong_seq_key.clone(), vec![0]).unwrap();
+    let d = a.state.app_data.lock().unwrap();
+    let op = d.my_vote_ops.iter().find(|o| o.target == key).expect("投票操作");
+    assert_eq!(op.target, key, "操作の対象は実際の投稿の canonical key");
+    let vote_post = d
+        .timeline
+        .iter()
+        .find(|p| social::cached_key(p) == op.post_key)
+        .expect("投票投稿");
+    assert!(
+        vote_post
+            .refs
+            .iter()
+            .any(|r| r == &format!("{}{}:0", social::REF_VOTE, key)),
+        "公開参照も canonical key"
+    );
+    assert!(
+        !vote_post
+            .refs
+            .iter()
+            .any(|r| r.contains(&wrong_seq_key)),
+        "連番を変えた入力キーは公開しない"
+    );
+}
+
+/// 投票投稿を削除すると取消しになり、1 つ前の有効な投票へ戻る。
+#[test]
+fn vote_deletion_falls_back_to_previous_vote() {
+    let node = start_node();
+    let a = device("votedel", &node);
+    let _ = create_account(&a, &node, "VoteDelete");
+    let poll = kamelio_core::objects::Poll {
+        options: vec!["甲".into(), "乙".into(), "丙".into()],
+        end: now() + 86400,
+        multi: false,
+    };
+    let post = social::publish_poll_post_core(&a.state, "削除のテスト", poll).unwrap();
+    let key = social::cached_key(&post);
+    social::vote_post_core(&a.state, key.clone(), vec![0]).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    social::vote_post_core(&a.state, key.clone(), vec![1]).unwrap();
+    let latest_vote_key = {
+        let d = a.state.app_data.lock().unwrap();
+        d.my_vote_ops
+            .iter()
+            .filter(|o| o.target == key)
+            .max_by(|x, y| (x.at, x.seq, x.dev.as_str()).cmp(&(y.at, y.seq, y.dev.as_str())))
+            .expect("新しい投票")
+            .post_key
+            .clone()
+    };
+    extras::delete_post_core(&a.state, latest_vote_key).unwrap();
+    let tl = fetch_timeline_core(&a.state).unwrap();
+    let seen = tl.iter().find(|p| p.key == key).expect("投票つき投稿");
+    let poll = seen.poll.as_ref().unwrap();
+    assert_eq!(poll.my_votes, vec![0], "削除した投票は取消しになり 1 つ前へ戻る");
+    assert_eq!(poll.counts, vec![1, 0, 0]);
+    assert_eq!(poll.total, 1);
+}
+
+/// 通知で届いた投票は、対象が実在する poll と確かめられたものだけ inbound に残す。
+#[test]
+fn noticed_vote_to_non_poll_is_not_stored() {
+    let node = start_node();
+    let a = device("votefilter-a", &node);
+    let b = device("votefilter-b", &node);
+    let a_hex = create_account(&a, &node, "VoteFilterA");
+    let _b_hex = create_account(&b, &node, "VoteFilterB");
+    let normal = social::publish_post_core(&a.state, "投票ではない投稿", Vec::new()).unwrap();
+    let normal_key = social::cached_key(&normal);
+    let poll_obj = kamelio_core::objects::Poll {
+        options: vec!["甲".into(), "乙".into()],
+        end: now() + 86400,
+        multi: false,
+    };
+    let poll_post = social::publish_poll_post_core(&a.state, "投票の投稿", poll_obj).unwrap();
+    let poll_key = social::cached_key(&poll_post);
+    for target in [&normal_key, &poll_key] {
+        social::publish_post_core(
+            &b.state,
+            "",
+            vec![format!("{}{target}:0", social::REF_VOTE)],
+        )
+        .unwrap();
+    }
+    poll_messages_core(&a.state).unwrap();
+    let d = a.state.app_data.lock().unwrap();
+    let has_vote_to = |target: &str| {
+        d.inbound.iter().any(|p| {
+            p.refs
+                .iter()
+                .any(|r| r.strip_prefix(social::REF_VOTE).is_some_and(|rest| rest.starts_with(&format!("{target}:"))))
+        })
+    };
+    assert!(
+        !has_vote_to(&normal_key),
+        "poll を持たない投稿への投票は inbound に残さない"
+    );
+    assert!(has_vote_to(&poll_key), "実在する poll への正規投票は残る");
+    let agg = social::aggregate(&d, &a_hex);
+    let info = social::post_info(&d, &poll_post, &a_hex, &agg);
+    assert_eq!(info.poll.as_ref().unwrap().counts, vec![1, 0]);
+}
+
 /// グループ除去: 配送に失敗しても悲観的 pending が残り、ノード復帰後の再配布で
 /// 残ったメンバーに新しい名簿が伝播する(永続化と配布の間のクラッシュで伝播が
 /// 永続的に失われる窓の修正)。

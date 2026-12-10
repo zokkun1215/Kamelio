@@ -30,6 +30,12 @@ pub(crate) const MAX_LIST_ONLY_SYNC: usize = 64;
 const MAX_NAME_CACHE: usize = 2000;
 /// 確かめる前の通知の待ち行列の上限(超えたら古いものから捨てる)。
 const MAX_PENDING_CLAIMS: usize = 256;
+/// 待ち行列で反応の通知に確保する枠(フォロー・DM・招待だけで埋まらないように)。
+const PENDING_NOTICE_SOFT_CAP: usize = 128;
+/// フォロー外の著者からの反応通知の保留上限(検証前のフラッドで正規の通知を押し出さない)。
+const MAX_PENDING_UNKNOWN_NOTICES: usize = 64;
+/// フォロー外の同じ著者の反応通知の保留上限。
+const MAX_PENDING_NOTICES_PER_AUTHOR: usize = 8;
 /// 配布・通知が済んでいない自分の投稿の待ち行列の上限。
 pub(crate) const MAX_PENDING_POSTS: usize = 64;
 /// 待ち行列に置く投稿 1 件の大きさの上限(投稿は本文・参照・署名で数 KB。待ち行列全体でも
@@ -95,7 +101,9 @@ fn enc_post(p: &CachedPost) -> Value {
         ("d", Value::text(p.device_hex.clone())),
         ("body", Value::text(p.body.clone())),
         ("at", Value::Uint(p.at)),
+        ("ca", Value::Uint(p.created_at)),
         ("k", Value::Uint(p.key_seq)),
+        ("ds", Value::Uint(p.device_sequence)),
         ("r", texts(&p.refs)),
         ("cw", Value::text(p.cw.clone().unwrap_or_default())),
         (
@@ -109,19 +117,27 @@ fn dec_post(p: &Value) -> Option<CachedPost> {
     let (id, a, body) = (p.get_text("id")?, p.get_text("a")?, p.get_text("body")?);
     hex_to_account(a)?;
     let at = p.get_uint("at").unwrap_or(0);
+    let key_seq = p.get_uint("k").unwrap_or(0);
+    let created_at = p.get_uint("ca").unwrap_or(at);
     Some(CachedPost {
         id: id.to_string(),
         author_hex: a.to_string(),
         device_hex: p.get_text("d").unwrap_or("").to_string(),
         body: body.to_string(),
         at,
-        key_seq: p.get_uint("k").unwrap_or(0),
+        created_at,
+        key_seq,
+        device_sequence: p
+            .get_uint("ds")
+            .unwrap_or_else(|| key_seq.saturating_sub(1)),
         refs: ad_texts(p, "r"),
         cw: p
             .get_text("cw")
             .filter(|x| !x.is_empty())
             .map(|x| x.chars().take(crate::engine::MAX_MOD_CW_CHARS).collect()),
-        poll: p.get("poll").and_then(|x| poll_from_cbor(x, at)),
+        poll: p
+            .get("poll")
+            .and_then(|x| poll_from_cbor(x, created_at)),
     })
 }
 
@@ -179,12 +195,95 @@ fn claim_in_bounds(c: &social::Claim) -> bool {
     }
 }
 
+fn pending_notice_author(c: &social::Claim) -> Option<String> {
+    match c {
+        social::Claim::Notice(key, _) => social::parse_post_key(key)
+            .map(|k| hex_encode(&k.author)),
+        _ => None,
+    }
+}
+
+fn pending_notice_trusted(trusted: &HashSet<String>, c: &social::Claim) -> bool {
+    pending_notice_author(c).is_some_and(|author| trusted.contains(&author))
+}
+
+fn drop_oldest_claim(d: &mut AppData, pred: impl Fn(&social::Claim) -> bool) {
+    if let Some(pos) = d.pending_claims.iter().position(pred) {
+        d.pending_claims.remove(pos);
+    }
+}
+
+fn prune_pending_claims(d: &mut AppData) {
+    let trusted: HashSet<String> = d
+        .contacts
+        .iter()
+        .filter(|c| c.follow)
+        .map(|c| c.account_hex.clone())
+        .collect();
+    // フォロー外の同じ著者が保留を独り占めしないようにする。フォロー中の著者は
+    // 連続した反応を保留できる(逆にフォロー外は1人あたり少数に限る)。
+    loop {
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        let mut over: Option<String> = None;
+        for c in &d.pending_claims {
+            let Some(author) = pending_notice_author(c) else {
+                continue;
+            };
+            if pending_notice_trusted(&trusted, c) {
+                continue;
+            }
+            let n = counts.entry(author.clone()).or_insert(0);
+            *n += 1;
+            if *n > MAX_PENDING_NOTICES_PER_AUTHOR {
+                over = Some(author);
+                break;
+            }
+        }
+        let Some(author) = over else { break };
+        drop_oldest_claim(d, |c| {
+            !pending_notice_trusted(&trusted, c)
+                && pending_notice_author(c).as_deref() == Some(author.as_str())
+        });
+    }
+    // フォロー外の保留は小さく区切る。シビルが未知の著者を増やしても、
+    // フォロー中の著者とフォロー/DM/招待の保留は残る。
+    while d
+        .pending_claims
+        .iter()
+        .filter(|c| pending_notice_author(c).is_some() && !pending_notice_trusted(&trusted, c))
+        .count()
+        > MAX_PENDING_UNKNOWN_NOTICES
+    {
+        drop_oldest_claim(d, |c| {
+            pending_notice_author(c).is_some() && !pending_notice_trusted(&trusted, c)
+        });
+    }
+    // 反応通知とそれ以外が互いの枠を食い尽くさないようにする。片方が少ないときは
+    // もう片方が空きを使える(予約分を越えた側の古いものから落とす)。
+    while d.pending_claims.len() > MAX_PENDING_CLAIMS {
+        let notices = d
+            .pending_claims
+            .iter()
+            .filter(|c| pending_notice_author(c).is_some())
+            .count();
+        let nonnotices = d.pending_claims.len() - notices;
+        let nonnotice_cap = MAX_PENDING_CLAIMS.saturating_sub(PENDING_NOTICE_SOFT_CAP);
+        // 予約を超えている側を落とす。合計が上限を超えている以上、必ずどちらかは
+        // 予約を超えている(両方なら通知側から落とす)。
+        let drop_notice = notices > PENDING_NOTICE_SOFT_CAP || nonnotices <= nonnotice_cap;
+        drop_oldest_claim(d, |c| pending_notice_author(c).is_some() == drop_notice);
+    }
+}
+
 /// 受け取った通知を待ち行列に入れる(重複は入れない。上限を超えたら古いものから捨てる)。
 /// フォロー・解除は同じアカウントについて最後に届いたものだけを残す(フォロー → 解除 →
 /// 再フォローが確かめる前に続いても、最後の状態になるように。古い方が試し直し中でも置き換える)。
 pub(crate) fn queue_claims(d: &mut AppData, claims: Vec<social::Claim>) {
     for c in claims {
         if !claim_in_bounds(&c) {
+            continue;
+        }
+        if matches!(&c, social::Claim::Notice(key, _) if social::parse_post_key(key).is_none()) {
             continue;
         }
         if let social::Claim::Follow(acc, vk) | social::Claim::Unfollow(acc, vk) = &c {
@@ -197,10 +296,7 @@ pub(crate) fn queue_claims(d: &mut AppData, claims: Vec<social::Claim>) {
         } else if !d.pending_claims.contains(&c) {
             d.pending_claims.push(c);
         }
-    }
-    if d.pending_claims.len() > MAX_PENDING_CLAIMS {
-        let drop = d.pending_claims.len() - MAX_PENDING_CLAIMS;
-        d.pending_claims.drain(..drop);
+        prune_pending_claims(d);
     }
 }
 
@@ -1456,6 +1552,80 @@ mod tests {
         assert!(out.pending_claims == d.pending_claims);
     }
 
+    #[test]
+    fn claim_queue_notice_flood_does_not_evict_protected_lanes() {
+        let mut d = AppData::new();
+        let trusted_author = "77".repeat(32);
+        d.contacts.push(Contact {
+            account_hex: trusted_author.clone(),
+            display_name: "知人".into(),
+            devices: Vec::new(),
+            bio: String::new(),
+            avatar: String::new(),
+            follow: true,
+            verified_fp: String::new(),
+        });
+        let trusted_notice = social::Claim::Notice(
+            social::post_key_str(&trusted_author, &"dd".repeat(16), 1, &"ee".repeat(32)),
+            "v".into(),
+        );
+        let follow = social::Claim::Follow("88".repeat(32), "v".into());
+        queue_claims(&mut d, vec![trusted_notice.clone(), follow.clone()]);
+        // フォロー外の同じ著者の洪水は少数に絞る。
+        let one = "99".repeat(32);
+        queue_claims(
+            &mut d,
+            (1..40)
+                .map(|seq| {
+                    social::Claim::Notice(
+                        social::post_key_str(&one, &"dd".repeat(16), seq, &"ee".repeat(32)),
+                        "v".into(),
+                    )
+                })
+                .collect(),
+        );
+        let one_count = d
+            .pending_claims
+            .iter()
+            .filter(|c| pending_notice_author(c).as_deref() == Some(one.as_str()))
+            .count();
+        assert_eq!(one_count, MAX_PENDING_NOTICES_PER_AUTHOR);
+        // 未知の著者を増やした洪水でも、フォロー中の通知とフォロー/DM/招待のレーンは残る。
+        queue_claims(
+            &mut d,
+            (0..100usize)
+                .map(|i| {
+                    let author = format!("{:064x}", 0x9000 + i);
+                    social::Claim::Notice(
+                        social::post_key_str(&author, &"dd".repeat(16), 1, &"ee".repeat(32)),
+                        "v".into(),
+                    )
+                })
+                .collect(),
+        );
+        assert!(d.pending_claims.contains(&trusted_notice));
+        assert!(d.pending_claims.contains(&follow));
+        queue_claims(
+            &mut d,
+            (0..200usize)
+                .map(|i| social::Claim::Unfollow(format!("{:064x}", 0xa000 + i), "v".into()))
+                .collect(),
+        );
+        assert!(
+            d.pending_claims.contains(&trusted_notice),
+            "反応以外の洪水でも確かめたい反応のレーンは残る"
+        );
+        let unknown = d
+            .pending_claims
+            .iter()
+            .filter(|c| {
+                pending_notice_author(c)
+                    .is_some_and(|author| author != trusted_author)
+            })
+            .count();
+        assert!(unknown <= MAX_PENDING_UNKNOWN_NOTICES);
+    }
+
     fn key(author: &str, seq: u64) -> String {
         social::post_key_str(author, &"dd".repeat(16), seq, &"ee".repeat(32))
     }
@@ -1504,7 +1674,9 @@ mod tests {
             device_hex: "dd".repeat(16),
             body: "本文には無い".into(),
             at: 1,
+            created_at: 1,
             key_seq: 1,
+            device_sequence: 0,
             refs: Vec::new(),
             cw: None,
             poll: Some(kamelio_core::objects::Poll {
@@ -1533,7 +1705,9 @@ mod tests {
             device_hex: "dd".repeat(16),
             body: String::new(),
             at: 1,
+            created_at: 1,
             key_seq: 9,
+            device_sequence: 8,
             refs,
             cw: None,
             poll: None,

@@ -1541,22 +1541,48 @@ Notifications/Onboarding/Toggle、永続化の有界化。テストは強化方�
 - **外部リンク警告ダイアログ**: ESC クローズとフォーカス管理を追加(開いたら
   キャンセルにフォーカス、閉じたら元の要素へ戻す)
 
-## 投票(2026-12-11 実装)
+## 投票(2026-12-11 実装 / R1 レビュー対応で修正)
 
 - 仕様は `docs/spec/poll.md`。投票定義は公開投稿 body の署名済み `poll` キー
   (選択肢 2〜4 件・各 50 字以内・空/重複なし、`end` は `created_at` より後かつ 14 日以内)。
   制約違反は意味的に無効だが、wire 値は `extra_fields` に残して再エンコード時の署名入力を変えない
 - 投票は空本文の公開投稿で `vt:<投稿キー>:<選択>` を参照する。選択は 0 始まり、昇順・重複なしの
-  カンマ区切り。参照の解析は厳格に行い、不正形式は投票として数えない
-- 集計はクライアント側。アカウントごとにスタンプ(投稿時刻, 端末連番, 端末)の新しい一票だけを数え、
-  終了時刻ちょうどは有効・超過は無効。単一選択の投票で複数選択、範囲外の選択は除外する
+  カンマ区切り。参照の解析は厳格に行い、不正形式は投票として数えない。
+  **本文のある投稿の `vt:` は集計しない**(投稿形状の強制)。`<投稿キー>` は対象の
+  canonical key(連番の leading zero 拒否、投票発行時は見つけた投稿の実キーを使う)
+- 集計はクライアント側。アカウントごとに**署名済み `(created_at, device_sequence)`**
+  のスタンプ順で最後の一票だけを数える(表示用 clamp 時刻・ノード key 連番は使わない。
+  CachedPost は両方を保持し、Vault の旧データは ca=at・ds=key_seq-1 で補完)。
+  終了時刻ちょうどは有効・超過は無効。単一選択の投票で複数選択、範囲外の選択は除外する。
+  永続化時の poll 再検証も署名済み created_at で行う
+- **削除は取消し**(いいねと同じ意味)。VoteOp は投票投稿の post key を持ち、
+  その投稿が `dl:` で削除されたら自分の集計からも外れる。VoteOp は対象ごと最新 4 件まで保持し、
+  最新が削除・end 超過・不正なら 1 つ前の有効投票に戻る。Vault の旧 VoteOp(post key なし)は
+  削除連動できないため引き継がない(読み捨て。再投票すればよい)
+- 通知経路の投票フラッド対策: vt: 通知は対象が実在する poll と確かめたものだけ inbound に入れる。
+  inbound は投票レーン(著者×対象・対象ごと・総数の cap)と非投票を分け、投票洪水で他の反応を
+  押し出さない。pending_claims もフォロー外の notice 著者ごと・未知 notice 総数を制限し、
+  follow/DM/招待のレーンを守る(「クライアントの相手由来状態は有界」の延長)
 - 自分の投票は `VoteOp` として `my_vote_ops` に永続化し、リンク済み端末の自分の投票投稿も
   `merge_own_reaction_ops` でマージする(いいね・リポストと同じ端末間収束)。投票は publish の
   critical section 内で終了時刻と選択を再検査する
 - 投票だけの投稿はタイムライン一覧に出さない。結果は自分が投票するまで隠し、終了後は結果だけを表示する。
   返信・引用には投票を載せず、投票つき投稿は編集できない。ミュート語句は本文だけでなく投票選択肢にも適用する
+- ブックマークは poll・署名済みスタンプを保存する。poll 不明の旧ブックマークは確定扱いせず、
+  表示・投票ともにまずネットワークから取り直す(届かなければ表示だけ写しに戻る)
+- **受容リスク(R1 M1/M5、docs/spec/poll.md「信頼モデルと限界」)**: created_at は署名者の
+  自己申告で、改造クライアントは backdating・終了前署名の遅延公開で締切を実質破れる
+  (受信時刻証明がない分散システムの限界)。「1 アカウント 1 票」はシビルに対して成立せず、
+  集計は信頼グラフ内で同期できた範囲の目安。コードでは対策せず、仕様書に正直に記載して受容
 - 回帰テスト: `votes_converge_across_linked_devices`、
   `votes_count_latest_valid_action_per_account`、
   `votes_multi_selection_and_own_operation_overlay`、
   `vote_ops_and_cached_poll_roundtrip`、`poll_validation_bounds`、
-  `public_post_poll_encoding_and_lenient_decode`、`muted_words_include_poll_options`
+  `public_post_poll_encoding_and_lenient_decode`、`muted_words_include_poll_options`、
+  R1 追加: `votes_order_by_signed_device_sequence_not_key_seq`、
+  `own_vote_deletion_and_after_end_operations_fall_back`、`votes_ignore_non_empty_body`、
+  `inbound_vote_quotas_keep_lanes_bounded`、`inbound_vote_lane_prefers_followed_authors`、
+  `claim_queue_notice_flood_does_not_evict_protected_lanes`、
+  `legacy_bookmark_marks_poll_unknown_and_legacy_vote_op_is_dropped`、
+  `vote_reference_uses_canonical_post_key`、`vote_deletion_falls_back_to_previous_vote`、
+  `noticed_vote_to_non_poll_is_not_stored`、`future_dated_poll_survives_restart`

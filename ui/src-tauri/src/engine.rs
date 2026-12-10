@@ -117,6 +117,11 @@ pub struct Bookmark {
     pub body: String,
     pub at: u64,
     pub atts: Vec<String>,
+    pub created_at: u64,
+    pub device_sequence: u64,
+    pub poll: Option<Poll>,
+    /// poll の有無まで保存したか(古い Vault では不明。次回表示時に取り直す)。
+    pub poll_known: bool,
 }
 
 /// 同じアカウントにリンクした自分の別端末(§18)。端末リストの組み立てに使う。
@@ -562,7 +567,8 @@ pub struct AppData {
     /// リンク済みの他端末の操作も同期で届いた自分の投稿からマージする(新しい操作が勝つ)。
     pub my_like_ops: Vec<ReactionOp>,
     pub my_repost_ops: Vec<ReactionOp>,
-    /// 自分の投票の、対象ごとの最終操作(リンク済み端末の操作もマージする)。
+    /// 自分の投票操作(リンク済み端末の操作もマージする。対象ごとに数件残し、
+    /// 削除されたら 1 つ前に戻る)。
     pub my_vote_ops: Vec<VoteOp>,
     pub bookmarks: Vec<Bookmark>,
     /// 自分が公開した添付(投稿・アバター)。保管期限の延長に使う。
@@ -827,11 +833,13 @@ pub struct ReactionOp {
     pub dev: String,
 }
 
-/// 自分の投票の、対象 1 件についての最終操作。取り消しは無く、
-/// 新しい投票が上書きになる。スタンプの規則は ReactionOp と同じ。
+/// 自分の投票 1 件。同じ対象への操作は数件残し、最後のものが削除・無効なら
+/// 1 つ前の有効なものに戻る。スタンプは署名済みの created_at と device_sequence。
 #[derive(Clone)]
 pub struct VoteOp {
     pub target: String,
+    /// この操作を載せた投票投稿のキー(削除を集計に反映するため)。
+    pub post_key: String,
     /// 選んだ選択肢(0 始まり、昇順・重複なし)。
     pub choices: Vec<u32>,
     pub at: u64,
@@ -846,9 +854,15 @@ pub struct CachedPost {
     /// 署名した端末(端末リストから外れたら表示しない)。
     pub device_hex: String,
     pub body: String,
+    /// 表示用の時刻(未来日付を受信側で抑えたもの)。順序づけには使わない。
     pub at: u64,
+    /// 署名済みの作成時刻。poll の検証と投票の順序づけに使う。
+    pub created_at: u64,
     /// ノード上の投稿キーの連番部分(他の投稿から参照するときに使う)。
     pub key_seq: u64,
+    /// 署名済みの端末連番。key_seq はCLI/アプリで 1 ずれることがあるため、
+    /// 投票の順序づけにはこちらを使う。
+    pub device_sequence: u64,
     /// 投稿の参照(返信先・リポスト・いいね・添付。social.rs の形式)。
     pub refs: Vec<String>,
     /// 投稿者の付けた閲覧注意(空なら None)。
@@ -1262,6 +1276,7 @@ fn vote_ops_cbor(ops: &[VoteOp]) -> kamelio_cbor::Value {
             .map(|o| {
                 Value::map(vec![
                     ("t", Value::text(o.target.clone())),
+                    ("pk", Value::text(o.post_key.clone())),
                     (
                         "ch",
                         Value::Array(o.choices.iter().map(|c| Value::Uint(*c as u64)).collect()),
@@ -1279,7 +1294,12 @@ fn vote_ops_from_cbor(v: &kamelio_cbor::Value, key: &str) -> Vec<VoteOp> {
     let mut out = Vec::new();
     if let Some(kamelio_cbor::Value::Array(items)) = v.get(key) {
         for i in items.iter().take(MAX_REACTIONS) {
-            let Some(t) = i.get_text("t") else { continue };
+            let (Some(t), Some(pk)) = (i.get_text("t"), i.get_text("pk")) else {
+                continue;
+            };
+            if social::parse_post_key(t).is_none() || social::parse_post_key(pk).is_none() {
+                continue;
+            }
             let choices: Vec<u32> = match i.get("ch") {
                 Some(kamelio_cbor::Value::Array(xs)) => xs
                     .iter()
@@ -1291,13 +1311,15 @@ fn vote_ops_from_cbor(v: &kamelio_cbor::Value, key: &str) -> Vec<VoteOp> {
             if choices.is_empty() || choices.windows(2).any(|w| w[0] >= w[1]) {
                 continue;
             }
-            out.push(VoteOp {
-                target: t.to_string(),
-                choices,
-                at: i.get_uint("at").unwrap_or(0),
-                seq: i.get_uint("sq").unwrap_or(0),
-                dev: i.get_text("dv").unwrap_or("").to_string(),
-            });
+            social::merge_vote_op(
+                &mut out,
+                t,
+                pk,
+                &choices,
+                i.get_uint("at").unwrap_or(0),
+                i.get_uint("sq").unwrap_or(0),
+                i.get_text("dv").unwrap_or(""),
+            );
         }
     }
     out
@@ -1598,7 +1620,9 @@ pub fn app_data_to_cbor(d: &AppData) -> zeroize::Zeroizing<Vec<u8>> {
                             ("d", Value::text(p.device_hex.clone())),
                             ("body", Value::text(p.body.clone())),
                             ("at", Value::Uint(p.at)),
+                            ("ca", Value::Uint(p.created_at)),
                             ("k", Value::Uint(p.key_seq)),
+                            ("ds", Value::Uint(p.device_sequence)),
                             ("r", texts(&p.refs)),
                             ("cw", Value::text(p.cw.clone().unwrap_or_default())),
                             (
@@ -1673,6 +1697,12 @@ pub fn app_data_to_cbor(d: &AppData) -> zeroize::Zeroizing<Vec<u8>> {
                             ("body", Value::text(b.body.clone())),
                             ("at", Value::Uint(b.at)),
                             ("att", texts(&b.atts)),
+                            ("ca", Value::Uint(b.created_at)),
+                            ("ds", Value::Uint(b.device_sequence)),
+                            (
+                                "poll",
+                                b.poll.as_ref().map(poll_to_cbor).unwrap_or(Value::Null),
+                            ),
                         ])
                     })
                     .collect(),
@@ -1972,19 +2002,28 @@ pub fn app_data_from_cbor(bytes: &[u8]) -> AppData {
                 continue;
             };
             let at = p.get_uint("at").unwrap_or(0);
+            let key_seq = p.get_uint("k").unwrap_or(0);
+            let created_at = p.get_uint("ca").unwrap_or(at);
+            let device_sequence = p
+                .get_uint("ds")
+                .unwrap_or_else(|| key_seq.saturating_sub(1));
             out.timeline.push(CachedPost {
                 id: id.to_string(),
                 author_hex: a.to_string(),
                 device_hex: p.get_text("d").unwrap_or("").to_string(),
                 body: body.to_string(),
                 at,
-                key_seq: p.get_uint("k").unwrap_or(0),
+                created_at,
+                key_seq,
+                device_sequence,
                 refs: ad_texts(p, "r"),
                 cw: p
                     .get_text("cw")
                     .filter(|x| !x.is_empty())
                     .map(|x| x.chars().take(MAX_MOD_CW_CHARS).collect()),
-                poll: p.get("poll").and_then(|x| poll_from_cbor(x, at)),
+                poll: p
+                    .get("poll")
+                    .and_then(|x| poll_from_cbor(x, created_at)),
             });
         }
     }
@@ -2096,12 +2135,27 @@ pub fn app_data_from_cbor(bytes: &[u8]) -> AppData {
             let (Some(k), Some(a)) = (b.get_text("k"), b.get_text("a")) else {
                 continue;
             };
+            let at = b.get_uint("at").unwrap_or(0);
+            let key_seq = social::parse_post_key(k).map(|x| x.key_seq).unwrap_or(0);
+            let created_at = b.get_uint("ca").unwrap_or(at);
+            let poll_known = b.get("poll").is_some();
             out.bookmarks.push(Bookmark {
                 key: k.to_string(),
                 author_hex: a.to_string(),
                 body: b.get_text("body").unwrap_or("").to_string(),
-                at: b.get_uint("at").unwrap_or(0),
+                at,
                 atts: ad_texts(b, "att"),
+                created_at,
+                device_sequence: b
+                    .get_uint("ds")
+                    .unwrap_or_else(|| key_seq.saturating_sub(1)),
+                poll: if poll_known {
+                    b.get("poll")
+                        .and_then(|x| poll_from_cbor(x, created_at))
+                } else {
+                    None
+                },
+                poll_known,
             });
         }
     }
@@ -8238,26 +8292,41 @@ mod tests {
         let target = social::post_key_str(&"aa".repeat(32), &"bb".repeat(16), 7, &"cc".repeat(32));
         d.my_vote_ops.push(VoteOp {
             target: target.clone(),
+            post_key: social::post_key_str(&"aa".repeat(32), &"bb".repeat(16), 8, &"cc".repeat(32)),
             choices: vec![0, 2],
             at: 1_700_000_000,
             seq: 42,
             dev: "bb".repeat(16),
         });
         let at = 1_700_000_001;
+        let poll = Poll {
+            options: vec!["甲".into(), "乙".into(), "丙".into()],
+            end: at + 86400,
+            multi: true,
+        };
         d.timeline.push(CachedPost {
             id: "cc".repeat(32),
             author_hex: "aa".repeat(32),
             device_hex: "bb".repeat(16),
             body: "質問".into(),
             at,
+            created_at: at,
             key_seq: 7,
+            device_sequence: 6,
             refs: Vec::new(),
             cw: None,
-            poll: Some(Poll {
-                options: vec!["甲".into(), "乙".into(), "丙".into()],
-                end: at + 86400,
-                multi: true,
-            }),
+            poll: Some(poll.clone()),
+        });
+        d.bookmarks.push(Bookmark {
+            key: target.clone(),
+            author_hex: "aa".repeat(32),
+            body: "質問".into(),
+            at,
+            atts: Vec::new(),
+            created_at: at,
+            device_sequence: 6,
+            poll: Some(poll),
+            poll_known: true,
         });
         let back = app_data_from_cbor(&app_data_to_cbor(&d));
         assert_eq!(back.my_vote_ops.len(), 1);
@@ -8266,10 +8335,92 @@ mod tests {
         assert_eq!(op.choices, vec![0, 2]);
         assert_eq!(op.at, 1_700_000_000);
         assert_eq!(op.seq, 42);
+        assert_eq!(back.timeline[0].created_at, at);
+        assert_eq!(back.timeline[0].device_sequence, 6);
         let poll = back.timeline[0].poll.as_ref().unwrap();
         assert_eq!(poll.options, vec!["甲", "乙", "丙"]);
         assert_eq!(poll.end, at + 86400);
         assert!(poll.multi);
+        let bookmark = &back.bookmarks[0];
+        assert!(bookmark.poll_known);
+        assert_eq!(bookmark.poll.as_ref().unwrap().options, vec!["甲", "乙", "丙"]);
+        assert_eq!(bookmark.created_at, at);
+        assert_eq!(bookmark.device_sequence, 6);
+    }
+
+    #[test]
+    fn legacy_bookmark_marks_poll_unknown_and_legacy_vote_op_is_dropped() {
+        use kamelio_cbor::Value;
+        let key = social::post_key_str(&"aa".repeat(32), &"bb".repeat(16), 7, &"cc".repeat(32));
+        let legacy = kamelio_cbor::encode(&Value::map(vec![
+            (
+                "bmk",
+                Value::Array(vec![Value::map(vec![
+                    ("k", Value::text(key)),
+                    ("a", Value::text("aa".repeat(32))),
+                    ("body", Value::text("質問")),
+                    ("at", Value::Uint(100)),
+                    ("att", Value::Array(vec![])),
+                ])]),
+            ),
+            (
+                "mvo",
+                Value::Array(vec![Value::map(vec![
+                    ("t", Value::text(social::post_key_str(
+                        &"aa".repeat(32),
+                        &"bb".repeat(16),
+                        7,
+                        &"cc".repeat(32),
+                    ))),
+                    ("ch", Value::Array(vec![Value::Uint(0)])),
+                    ("at", Value::Uint(90)),
+                    ("sq", Value::Uint(6)),
+                    ("dv", Value::text("bb".repeat(16))),
+                ])]),
+            ),
+        ]))
+        .unwrap();
+        let back = app_data_from_cbor(&legacy);
+        assert_eq!(back.bookmarks.len(), 1);
+        assert!(back.bookmarks[0].poll.is_none());
+        assert!(!back.bookmarks[0].poll_known, "古いブックマークの poll 不在は確定扱いしない");
+        assert!(
+            back.my_vote_ops.is_empty(),
+            "投票投稿のキーを持たない旧 VoteOp は削除追跡できないため引き継がない"
+        );
+    }
+
+    #[test]
+    fn future_dated_poll_survives_restart() {
+        // 作者の時計が進んでいて created_at が未来でも、永続化時の再検証は署名済みの
+        // created_at で行う。clamp 済みの表示時刻で検査すると、end が created_at + 14 日に
+        // 近い poll は再起動で消えてしまう(R1 M4)。
+        let mut d = AppData::new();
+        let created = crate::now() + 10 * 86400;
+        let at = created.min(crate::now() + 300); // 表示用は clamp 済み
+        let poll = Poll {
+            options: vec!["甲".into(), "乙".into()],
+            end: created + 13 * 86400,
+            multi: false,
+        };
+        d.timeline.push(CachedPost {
+            id: "cc".repeat(32),
+            author_hex: "aa".repeat(32),
+            device_hex: "bb".repeat(16),
+            body: "未来の質問".into(),
+            at,
+            created_at: created,
+            key_seq: 7,
+            device_sequence: 6,
+            refs: Vec::new(),
+            cw: None,
+            poll: Some(poll),
+        });
+        let back = app_data_from_cbor(&app_data_to_cbor(&d));
+        assert!(
+            back.timeline[0].poll.is_some(),
+            "未来日付の poll は署名済み created_at で再検証され再起動後も残る"
+        );
     }
 
     #[test]
@@ -8453,7 +8604,9 @@ mod tests {
                 device_hex: "d".into(),
                 body: "x".repeat(40_000),
                 at: i as u64,
+                created_at: i as u64,
                 key_seq: i as u64,
+                device_sequence: (i as u64).saturating_sub(1),
                 refs: Vec::new(),
                 cw: None,
                 poll: None,
