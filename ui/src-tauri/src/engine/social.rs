@@ -4176,6 +4176,25 @@ pub(crate) fn push_notif(d: &mut AppData, n: Notif) {
     }
 }
 
+fn push_post_notif(d: &mut AppData, kind: &str, p: &CachedPost, n: Notif) {
+    if d.notifications.iter().any(|x| x.id == n.id) {
+        return;
+    }
+    // 0.1.x 以前の旧形式 id ("{kind}:{post_id}") で既に同じ著者からの通知があれば、
+    // id だけ新形式へ移行して再通知・未読化を防ぐ(actor_hex 一致を要求するので他人の
+    // 通知を潰せない)。
+    let legacy_id = format!("{kind}:{}", p.id);
+    if let Some(existing) = d
+        .notifications
+        .iter_mut()
+        .find(|x| x.id == legacy_id && x.actor_hex == p.author_hex)
+    {
+        existing.id = n.id;
+        return;
+    }
+    push_notif(d, n);
+}
+
 /// 新しく受理した投稿から、自分の投稿への反応を通知にする。
 pub(crate) fn notify_from_posts(d: &mut AppData, self_hex: &str, posts: &[CachedPost]) {
     for p in posts {
@@ -4209,8 +4228,10 @@ pub(crate) fn notify_from_posts(d: &mut AppData, self_hex: &str, posts: &[Cached
             } else {
                 target.to_string()
             };
-            push_notif(
+            push_post_notif(
                 d,
+                kind,
+                p,
                 Notif {
                     // post_id は投稿者が自由に選べるので、著者・端末ごとに分けて
                     // 他人の通知を潰せないようにする。
@@ -4226,8 +4247,10 @@ pub(crate) fn notify_from_posts(d: &mut AppData, self_hex: &str, posts: &[Cached
         }
         // メンション(自分の投稿への返信・引用でもあれば、そちらの通知だけにする)。
         if !about_me && mentions_of(&p.refs).iter().any(|m| m == self_hex) {
-            push_notif(
+            push_post_notif(
                 d,
+                "mention",
+                p,
                 Notif {
                     id: format!("mention:{}.{}.{}", p.author_hex, p.device_hex, p.id),
                     kind: "mention".into(),
@@ -5129,6 +5152,36 @@ mod tests {
         assert_eq!(kinds.iter().filter(|k| **k == "like").count(), 2);
         assert_eq!(kinds.iter().filter(|k| **k == "reply").count(), 1);
         assert_eq!(kinds.iter().filter(|k| **k == "repost").count(), 1);
+    }
+
+    #[test]
+    fn legacy_notif_id_is_migrated_without_renotifying() {
+        let me = "11".repeat(32);
+        let alice = "22".repeat(32);
+        let eve = "33".repeat(32);
+        let target = format!("{me}.00.1.m1");
+        let reply = post("r1", &alice, "数日前の返信", 1000, vec![format!("re:{target}")]);
+        let mut d = AppData::new();
+        // 旧形式 ("reply:{post_id}") の既読通知が既に保存されている状態。
+        d.notifications.push(Notif {
+            id: "reply:r1".into(),
+            kind: "reply".into(),
+            actor_hex: alice.clone(),
+            post_key: cached_key(&reply),
+            text: "数日前の返信".into(),
+            at: 1000,
+        });
+        notify_from_posts(&mut d, &me, std::slice::from_ref(&reply));
+        assert_eq!(d.notifications.len(), 1);
+        assert_eq!(d.notifications[0].at, 1000, "既存通知の時刻は変えない(再通知・未読化しない)");
+        assert_eq!(
+            d.notifications[0].id,
+            format!("reply:{}.{}.r1", reply.author_hex, reply.device_hex)
+        );
+        // 別著者が同じ post_id で返信した場合は別通知として追加される。
+        let eve_reply = post("r1", &eve, "別の返信", 2000, vec![format!("re:{target}")]);
+        notify_from_posts(&mut d, &me, &[eve_reply]);
+        assert_eq!(d.notifications.len(), 2);
     }
 
     #[test]
