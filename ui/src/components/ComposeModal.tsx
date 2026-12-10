@@ -123,12 +123,23 @@ export function ComposeModal() {
   const [posting, setPosting] = React.useState<false | "upload" | "post">(false);
   const [cwEnabled, setCwEnabled] = React.useState(false);
   const [cwText, setCwText] = React.useState("");
-  const hasDraft = parts.some((t) => t.trim().length > 0) || media.length > 0;
+  const [pollEnabled, setPollEnabled] = React.useState(false);
+  const [pollOptions, setPollOptions] = React.useState<string[]>(["", ""]);
+  const [pollDays, setPollDays] = React.useState(1);
+  const [pollMulti, setPollMulti] = React.useState(false);
+  const pollValid =
+    !pollEnabled ||
+    (pollOptions.length >= 2 &&
+      pollOptions.length <= 4 &&
+      pollOptions.every((o) => o.trim().length > 0 && countGraphemes(o.trim()) <= 50) &&
+      new Set(pollOptions.map((o) => o.trim())).size === pollOptions.length);
+  const hasDraft = parts.some((t) => t.trim().length > 0) || media.length > 0 || (pollEnabled && pollOptions.some((o) => o.trim().length > 0));
   const canPost =
     !posting &&
     lengths.every((n) => n <= MAX_CHARS) &&
     (parts[0].trim().length > 0 || media.length > 0) &&
-    parts.slice(1).every((t) => t.trim().length > 0);
+    parts.slice(1).every((t) => t.trim().length > 0) &&
+    pollValid;
 
   // 下書きがあるときは、アプリ内の確認を挟む(WebView によっては window.confirm が使えない)。
   const [confirmDiscard, setConfirmDiscard] = React.useState(false);
@@ -207,6 +218,10 @@ export function ComposeModal() {
           // 本文から「@名前」を消した相手はメンションから外す(本文に無い相手に通知しない)。
           mentions: i === 0 ? mentions.filter((m) => parts[0].includes(`@${m.name}`)).map((m) => m.account) : [],
           cw: cwEnabled ? cwText.trim() || "閲覧注意" : undefined,
+          poll:
+            i === 0 && pollEnabled && !replyTo && !quote && continueFrom === null
+              ? { options: pollOptions.map((o) => o.trim()), days: pollDays, multi: pollMulti }
+              : undefined,
         });
         prev = p.key;
         undelivered ||= !!p.undelivered;
@@ -230,6 +245,8 @@ export function ComposeModal() {
         setContinueFrom(prev ?? null);
         setMedia([]);
         setMentions([]);
+        setPollEnabled(false);
+        setPollOptions(["", ""]);
         bumpFeed();
       }
       showToast(friendlyError(e));
@@ -430,6 +447,49 @@ export function ComposeModal() {
             />
           )}
         </div>
+        {!replyTo && !quote && pollEnabled && (
+          <div style={{ margin: "10px 0 0 52px", padding: 10, border: "1px solid var(--border)", borderRadius: 12 }}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+              <strong style={{ fontSize: 14 }}>投票</strong>
+              <button type="button" aria-label="投票を外す" onClick={() => setPollEnabled(false)} style={{ background: "none", border: "none", color: "var(--text-secondary)", cursor: "pointer", display: "flex" }}>
+                <Icon name="close" size={16} />
+              </button>
+            </div>
+            {pollOptions.map((opt, i) => (
+              <div key={i} style={{ display: "flex", gap: 6, marginTop: 8 }}>
+                <input
+                  aria-label={`選択肢 ${i + 1}`}
+                  value={opt}
+                  disabled={!!posting}
+                  onChange={(e) => setPollOptions((os) => os.map((o, j) => (j === i ? e.target.value : o)))}
+                  placeholder={`選択肢 ${i + 1}`}
+                  style={{ flex: 1, minWidth: 0, padding: "8px 10px", borderRadius: 8, border: "1px solid var(--border)", background: "none", color: "var(--text-primary)", outline: "none", fontSize: 14 }}
+                />
+                {pollOptions.length > 2 && (
+                  <button type="button" aria-label={`選択肢 ${i + 1} を外す`} onClick={() => setPollOptions((os) => os.filter((_, j) => j !== i))} style={{ background: "none", border: "none", color: "var(--text-secondary)", cursor: "pointer", display: "flex" }}>
+                    <Icon name="close" size={16} />
+                  </button>
+                )}
+              </div>
+            ))}
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 10, alignItems: "center", marginTop: 8, fontSize: 14 }}>
+              {pollOptions.length < 4 && (
+                <button type="button" onClick={() => setPollOptions((os) => [...os, ""])} style={{ background: "none", border: "none", color: "var(--blue)", cursor: "pointer", fontWeight: 700, padding: 4 }}>選択肢を追加</button>
+              )}
+              <label style={{ display: "flex", alignItems: "center", gap: 5 }}>
+                期限
+                <select aria-label="投票の期限" value={pollDays} onChange={(e) => setPollDays(Number(e.target.value))} style={{ background: "var(--black)", color: "var(--text-primary)", border: "1px solid var(--border)", borderRadius: 8, padding: "4px 6px" }}>
+                  <option value={1}>1 日</option><option value={3}>3 日</option><option value={7}>7 日</option>
+                </select>
+              </label>
+              <label style={{ display: "flex", alignItems: "center", gap: 5 }}>
+                <input type="checkbox" checked={pollMulti} onChange={(e) => setPollMulti(e.target.checked)} />
+                複数選択可
+              </label>
+            </div>
+            {!pollValid && <div role="alert" style={{ color: "var(--yellow)", fontSize: 13, marginTop: 6 }}>選択肢は重複のない 2〜4 件を入力してください(各 50 字まで)</div>}
+          </div>
+        )}
         <div style={{ display: "flex", alignItems: "center", gap: 6, color: "var(--blue)", fontSize: 13, fontWeight: 700, padding: "8px 0 0 52px" }}>
           <Icon name="shield" size={14} />
           公開投稿として署名され、誰でも検証できます(添付も公開されます)
@@ -486,6 +546,19 @@ export function ComposeModal() {
             >
               <Icon name="at" size={20} />
             </button>
+            {!replyTo && !quote && (
+              <button
+                type="button"
+                aria-label="投票を作成"
+                title="投票を作成"
+                disabled={!!posting}
+                onClick={() => setPollEnabled((v) => !v)}
+                className="nav-item"
+                style={{ background: "none", border: "none", color: "var(--blue)", cursor: "pointer", padding: "8px 6px", borderRadius: 999, fontWeight: 800, opacity: pollEnabled ? 1 : 0.75 }}
+              >
+                投票
+              </button>
+            )}
             <button
               type="button"
               aria-label="スレッドに追加"

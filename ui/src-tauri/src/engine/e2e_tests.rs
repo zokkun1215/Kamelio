@@ -3035,6 +3035,41 @@ fn reactions_converge_across_linked_devices() {
     assert!(seen.liked, "付け直しも端末をまたいで収束する");
 }
 
+/// リンク済み端末の間で投票が収束し、新しい投票が古い投票を上書きする。
+#[test]
+fn votes_converge_across_linked_devices() {
+    let node = start_node();
+    let a = device("votelinka", &node);
+    let j = device("votelinkj", &node);
+    let _a_hex = create_account(&a, &node, "VoteLink");
+    link_device_account(&a, &j);
+
+    let poll = kamelio_core::objects::Poll {
+        options: vec!["甲".into(), "乙".into(), "丙".into()],
+        end: now() + 86400,
+        multi: false,
+    };
+    let post = social::publish_poll_post_core(&a.state, "投票のテスト", poll).unwrap();
+    let key = social::cached_key(&post);
+    let tl_j = fetch_timeline_core(&j.state).unwrap();
+    assert!(tl_j.iter().any(|p| p.key == key && p.poll.is_some()));
+
+    social::vote_post_core(&a.state, key.clone(), vec![0]).unwrap();
+    let tl_j = fetch_timeline_core(&j.state).unwrap();
+    let seen = tl_j.iter().find(|p| p.key == key).expect("J に届く");
+    assert_eq!(seen.poll.as_ref().unwrap().my_votes, vec![0]);
+    assert_eq!(seen.poll.as_ref().unwrap().counts, vec![1, 0, 0]);
+
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    social::vote_post_core(&j.state, key.clone(), vec![2]).unwrap();
+    let tl_a = fetch_timeline_core(&a.state).unwrap();
+    let seen = tl_a.iter().find(|p| p.key == key).expect("A で自分の投稿");
+    let poll = seen.poll.as_ref().unwrap();
+    assert_eq!(poll.my_votes, vec![2], "別端末の新しい投票が勝つ");
+    assert_eq!(poll.counts, vec![0, 0, 1]);
+    assert_eq!(poll.total, 1, "1 アカウント 1 票だけ数える");
+}
+
 /// グループ除去: 配送に失敗しても悲観的 pending が残り、ノード復帰後の再配布で
 /// 残ったメンバーに新しい名簿が伝播する(永続化と配布の間のクラッシュで伝播が
 /// 永続的に失われる窓の修正)。
@@ -3082,6 +3117,7 @@ fn group_removal_redistributes_after_delivery_failure() {
         process_pending_seed_distributions(&a.state);
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
+
     poll_messages_core(&c.state).unwrap();
     let c_members = with_client(&c.state, |cl| Ok(cl.group_members(&gid))).unwrap();
     assert_eq!(
@@ -3116,7 +3152,6 @@ fn group_removal_clears_pending_on_success() {
         "全部届いたら pending はクリアされる"
     );
 }
-
 
 #[test]
 fn embedded_node_deny_reconcile_runs_once_even_without_diff() {

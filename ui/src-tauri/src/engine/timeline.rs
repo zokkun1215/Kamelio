@@ -321,6 +321,7 @@ pub(crate) fn sync_round(
                     key_seq: key,
                     refs: social::sanitize_refs(&p.attachment_refs),
                     cw: p.cw.clone(),
+                    poll: p.poll.clone(),
                 });
             }
             sync.cursors.push(cur);

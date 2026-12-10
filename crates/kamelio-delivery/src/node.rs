@@ -1787,7 +1787,6 @@ impl MailboxNode {
 
         struct Candidate {
             key: Vec<u8>,
-            object: Vec<u8>,
             created_at: u64,
             listed: Option<([u8; 32], u64)>,
             reacts: bool,
@@ -1836,9 +1835,9 @@ impl MailboxNode {
             if listed.is_none() && !reacts {
                 continue;
             }
+            // 選択に使うメタデータだけを持ち回り、本文の複製は選ばれた後に限る。
             by_author.entry(author).or_default().push(Candidate {
                 key: key.clone(),
-                object: stored.object.clone(),
                 created_at: obj.payload.created_at,
                 listed,
                 reacts,
@@ -1856,10 +1855,12 @@ impl MailboxNode {
                         .cmp(&a.created_at)
                         .then_with(|| b.key.cmp(&a.key))
                 });
+                // 1 人が出せるのは全体上限まで。並べた後で絞り、新しいものを落とさない。
+                posts.truncate(RESTORED_REINDEX_CAP);
                 (author, posts.into_iter().collect())
             })
             .collect();
-        let mut selected: std::collections::BTreeMap<[u8; 32], Vec<RestoredPost>> =
+        let mut selected: std::collections::BTreeMap<[u8; 32], Vec<Candidate>> =
             std::collections::BTreeMap::new();
         let mut count = 0usize;
         while count < RESTORED_REINDEX_CAP {
@@ -1873,12 +1874,7 @@ impl MailboxNode {
                 };
                 progressed = true;
                 count += 1;
-                selected.entry(*author).or_default().push(RestoredPost {
-                    key: c.key,
-                    object: c.object,
-                    listed: c.listed,
-                    reacts: c.reacts,
-                });
+                selected.entry(*author).or_default().push(c);
             }
             if !progressed {
                 break;
@@ -1890,10 +1886,25 @@ impl MailboxNode {
                 inputs
                     .get(&author)
                     .and_then(|v| v.clone())
-                    .map(|(root, devices)| RestoredAuthorBacklog {
-                        root,
-                        devices,
-                        posts,
+                    .map(|(root, devices)| {
+                        let posts = posts
+                            .into_iter()
+                            .filter_map(|c| {
+                                self.objects.stored(kinds::POST, &c.key).map(|stored| {
+                                    RestoredPost {
+                                        key: c.key,
+                                        object: stored.object.clone(),
+                                        listed: c.listed,
+                                        reacts: c.reacts,
+                                    }
+                                })
+                            })
+                            .collect();
+                        RestoredAuthorBacklog {
+                            root,
+                            devices,
+                            posts,
+                        }
                     })
             })
             .collect()

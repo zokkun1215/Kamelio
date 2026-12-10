@@ -53,6 +53,7 @@ impl FeedPublisher {
             attachment_refs: vec![],
             revision: 1,
             cw: None,
+            poll: None,
             extra_fields: Vec::new(),
         }
     }
@@ -537,6 +538,6 @@ mod tests {
         // 後続の正規 seq=1 はデッドロックせず受理される。
         let p1 = sign_post(&dk, &mut pubber, "p1", 1002);
         assert_eq!(verifier.verify(&p1, &dk.verifying_key(), 2000), PostVerdict::Valid);
-    }
 
+    }
 }

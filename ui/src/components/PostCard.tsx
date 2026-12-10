@@ -6,7 +6,7 @@ import { MediaGrid } from "./Media";
 import { RichText } from "./RichText";
 import { useUiStore } from "../store";
 import { fallbackOnError, friendlyError, fullDateTime, reltime } from "../format";
-import { deletePost, getPost, muteAccount, pinPost, publishModFlag, reactPost, toggleBookmark, type PostInfo } from "../backend";
+import { deletePost, getPost, muteAccount, pinPost, publishModFlag, reactPost, toggleBookmark, votePost, type PostInfo } from "../backend";
 
 // DESIGN.md §4 Post Card + Action Icons 準拠
 
@@ -141,6 +141,145 @@ function ActionButton({
   );
 }
 
+function sameVoteChoices(a: number[], b: number[]): boolean {
+  const x = [...a].sort((m, n) => m - n);
+  const y = [...b].sort((m, n) => m - n);
+  return x.length === y.length && x.every((v, i) => v === y[i]);
+}
+
+/** 投票。結果は自分が投票するか終了するまで出さない。 */
+function PollView({ post, onChanged }: { post: PostInfo; onChanged?: () => void }) {
+  const showToast = useUiStore((s) => s.showToast);
+  const [poll, setPoll] = React.useState(post.poll);
+  const [selected, setSelected] = React.useState<number[]>(post.poll?.my_votes ?? []);
+  const [busy, setBusy] = React.useState(false);
+  const [nowSec, setNowSec] = React.useState(() => Math.floor(Date.now() / 1000));
+  const pollEnd = post.poll?.end;
+  React.useEffect(() => {
+    setPoll(post.poll);
+    setSelected(post.poll?.my_votes ?? []);
+  }, [post.poll]);
+  React.useEffect(() => {
+    if (pollEnd === undefined) return;
+    const wait = (pollEnd + 1) * 1000 - Date.now();
+    if (wait <= 0) return;
+    const id = window.setTimeout(() => setNowSec(Math.floor(Date.now() / 1000)), Math.min(wait, 2_147_483_647));
+    return () => window.clearTimeout(id);
+  }, [pollEnd]);
+  if (!poll) return null;
+
+  const ended = nowSec > poll.end;
+  const showResults = poll.my_votes.length > 0 || ended;
+  const cast = async (choices: number[]) => {
+    const canonical = [...new Set(choices)].sort((a, b) => a - b);
+    if (busy || ended || canonical.length === 0 || sameVoteChoices(canonical, poll.my_votes)) return;
+    const previous = poll;
+    const counts = poll.options.map((_, i) => poll.counts[i] ?? 0);
+    for (const c of poll.my_votes) counts[c] = Math.max(0, (counts[c] ?? 0) - 1);
+    for (const c of canonical) counts[c] = (counts[c] ?? 0) + 1;
+    setPoll({
+      ...poll,
+      counts,
+      total: poll.total + (poll.my_votes.length === 0 ? 1 : 0),
+      my_votes: canonical,
+    });
+    setSelected(canonical);
+    setBusy(true);
+    try {
+      await votePost(post.key, canonical);
+      onChanged?.();
+    } catch (e) {
+      setPoll(previous);
+      setSelected(previous.my_votes);
+      showToast(friendlyError(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div
+      role="group"
+      aria-label="投票"
+      onClick={(e) => e.stopPropagation()}
+      style={{ marginTop: 10, padding: 10, border: "1px solid var(--border)", borderRadius: 14 }}
+    >
+      <div style={{ display: "grid", gap: 8 }}>
+        {poll.options.map((option, i) => {
+          const marked = poll.multi ? selected.includes(i) : poll.my_votes.includes(i);
+          const count = showResults ? (poll.counts[i] ?? 0) : 0;
+          const pct = showResults && poll.total > 0 ? Math.round((count * 100) / poll.total) : 0;
+          return (
+            <button
+              key={i}
+              type="button"
+              aria-pressed={marked}
+              disabled={busy || ended}
+              onClick={() => {
+                if (poll.multi) {
+                  setSelected((xs) => (xs.includes(i) ? xs.filter((x) => x !== i) : [...xs, i]));
+                } else {
+                  void cast([i]);
+                }
+              }}
+              style={{
+                width: "100%",
+                textAlign: "left",
+                padding: "9px 12px",
+                border: `1px solid ${marked ? "var(--blue)" : "var(--border)"}`,
+                borderRadius: 10,
+                background: marked ? "rgba(29,155,240,0.10)" : "none",
+                color: "var(--text-primary)",
+                cursor: busy || ended ? "default" : "pointer",
+                fontSize: 14,
+              }}
+            >
+              <div style={{ display: "flex", justifyContent: "space-between", gap: 10 }}>
+                <span style={{ overflowWrap: "anywhere" }}>{option}</span>
+                {showResults && <span style={{ color: "var(--text-secondary)", flexShrink: 0 }}>{pct}%</span>}
+              </div>
+              {showResults && (
+                <>
+                  <div style={{ height: 4, borderRadius: 999, background: "var(--border)", marginTop: 8, overflow: "hidden" }}>
+                    <div style={{ width: `${pct}%`, height: "100%", background: "var(--blue)", borderRadius: 999 }} />
+                  </div>
+                  <div style={{ color: "var(--text-secondary)", fontSize: 12, marginTop: 4 }}>{count} 票</div>
+                </>
+              )}
+            </button>
+          );
+        })}
+      </div>
+      {poll.multi && !ended && (
+        <div style={{ display: "flex", justifyContent: "flex-end", marginTop: 8 }}>
+          <button
+            type="button"
+            disabled={busy || selected.length === 0 || sameVoteChoices(selected, poll.my_votes)}
+            onClick={() => void cast(selected)}
+            style={{
+              background: "var(--blue)",
+              border: "none",
+              color: "#fff",
+              borderRadius: 999,
+              padding: "6px 14px",
+              cursor: "pointer",
+              fontWeight: 700,
+              opacity: busy || selected.length === 0 || sameVoteChoices(selected, poll.my_votes) ? 0.5 : 1,
+            }}
+          >
+            {poll.my_votes.length > 0 ? "投票を変更" : "投票する"}
+          </button>
+        </div>
+      )}
+      <div style={{ color: "var(--text-secondary)", fontSize: 12, marginTop: 8 }}>
+        {ended ? "投票は終了しました" : `${fullDateTime(poll.end)} に終了`}
+        {poll.multi ? "・複数選択可" : ""}
+        {showResults ? `・${poll.total} 票` : "・投票すると結果を表示"}
+      </div>
+    </div>
+  );
+}
+
 /** 引用・リポスト元を小さく出すカード。 */
 function EmbeddedPost({ postKey }: { postKey: string }) {
   const p = usePost(postKey);
@@ -182,6 +321,7 @@ function EmbeddedPost({ postKey }: { postKey: string }) {
               <RichText text={p.body} mentions={p.mentions} />
             </div>
           )}
+          {p.poll && <PollView post={p} />}
           <MediaGrid atts={p.atts} maxHeight={200} />
         </>
       )}
@@ -596,6 +736,7 @@ function PostBody({
             <RichText text={state.body} mentions={state.mentions} />
           </div>
         )}
+        {!folded && state.poll && <PollView post={state} onChanged={onChanged} />}
         {!folded && <MediaGrid atts={state.atts} />}
         {!folded && quote && <EmbeddedPost postKey={quote} />}
         {!folded && <div style={{ display: "flex", justifyContent: "space-between", maxWidth: 425, marginTop: 8, marginLeft: -8 }}>

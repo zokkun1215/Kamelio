@@ -1540,3 +1540,23 @@ Notifications/Onboarding/Toggle、永続化の有界化。テストは強化方�
   読めない。能動的な通知だけが失われうる)
 - **外部リンク警告ダイアログ**: ESC クローズとフォーカス管理を追加(開いたら
   キャンセルにフォーカス、閉じたら元の要素へ戻す)
+
+## 投票(2026-12-11 実装)
+
+- 仕様は `docs/spec/poll.md`。投票定義は公開投稿 body の署名済み `poll` キー
+  (選択肢 2〜4 件・各 50 字以内・空/重複なし、`end` は `created_at` より後かつ 14 日以内)。
+  制約違反は意味的に無効だが、wire 値は `extra_fields` に残して再エンコード時の署名入力を変えない
+- 投票は空本文の公開投稿で `vt:<投稿キー>:<選択>` を参照する。選択は 0 始まり、昇順・重複なしの
+  カンマ区切り。参照の解析は厳格に行い、不正形式は投票として数えない
+- 集計はクライアント側。アカウントごとにスタンプ(投稿時刻, 端末連番, 端末)の新しい一票だけを数え、
+  終了時刻ちょうどは有効・超過は無効。単一選択の投票で複数選択、範囲外の選択は除外する
+- 自分の投票は `VoteOp` として `my_vote_ops` に永続化し、リンク済み端末の自分の投票投稿も
+  `merge_own_reaction_ops` でマージする(いいね・リポストと同じ端末間収束)。投票は publish の
+  critical section 内で終了時刻と選択を再検査する
+- 投票だけの投稿はタイムライン一覧に出さない。結果は自分が投票するまで隠し、終了後は結果だけを表示する。
+  返信・引用には投票を載せず、投票つき投稿は編集できない。ミュート語句は本文だけでなく投票選択肢にも適用する
+- 回帰テスト: `votes_converge_across_linked_devices`、
+  `votes_count_latest_valid_action_per_account`、
+  `votes_multi_selection_and_own_operation_overlay`、
+  `vote_ops_and_cached_poll_roundtrip`、`poll_validation_bounds`、
+  `public_post_poll_encoding_and_lenient_decode`、`muted_words_include_poll_options`

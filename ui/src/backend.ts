@@ -431,6 +431,15 @@ export interface ModerationInfo {
   sensitive_only: boolean;
 }
 
+export interface PollInfo {
+  options: string[];
+  end: number;
+  multi: boolean;
+  counts: number[];
+  total: number;
+  my_votes: number[];
+}
+
 export interface PostInfo {
   id: string;
   /// 投稿キー(`著者.端末.連番.投稿ID`)。返信・反応・リンクに使う。
@@ -457,6 +466,7 @@ export interface PostInfo {
   undelivered?: boolean;
   /** モデレーションによる折りたたみ判定。 */
   moderation?: ModerationInfo;
+  poll?: PollInfo;
 }
 
 export async function fetchTimeline(): Promise<PostInfo[]> {
@@ -602,6 +612,8 @@ export interface PublishOptions {
   mentions?: string[];
   /** 閲覧注意の文面(空なら付けない)。 */
   cw?: string;
+  /** 投票(返信・引用では付けられない)。days は 1/3/7。 */
+  poll?: { options: string[]; days: number; multi: boolean };
 }
 
 export async function publishPost(content: string, attachments: string[] = [], opts: PublishOptions = {}): Promise<PostInfo> {
@@ -613,6 +625,7 @@ export async function publishPost(content: string, attachments: string[] = [], o
       quoteOf: opts.quoteOf ?? null,
       mentions: opts.mentions ?? [],
       cw: opts.cw ?? null,
+      poll: opts.poll ?? null,
     });
   return mock.addPost(content, attachments, opts);
 }
@@ -792,6 +805,30 @@ export function patchNodeCountsAsync(
 }
 
 export type ReactAction = "like" | "unlike" | "repost" | "unrepost";
+
+/** 投票する(終了前は再投票で上書きできる)。 */
+export async function votePost(key: string, choices: number[]): Promise<void> {
+  if (inTauri()) {
+    await invoke("vote_post", { key, choices });
+    return;
+  }
+  const p = mock.posts.find((x) => x.key === key);
+  if (p?.poll) {
+    const canonical = [...new Set(choices)].sort((a, b) => a - b);
+    if (
+      canonical.length === 0 ||
+      canonical.some((c) => c < 0 || c >= p.poll!.options.length) ||
+      (!p.poll.multi && canonical.length !== 1) ||
+      Math.floor(Date.now() / 1000) > p.poll.end
+    ) {
+      throw "投票の選択が正しくありません";
+    }
+    for (const c of p.poll.my_votes) p.poll.counts[c] = Math.max(0, (p.poll.counts[c] ?? 0) - 1);
+    for (const c of canonical) p.poll.counts[c] = (p.poll.counts[c] ?? 0) + 1;
+    if (p.poll.my_votes.length === 0) p.poll.total += 1;
+    p.poll.my_votes = canonical;
+  }
+}
 
 export async function reactPost(key: string, action: ReactAction): Promise<void> {
   const t = ownToggles.get(key) ?? { like: 0, repost: 0 };

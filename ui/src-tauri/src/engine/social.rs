@@ -27,6 +27,9 @@ pub(crate) const REF_UNLIKE: &str = "ul:";
 pub(crate) const REF_ATT: &str = "att:";
 pub(crate) const REF_MENTION: &str = "mn:";
 pub(crate) const REF_DELETE: &str = "dl:";
+pub(crate) const REF_VOTE: &str = "vt:";
+/// 投票の選択部分の長さ上限(形式検査用。実際の選択肢数は最大 4)。
+const MAX_VOTE_SELECTION_LEN: usize = 32;
 /// 1 件の投稿から読む参照の数の上限(相手由来なので有界にする)。
 /// 古いアプリは知らない参照(mn: など)を捨てるので、増やしても互換。
 const MAX_REFS: usize = 16;
@@ -98,6 +101,9 @@ fn valid_ref(r: &str) -> bool {
     if let Some(rest) = r.strip_prefix(REF_MENTION) {
         return hex_to_account(rest).is_some();
     }
+    if let Some(rest) = r.strip_prefix(REF_VOTE) {
+        return split_vote_ref(rest).is_some();
+    }
     [
         REF_REPLY,
         REF_REPOST,
@@ -128,6 +134,56 @@ pub(crate) fn sanitize_refs(refs: &[String]) -> Vec<String> {
             }
         })
         .collect()
+}
+
+/// vt: 参照の残り(`<投稿キー>:<選択>`)を形式だけで分ける。
+/// 選択は数字とカンマだけ・上限以内。昇順・重複なしの検査は集計側で行う。
+fn split_vote_ref(rest: &str) -> Option<(&str, &str)> {
+    let (key, choices) = rest.split_once(':')?;
+    if parse_post_key(key).is_none()
+        || choices.is_empty()
+        || choices.len() > MAX_VOTE_SELECTION_LEN
+        || !choices.bytes().all(|c| c.is_ascii_digit() || c == b',')
+    {
+        return None;
+    }
+    Some((key, choices))
+}
+
+/// 選択部分を厳格な形式(昇順・重複なし・空要素なし)で読む。
+fn parse_vote_choices(text: &str) -> Option<Vec<u32>> {
+    let mut out = Vec::new();
+    for part in text.split(',') {
+        if part.is_empty() || part.len() > 2 || !part.bytes().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        let n: u32 = part.parse().ok()?;
+        if out.last().is_some_and(|last| *last >= n) {
+            return None;
+        }
+        out.push(n);
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+#[allow(dead_code)]
+fn vote_choices_text(choices: &[u32]) -> String {
+    choices
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn vote_choices_valid(poll: &kamelio_core::objects::Poll, choices: &[u32]) -> bool {
+    !choices.is_empty()
+        && choices.windows(2).all(|w| w[0] < w[1])
+        && choices.iter().all(|c| (*c as usize) < poll.options.len())
+        && (poll.multi || choices.len() == 1)
 }
 
 pub(crate) fn ref_target<'a>(refs: &'a [String], prefix: &str) -> Option<&'a str> {
@@ -304,9 +360,25 @@ pub struct PostInfo {
     /// (自分の投稿の定期的な置き直しで後から届く)。
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub undelivered: bool,
+    /// 有効な投票と、同期済みの範囲での集計。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub poll: Option<PollInfo>,
     /// モデレーションによる折りたたみ判定(なければ None)。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub moderation: Option<crate::engine::moderation::ModerationInfo>,
+}
+
+#[derive(Serialize, Clone)]
+pub struct PollInfo {
+    pub options: Vec<String>,
+    pub end: u64,
+    pub multi: bool,
+    /// 選択肢ごとの投票者数。
+    pub counts: Vec<usize>,
+    /// 有効な最終投票をしたアカウント数。
+    pub total: usize,
+    /// 自分の現在の選択(未投票なら空)。
+    pub my_votes: Vec<u32>,
 }
 
 #[derive(Serialize, Clone)]
@@ -355,10 +427,21 @@ pub(crate) fn identity_of(d: &AppData, hex: &str, self_hex: &str) -> (String, St
 }
 
 /// フォロー中のアカウントの反応の集計(自分の反応は my_likes / my_reposts が正本)。
+#[derive(Clone)]
+pub(crate) struct VoteCast {
+    actor: String,
+    choices: Vec<u32>,
+    at: u64,
+    seq: u64,
+    dev: String,
+}
+
 pub(crate) struct Agg {
     likes: HashMap<String, usize>,
     replies: HashMap<String, usize>,
     reposts: HashMap<String, usize>,
+    /// 対象ごとの投票操作(選択の最終決定は対象の poll を見て行う)。
+    votes: HashMap<String, Vec<VoteCast>>,
     /// 表示するリポスト投稿(各リポスト者・対象ごとに、最後の操作がリポストのもの)。
     shown_reposts: HashSet<String>,
     /// 著者自身が削除した投稿のキー。
@@ -370,6 +453,7 @@ pub(crate) fn aggregate(d: &AppData, self_hex: &str) -> Agg {
     let mut like: HashMap<(&str, &str), (Ord2, bool)> = HashMap::new();
     let mut rep: HashMap<(&str, &str), (Ord2, bool, &str)> = HashMap::new();
     let mut replies: HashMap<String, usize> = HashMap::new();
+    let mut votes: HashMap<String, Vec<VoteCast>> = HashMap::new();
     let mut deleted: HashSet<String> = d.deleted_posts.iter().cloned().collect();
     // 先に削除を集める(削除の投稿が対象より前に並んでいても効くように)。削除は著者自身の
     // ものだけ有効(他人の投稿は消せない)。
@@ -427,6 +511,18 @@ pub(crate) fn aggregate(d: &AppData, self_hex: &str) -> Agg {
                 }
             } else if let Some(t) = r.strip_prefix(REF_REPLY) {
                 *replies.entry(t.to_string()).or_default() += 1;
+            } else if let Some(rest) = r.strip_prefix(REF_VOTE) {
+                if let Some((target, text)) = split_vote_ref(rest) {
+                    if let Some(choices) = parse_vote_choices(text) {
+                        votes.entry(target.to_string()).or_default().push(VoteCast {
+                            actor: p.author_hex.clone(),
+                            choices,
+                            at: p.at,
+                            seq: p.key_seq,
+                            dev: p.device_hex.clone(),
+                        });
+                    }
+                }
             }
         }
     }
@@ -458,8 +554,61 @@ pub(crate) fn aggregate(d: &AppData, self_hex: &str) -> Agg {
         likes,
         replies,
         reposts,
+        votes,
         shown_reposts,
         deleted,
+    }
+}
+
+/// アカウントごとの投票の現状態: スタンプ(投稿時刻, 端末の連番, 端末)とその選択。
+type VoteBest = HashMap<String, ((u64, u64, String), Vec<u32>)>;
+
+/// 対象の poll で投票を数える。終了を超える操作と不正な選択を除き、
+/// アカウントごとにスタンプの最後の 1 件だけを数える。
+fn poll_info_for(
+    d: &AppData,
+    poll: &kamelio_core::objects::Poll,
+    key: &str,
+    agg: &Agg,
+    self_hex: &str,
+) -> PollInfo {
+    let mut best: VoteBest = HashMap::new();
+    let mut offer = |actor: &str, at: u64, seq: u64, dev: &str, choices: &[u32]| {
+        if at > poll.end || !vote_choices_valid(poll, choices) {
+            return;
+        }
+        let stamp = (at, seq, dev.to_string());
+        if best.get(actor).is_none_or(|(cur, _)| stamp >= *cur) {
+            best.insert(actor.to_string(), (stamp, choices.to_vec()));
+        }
+    };
+    if let Some(casts) = agg.votes.get(key) {
+        for v in casts {
+            offer(&v.actor, v.at, v.seq, &v.dev, &v.choices);
+        }
+    }
+    // 自分の投票は永続化した操作を正本として重ねる(キャッシュが間引かれても残る)。
+    if let Some(op) = d.my_vote_ops.iter().find(|o| o.target == key) {
+        offer(self_hex, op.at, op.seq, &op.dev, &op.choices);
+    }
+    let mut counts = vec![0usize; poll.options.len()];
+    for (_, choices) in best.values() {
+        for c in choices {
+            if let Some(n) = counts.get_mut(*c as usize) {
+                *n += 1;
+            }
+        }
+    }
+    PollInfo {
+        options: poll.options.clone(),
+        end: poll.end,
+        multi: poll.multi,
+        total: best.len(),
+        counts,
+        my_votes: best
+            .get(self_hex)
+            .map(|(_, c)| c.clone())
+            .unwrap_or_default(),
     }
 }
 
@@ -495,6 +644,10 @@ pub(crate) fn post_info(d: &AppData, p: &CachedPost, self_hex: &str, agg: &Agg) 
             })
             .collect(),
         undelivered: false,
+        poll: p
+            .poll
+            .as_ref()
+            .map(|poll| poll_info_for(d, poll, &key, agg, self_hex)),
         moderation: None,
     }
 }
@@ -563,7 +716,9 @@ pub fn liked_posts(state: tauri::State<AppState>) -> Result<Vec<PostInfo>, Strin
     let mut out = Vec::new();
     for k in d.my_like_ops.iter().filter(|o| o.on).map(|o| &o.target) {
         if let Some(p) = find_cached(&d, &foreign, k) {
-            if let Some(info) = crate::engine::moderation::visible_post_info(&d, &p, &self_hex, &agg) {
+            if let Some(info) =
+                crate::engine::moderation::visible_post_info(&d, &p, &self_hex, &agg)
+            {
                 out.push(info);
             }
         }
@@ -599,6 +754,7 @@ fn find_cached(
                     key_seq: k.key_seq,
                     refs: b.atts.iter().map(|a| format!("{REF_ATT}{a}")).collect(),
                     cw: None,
+                    poll: None,
                 })
         })
 }
@@ -678,6 +834,29 @@ pub(crate) fn publish_post_core(
     refs: Vec<String>,
 ) -> Result<CachedPost, String> {
     publish_post_with(state, body, refs, None, None, &[]).map(|p| p.cached)
+}
+
+#[cfg(all(test, not(kamelio_web)))]
+pub(crate) fn publish_poll_post_core(
+    state: &AppState,
+    body: &str,
+    poll: kamelio_core::objects::Poll,
+) -> Result<CachedPost, String> {
+    publish_post_with_impl(
+        state,
+        body,
+        Vec::new(),
+        None,
+        None,
+        &[],
+        None,
+        None,
+        || {},
+        None,
+        Some(poll),
+    )?
+    .map(|p| p.cached)
+    .ok_or_else(|| "post suppressed".into())
 }
 
 /// 配布・通知の途中の投稿のキー(ポーリングの配り直しが同じ投稿を重ねて配らないように)。
@@ -775,12 +954,25 @@ pub(crate) fn publish_post_with(
     expect_gen: Option<u64>,
     extra_targets: &[AccountId],
 ) -> Result<Published, String> {
-    publish_post_with_impl(state, body, refs, app, expect_gen, extra_targets, None, None, || {}, None)?
-        .ok_or_else(|| "post suppressed".to_string())
+    publish_post_with_impl(
+        state,
+        body,
+        refs,
+        app,
+        expect_gen,
+        extra_targets,
+        None,
+        None,
+        || {},
+        None,
+        None,
+    )?
+    .ok_or_else(|| "post suppressed".to_string())
 }
 
-/// CW つき公開投稿。`cw` は空でないときだけ署名対象に載る。
+/// CW つき公開投稿。
 #[allow(clippy::too_many_arguments)]
+#[cfg(all(test, not(kamelio_web)))]
 pub(crate) fn publish_post_with_cw(
     state: &AppState,
     body: &str,
@@ -789,8 +981,20 @@ pub(crate) fn publish_post_with_cw(
     expect_gen: Option<u64>,
     cw: Option<String>,
 ) -> Result<Published, String> {
-    publish_post_with_impl(state, body, refs, app, expect_gen, &[], None, None, || {}, cw)?
-        .ok_or_else(|| "post suppressed".to_string())
+    publish_post_with_impl(
+        state,
+        body,
+        refs,
+        app,
+        expect_gen,
+        &[],
+        None,
+        None,
+        || {},
+        cw,
+        None,
+    )?
+    .ok_or_else(|| "post suppressed".to_string())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -805,6 +1009,7 @@ fn publish_post_with_impl(
     local_update: Option<PostLocalUpdate>,
     before_critical: impl FnOnce(),
     cw: Option<String>,
+    poll: Option<kamelio_core::objects::Poll>,
 ) -> Result<Option<Published>, String> {
     let own = own_node_addrs(state);
     let now = now();
@@ -845,7 +1050,14 @@ fn publish_post_with_impl(
         before_critical();
         let (bytes, cached, account, device, seq) = with_same_client(state, gen, |c| {
             let bytes = c
-                .publish_post_with_refs_and_cw(body, visibility, refs.clone(), cw.as_deref(), now)
+                .publish_post_with_refs_cw_poll(
+                    body,
+                    visibility,
+                    refs.clone(),
+                    cw.as_deref(),
+                    poll.clone(),
+                    now,
+                )
                 .map_err(|_| "post build failed".to_string())?;
             // キーは確定後の連番(= この投稿の device_sequence + 1)。既に公開済みの
             // 投稿と衝突しないよう、この取り決めは変えないこと(refresh_own_posts 参照)。
@@ -863,6 +1075,7 @@ fn publish_post_with_impl(
                 key_seq: seq,
                 refs: refs.clone(),
                 cw: obj.payload.cw.clone(),
+                poll: obj.payload.poll.clone(),
             };
             Ok((bytes, cached, account, device, seq))
         })?;
@@ -1186,7 +1399,14 @@ pub(crate) fn notice_targets(p: &CachedPost) -> Vec<AccountId> {
         }
     };
     for r in &p.refs {
-        for pre in [REF_REPLY, REF_REPOST, REF_UNREPOST, REF_LIKE, REF_UNLIKE] {
+        for pre in [
+            REF_REPLY,
+            REF_REPOST,
+            REF_UNREPOST,
+            REF_LIKE,
+            REF_UNLIKE,
+            REF_VOTE,
+        ] {
             if let Some(t) = r.strip_prefix(pre) {
                 if let Some(author) = t.split('.').next() {
                     add(author);
@@ -1255,6 +1475,14 @@ fn retry_due(key: &str) -> bool {
         .unwrap_or(true)
 }
 
+/// 投票の作成入力。期限は作成時刻からの日数(UI は 1/3/7 日)。
+#[derive(Clone, serde::Deserialize)]
+pub struct PollDraft {
+    pub options: Vec<String>,
+    pub days: u64,
+    pub multi: bool,
+}
+
 /// 公開投稿(返信・添付つき)。
 #[tauri::command(async)]
 #[allow(clippy::too_many_arguments)]
@@ -1265,6 +1493,7 @@ pub fn publish_post_cmd(
     quote_of: Option<String>,
     mentions: Option<Vec<String>>,
     cw: Option<String>,
+    poll: Option<PollDraft>,
     app: tauri::AppHandle,
     state: tauri::State<AppState>,
 ) -> Result<PostInfo, String> {
@@ -1305,9 +1534,48 @@ pub fn publish_post_cmd(
     }
     refs.extend(ms.iter().map(|m| format!("{REF_MENTION}{m}")));
     let cw = cw
-        .map(|x| x.trim().chars().take(crate::engine::MAX_MOD_CW_CHARS).collect::<String>())
+        .map(|x| {
+            x.trim()
+                .chars()
+                .take(crate::engine::MAX_MOD_CW_CHARS)
+                .collect::<String>()
+        })
         .filter(|x| !x.is_empty());
-    let published = publish_post_with_cw(&state, body, refs, Some(&app), Some(gen), cw)?;
+    let poll = match poll {
+        None => None,
+        Some(d) => {
+            if refs
+                .iter()
+                .any(|r| r.starts_with(REF_REPLY) || r.starts_with(REF_REPOST))
+            {
+                return Err("返信・引用には投票を付けられません".into());
+            }
+            let options: Vec<String> = d.options.iter().map(|o| o.trim().to_string()).collect();
+            let candidate = kamelio_core::objects::Poll {
+                options,
+                end: now().saturating_add(d.days.saturating_mul(86400)),
+                multi: d.multi,
+            };
+            if !(1..=14).contains(&d.days) || !candidate.valid_at(now()) {
+                return Err("投票の選択肢・期限が正しくありません".into());
+            }
+            Some(candidate)
+        }
+    };
+    let published = publish_post_with_impl(
+        &state,
+        body,
+        refs,
+        Some(&app),
+        Some(gen),
+        &[],
+        None,
+        None,
+        || {},
+        cw,
+        poll,
+    )?
+    .ok_or_else(|| "post suppressed".to_string())?;
     let cached = published.cached;
     let self_hex = cached.author_hex.clone();
     let d = state.app_data.lock().map_err(|_| "lock poisoned")?;
@@ -1332,6 +1600,89 @@ pub fn react_post(
 #[cfg(all(test, not(kamelio_web)))]
 pub(crate) fn react_post_core(state: &AppState, key: String, action: String) -> Result<(), String> {
     react_post_with(state, key, action, None)
+}
+
+/// 投票する。終了前だけ。同じ選択の重複投稿は確定直前の検査で省く。
+#[tauri::command(async)]
+#[allow(dead_code)]
+pub fn vote_post(
+    key: String,
+    choices: Vec<u32>,
+    app: tauri::AppHandle,
+    state: tauri::State<AppState>,
+) -> Result<(), String> {
+    vote_post_with(&state, key, choices, Some(&app))
+}
+
+#[cfg(all(test, not(kamelio_web)))]
+pub(crate) fn vote_post_core(
+    state: &AppState,
+    key: String,
+    choices: Vec<u32>,
+) -> Result<(), String> {
+    vote_post_with(state, key, choices, None)
+}
+
+#[allow(dead_code)]
+fn vote_post_with(
+    state: &AppState,
+    key: String,
+    choices: Vec<u32>,
+    app: Option<&tauri::AppHandle>,
+) -> Result<(), String> {
+    let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
+    let key = key.trim().to_ascii_lowercase();
+    parse_post_key(&key).ok_or("bad post key")?;
+    let target = {
+        let d = state.app_data.lock().map_err(|_| "lock poisoned")?;
+        let foreign = state.foreign_posts.lock().map_err(|_| "lock poisoned")?;
+        find_cached(&d, &foreign, &key).ok_or("post not found")?
+    };
+    let poll = target.poll.clone().ok_or("poll not found")?;
+    let mut choices = choices;
+    choices.sort_unstable();
+    choices.dedup();
+    if !vote_choices_valid(&poll, &choices) {
+        return Err("投票の選択が正しくありません".into());
+    }
+    if now() > poll.end {
+        return Err("投票は終了しています".into());
+    }
+    let end = poll.end;
+    let mutation_key = key.clone();
+    let check_key = key.clone();
+    let check_choices = choices.clone();
+    let update_choices = choices.clone();
+    let reference = format!("{REF_VOTE}{key}:{}", vote_choices_text(&choices));
+    publish_post_with_impl(
+        state,
+        "",
+        vec![reference],
+        app,
+        Some(gen),
+        &[],
+        Some(Box::new(move |d: &AppData| {
+            now() <= end
+                && d.my_vote_ops
+                    .iter()
+                    .find(|o| o.target == check_key)
+                    .is_none_or(|o| o.choices != check_choices)
+        })),
+        Some(Box::new(move |d: &mut AppData, post: &CachedPost| {
+            merge_vote_op(
+                &mut d.my_vote_ops,
+                &mutation_key,
+                &update_choices,
+                post.at,
+                post.key_seq,
+                &post.device_hex,
+            );
+        })),
+        || {},
+        None,
+        None,
+    )?;
+    Ok(())
 }
 
 fn react_post_with(
@@ -1377,6 +1728,37 @@ pub(crate) fn merge_reaction_op(
     true
 }
 
+/// 投票の操作を対象ごとの最終状態にマージする(スタンプ規則は反応と同じ)。
+pub(crate) fn merge_vote_op(
+    ops: &mut Vec<VoteOp>,
+    target: &str,
+    choices: &[u32],
+    at: u64,
+    seq: u64,
+    dev: &str,
+) -> bool {
+    if let Some(o) = ops.iter_mut().find(|o| o.target == target) {
+        if (o.at, o.seq, o.dev.as_str()) >= (at, seq, dev) {
+            return false;
+        }
+        o.choices = choices.to_vec();
+        o.at = at;
+        o.seq = seq;
+        o.dev = dev.to_string();
+    } else {
+        ops.push(VoteOp {
+            target: target.to_string(),
+            choices: choices.to_vec(),
+            at,
+            seq,
+            dev: dev.to_string(),
+        });
+    }
+    ops.sort_by(|x, y| (y.at, y.seq, y.dev.as_str()).cmp(&(x.at, x.seq, x.dev.as_str())));
+    ops.truncate(MAX_REACTIONS);
+    true
+}
+
 /// 今の反応の状態(ついていれば true)。操作の記録がなければ false。
 pub(crate) fn reaction_on(d: &AppData, target: &str, is_like: bool) -> bool {
     let ops = if is_like {
@@ -1384,7 +1766,9 @@ pub(crate) fn reaction_on(d: &AppData, target: &str, is_like: bool) -> bool {
     } else {
         &d.my_repost_ops
     };
-    ops.iter().find(|o| o.target == target).is_some_and(|o| o.on)
+    ops.iter()
+        .find(|o| o.target == target)
+        .is_some_and(|o| o.on)
 }
 
 /// 同期で届いた自分の投稿(リンク済みの他端末の分を含む)から反応の操作をマージする。
@@ -1394,6 +1778,7 @@ pub(crate) fn reaction_on(d: &AppData, target: &str, is_like: bool) -> bool {
 pub(crate) fn merge_own_reaction_ops(d: &mut AppData, self_hex: &str) -> bool {
     // いったん集めてからマージする(timeline を読みながら ops を変更できない)。
     let mut found: Vec<(bool, String, bool, u64, u64, String)> = Vec::new();
+    let mut found_votes: Vec<(String, Vec<u32>, u64, u64, String)> = Vec::new();
     for p in d.timeline.iter().chain(d.inbound.iter()) {
         if p.author_hex != self_hex {
             continue;
@@ -1416,6 +1801,20 @@ pub(crate) fn merge_own_reaction_ops(d: &mut AppData, self_hex: &str) -> bool {
                     p.key_seq,
                     p.device_hex.clone(),
                 ));
+                continue;
+            }
+            if let Some(rest) = r.strip_prefix(REF_VOTE) {
+                if let Some((target, text)) = split_vote_ref(rest) {
+                    if let Some(choices) = parse_vote_choices(text) {
+                        found_votes.push((
+                            target.to_string(),
+                            choices,
+                            p.at,
+                            p.key_seq,
+                            p.device_hex.clone(),
+                        ));
+                    }
+                }
             }
         }
     }
@@ -1427,6 +1826,9 @@ pub(crate) fn merge_own_reaction_ops(d: &mut AppData, self_hex: &str) -> bool {
             &mut d.my_repost_ops
         };
         changed |= merge_reaction_op(ops, &target, on, at, seq, &dev);
+    }
+    for (target, choices, at, seq, dev) in found_votes {
+        changed |= merge_vote_op(&mut d.my_vote_ops, &target, &choices, at, seq, &dev);
     }
     changed
 }
@@ -1468,16 +1870,26 @@ pub(crate) fn react_post_with_impl(
         app,
         Some(gen),
         &[],
-        Some(Box::new(move |d: &AppData| reaction_on(d, &check_key, is_like) != add)),
+        Some(Box::new(move |d: &AppData| {
+            reaction_on(d, &check_key, is_like) != add
+        })),
         Some(Box::new(move |d: &mut AppData, post: &CachedPost| {
             let ops = if is_like {
                 &mut d.my_like_ops
             } else {
                 &mut d.my_repost_ops
             };
-            merge_reaction_op(ops, &mutation_key, add, post.at, post.key_seq, &post.device_hex);
+            merge_reaction_op(
+                ops,
+                &mutation_key,
+                add,
+                post.at,
+                post.key_seq,
+                &post.device_hex,
+            );
         })),
         || {},
+        None,
         None,
     )?;
     Ok(())
@@ -1568,6 +1980,7 @@ fn to_cached(key_seq: u64, p: &PublicPost) -> CachedPost {
         key_seq,
         refs: sanitize_refs(&p.attachment_refs),
         cw: p.cw.clone(),
+        poll: p.poll.clone(),
     }
 }
 
@@ -1641,7 +2054,9 @@ pub(crate) fn get_post_core(state: &AppState, key: String) -> Result<Option<Post
     if agg.deleted.contains(&key) {
         return Ok(None);
     }
-    Ok(crate::engine::moderation::visible_post_info(&d, &p, &self_hex, &agg))
+    Ok(crate::engine::moderation::visible_post_info(
+        &d, &p, &self_hex, &agg,
+    ))
 }
 
 /// 投稿への返信(手元に届いているもの = フォロー中のアカウントと自分の返信、それに
@@ -2282,10 +2697,17 @@ fn concerns_me(d: &AppData, p: &CachedPost, self_hex: &str) -> bool {
         if let Some(t) = r.strip_prefix(REF_DELETE) {
             return d.inbound.iter().any(|x| cached_key(x) == t);
         }
-        [REF_REPLY, REF_REPOST, REF_UNREPOST, REF_LIKE, REF_UNLIKE]
-            .iter()
-            .filter_map(|pre| r.strip_prefix(pre))
-            .any(|t| t.split('.').next() == Some(self_hex))
+        [
+            REF_REPLY,
+            REF_REPOST,
+            REF_UNREPOST,
+            REF_LIKE,
+            REF_UNLIKE,
+            REF_VOTE,
+        ]
+        .iter()
+        .filter_map(|pre| r.strip_prefix(pre))
+        .any(|t| t.split('.').next() == Some(self_hex))
     })
 }
 
@@ -2794,11 +3216,7 @@ fn update_contacts_for_gen<R>(
     Ok(result)
 }
 
-pub(crate) fn unfollow_account_core(
-    state: &AppState,
-    hex: &str,
-    gen: u64,
-) -> Result<bool, String> {
+pub(crate) fn unfollow_account_core(state: &AppState, hex: &str, gen: u64) -> Result<bool, String> {
     update_contacts_for_gen(state, gen, |d| {
         let mut changed = false;
         for c in d.contacts.iter_mut().filter(|c| c.account_hex == hex) {
@@ -3273,7 +3691,7 @@ pub struct PublicPage {
 pub(crate) fn listed_visibility(d: &AppData, body: &str, refs: &[String]) -> &'static str {
     // いいね・取り消し・削除と、本文の無いリポストは載せない(引用リポストは載せる)。
     let reaction = refs.iter().any(|r| {
-        [REF_LIKE, REF_UNLIKE, REF_UNREPOST, REF_DELETE]
+        [REF_LIKE, REF_UNLIKE, REF_UNREPOST, REF_DELETE, REF_VOTE]
             .iter()
             .any(|p| r.starts_with(p))
     }) || (body.trim().is_empty()
@@ -3761,6 +4179,7 @@ mod tests {
             key_seq: at,
             refs,
             cw: None,
+            poll: None,
         }
     }
 
@@ -3817,6 +4236,89 @@ mod tests {
         assert_eq!(kinds.iter().filter(|k| **k == "like").count(), 2);
         assert_eq!(kinds.iter().filter(|k| **k == "reply").count(), 1);
         assert_eq!(kinds.iter().filter(|k| **k == "repost").count(), 1);
+    }
+
+    #[test]
+    fn votes_count_latest_valid_action_per_account() {
+        let me = "11".repeat(32);
+        let a = "22".repeat(32);
+        let b = "33".repeat(32);
+        let id = "ee".repeat(32);
+        let device = "dd".repeat(16);
+        let target = post_key_str(&me, &device, 1, &id);
+        let poll_obj = kamelio_core::objects::Poll {
+            options: vec!["甲".into(), "乙".into(), "丙".into()],
+            end: 100,
+            multi: false,
+        };
+        let mut target_post = post(&id, &me, "質問", 1, vec![]);
+        target_post.device_hex = device.clone();
+        target_post.key_seq = 1;
+        target_post.poll = Some(poll_obj.clone());
+        let vote = |choices: &str| format!("{REF_VOTE}{target}:{choices}");
+        let mut d = AppData::new();
+        d.timeline = vec![
+            target_post.clone(),
+            post("v1", &a, "", 10, vec![vote("0")]),
+            post("v2", &a, "", 20, vec![vote("2")]),
+            post("v3", &b, "", 15, vec![vote("1")]),
+            post("v4", &b, "", 25, vec![vote("0,2")]),
+            post("v5", &a, "", 30, vec![vote("3")]),
+            post("v6", &b, "", 101, vec![vote("0")]),
+        ];
+        let agg = aggregate(&d, &me);
+        let info = poll_info_for(&d, &poll_obj, &target, &agg, &me);
+        assert_eq!(info.counts, vec![0, 1, 1]);
+        assert_eq!(info.total, 2);
+        assert!(info.my_votes.is_empty());
+        assert!(
+            !displayable(&d.timeline[1], &agg),
+            "投票だけの投稿はタイムラインに出さない"
+        );
+
+        // end ちょうどは数え、超えたものは数えない。終了後の再投票で終了前の票は消えない。
+        d.timeline.push(post("v7", &b, "", 100, vec![vote("0")]));
+        let agg = aggregate(&d, &me);
+        let info = poll_info_for(&d, &poll_obj, &target, &agg, &me);
+        assert_eq!(info.counts, vec![1, 0, 1]);
+    }
+
+    #[test]
+    fn votes_multi_selection_and_own_operation_overlay() {
+        let me = "11".repeat(32);
+        let a = "22".repeat(32);
+        let id = "ee".repeat(32);
+        let device = "dd".repeat(16);
+        let target = post_key_str(&me, &device, 1, &id);
+        let poll_obj = kamelio_core::objects::Poll {
+            options: vec!["甲".into(), "乙".into(), "丙".into()],
+            end: 100,
+            multi: true,
+        };
+        let vote = |choices: &str| format!("{REF_VOTE}{target}:{choices}");
+        let mut target_post = post(&id, &me, "質問", 1, vec![]);
+        target_post.device_hex = device.clone();
+        target_post.key_seq = 1;
+        target_post.poll = Some(poll_obj.clone());
+        let mut d = AppData::new();
+        d.timeline = vec![
+            target_post,
+            post("v1", &a, "", 10, vec![vote("0,2")]),
+            post("v2", &a, "", 20, vec![vote("0,0")]),
+            post("v3", &me, "", 15, vec![vote("1")]),
+        ];
+        d.my_vote_ops.push(VoteOp {
+            target: target.clone(),
+            choices: vec![1, 2],
+            at: 30,
+            seq: 30,
+            dev: "ff".repeat(16),
+        });
+        let agg = aggregate(&d, &me);
+        let info = poll_info_for(&d, &poll_obj, &target, &agg, &me);
+        assert_eq!(info.counts, vec![1, 1, 2]);
+        assert_eq!(info.total, 2);
+        assert_eq!(info.my_votes, vec![1, 2]);
     }
 
     #[test]

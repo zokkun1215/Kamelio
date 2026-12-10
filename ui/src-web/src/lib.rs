@@ -84,6 +84,7 @@ fn handler() -> tauri::Handler {
             engine::extras::list_timeline,
             engine::extras::suggest_accounts,
             engine::social::react_post,
+            engine::social::vote_post,
             engine::social::toggle_bookmark,
             engine::social::list_bookmarks,
             engine::social::get_post,

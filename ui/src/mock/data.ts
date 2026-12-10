@@ -94,14 +94,29 @@ export function isReaction(p: PostInfo): boolean {
 export function addPost(
   body: string,
   atts: string[],
-  opts: { replyTo?: string; quoteOf?: string; mentions?: string[] } = {},
+  opts: { replyTo?: string; quoteOf?: string; mentions?: string[]; poll?: { options: string[]; days: number; multi: boolean } } = {},
 ): PostInfo {
   const replyTo = opts.replyTo;
   const mentions = (opts.mentions ?? []).map((a) => ({
     account: a,
     name: contacts.find((c) => c.account === a)?.name ?? `${a.slice(0, 8)}…`,
   }));
-  const p = post(ME, me.name, body, 0, { atts, reply_to: replyTo ?? null, repost_of: opts.quoteOf ?? null, mentions });
+  const p = post(ME, me.name, body, 0, {
+    atts,
+    reply_to: replyTo ?? null,
+    repost_of: opts.quoteOf ?? null,
+    mentions,
+    poll: opts.poll
+      ? {
+          options: [...opts.poll.options],
+          end: now() + opts.poll.days * 86400,
+          multi: opts.poll.multi,
+          counts: opts.poll.options.map(() => 0),
+          total: 0,
+          my_votes: [],
+        }
+      : undefined,
+  });
   posts.unshift(p);
   const parent = replyTo ? posts.find((x) => x.key === replyTo) : undefined;
   if (parent) parent.reply_count += 1;

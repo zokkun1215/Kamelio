@@ -341,6 +341,7 @@ mod tests {
             attachment_refs: refs,
             revision: 0,
             cw: None,
+            poll: None,
             extra_fields: Vec::new(),
         }
     }

@@ -313,6 +313,91 @@ impl DeviceList {
 // 公開投稿(§19.2)
 // ---------------------------------------------------------------------------
 
+/// 投票の選択肢数の下限。
+pub const POLL_MIN_OPTIONS: usize = 2;
+/// 投票の選択肢数の上限。
+pub const POLL_MAX_OPTIONS: usize = 4;
+/// 投票の選択肢 1 件の最大文字数(Unicode 文字数)。
+pub const POLL_OPTION_MAX_CHARS: usize = 50;
+/// 投票を作成時刻から最長どれだけ先まで開けるか(秒)。
+pub const POLL_MAX_DURATION_SECS: u64 = 14 * 24 * 60 * 60;
+
+/// 公開投稿につく投票(docs/spec/poll.md)。投稿本体の署名で選択肢と期限を束縛する。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Poll {
+    pub options: Vec<String>,
+    /// 終了時刻(unixtime 秒)。この時刻ちょうどまでの投票を数える。
+    pub end: u64,
+    /// true なら複数選択可。
+    pub multi: bool,
+}
+
+impl Poll {
+    /// 投稿の作成時刻に対して、wire 上の制約をすべて満たすか。
+    pub fn valid_at(&self, created_at: u64) -> bool {
+        if !(POLL_MIN_OPTIONS..=POLL_MAX_OPTIONS).contains(&self.options.len()) {
+            return false;
+        }
+        if self
+            .options
+            .iter()
+            .any(|o| o.is_empty() || o.chars().count() > POLL_OPTION_MAX_CHARS)
+        {
+            return false;
+        }
+        if self
+            .options
+            .iter()
+            .enumerate()
+            .any(|(i, o)| self.options[..i].contains(o))
+        {
+            return false;
+        }
+        self.end > created_at && self.end <= created_at.saturating_add(POLL_MAX_DURATION_SECS)
+    }
+
+    fn encode_value(&self) -> Value {
+        Value::map(vec![
+            (
+                "options",
+                Value::Array(
+                    self.options
+                        .iter()
+                        .map(|o| Value::text(o.clone()))
+                        .collect(),
+                ),
+            ),
+            ("end", Value::Uint(self.end)),
+            ("multi", Value::Bool(self.multi)),
+        ])
+    }
+}
+
+/// CBOR 値から投票を読む。制約に合わないもの・将来の拡張キーつきは None
+/// (投稿そのものは通常投稿として扱うが、署名入力を保つため生値は残す)。
+fn decode_poll_value(v: &Value, created_at: u64) -> Option<Poll> {
+    if v.as_map().map(|m| m.len()) != Some(3) {
+        return None;
+    }
+    let options = v
+        .get("options")?
+        .as_array()?
+        .iter()
+        .map(|o| o.as_text().map(str::to_string))
+        .collect::<Option<Vec<_>>>()?;
+    let end = v.get_uint("end")?;
+    let multi = match v.get("multi") {
+        Some(Value::Bool(b)) => *b,
+        _ => return None,
+    };
+    let poll = Poll {
+        options,
+        end,
+        multi,
+    };
+    poll.valid_at(created_at).then_some(poll)
+}
+
 /// 公開投稿。端末鍵で署名され、端末ごとの連番とハッシュ連鎖を持つ。
 #[derive(Clone)]
 pub struct PublicPost {
@@ -330,6 +415,8 @@ pub struct PublicPost {
     pub revision: u64,
     /// 閲覧注意の理由(空でなければ表示を折りたたむ。docs/spec/moderation.md)。
     pub cw: Option<String>,
+    /// 投票。制約に合わない wire 上の poll は None にし、生値は extra_fields に残す。
+    pub poll: Option<Poll>,
     /// この版が知らない body キー。表示ロジックでは読み飛ばすが、署名検証で
     /// 再エンコードしたバイト列が署名時と一致するようそのまま保持する
     /// (落とすと未知キーつきの正当な投稿の署名が検証できない)。
@@ -351,6 +438,7 @@ fn is_known_post_body_key(key: &str) -> bool {
             | "attachments"
             | "revision"
             | "cw"
+            | "poll"
     )
 }
 
@@ -381,12 +469,20 @@ impl SignedPayload for PublicPost {
         if let Some(cw) = &self.cw {
             entries.push(("cw", Value::text(cw.clone())));
         }
+        if let Some(poll) = &self.poll {
+            if !poll.valid_at(self.created_at) {
+                return Err(CoreError::MalformedObject("post poll"));
+            }
+            entries.push(("poll", poll.encode_value()));
+        }
         // 既知キーは型つきの欄が正を表す。未知キーは署名対象の保全のためだけに保持し、
         // 衝突するものを二重に出すと DuplicateKey でエンコードできないため省く。
+        // 制約に合わない poll は意味づけせず None にするが、署名入力を変えないよう
+        // 生値を extra_fields に残して同じく出力する。
         entries.extend(
             self.extra_fields
                 .iter()
-                .filter(|(k, _)| !is_known_post_body_key(k))
+                .filter(|(k, _)| !is_known_post_body_key(k) || (k == "poll" && self.poll.is_none()))
                 .map(|(k, v)| (k.as_str(), v.clone())),
         );
         Ok(Value::map(entries))
@@ -398,11 +494,24 @@ impl SignedPayload for PublicPost {
         let entries = v
             .as_map()
             .ok_or(CoreError::MalformedObject("post fields"))?;
-        let extra_fields: Vec<(String, Value)> = entries
+        let created_at = v
+            .get_uint("created_at")
+            .ok_or(CoreError::MalformedObject("post created_at"))?;
+        let poll = v
+            .get("poll")
+            .and_then(|val| decode_poll_value(val, created_at));
+        let mut extra_fields: Vec<(String, Value)> = entries
             .iter()
             .filter(|(k, _)| !is_known_post_body_key(k))
             .map(|(k, val)| (k.clone(), val.clone()))
             .collect();
+        // 制約に合わない poll は表示上は無いものとして扱うが、署名入力を
+        // 変えないよう生値を残す(既知キーなので通常の未知キー収集には乗らない)。
+        if poll.is_none() {
+            if let Some(val) = v.get("poll") {
+                extra_fields.push(("poll".to_string(), val.clone()));
+            }
+        }
         let b32 = |k: &str| -> CoreResult<[u8; 32]> {
             let x = v
                 .get_bytes(k)
@@ -463,6 +572,7 @@ impl SignedPayload for PublicPost {
                         .to_string(),
                 ),
             },
+            poll,
             extra_fields,
         })
     }
@@ -726,6 +836,7 @@ impl SignedPayload for ModFlag {
             .get_text("target_kind")
             .ok_or(CoreError::MalformedObject("mod flag target_kind"))?;
         let target = v
+
             .get_bytes("target")
             .ok_or(CoreError::MalformedObject("mod flag target"))?;
         if target.len() != 32 {
@@ -835,7 +946,6 @@ impl SignedPayload for KeyRotation {
         self.version
     }
 }
-
 
 // ---------------------------------------------------------------------------
 // プロフィール(§19.1 / §7.2: 預け先情報を含む)
@@ -1044,6 +1154,7 @@ impl SignedPayload for MessageRevoke {
 
     fn decode_body(v: &Value) -> CoreResult<Self> {
         let err = || CoreError::MalformedObject("revoke field");
+
         if v.as_map().map(|m| m.len()) != Some(4) {
             return Err(err());
         }
@@ -1153,7 +1264,6 @@ impl SignedPayload for DeviceLink {
         0
     }
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -1312,6 +1422,7 @@ mod tests {
             attachment_refs: vec![],
             revision: 1,
             cw: None,
+            poll: None,
             extra_fields: Vec::new(),
         };
         let obj = SignedObject::sign(post, dk.signing_key()).unwrap();
@@ -1335,8 +1446,129 @@ mod tests {
             attachment_refs: vec![],
             revision: 1,
             cw: None,
+            poll: None,
             extra_fields: Vec::new(),
         }
+    }
+
+    #[test]
+    fn poll_validation_bounds() {
+        let created = 1_000;
+        let poll = || Poll {
+            options: vec!["甲".into(), "乙".into()],
+            end: created + 60,
+            multi: false,
+        };
+        assert!(poll().valid_at(created));
+        assert!(!Poll {
+            options: vec!["甲".into()],
+            ..poll()
+        }
+        .valid_at(created));
+        assert!(!Poll {
+            options: vec![
+                "甲".into(),
+                "乙".into(),
+                "丙".into(),
+                "丁".into(),
+                "戊".into()
+            ],
+            ..poll()
+        }
+        .valid_at(created));
+        assert!(!Poll {
+            options: vec!["".into(), "乙".into()],
+            ..poll()
+        }
+        .valid_at(created));
+        assert!(!Poll {
+            options: vec!["x".repeat(POLL_OPTION_MAX_CHARS + 1), "乙".into()],
+            ..poll()
+        }
+        .valid_at(created));
+        assert!(!Poll {
+            options: vec!["甲".into(), "甲".into()],
+            ..poll()
+        }
+        .valid_at(created));
+        assert!(!Poll {
+            end: created,
+            ..poll()
+        }
+        .valid_at(created));
+        assert!(Poll {
+            end: created + POLL_MAX_DURATION_SECS,
+            ..poll()
+        }
+        .valid_at(created));
+        assert!(!Poll {
+            end: created + POLL_MAX_DURATION_SECS + 1,
+            ..poll()
+        }
+        .valid_at(created));
+    }
+
+    #[test]
+    fn public_post_poll_encoding_and_lenient_decode() {
+        let dk = DeviceKeys::generate(1000);
+        let mut post = sample_post(&dk);
+        post.poll = Some(Poll {
+            options: vec!["甲".into(), "乙".into(), "丙".into()],
+            end: post.created_at + 86400,
+            multi: true,
+        });
+        let obj = SignedObject::sign(post, dk.signing_key()).unwrap();
+        let bytes = obj.encode_envelope().unwrap();
+        let decoded: SignedObject<PublicPost> = SignedObject::decode_envelope(&bytes).unwrap();
+        decoded.verify(&dk.verifying_key()).unwrap();
+        let poll = decoded.payload.poll.as_ref().unwrap();
+        assert_eq!(poll.options, vec!["甲", "乙", "丙"]);
+        assert!(poll.multi);
+
+        // 制約に合わない poll は意味づけしないが、署名入力を保つため生値は残る。
+        let valid_body = decoded.payload.encode_body().unwrap();
+        let invalid_poll = Value::map(vec![
+            ("options", Value::Array(vec![Value::text("だけ")])),
+            ("end", Value::Uint(1234 + 60)),
+            ("multi", Value::Bool(false)),
+        ]);
+        let entries = valid_body
+            .as_map()
+            .unwrap()
+            .iter()
+            .map(|(k, v)| {
+                if k == "poll" {
+                    (k.clone(), invalid_poll.clone())
+                } else {
+                    (k.clone(), v.clone())
+                }
+            })
+            .collect();
+        let invalid_body = Value::Map(entries);
+        let lenient = <PublicPost as SignedPayload>::decode_body(&invalid_body).unwrap();
+        assert!(lenient.poll.is_none());
+        assert!(lenient.extra_fields.iter().any(|(k, _)| k == "poll"));
+        assert_eq!(lenient.encode_body().unwrap(), invalid_body);
+
+        // 将来の拡張キーつきは現在の形式としては意味づけしない。
+        let mut extended = invalid_poll.as_map().unwrap().to_vec();
+        extended.push(("future".into(), Value::Uint(1)));
+        let entries = valid_body
+            .as_map()
+            .unwrap()
+            .iter()
+            .map(|(k, v)| {
+                if k == "poll" {
+                    (k.clone(), Value::Map(extended.clone()))
+                } else {
+                    (k.clone(), v.clone())
+                }
+            })
+            .collect();
+        let extended_body = Value::Map(entries);
+        let lenient = <PublicPost as SignedPayload>::decode_body(&extended_body).unwrap();
+        assert!(lenient.poll.is_none());
+        assert_eq!(lenient.encode_body().unwrap(), extended_body);
     }
 
     #[test]

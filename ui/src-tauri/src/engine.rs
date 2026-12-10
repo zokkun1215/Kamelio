@@ -12,7 +12,7 @@ use kamelio_client::{Client, PeerDevice};
 use kamelio_core::hybrid::HybridVerifyingKey;
 use kamelio_core::keys::AccountId;
 use kamelio_core::mailbox::{self, MailboxOp};
-use kamelio_core::objects::Destination;
+use kamelio_core::objects::{Destination, Poll};
 use kamelio_crypto::x25519::X25519PublicKey;
 use kamelio_net::protocol::mailbox_id_for;
 use kamelio_net::{BoxedNodeClient, NodeClient};
@@ -562,6 +562,8 @@ pub struct AppData {
     /// リンク済みの他端末の操作も同期で届いた自分の投稿からマージする(新しい操作が勝つ)。
     pub my_like_ops: Vec<ReactionOp>,
     pub my_repost_ops: Vec<ReactionOp>,
+    /// 自分の投票の、対象ごとの最終操作(リンク済み端末の操作もマージする)。
+    pub my_vote_ops: Vec<VoteOp>,
     pub bookmarks: Vec<Bookmark>,
     /// 自分が公開した添付(投稿・アバター)。保管期限の延長に使う。
     pub own_attachments: Vec<String>,
@@ -724,6 +726,7 @@ impl AppData {
             notif_seen_at: 0,
             my_like_ops: Vec::new(),
             my_repost_ops: Vec::new(),
+            my_vote_ops: Vec::new(),
             bookmarks: Vec::new(),
             own_attachments: Vec::new(),
             last_attachment_refresh: 0,
@@ -824,6 +827,18 @@ pub struct ReactionOp {
     pub dev: String,
 }
 
+/// 自分の投票の、対象 1 件についての最終操作。取り消しは無く、
+/// 新しい投票が上書きになる。スタンプの規則は ReactionOp と同じ。
+#[derive(Clone)]
+pub struct VoteOp {
+    pub target: String,
+    /// 選んだ選択肢(0 始まり、昇順・重複なし)。
+    pub choices: Vec<u32>,
+    pub at: u64,
+    pub seq: u64,
+    pub dev: String,
+}
+
 #[derive(Clone)]
 pub struct CachedPost {
     pub id: String,
@@ -838,6 +853,8 @@ pub struct CachedPost {
     pub refs: Vec<String>,
     /// 投稿者の付けた閲覧注意(空なら None)。
     pub cw: Option<String>,
+    /// 有効な投票(制約違反は核心側で None になっている)。
+    pub poll: Option<Poll>,
 }
 
 /// 使い捨てプレキー(X25519・ML-KEM それぞれ)の在庫。消費されたら補充して
@@ -1238,6 +1255,87 @@ fn reaction_ops_from_cbor(v: &kamelio_cbor::Value, key: &str) -> Vec<ReactionOp>
     out
 }
 
+fn vote_ops_cbor(ops: &[VoteOp]) -> kamelio_cbor::Value {
+    use kamelio_cbor::Value;
+    Value::Array(
+        ops.iter()
+            .map(|o| {
+                Value::map(vec![
+                    ("t", Value::text(o.target.clone())),
+                    (
+                        "ch",
+                        Value::Array(o.choices.iter().map(|c| Value::Uint(*c as u64)).collect()),
+                    ),
+                    ("at", Value::Uint(o.at)),
+                    ("sq", Value::Uint(o.seq)),
+                    ("dv", Value::text(o.dev.clone())),
+                ])
+            })
+            .collect(),
+    )
+}
+
+fn vote_ops_from_cbor(v: &kamelio_cbor::Value, key: &str) -> Vec<VoteOp> {
+    let mut out = Vec::new();
+    if let Some(kamelio_cbor::Value::Array(items)) = v.get(key) {
+        for i in items.iter().take(MAX_REACTIONS) {
+            let Some(t) = i.get_text("t") else { continue };
+            let choices: Vec<u32> = match i.get("ch") {
+                Some(kamelio_cbor::Value::Array(xs)) => xs
+                    .iter()
+                    .take(8)
+                    .filter_map(|x| x.as_uint().and_then(|n| u32::try_from(n).ok()))
+                    .collect(),
+                _ => Vec::new(),
+            };
+            if choices.is_empty() || choices.windows(2).any(|w| w[0] >= w[1]) {
+                continue;
+            }
+            out.push(VoteOp {
+                target: t.to_string(),
+                choices,
+                at: i.get_uint("at").unwrap_or(0),
+                seq: i.get_uint("sq").unwrap_or(0),
+                dev: i.get_text("dv").unwrap_or("").to_string(),
+            });
+        }
+    }
+    out
+}
+
+pub(crate) fn poll_to_cbor(poll: &Poll) -> kamelio_cbor::Value {
+    use kamelio_cbor::Value;
+    Value::map(vec![
+        (
+            "options",
+            Value::Array(
+                poll.options
+                    .iter()
+                    .map(|o| Value::text(o.clone()))
+                    .collect(),
+            ),
+        ),
+        ("end", Value::Uint(poll.end)),
+        ("multi", Value::Bool(poll.multi)),
+    ])
+}
+
+pub(crate) fn poll_from_cbor(v: &kamelio_cbor::Value, created_at: u64) -> Option<Poll> {
+    let options: Vec<String> = match v.get("options") {
+        Some(kamelio_cbor::Value::Array(xs)) => xs
+            .iter()
+            .map(|x| x.as_text().map(str::to_string))
+            .collect::<Option<Vec<_>>>()?,
+        _ => return None,
+    };
+    let poll = Poll {
+        options,
+        end: v.get_uint("end")?,
+        multi: matches!(v.get("multi"), Some(kamelio_cbor::Value::Bool(true))),
+    };
+    poll.valid_at(created_at).then_some(poll)
+}
+
 /// アプリデータを CBOR バイト列に変換する。
 /// 返り値とエンコード中の値ツリーは破棄時にゼロ化される
 /// (端末リンク転送の共有秘密を含むため)。
@@ -1503,6 +1601,10 @@ pub fn app_data_to_cbor(d: &AppData) -> zeroize::Zeroizing<Vec<u8>> {
                             ("k", Value::Uint(p.key_seq)),
                             ("r", texts(&p.refs)),
                             ("cw", Value::text(p.cw.clone().unwrap_or_default())),
+                            (
+                                "poll",
+                                p.poll.as_ref().map(poll_to_cbor).unwrap_or(Value::Null),
+                            ),
                         ])
                     })
                     .collect(),
@@ -1558,6 +1660,7 @@ pub fn app_data_to_cbor(d: &AppData) -> zeroize::Zeroizing<Vec<u8>> {
         ("nsa", Value::Uint(d.notif_seen_at)),
         ("mlo", reaction_ops_cbor(&d.my_like_ops)),
         ("mro", reaction_ops_cbor(&d.my_repost_ops)),
+        ("mvo", vote_ops_cbor(&d.my_vote_ops)),
         (
             "bmk",
             Value::Array(
@@ -1868,18 +1971,20 @@ pub fn app_data_from_cbor(bytes: &[u8]) -> AppData {
             else {
                 continue;
             };
+            let at = p.get_uint("at").unwrap_or(0);
             out.timeline.push(CachedPost {
                 id: id.to_string(),
                 author_hex: a.to_string(),
                 device_hex: p.get_text("d").unwrap_or("").to_string(),
                 body: body.to_string(),
-                at: p.get_uint("at").unwrap_or(0),
+                at,
                 key_seq: p.get_uint("k").unwrap_or(0),
                 refs: ad_texts(p, "r"),
                 cw: p
                     .get_text("cw")
                     .filter(|x| !x.is_empty())
                     .map(|x| x.chars().take(MAX_MOD_CW_CHARS).collect()),
+                poll: p.get("poll").and_then(|x| poll_from_cbor(x, at)),
             });
         }
     }
@@ -1966,6 +2071,7 @@ pub fn app_data_from_cbor(bytes: &[u8]) -> AppData {
     out.notif_seen_at = v.get_uint("nsa").unwrap_or(0);
     out.my_like_ops = reaction_ops_from_cbor(&v, "mlo");
     out.my_repost_ops = reaction_ops_from_cbor(&v, "mro");
+    out.my_vote_ops = vote_ops_from_cbor(&v, "mvo");
     // 移行: 操作の記録が無い頃のキーだけの記録(mlk/mrp)は、時刻 0 の「つけた」操作として
     // 取り込む。同期で届く本物の操作は必ず時刻を持つので、そちらが新しいものとして勝つ。
     for (legacy, ops) in [
@@ -8127,6 +8233,46 @@ mod tests {
     }
 
     #[test]
+    fn vote_ops_and_cached_poll_roundtrip() {
+        let mut d = AppData::new();
+        let target = social::post_key_str(&"aa".repeat(32), &"bb".repeat(16), 7, &"cc".repeat(32));
+        d.my_vote_ops.push(VoteOp {
+            target: target.clone(),
+            choices: vec![0, 2],
+            at: 1_700_000_000,
+            seq: 42,
+            dev: "bb".repeat(16),
+        });
+        let at = 1_700_000_001;
+        d.timeline.push(CachedPost {
+            id: "cc".repeat(32),
+            author_hex: "aa".repeat(32),
+            device_hex: "bb".repeat(16),
+            body: "質問".into(),
+            at,
+            key_seq: 7,
+            refs: Vec::new(),
+            cw: None,
+            poll: Some(Poll {
+                options: vec!["甲".into(), "乙".into(), "丙".into()],
+                end: at + 86400,
+                multi: true,
+            }),
+        });
+        let back = app_data_from_cbor(&app_data_to_cbor(&d));
+        assert_eq!(back.my_vote_ops.len(), 1);
+        let op = &back.my_vote_ops[0];
+        assert_eq!(op.target, target);
+        assert_eq!(op.choices, vec![0, 2]);
+        assert_eq!(op.at, 1_700_000_000);
+        assert_eq!(op.seq, 42);
+        let poll = back.timeline[0].poll.as_ref().unwrap();
+        assert_eq!(poll.options, vec!["甲", "乙", "丙"]);
+        assert_eq!(poll.end, at + 86400);
+        assert!(poll.multi);
+    }
+
+    #[test]
     fn republish_fields_roundtrip() {
         let mut d = AppData::new();
         d.profile_name = "なまえ".to_string();
@@ -8310,6 +8456,7 @@ mod tests {
                 key_seq: i as u64,
                 refs: Vec::new(),
                 cw: None,
+                poll: None,
             });
         }
         d.messages.push(StoredMessage {

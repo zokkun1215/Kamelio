@@ -957,6 +957,20 @@ impl Client {
         cw: Option<&str>,
         now: u64,
     ) -> ClientResult<Vec<u8>> {
+        self.publish_post_with_refs_cw_poll(content, visibility, refs, cw, None, now)
+    }
+
+    /// 参照・CW・投票つきで公開投稿を発行する。投票は制約を満たすものだけ。
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_post_with_refs_cw_poll(
+        &mut self,
+        content: &str,
+        visibility: &str,
+        refs: Vec<String>,
+        cw: Option<&str>,
+        poll: Option<kamelio_core::objects::Poll>,
+        now: u64,
+    ) -> ClientResult<Vec<u8>> {
         let mut post = self.feed.build_post(
             self.account.account_id(),
             content.to_string(),
@@ -965,10 +979,9 @@ impl Client {
         );
         post.attachment_refs = refs;
         post.cw = cw.filter(|text| !text.is_empty()).map(str::to_string);
-        let signed = kamelio_core::objects::SignedObject::sign(
-            post,
-            self.account.device().signing_key(),
-        )?;
+        post.poll = poll;
+        let signed =
+            kamelio_core::objects::SignedObject::sign(post, self.account.device().signing_key())?;
         let envelope = signed.encode_envelope()?;
         self.feed.commit(&envelope);
         Ok(envelope)
@@ -1784,6 +1797,7 @@ mod tests {
         let bob_peer = peer_of(&bob);
         let _m1 = alice.send_text(&bob_peer, "init", 1000).unwrap();
         let bob_ik = bob.identity_key_public();
+
         assert!(alice.session_account(&bob_ik).is_some());
 
         // bob 側(未確立なので KIKA 初期メッセージを送信)からリキーが届く。
@@ -1797,5 +1811,4 @@ mod tests {
             "rekey with unverified sender_vk must clear account association"
         );
     }
-
 }

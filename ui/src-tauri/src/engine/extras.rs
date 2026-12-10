@@ -98,24 +98,30 @@ fn enc_post(p: &CachedPost) -> Value {
         ("k", Value::Uint(p.key_seq)),
         ("r", texts(&p.refs)),
         ("cw", Value::text(p.cw.clone().unwrap_or_default())),
+        (
+            "poll",
+            p.poll.as_ref().map(poll_to_cbor).unwrap_or(Value::Null),
+        ),
     ])
 }
 
 fn dec_post(p: &Value) -> Option<CachedPost> {
     let (id, a, body) = (p.get_text("id")?, p.get_text("a")?, p.get_text("body")?);
     hex_to_account(a)?;
+    let at = p.get_uint("at").unwrap_or(0);
     Some(CachedPost {
         id: id.to_string(),
         author_hex: a.to_string(),
         device_hex: p.get_text("d").unwrap_or("").to_string(),
         body: body.to_string(),
-        at: p.get_uint("at").unwrap_or(0),
+        at,
         key_seq: p.get_uint("k").unwrap_or(0),
         refs: ad_texts(p, "r"),
         cw: p
             .get_text("cw")
             .filter(|x| !x.is_empty())
             .map(|x| x.chars().take(crate::engine::MAX_MOD_CW_CHARS).collect()),
+        poll: p.get("poll").and_then(|x| poll_from_cbor(x, at)),
     })
 }
 
@@ -605,7 +611,20 @@ pub(crate) fn is_muted(d: &AppData, p: &CachedPost, self_hex: &str) -> bool {
         return false;
     }
     let body = p.body.to_lowercase();
-    d.muted_words.iter().any(|w| body.contains(&w.to_lowercase()))
+    if d.muted_words
+        .iter()
+        .any(|w| body.contains(&w.to_lowercase()))
+    {
+        return true;
+    }
+    p.poll.as_ref().is_some_and(|poll| {
+        poll.options.iter().any(|option| {
+            let option = option.to_lowercase();
+            d.muted_words
+                .iter()
+                .any(|w| option.contains(&w.to_lowercase()))
+        })
+    })
 }
 
 #[derive(Serialize)]
@@ -1474,6 +1493,36 @@ mod tests {
     }
 
     #[test]
+    fn muted_words_include_poll_options() {
+        let me = "11".repeat(32);
+        let author = "22".repeat(32);
+        let mut d = AppData::new();
+        d.muted_words = vec!["ネタバレ".into()];
+        let mut p = CachedPost {
+            id: "ee".repeat(32),
+            author_hex: author,
+            device_hex: "dd".repeat(16),
+            body: "本文には無い".into(),
+            at: 1,
+            key_seq: 1,
+            refs: Vec::new(),
+            cw: None,
+            poll: Some(kamelio_core::objects::Poll {
+                options: vec!["見た".into(), "ネタバレ注意".into()],
+                end: 100,
+                multi: false,
+            }),
+        };
+        assert!(is_muted(&d, &p, &me));
+        p.poll = Some(kamelio_core::objects::Poll {
+            options: vec!["甲".into(), "乙".into()],
+            end: 100,
+            multi: false,
+        });
+        assert!(!is_muted(&d, &p, &me));
+    }
+
+    #[test]
     fn own_deletions_are_recorded_from_synced_posts() {
         let me = "11".repeat(32);
         let other = "22".repeat(32);
@@ -1487,6 +1536,7 @@ mod tests {
             key_seq: 9,
             refs,
             cw: None,
+            poll: None,
         };
         let posts = vec![
             // 別の端末の自分の削除は記録する。
