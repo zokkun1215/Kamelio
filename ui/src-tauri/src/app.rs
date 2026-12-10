@@ -83,6 +83,18 @@ struct AppState {
     device_list_cache: Mutex<std::collections::HashMap<[u8; 32], (u64, kamelio_core::objects::DeviceList)>>,
     /// 自ノードアドレスのファイル読み込みキャッシュ(`own-node.txt`)。
     own_node_cache: Mutex<Option<Vec<String>>>,
+    /// 内容から一意に不正と決まる ModFlag の鍵(セッション内だけ)。
+    /// 不変オブジェクトなので、同じ鍵を同期のたびに検証し直す必要はない。
+    mod_flag_bad_keys: Mutex<std::collections::HashSet<Vec<u8>>>,
+    /// 特定ノードが内容アドレスに合わない bytes を返した ModFlag の鍵
+    /// (ノードアドレス → 鍵。同じノードへの再取得だけを止める)。
+    mod_flag_node_bad_keys: Mutex<std::collections::HashMap<String, std::collections::HashSet<Vec<u8>>>>,
+    /// 現在の端末リスト文脈では検証できない ModFlag(鍵, 端末リスト版)。
+    /// 端末リストが更新されれば版が変わるため、そのときだけ再検証する。
+    mod_flag_context_bad_keys: Mutex<std::collections::HashMap<Vec<u8>, u64>>,
+    /// 起動後の拒否ルール reconcile を済ませた埋め込みノード(サーバ本体の識別子)。
+    #[cfg(not(kamelio_web))]
+    embedded_node_deny_reconciled: Mutex<std::collections::HashSet<usize>>,
     /// まだフロントへ渡していない OS 通知の元になるアプリ内通知。
     /// 表示文は取り出す時点の設定で組み立てる。
     os_notifs: Mutex<Vec<engine::Notif>>,
@@ -125,6 +137,11 @@ impl AppState {
             root_vk_cache: Mutex::new(std::collections::HashMap::new()),
             device_list_cache: Mutex::new(std::collections::HashMap::new()),
             own_node_cache: Mutex::new(None),
+            mod_flag_bad_keys: Mutex::new(std::collections::HashSet::new()),
+            mod_flag_node_bad_keys: Mutex::new(std::collections::HashMap::new()),
+            mod_flag_context_bad_keys: Mutex::new(std::collections::HashMap::new()),
+            #[cfg(not(kamelio_web))]
+            embedded_node_deny_reconciled: Mutex::new(std::collections::HashSet::new()),
             os_notifs: Mutex::new(Vec::new()),
             os_notif_seen: Mutex::new(Vec::new()),
         }
@@ -166,6 +183,15 @@ fn clear_session_caches(state: &AppState) {
     }
     if let Ok(mut dl) = state.device_list_cache.lock() {
         dl.clear();
+    }
+    if let Ok(mut bad) = state.mod_flag_bad_keys.lock() {
+        bad.clear();
+    }
+    if let Ok(mut bad) = state.mod_flag_node_bad_keys.lock() {
+        bad.clear();
+    }
+    if let Ok(mut bad) = state.mod_flag_context_bad_keys.lock() {
+        bad.clear();
     }
     // 表示名の一時記憶は viewer(見ているアカウント)ごとに分かれている。
     // 切り替え・ロックで消すのは現在のアカウントの分だけにし、並行して動く

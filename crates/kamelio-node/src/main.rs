@@ -158,17 +158,17 @@ fn apply_deny_list(node: &Arc<Mutex<MailboxNode>>, path: &std::path::Path) -> Op
         }
     }
     let n = prefixes.len();
-    match node.lock() {
-        Ok(mut node) => {
-            node.set_denied_prefixes(prefixes);
-            eprintln!("kamelio-node: deny list loaded ({n} entries)");
-            Some(raw)
-        }
+    let restored = match node.lock() {
+        Ok(mut node) => node.set_denied_prefixes(prefixes, now()),
         Err(_) => {
             eprintln!("kamelio-node: ERROR: deny list NOT applied (node state unavailable)");
-            None
+            return None;
         }
-    }
+    };
+    // ロックを手放した後で、戻った投稿の署名だけを上限付きで確かめる。
+    kamelio_net::reindex_restored_posts(node, &restored);
+    eprintln!("kamelio-node: deny list loaded ({n} entries)");
+    Some(raw)
 }
 
 /// 値を取るフラグの値を読む。値が無いときだけでなく、次のトークンが
@@ -337,6 +337,16 @@ fn main() {
                 }
             }
         });
+    } else {
+        // 拒否リストの指定自体を外して再起動した場合は、以前の起動でジャーナルに
+        // 残った隔離を配信へ戻す(指定がある場合は読み込んだ現行リストで上書きする)。
+        let node = server.node();
+        let restored = if let Ok(mut n) = node.lock() {
+            n.set_denied_prefixes(Vec::new(), now())
+        } else {
+            Vec::new()
+        };
+        kamelio_net::reindex_restored_posts(&node, &restored);
     }
     let node = server.node();
 

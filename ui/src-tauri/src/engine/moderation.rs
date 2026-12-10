@@ -6,8 +6,8 @@
 
 use super::*;
 use kamelio_client::moderation::{
-    apply_moderation, apply_mod_list_versions, ModerationDecision, ModerationFold,
-    ModerationTargets,
+    apply_moderation, apply_mod_list_versions, AuthoredModFlag, ModerationDecision,
+    ModerationFold, ModerationTargets,
 };
 use kamelio_core::objects::{ModFlag, ModTarget, ModTargetKind, MOD_FLAG_MAX_COMMENT_CHARS};
 use serde::Serialize;
@@ -125,7 +125,7 @@ fn stored_as_flag(f: &StoredModFlag) -> Option<ModFlag> {
 }
 
 /// 信頼集合(直接フォロー)に絞った、検証済みフラグ。
-fn trusted_flags(d: &AppData) -> Vec<ModFlag> {
+fn trusted_flags(d: &AppData) -> Vec<AuthoredModFlag> {
     let trusted: std::collections::HashSet<&str> = d
         .contacts
         .iter()
@@ -140,7 +140,7 @@ fn trusted_flags(d: &AppData) -> Vec<ModFlag> {
         3 => 1,
         _ => 0,
     };
-    let mut best: std::collections::HashMap<(String, String, String), (u64, ModFlag)> =
+    let mut best: std::collections::HashMap<(String, String, String), (u64, AuthoredModFlag)> =
         std::collections::HashMap::new();
     for stored in d
         .mod_flags
@@ -148,6 +148,7 @@ fn trusted_flags(d: &AppData) -> Vec<ModFlag> {
         .filter(|f| trusted.contains(f.author_hex.as_str()))
     {
         let Some(flag) = stored_as_flag(stored) else { continue };
+        let Some(author) = hex_to_account(&stored.author_hex) else { continue };
         let key = (
             stored.author_hex.clone(),
             stored.target_kind.clone(),
@@ -157,7 +158,7 @@ fn trusted_flags(d: &AppData) -> Vec<ModFlag> {
         match best.get(&key) {
             Some((cur, _)) if *cur >= r => {}
             _ => {
-                best.insert(key, (r, flag));
+                best.insert(key, (r, AuthoredModFlag { author, flag }));
             }
         }
     }
@@ -282,17 +283,28 @@ fn distribute_mod_list_object(
     stored
 }
 
-fn note_mod_list_published(state: &AppState, gen: u64, seq: u64) {
+/// 1 ノード以上への公開が完了したことを記録する。
+///
+/// 公開はバックグラウンドで走るため、古い版の公開が新版の編集後に完了しうる。
+/// その完了で新版の未公開状態を消してはいけない。`seq` が現在の自分の版以上の
+/// ときだけ pending を下ろし、最終公開成功時刻を更新する。古い版の完了でも
+/// `published_seq` は最高値として記録してよいが、公開追従の時刻には使わない。
+pub(crate) fn note_mod_list_published(state: &AppState, gen: u64, seq: u64) {
     if let Ok(_persist) = state.persist_lock.lock() {
-        if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) == gen
-            && with_app_data(state, |d| {
-                d.mod_list_published_seq = d.mod_list_published_seq.max(seq);
-                if d.mod_list_published_seq >= seq {
-                    d.mod_list_pending_publish = false;
-                }
+        if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
+            return;
+        }
+        // persist_lock の内側で現行版を読む。こうしないと、読んだ後に新版が
+        // 確定し、その pending を古い公開の完了で消す競合が残る。
+        let own_seq = with_client(state, |c| Ok(c.own_mod_list().seq)).unwrap_or(0);
+        if with_app_data(state, |d| {
+            d.mod_list_published_seq = d.mod_list_published_seq.max(seq);
+            if seq >= own_seq {
+                d.mod_list_pending_publish = false;
                 d.last_mod_list_refresh = now();
-            })
-            .is_ok()
+            }
+        })
+        .is_ok()
         {
             let _ = crate::persist_vault_locked(state);
         }
@@ -545,14 +557,35 @@ pub(crate) fn apply_embedded_node_deny(state: &AppState) {
     let prefixes: Vec<Vec<u8>> = accounts.into_iter().collect();
     let post_ids: Vec<[u8; 32]> = posts.into_iter().collect();
     let node = server.node();
+    // ノードごとに起動後 1 回は差分がなくても reconcile する。クラッシュで解除の
+    // 追記だけが失われると、ジャーナル上は隔離のままだがメモリ上の拒否ルールは
+    // 空に見え、差分なし最適化で永久に配信へ戻らないため。
+    let server_id = std::sync::Arc::as_ptr(&server) as usize;
+    let force_reconcile = state
+        .embedded_node_deny_reconciled
+        .lock()
+        .map(|done| !done.contains(&server_id))
+        .unwrap_or(false);
+    let mut restored = Vec::new();
+    let mut applied = false;
     if let Ok(mut n) = node.lock() {
         let current_posts: std::collections::BTreeSet<[u8; 32]> = n.denied_post_ids().copied().collect();
         let wanted_posts: std::collections::BTreeSet<[u8; 32]> = post_ids.iter().copied().collect();
-        // 差分があるときだけ置き直す(del は購読状態から外れるので自然に解除される)。
-        if n.denied_prefixes() != prefixes.as_slice() || current_posts != wanted_posts {
-            n.set_denied_objects(prefixes, post_ids);
+        // 通常は差分があるときだけ置き直す(del は購読状態から外れるので自然に解除される)。
+        if force_reconcile || n.denied_prefixes() != prefixes.as_slice() || current_posts != wanted_posts {
+            restored = n.set_denied_objects(prefixes, post_ids, now());
+            applied = true;
         }
-    };
+    }
+    if applied {
+        if let Ok(mut done) = state.embedded_node_deny_reconciled.lock() {
+            done.insert(server_id);
+        }
+    }
+    // 署名検証はノードのロックの外で行い、件数はヘルパー側で区切る。
+    if !restored.is_empty() {
+        kamelio_net::reindex_restored_posts(&node, &restored);
+    }
 }
 
 #[cfg(kamelio_web)]
@@ -701,6 +734,11 @@ pub(crate) fn sync_subscribed_mod_lists(state: &AppState) -> Result<bool, String
     let changed = with_app_data(state, |d| {
         let mut changed = false;
         for (account_hex, seq, targets) in accepted {
+            // ネットワーク待ちの間に購読解除されたものは書き戻さない
+            // (解除済みの状態を in-flight 同期が復活させない)。
+            if !d.mod_list_subscriptions.contains(&account_hex) {
+                continue;
+            }
             let mut flat: Vec<(String, String)> = targets
                 .accounts
                 .iter()

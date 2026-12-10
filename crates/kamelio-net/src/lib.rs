@@ -22,4 +22,4 @@ pub mod protocol;
 pub mod server;
 
 pub use client::{BoxedNodeClient, IoStream, NodeClient};
-pub use server::{HttpOptions, IoTimeout, NoTimeout, NodeServer};
+pub use server::{reindex_restored_posts, HttpOptions, IoTimeout, NoTimeout, NodeServer};

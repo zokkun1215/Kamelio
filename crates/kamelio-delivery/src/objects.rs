@@ -44,6 +44,9 @@ pub struct StoredObject {
     pub version: u64,
     pub object: Vec<u8>,
     pub expires_at: u64,
+    /// 運用者の配信拒否に一致するため配信を止めている。TTL までは保管したままにし、
+    /// 拒否が解除されれば配信へ戻す。期限切れは通常どおり落ちる。
+    pub quarantined: bool,
 }
 
 /// 版管理つき公開オブジェクトストア。
@@ -107,27 +110,28 @@ impl ObjectStore {
         self.total_bytes
     }
 
-    /// 条件に合うキーのオブジェクトをすべて除く(運用者の配信拒否用)。
-    /// 戻り値は除いたもの(種別, キー, 版)。
-    pub(crate) fn remove_matching(&mut self, mut f: impl FnMut(u64, &[u8], &[u8]) -> bool) -> Vec<(u64, Vec<u8>, u64)> {
-        let mut freed = 0usize;
-        let mut removed = Vec::new();
-        self.objects.retain(|(kind, key), o| {
-            if f(*kind, key, &o.object) {
-                freed += entry_cost(key, &o.object);
-                removed.push((*kind, key.clone(), o.version));
-                false
-            } else {
-                true
+    /// 条件に合うキーのオブジェクトを隔離状態にする/配信へ戻す(運用者の配信拒否用)。
+    /// 戻り値は状態が変わったもの(種別, キー, 版, 新しい隔離状態)。
+    pub(crate) fn set_quarantined_matching(
+        &mut self,
+        mut f: impl FnMut(u64, &[u8], &[u8]) -> bool,
+    ) -> Vec<(u64, Vec<u8>, u64, bool)> {
+        let mut changed = Vec::new();
+        for ((kind, key), o) in self.objects.iter_mut() {
+            let quarantined = f(*kind, key, &o.object);
+            if o.quarantined != quarantined {
+                o.quarantined = quarantined;
+                changed.push((*kind, key.clone(), o.version, quarantined));
             }
-        });
-        self.total_bytes = self.total_bytes.saturating_sub(freed);
-        removed
+        }
+        changed
     }
 
-    /// 保管中の 1 件(期限は見ない。ジャーナル記録用)。
+    /// 配信に出せる保管中の 1 件(期限は見ない。隔離中は None。ジャーナル記録用)。
     pub(crate) fn stored(&self, kind: u64, key: &[u8]) -> Option<&StoredObject> {
-        self.objects.get(&(kind, key.to_vec()))
+        self.objects
+            .get(&(kind, key.to_vec()))
+            .filter(|o| !o.quarantined)
     }
 
     /// 接頭辞に一致する期限内の 1 件ずつを、キーの大きい順に最大 `limit` 件(キー, 中身)。
@@ -138,7 +142,7 @@ impl ObjectStore {
         self.objects
             .range((kind, prefix.to_vec())..=(kind, upper))
             .rev()
-            .filter(|((_, k), o)| k.starts_with(prefix) && o.expires_at > now)
+            .filter(|((_, k), o)| k.starts_with(prefix) && o.expires_at > now && !o.quarantined)
             .take(limit)
             .map(|((_, k), o)| (k.clone(), o.object.clone()))
             .collect()
@@ -186,6 +190,7 @@ impl ObjectStore {
                 version,
                 object,
                 expires_at,
+                quarantined: false,
             },
         );
         self.total_bytes = self.total_bytes.saturating_sub(old_cost).saturating_add(new_cost);
@@ -196,6 +201,13 @@ impl ObjectStore {
         if let Some(o) = self.objects.get_mut(&(kind, key.to_vec())) {
             o.version = version;
             o.expires_at = expires_at;
+        }
+    }
+
+    /// ジャーナルの再生で隔離状態だけを戻す(対象が無ければ捨てる)。
+    pub(crate) fn restore_quarantine(&mut self, kind: u64, key: &[u8], quarantined: bool) {
+        if let Some(o) = self.objects.get_mut(&(kind, key.to_vec())) {
+            o.quarantined = quarantined;
         }
     }
 
@@ -303,6 +315,7 @@ impl ObjectStore {
                 version,
                 object,
                 expires_at,
+                quarantined: false,
             },
         ) {
             self.total_bytes = self
@@ -321,7 +334,10 @@ impl ObjectStore {
             self.remove_entry(&k);
             return None;
         }
-        self.objects.get(&k).map(|o| (o.version, o.object.clone()))
+        self.objects
+            .get(&k)
+            .filter(|o| !o.quarantined)
+            .map(|o| (o.version, o.object.clone()))
     }
 
     /// プレフィックスでキーを列挙する。(key, version) を昇順で返す。
@@ -366,6 +382,9 @@ impl ObjectStore {
             }
             if o.expires_at <= now {
                 saw_expired = true;
+                continue;
+            }
+            if o.quarantined {
                 continue;
             }
             if !keep(key) {

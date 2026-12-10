@@ -55,6 +55,7 @@ const T_REMOVE: u64 = 3;
 const T_OBJECT: u64 = 4;
 const T_ENVELOPE_META: u64 = 5;
 const T_OBJECT_META: u64 = 6;
+const T_OBJECT_QUARANTINE: u64 = 7;
 
 /// ジャーナルの 1 レコード(いずれも「適用後の状態」または取り除いた対象)。
 pub(crate) enum Record<'a> {
@@ -95,6 +96,12 @@ pub(crate) enum Record<'a> {
         key: &'a [u8],
         version: u64,
         expires_at: u64,
+    },
+    /// 既存オブジェクトの隔離状態の更新(配信拒否。本体は書かない)。
+    ObjectQuarantine {
+        kind: u64,
+        key: &'a [u8],
+        quarantined: bool,
     },
 }
 
@@ -273,6 +280,16 @@ fn encode_record(rec: &Record<'_>) -> std::io::Result<zeroize::Zeroizing<Vec<u8>
             ("v", Value::Uint(*version)),
             ("exp", Value::Uint(*expires_at)),
         ]),
+        Record::ObjectQuarantine {
+            kind,
+            key,
+            quarantined,
+        } => Value::map(vec![
+            ("t", Value::Uint(T_OBJECT_QUARANTINE)),
+            ("k", Value::Uint(*kind)),
+            ("key", Value::bytes(key.to_vec())),
+            ("q", Value::Uint(u64::from(*quarantined))),
+        ]),
     };
     // ケイパビリティを含むので、エンコード結果はゼロ化つきで扱う。
     let v = zeroize::Zeroizing::new(v);
@@ -379,6 +396,20 @@ fn apply(node: &mut MailboxNode, v: &kamelio_cbor::Value, now: u64) -> bool {
                 return false;
             };
             node.objects.restore_meta(kind, key, ver, exp);
+            true
+        }
+        Some(T_OBJECT_QUARANTINE) => {
+            let (Some(kind), Some(key), Some(q)) = (
+                v.get_uint("k"),
+                v.get_bytes("key"),
+                v.get_uint("q"),
+            ) else {
+                return false;
+            };
+            if q > 1 {
+                return false;
+            }
+            node.objects.restore_quarantine(kind, key, q != 0);
             true
         }
         _ => false,
@@ -931,7 +962,7 @@ mod tests {
     }
 
     #[test]
-    fn denied_objects_stay_removed_after_restart() {
+    fn denied_objects_are_quarantined_and_restore_after_restart() {
         let path = tmp_path("deny");
         let now = 10_000_000;
         let acct = [3u8; 32];
@@ -941,12 +972,23 @@ mod tests {
             let mut node = open_node(&path, now).unwrap();
             node.put_object(4, &post, 1, b"bad".to_vec(), now + 3600, now, true).unwrap();
             node.put_object(4, &[9u8; 56], 1, b"ok".to_vec(), now + 3600, now, true).unwrap();
-            node.set_denied_prefixes(vec![acct.to_vec()]);
+            let _restored = node.set_denied_prefixes(vec![acct.to_vec()], now);
+            // 配信には出ないが、TTL 内では消えない。
+            assert!(node.objects.get(4, &post, now).is_none());
+            assert!(node.objects.len() == 2);
         }
-        // 拒否リストを外して再起動しても、消したものは戻らない。
+        // 再起動で隔離状態が再生される。
         let mut node = open_node(&path, now + 1).unwrap();
         assert!(node.objects.get(4, &post, now + 1).is_none());
         assert!(node.objects.get(4, &[9u8; 56], now + 1).is_some());
+        assert!(node.objects.len() == 2);
+        // 実行時の拒否リストに無ければ、期限内のオブジェクトは配信へ戻る。
+        let _restored = node.set_denied_prefixes(Vec::new(), now + 1);
+        assert_eq!(node.objects.get(4, &post, now + 1).unwrap().1, b"bad".to_vec());
+        drop(node);
+        // 解除もジャーナルに残り、再起動後も配信へ戻ったまま。
+        let mut node = open_node(&path, now + 2).unwrap();
+        assert_eq!(node.objects.get(4, &post, now + 2).unwrap().1, b"bad".to_vec());
     }
 
     #[test]

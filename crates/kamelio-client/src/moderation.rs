@@ -28,10 +28,65 @@ pub const MAX_MOD_FLAGS_PER_ACCOUNT: usize = 4096;
 pub const MOD_FLAG_KEY_LEN: usize = 64;
 /// ModFlag エンベロープの異常な肥大化を除く上限。正当なものは署名込みでも数 KiB。
 pub const MAX_MOD_FLAG_OBJECT_BYTES: usize = 8 * 1024;
-/// 1 アカウント分の ModFlag 取得で保持する総バイト数の上限。
+/// プロトコル上アカウントあたり保持しうる総バイト数の上限。
+/// 1 回の同期ではなく、フラグを実際に保管・更新する経路の上限。
 pub const MAX_FETCH_MOD_FLAG_BYTES: usize = 32 * 1024 * 1024;
+/// 1 回の同期で 1 アカウントについて取得・デコード・署名検証する ModFlag の上限。
+/// プロトコルの保持上限(MAX_MOD_FLAGS_PER_ACCOUNT)とは分け、不正オブジェクトの
+/// 連打で同期の CPU を食われないようにする。
+pub const MAX_MOD_FLAG_SYNC_OBJECTS_PER_ACCOUNT: usize = 128;
+/// 1 回の同期ラウンド全体で取得・デコード・署名検証する ModFlag の上限。
+pub const MAX_MOD_FLAG_SYNC_OBJECTS_PER_ROUND: usize = 256;
+/// 1 回の同期で 1 アカウントについて受け取る ModFlag 関連バイト数の上限。
+/// 一覧・オブジェクト取得の応答フレーム(長さヘッダ込み)を実ワイヤ長で計上する。
+pub const MAX_MOD_FLAG_SYNC_BYTES_PER_ACCOUNT: usize = 1024 * 1024;
+/// 1 回の同期ラウンド全体で受け取る ModFlag 関連バイト数の上限。
+pub const MAX_MOD_FLAG_SYNC_BYTES_PER_ROUND: usize = 2 * 1024 * 1024;
+/// 一覧応答 1 ページとして処理するエントリ数の上限。正直なノードの上限と同じ
+/// 512 件。これを超える応答は不正なノードのものとして打ち切る。
+pub const MAX_MOD_FLAG_LIST_PAGE_ENTRIES: usize = 512;
 /// 4096 件までのページングに必要な 512 件ページ 8 枚 + 余裕。
 const MAX_MOD_FLAG_LIST_PAGES: usize = 16;
+
+/// ModFlag 同期の硬い予算。件数は不正・検証失敗を含む取得試行に対して消費し、
+/// バイト数は一覧・オブジェクト取得で受信したフレーム(成功・エラー・decode 不能を
+/// 問わない、長さヘッダ込みの実ワイヤ長)に対して消費する。
+/// 予算が尽きたらそのアカウント/ラウンドの同期を打ち切る(エラーではなく部分結果)。
+#[derive(Clone, Debug)]
+pub struct ModFlagFetchBudget {
+    pub(crate) objects_left: usize,
+    pub(crate) bytes_left: usize,
+}
+
+impl ModFlagFetchBudget {
+    pub fn new(objects: usize, bytes: usize) -> Self {
+        Self {
+            objects_left: objects,
+            bytes_left: bytes,
+        }
+    }
+
+    /// 1 アカウント分の既定予算。
+    pub fn for_account() -> Self {
+        Self::new(
+            MAX_MOD_FLAG_SYNC_OBJECTS_PER_ACCOUNT,
+            MAX_MOD_FLAG_SYNC_BYTES_PER_ACCOUNT,
+        )
+    }
+
+    /// 同期ラウンド全体の既定予算。
+    pub fn for_round() -> Self {
+        Self::new(
+            MAX_MOD_FLAG_SYNC_OBJECTS_PER_ROUND,
+            MAX_MOD_FLAG_SYNC_BYTES_PER_ROUND,
+        )
+    }
+
+    /// これ以上新しい鍵を追っても意味がないか。
+    pub fn exhausted(&self) -> bool {
+        self.objects_left == 0 || self.bytes_left == 0
+    }
+}
 
 /// 表示判定に使う、アカウント/投稿の対象集合。
 ///
@@ -172,18 +227,27 @@ fn severe_category(category: u64) -> bool {
     )
 }
 
+/// 表示判定に渡す、署名者アカウントが確定した ModFlag。
+/// 同じアカウントが同じ対象へ重複して付けたフラグは 1 件として数える。
+#[derive(Clone)]
+pub struct AuthoredModFlag {
+    pub author: AccountId,
+    pub flag: ModFlag,
+}
+
 /// 投稿 1 件の表示判定。入力のフラグは呼び出し側が信頼集合(直接フォロー)で
 /// 絞り、署名検証を済ませたものだけを渡すこと。
 ///
 /// 優先度: 自分のブロック → 購読 ModList → cw → 投稿フラグ →
 /// アカウントフラグ → 素通し。category 5 と未知 category/kind は集計しない。
+/// 件数はフラグの個数ではなく署名者アカウントの人数で数える。
 pub fn apply_moderation(
     post_id: &[u8; 32],
     author: &AccountId,
     own_blocks: &ModerationTargets,
     subscribed_lists: &[ModerationTargets],
     cw: Option<&str>,
-    trusted_flags: &[ModFlag],
+    trusted_flags: &[AuthoredModFlag],
 ) -> ModerationDecision {
     if own_blocks.contains_account(author) || own_blocks.contains_post(post_id) {
         return ModerationDecision::Hidden;
@@ -200,20 +264,21 @@ pub fn apply_moderation(
         }
     }
 
-    let mut post_severe = 0usize;
+    let mut post_severe_authors = BTreeSet::new();
     let mut post_severe_categories = BTreeSet::new();
-    let mut post_sensitive = 0usize;
-    let mut account_severe = 0usize;
+    let mut post_sensitive_authors = BTreeSet::new();
+    let mut account_severe_authors = BTreeSet::new();
     let mut account_severe_categories = BTreeSet::new();
-    for flag in trusted_flags {
+    for authored in trusted_flags {
+        let flag = &authored.flag;
         if severe_category(flag.category) {
             match flag.target_kind {
                 ModTargetKind::Post if flag.target == *post_id => {
-                    post_severe = post_severe.saturating_add(1);
+                    post_severe_authors.insert(authored.author);
                     post_severe_categories.insert(flag.category);
                 }
                 ModTargetKind::Account if flag.target == *author => {
-                    account_severe = account_severe.saturating_add(1);
+                    account_severe_authors.insert(authored.author);
                     account_severe_categories.insert(flag.category);
                 }
                 _ => {}
@@ -222,9 +287,12 @@ pub fn apply_moderation(
             && flag.target_kind == ModTargetKind::Post
             && flag.target == *post_id
         {
-            post_sensitive = post_sensitive.saturating_add(1);
+            post_sensitive_authors.insert(authored.author);
         }
     }
+    let post_severe = post_severe_authors.len();
+    let post_sensitive = post_sensitive_authors.len();
+    let account_severe = account_severe_authors.len();
 
     if post_severe >= POST_FLAG_FOLD_THRESHOLD {
         return ModerationDecision::Fold(ModerationFold::PostFlags {
@@ -481,6 +549,26 @@ pub fn distribute_mod_flag<S: Read + Write>(
         .map_err(|_| ClientError::Network)
 }
 
+/// ModFlag の端末検証が失敗した理由。
+///
+/// `InvalidObject` はオブジェクトのバイト列から一意に決まる失敗(署名が
+/// その signer の鍵に対して不正など)で、内容アドレスの鍵ごと negative cache
+/// してよいもの。`DeviceListContext` は現在の端末リスト・時刻に依存する失敗
+/// (端末がリストに無い・まだ有効でないなど)で、端末リストの更新後に
+/// 再検証しなければならないもの。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModFlagVerifyError {
+    InvalidObject,
+    DeviceListContext,
+}
+
+impl std::fmt::Display for ModFlagVerifyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+impl std::error::Error for ModFlagVerifyError {}
+
 /// ModFlag の署名が `account` の有効な端末鍵によるものか検証する。
 /// フラグ本体は作者・端末を持たないため、帰属はエンベロープの signer と
 /// 端末リストの検証鍵の key_id の一致で閉じる。
@@ -489,51 +577,172 @@ pub fn verify_mod_flag_with_device_list(
     account: &AccountId,
     list: &DeviceList,
     now: u64,
-) -> ClientResult<()> {
+) -> Result<kamelio_core::keys::DeviceId, ModFlagVerifyError> {
     if list.account != *account {
-        return Err(ClientError::Verification);
+        return Err(ModFlagVerifyError::DeviceListContext);
     }
     let Some(entry) = list
         .devices
         .iter()
         .find(|d| key_id_of_bytes(&d.verify_key) == obj.signer)
     else {
-        return Err(ClientError::Verification);
+        return Err(ModFlagVerifyError::DeviceListContext);
     };
     list.device_valid(&entry.device_id, now)
-        .map_err(ClientError::Core)?;
+        .map_err(|_| ModFlagVerifyError::DeviceListContext)?;
     let vk = kamelio_core::hybrid::HybridVerifyingKey::from_bytes(&entry.verify_key)
-        .map_err(ClientError::Core)?;
+        .map_err(|_| ModFlagVerifyError::DeviceListContext)?;
     if kamelio_core::keys::device_id_of(&vk) != entry.device_id {
-        return Err(ClientError::Verification);
+        return Err(ModFlagVerifyError::DeviceListContext);
     }
-    obj.verify(&vk).map_err(ClientError::Core)
+    // signer の key_id に対応する検証鍵は端末リストの更新で変わらない。
+    // その鍵に対する署名の不正は、この内容アドレスのオブジェクトが恒久的に
+    // 不正であることを意味する。
+    obj.verify(&vk)
+        .map_err(|_| ModFlagVerifyError::InvalidObject)?;
+    Ok(entry.device_id)
+}
+
+/// 2 つの予算(アカウント・ラウンド全体)から同じバイト数を原子的に引く。
+fn take_budget_bytes(
+    account_budget: &mut ModFlagFetchBudget,
+    round_budget: &mut ModFlagFetchBudget,
+    bytes: usize,
+) -> bool {
+    // 受信済みのバイトは、一方の予算を超えて取得を打ち切る場合でも両方に計上する。
+    // 超えた側だけを 0 にし他方を減らさないと、アカウント境界/ラウンド境界のどちらかで
+    // 同じバイトを二度使えてしまう。
+    let fits = bytes <= account_budget.bytes_left && bytes <= round_budget.bytes_left;
+    account_budget.bytes_left -= bytes.min(account_budget.bytes_left);
+    round_budget.bytes_left -= bytes.min(round_budget.bytes_left);
+    fits
+}
+
+/// 2 つの予算(アカウント・ラウンド全体)から 1 件分を原子的に引く。
+fn take_budget_object(
+    account_budget: &mut ModFlagFetchBudget,
+    round_budget: &mut ModFlagFetchBudget,
+) -> bool {
+    if account_budget.objects_left == 0 || round_budget.objects_left == 0 {
+        return false;
+    }
+    account_budget.objects_left -= 1;
+    round_budget.objects_left -= 1;
+    true
 }
 
 /// ModFlag の生オブジェクトを列挙・取得する。返り値は (key, version, object_bytes)。
 /// キーが account に属すること・内容ハッシュと一致すること・サイズ上限だけはここで絞る。
 /// 署名検証は `verify_mod_flag_with_device_list` で別途行う。
+///
+/// この薄い API はプロトコルの保持上限まで取る。タイムライン同期のように
+/// 1 ラウンドの CPU/帯域を抑える必要がある経路は
+/// `fetch_mod_flag_objects_limited` を使うこと。
 #[allow(clippy::type_complexity)]
 pub fn fetch_mod_flag_objects<S: Read + Write>(
     client: &mut NodeClient<S>,
     account: &AccountId,
 ) -> ClientResult<Vec<(Vec<u8>, u64, Vec<u8>)>> {
+    let mut account_budget =
+        ModFlagFetchBudget::new(MAX_MOD_FLAGS_PER_ACCOUNT, MAX_FETCH_MOD_FLAG_BYTES);
+    let mut round_budget =
+        ModFlagFetchBudget::new(MAX_MOD_FLAGS_PER_ACCOUNT, MAX_FETCH_MOD_FLAG_BYTES);
+    let skip_keys = HashSet::new();
+    fetch_mod_flag_objects_limited(
+        client,
+        account,
+        &skip_keys,
+        &mut account_budget,
+        &mut round_budget,
+    )
+}
+
+/// 予算つき ModFlag 取得の結果。`objects` は内容アドレスと形式の検査に通った
+/// 生オブジェクト。`invalid_object_keys` は内容アドレスに対応する正規の bytes が
+/// 決定論的に不正な鍵(誰が返しても同じなので恒久 negative cache できる)。
+/// `invalid_node_keys` はハッシュ不一致など、この応答を返したノード固有の不正な鍵
+/// (同じノードへの再取得は止めるが、他のノードは正しい bytes を持ちうる)。
+#[derive(Clone, Debug, Default)]
+#[allow(clippy::type_complexity)]
+pub struct ModFlagFetchReport {
+    pub objects: Vec<(Vec<u8>, u64, Vec<u8>)>,
+    pub invalid_object_keys: Vec<Vec<u8>>,
+    pub invalid_node_keys: Vec<Vec<u8>>,
+    /// 残り予算を超える応答フレームを本文まで読まずに切断した。
+    /// 接続は応答境界へ再同期できないので、呼び出し側は再利用しないこと。
+    pub transport_broken: bool,
+}
+
+/// 予算つきの ModFlag 取得。`skip_keys` は既に検証済みで保持している鍵と、
+/// この端末で不正と確定した鍵(negative cache)を渡し、再取得・再検証を避ける。
+///
+/// 件数予算は一覧で追いかける鍵を確定した時点で消費する。その後の取得失敗・
+/// CBOR デコード失敗・署名検証失敗でも枠は戻さない。これは仕様上の件数制限ではなく、
+/// 1 回の同期で使ってよい CPU/帯域の硬い予算である。バイト予算には応答フレームを
+/// 実ワイヤ長で計上し、不正で捨てるオブジェクトやエラー応答・decode 不能な応答も含める。
+#[allow(clippy::type_complexity)]
+pub fn fetch_mod_flag_objects_limited<S: Read + Write>(
+    client: &mut NodeClient<S>,
+    account: &AccountId,
+    skip_keys: &HashSet<Vec<u8>>,
+    account_budget: &mut ModFlagFetchBudget,
+    round_budget: &mut ModFlagFetchBudget,
+) -> ClientResult<Vec<(Vec<u8>, u64, Vec<u8>)>> {
+    fetch_mod_flag_objects_limited_report(client, account, skip_keys, account_budget, round_budget)
+        .map(|report| report.objects)
+}
+
+/// `fetch_mod_flag_objects_limited` と同じ取得を行い、捨てた不正オブジェクトを
+/// 恒久(内容由来)とノード固有に分けて報告する。
+#[allow(clippy::type_complexity)]
+pub fn fetch_mod_flag_objects_limited_report<S: Read + Write>(
+    client: &mut NodeClient<S>,
+    account: &AccountId,
+    skip_keys: &HashSet<Vec<u8>>,
+    account_budget: &mut ModFlagFetchBudget,
+    round_budget: &mut ModFlagFetchBudget,
+) -> ClientResult<ModFlagFetchReport> {
     let mut keys = Vec::new();
     let mut seen = HashSet::new();
     let mut start: Option<Vec<u8>> = None;
+    let mut stop = false;
+    let mut transport_broken = false;
     for _ in 0..MAX_MOD_FLAG_LIST_PAGES {
-        if keys.len() >= MAX_MOD_FLAGS_PER_ACCOUNT {
+        if stop
+            || keys.len() >= MAX_MOD_FLAGS_PER_ACCOUNT
+            || account_budget.exhausted()
+            || round_budget.exhausted()
+        {
             break;
         }
-        let page = client
-            .list_objects_from(kinds::MOD_FLAG, account, start.as_deref())
-            .map_err(|_| ClientError::Network)?;
+        let max_wire_bytes = account_budget.bytes_left.min(round_budget.bytes_left);
+        let measured = client.list_objects_from_metered(
+            kinds::MOD_FLAG,
+            account,
+            start.as_deref(),
+            max_wire_bytes,
+        );
+        // 成功・空ページ・プロトコルエラー・decode 不能を問わず、受信した
+        // フレームはここで計上する。予算超過で切断した場合も残量まで進む。
+        take_budget_bytes(account_budget, round_budget, measured.wire_bytes);
+        if measured.over_budget {
+            transport_broken = true;
+            break;
+        }
+        let page = measured.result.map_err(|_| ClientError::Network)?;
         if page.is_empty() {
             break;
         }
         let mut progressed = false;
         let mut last = start.clone();
-        for (key, _ver) in page {
+        let overlong_page = page.len() > MAX_MOD_FLAG_LIST_PAGE_ENTRIES;
+        for (index, (key, _ver)) in page.into_iter().enumerate() {
+            // 正直なノードの 1 ページは 512 件まで。それより長い応答は、
+            // 超過分を読まずにこのノードへのページングを打ち切る
+            // (応答フレーム全体は既に予算へ計上済み)。
+            if index >= MAX_MOD_FLAG_LIST_PAGE_ENTRIES {
+                continue;
+            }
             last = Some(key.clone());
             // start は inclusive。古いノードが start を無視して先頭から返した場合は
             // 既知の手前側を落とし、進展がなければページングを打ち切る。
@@ -546,33 +755,64 @@ pub fn fetch_mod_flag_objects<S: Read + Write>(
             {
                 continue;
             }
+            // 取得しない既知/不正鍵でもページは前へ進む。
             progressed = true;
+            if skip_keys.contains(&key) {
+                continue;
+            }
+            if !take_budget_object(account_budget, round_budget) {
+                stop = true;
+                break;
+            }
             keys.push(key);
             if keys.len() >= MAX_MOD_FLAGS_PER_ACCOUNT {
                 break;
             }
         }
-        if !progressed {
+        if !progressed || stop || overlong_page {
             break;
         }
         start = last;
     }
 
     let mut out = Vec::new();
+    let mut invalid_object_keys = HashSet::new();
+    let mut invalid_node_keys = HashSet::new();
     let mut fetched = HashSet::new();
-    let mut total_bytes = 0usize;
+    let mut fetching = true;
     for chunk in keys.chunks(kamelio_net::protocol::MAX_BATCH_KEYS) {
-        let items = match client.get_objects(kinds::MOD_FLAG, chunk) {
+        if !fetching || account_budget.exhausted() || round_budget.exhausted() {
+            break;
+        }
+        let max_wire_bytes = account_budget.bytes_left.min(round_budget.bytes_left);
+        let measured = client.get_objects_metered(kinds::MOD_FLAG, chunk, max_wire_bytes);
+        take_budget_bytes(account_budget, round_budget, measured.wire_bytes);
+        if measured.over_budget {
+            transport_broken = true;
+            break;
+        }
+        let items = match measured.result {
             Ok(items) => items,
             Err(kamelio_net::client::NetError::NodeError(_)) => {
                 // バッチを知らない古いノードでは 1 件ずつ取る。
                 let mut single = Vec::new();
                 for key in chunk {
-                    if let Some((version, object)) = client
-                        .get_object(kinds::MOD_FLAG, key)
-                        .map_err(|_| ClientError::Network)?
-                    {
-                        single.push((key.clone(), version, object));
+                    if account_budget.exhausted() || round_budget.exhausted() {
+                        fetching = false;
+                        break;
+                    }
+                    let max_wire_bytes = account_budget.bytes_left.min(round_budget.bytes_left);
+                    let measured = client.get_object_metered(kinds::MOD_FLAG, key, max_wire_bytes);
+                    take_budget_bytes(account_budget, round_budget, measured.wire_bytes);
+                    if measured.over_budget {
+                        transport_broken = true;
+                        fetching = false;
+                        break;
+                    }
+                    match measured.result {
+                        Ok(Some((version, object))) => single.push((key.clone(), version, object)),
+                        Ok(None) => {}
+                        Err(_) => return Err(ClientError::Network),
                     }
                 }
                 single
@@ -581,27 +821,46 @@ pub fn fetch_mod_flag_objects<S: Read + Write>(
         };
         let requested: HashSet<&Vec<u8>> = chunk.iter().collect();
         for (key, version, object) in items {
-            // 不正で捨てるオブジェクトも、既に受信したバイト数としては計上する。
-            // 計上しないと、oversized のごみを無制限に逐次取得させられる。
-            let next_total = total_bytes.saturating_add(object.len());
-            if next_total > MAX_FETCH_MOD_FLAG_BYTES {
-                return Ok(out);
-            }
-            total_bytes = next_total;
-            if version != 1
-                || !requested.contains(&key)
+            if !requested.contains(&key)
                 || key.len() != MOD_FLAG_KEY_LEN
                 || !key.starts_with(account)
-                || object.len() > MAX_MOD_FLAG_OBJECT_BYTES
-                || key.get(32..) != Some(&sha256(&object)[..])
-                || !fetched.insert(key.clone())
             {
+                invalid_node_keys.insert(key);
+                continue;
+            }
+            // 内容アドレスに合わない bytes は、そのノードの応答が不正なだけで、
+            // 別のノードは正しい bytes を持ちうる。恒久の negative cache にはしない。
+            if key.get(32..) != Some(&sha256(&object)[..]) {
+                invalid_node_keys.insert(key);
+                continue;
+            }
+            // ハッシュが合う bytes は誰が返しても同じ内容アドレスの正規オブジェクト。
+            // サイズ・CBOR 形式に合わなければ恒久的に不正。
+            if object.len() > MAX_MOD_FLAG_OBJECT_BYTES
+                || SignedObject::<ModFlag>::decode_envelope(&object).is_err()
+            {
+                invalid_object_keys.insert(key);
+                continue;
+            }
+            // version は内容ハッシュに入らないノード応答のメタデータ。正直なノードは
+            // version != 1 の ModFlag put を拒否するので、正しい bytes に違う版を付ける
+            // 応答はこのノード固有の不正であり、恒久の negative cache にはしない。
+            if version != 1 {
+                invalid_node_keys.insert(key);
+                continue;
+            }
+            if !fetched.insert(key.clone()) {
                 continue;
             }
             out.push((key, version, object));
         }
     }
-    Ok(out)
+    Ok(ModFlagFetchReport {
+        objects: out,
+        invalid_object_keys: invalid_object_keys.into_iter().collect(),
+        invalid_node_keys: invalid_node_keys.into_iter().collect(),
+        transport_broken,
+    })
 }
 
 /// 署名検証済みの ModFlag。
@@ -622,11 +881,20 @@ impl Client {
         account: &AccountId,
         root_vk: &kamelio_core::hybrid::HybridVerifyingKey,
         now: u64,
+        account_budget: &mut ModFlagFetchBudget,
+        round_budget: &mut ModFlagFetchBudget,
     ) -> ClientResult<Vec<VerifiedModFlag>> {
         let Some(list) = self.fetch_device_list_gated(client, account, root_vk)? else {
             return Ok(Vec::new());
         };
-        let raw = fetch_mod_flag_objects(client, account)?;
+        let skip_keys = HashSet::new();
+        let raw = fetch_mod_flag_objects_limited(
+            client,
+            account,
+            &skip_keys,
+            account_budget,
+            round_budget,
+        )?;
         let mut out = Vec::new();
         for (key, _version, bytes) in raw {
             let Ok(obj) = SignedObject::<ModFlag>::decode_envelope(&bytes) else {
@@ -668,11 +936,21 @@ impl Client {
     pub fn fetch_timeline_with_moderation<S: Read + Write>(
         &self,
         client: &mut NodeClient<S>,
+        round_budget: &mut ModFlagFetchBudget,
     ) -> Vec<(AccountId, AccountTimelineObjects)> {
         let mut out = Vec::new();
         for account in &self.follows.accounts {
             let posts = Self::fetch_post_objects(client, account).unwrap_or_default();
-            let mod_flags = fetch_mod_flag_objects(client, account).unwrap_or_default();
+            let mut account_budget = ModFlagFetchBudget::for_account();
+            let skip_keys = HashSet::new();
+            let mod_flags = fetch_mod_flag_objects_limited(
+                client,
+                account,
+                &skip_keys,
+                &mut account_budget,
+                round_budget,
+            )
+            .unwrap_or_default();
             if !posts.is_empty() || !mod_flags.is_empty() {
                 out.push((*account, AccountTimelineObjects { posts, mod_flags }));
             }
@@ -695,14 +973,26 @@ mod tests {
         ModTarget::post([n; 32])
     }
 
-    fn flag(kind: ModTargetKind, target: [u8; 32], category: u64) -> ModFlag {
-        ModFlag {
-            target_kind: kind,
-            target,
-            category,
-            created_at: 1000,
-            comment: String::new(),
+    fn flag_by(
+        author: [u8; 32],
+        kind: ModTargetKind,
+        target: [u8; 32],
+        category: u64,
+    ) -> AuthoredModFlag {
+        AuthoredModFlag {
+            author,
+            flag: ModFlag {
+                target_kind: kind,
+                target,
+                category,
+                created_at: 1000,
+                comment: String::new(),
+            },
         }
+    }
+
+    fn flag(kind: ModTargetKind, target: [u8; 32], category: u64) -> AuthoredModFlag {
+        flag_by([8; 32], kind, target, category)
     }
 
     #[test]
@@ -814,7 +1104,12 @@ mod tests {
         );
         let account_flags = [
             flag(ModTargetKind::Account, author, MOD_CATEGORY_SPAM),
-            flag(ModTargetKind::Account, author, MOD_CATEGORY_ILLEGAL),
+            flag_by(
+                [9; 32],
+                ModTargetKind::Account,
+                author,
+                MOD_CATEGORY_ILLEGAL,
+            ),
         ];
         let post_and_account = [
             flag(ModTargetKind::Post, post, MOD_CATEGORY_SPAM),
@@ -870,8 +1165,29 @@ mod tests {
             ),
             ModerationDecision::Show
         );
+        // 同じ署名者の重複フラグは 1 人分。閾値は別の署名者がそろったときだけ。
         assert_eq!(
             apply_moderation(&post, &author, &blocks, &[], None, &[one.clone(), one]),
+            ModerationDecision::Show
+        );
+        let two = flag_by(
+            [9; 32],
+            ModTargetKind::Account,
+            author,
+            MOD_CATEGORY_HARASSMENT,
+        );
+        assert_eq!(
+            apply_moderation(
+                &post,
+                &author,
+                &blocks,
+                &[],
+                None,
+                &[
+                    flag(ModTargetKind::Account, author, MOD_CATEGORY_HARASSMENT),
+                    two
+                ]
+            ),
             ModerationDecision::Fold(ModerationFold::AccountFlags {
                 count: 2,
                 categories: vec![MOD_CATEGORY_HARASSMENT],
@@ -958,5 +1274,227 @@ mod tests {
         let list = client.account().initial_device_list(1000, 14 * 86400);
         verify_mod_flag_with_device_list(&obj, &account, &list, 1500).unwrap();
         assert_eq!(obj.payload.category, MOD_CATEGORY_SPAM);
+    }
+    #[test]
+    fn mod_flag_verify_error_distinguishes_object_from_device_list_context() {
+        let created = Account::create(1000).unwrap();
+        let client = Client::new(created.account, 1, 1);
+        let account = client.account().account_id();
+        let env = client
+            .publish_mod_flag(&target_post(6), MOD_CATEGORY_SPAM, "spam", 1500)
+            .unwrap();
+        let obj = SignedObject::<ModFlag>::decode_envelope(&env).unwrap();
+        let list = client.account().initial_device_list(1000, 14 * 86400);
+        verify_mod_flag_with_device_list(&obj, &account, &list, 1500).unwrap();
+
+        // 現行リストに署名端末が無い失敗は、端末リスト更新で変わりうる文脈依存。
+        let mut missing = list.clone();
+        missing.devices.clear();
+        assert_eq!(
+            verify_mod_flag_with_device_list(&obj, &account, &missing, 1500),
+            Err(ModFlagVerifyError::DeviceListContext)
+        );
+
+        // signer の鍵に対する署名の不正は内容から一意に決まり、negative cache できる。
+        let mut tampered = obj;
+        tampered.payload.comment.push('!');
+        assert_eq!(
+            verify_mod_flag_with_device_list(&tampered, &account, &list, 1500),
+            Err(ModFlagVerifyError::InvalidObject)
+        );
+    }
+
+    #[test]
+    fn byte_budget_overrun_is_charged_to_both_scopes() {
+        let mut account = ModFlagFetchBudget::new(1, 10);
+        let mut round = ModFlagFetchBudget::new(1, 20);
+        assert!(!take_budget_bytes(&mut account, &mut round, 15));
+        assert_eq!(account.bytes_left, 0);
+        assert_eq!(round.bytes_left, 5);
+
+        let mut account = ModFlagFetchBudget::new(1, 20);
+        let mut round = ModFlagFetchBudget::new(1, 10);
+        assert!(!take_budget_bytes(&mut account, &mut round, 15));
+        assert_eq!(account.bytes_left, 5);
+        assert_eq!(round.bytes_left, 0);
+    }
+
+    /// 予め組み立てた応答フレームを返すだけのインメモリストリーム。
+    /// 実 TCP を使わずに、ワイヤ長の計上だけを正確に確かめる。
+    struct ScriptedStream {
+        read: std::io::Cursor<Vec<u8>>,
+        written: Vec<u8>,
+    }
+
+    impl std::io::Read for ScriptedStream {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.read.read(buf)
+        }
+    }
+
+    impl std::io::Write for ScriptedStream {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.written.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn scripted_client(payloads: &[Vec<u8>]) -> NodeClient<ScriptedStream> {
+        let mut wire = Vec::new();
+        for payload in payloads {
+            let len = u32::try_from(payload.len()).unwrap().to_be_bytes();
+            wire.extend_from_slice(&len);
+            wire.extend_from_slice(payload);
+        }
+        NodeClient::over_stream(ScriptedStream {
+            read: std::io::Cursor::new(wire),
+            written: Vec::new(),
+        })
+    }
+
+    fn cbor_payload(entries: Vec<(&str, kamelio_cbor::Value)>) -> Vec<u8> {
+        kamelio_cbor::encode(&kamelio_cbor::Value::map(entries)).unwrap()
+    }
+
+    fn empty_keys_payload() -> Vec<u8> {
+        cbor_payload(vec![
+            ("ok", kamelio_cbor::Value::Uint(1)),
+            ("keys", kamelio_cbor::Value::Array(Vec::new())),
+        ])
+    }
+
+    fn key_entry(key: &[u8], version: u64) -> kamelio_cbor::Value {
+        kamelio_cbor::Value::map(vec![
+            ("key", kamelio_cbor::Value::bytes(key.to_vec())),
+            ("ver", kamelio_cbor::Value::Uint(version)),
+        ])
+    }
+
+    #[test]
+    fn wire_budget_counts_unknown_key_padding_and_empty_pages() {
+        // canonical CBOR として正当な未知キーのパディングは、semantic な
+        // 見積もりには現れない。空の keys ページでも実フレーム長を計上する。
+        let payload = cbor_payload(vec![
+            ("ok", kamelio_cbor::Value::Uint(1)),
+            ("keys", kamelio_cbor::Value::Array(Vec::new())),
+            ("pad", kamelio_cbor::Value::bytes(vec![0u8; 2048])),
+        ]);
+        let wire_len = payload.len() + 4;
+        let mut client = scripted_client(&[payload]);
+        let account_id = [9u8; 32];
+        let mut account = ModFlagFetchBudget::new(4, wire_len + 7);
+        let mut round = ModFlagFetchBudget::new(4, wire_len + 7);
+        let report = fetch_mod_flag_objects_limited_report(
+            &mut client,
+            &account_id,
+            &HashSet::new(),
+            &mut account,
+            &mut round,
+        )
+        .unwrap();
+        assert!(report.objects.is_empty());
+        assert!(!report.transport_broken);
+        assert_eq!(account.bytes_left, 7);
+        assert_eq!(round.bytes_left, 7);
+    }
+
+    #[test]
+    fn wire_budget_counts_list_and_batch_padding() {
+        // 一覧・空の次ページ・オブジェクト batch の 3 フレームすべてを、
+        // 未知キーのパディング込みの実ワイヤ長で計上する。
+        let account_id = [8u8; 32];
+        let object = b"not a modflag envelope".to_vec();
+        let key = mod_flag_key(&account_id, &object);
+        let list = cbor_payload(vec![
+            ("ok", kamelio_cbor::Value::Uint(1)),
+            ("keys", kamelio_cbor::Value::Array(vec![key_entry(&key, 1)])),
+            ("pad", kamelio_cbor::Value::bytes(vec![1u8; 511])),
+        ]);
+        let empty = empty_keys_payload();
+        let item = kamelio_cbor::Value::map(vec![
+            ("key", kamelio_cbor::Value::bytes(key.clone())),
+            ("ver", kamelio_cbor::Value::Uint(1)),
+            ("object", kamelio_cbor::Value::bytes(object.clone())),
+        ]);
+        let batch = cbor_payload(vec![
+            ("ok", kamelio_cbor::Value::Uint(1)),
+            ("items", kamelio_cbor::Value::Array(vec![item])),
+            ("pad", kamelio_cbor::Value::bytes(vec![2u8; 1023])),
+        ]);
+        let total_wire = list.len() + empty.len() + batch.len() + 12;
+        let mut client = scripted_client(&[list, empty, batch]);
+        let mut account = ModFlagFetchBudget::new(8, total_wire + 9);
+        let mut round = ModFlagFetchBudget::new(8, total_wire + 9);
+        let report = fetch_mod_flag_objects_limited_report(
+            &mut client,
+            &account_id,
+            &HashSet::new(),
+            &mut account,
+            &mut round,
+        )
+        .unwrap();
+        assert_eq!(report.invalid_object_keys, vec![key]);
+        assert_eq!(account.bytes_left, 9);
+        assert_eq!(round.bytes_left, 9);
+    }
+
+    #[test]
+    fn wire_budget_counts_protocol_error_and_decode_failure() {
+        // 巨大な error 文字列(NodeError)と、CBOR として decode 不能な応答も、
+        // 読み切ったフレームの実長だけ予算を進める。
+        let error_payload = cbor_payload(vec![
+            ("ok", kamelio_cbor::Value::Uint(0)),
+            ("err", kamelio_cbor::Value::text("x".repeat(4096))),
+        ]);
+        for payload in [error_payload, vec![0xff, 0xff, 0xff, 0xff]] {
+            let wire_len = payload.len() + 4;
+            let mut client = scripted_client(&[payload]);
+            let account_id = [7u8; 32];
+            let mut account = ModFlagFetchBudget::new(4, wire_len + 3);
+            let mut round = ModFlagFetchBudget::new(4, wire_len + 3);
+            assert!(fetch_mod_flag_objects_limited_report(
+                &mut client,
+                &account_id,
+                &HashSet::new(),
+                &mut account,
+                &mut round,
+            )
+            .is_err());
+            assert_eq!(account.bytes_left, 3);
+            assert_eq!(round.bytes_left, 3);
+        }
+    }
+
+    #[test]
+    fn over_budget_frame_is_not_read_and_charges_remaining_budget() {
+        // 宣言長が残り予算を超える応答は本文を読まずに切り、残量まで計上する。
+        let payload = cbor_payload(vec![
+            ("ok", kamelio_cbor::Value::Uint(1)),
+            ("keys", kamelio_cbor::Value::Array(Vec::new())),
+            ("pad", kamelio_cbor::Value::bytes(vec![0u8; 4096])),
+        ]);
+        assert!(payload.len() + 4 > 64);
+        let mut client = scripted_client(&[payload]);
+        let account_id = [6u8; 32];
+        let mut account = ModFlagFetchBudget::new(4, 64);
+        let mut round = ModFlagFetchBudget::new(4, 64);
+        let report = fetch_mod_flag_objects_limited_report(
+            &mut client,
+            &account_id,
+            &HashSet::new(),
+            &mut account,
+            &mut round,
+        )
+        .unwrap();
+        assert!(report.transport_broken);
+        assert_eq!(account.bytes_left, 0);
+        assert_eq!(round.bytes_left, 0);
+        let stream = client.into_stream();
+        assert!(!stream.written.is_empty());
+        assert_eq!(stream.read.position(), 4);
     }
 }

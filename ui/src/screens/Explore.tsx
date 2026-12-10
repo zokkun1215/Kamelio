@@ -25,7 +25,7 @@ export function ExploreScreen() {
   const [searching, setSearching] = React.useState(false);
   // ノードの「みんなの投稿」からの結果(null は検索中、supported=false は対応していないノード、
   // error は問い合わせの失敗 — 「見つからない」とは区別して表示する)。
-  const [pub, setPub] = React.useState<{ posts: PostInfo[]; supported: boolean; error?: string } | null>(null);
+  const [pub, setPub] = React.useState<{ posts: PostInfo[]; supported: boolean; error?: string; modOmitted?: boolean } | null>(null);
 
   React.useEffect(() => {
     let alive = true;
@@ -34,7 +34,7 @@ export function ExploreScreen() {
     if (!q) {
       setResult({ users: [], posts: [], account: null });
       setSearching(false);
-      setPub({ posts: [], supported: true });
+      setPub({ posts: [], supported: true, modOmitted: false });
       return;
     }
     setSearching(true);
@@ -63,12 +63,12 @@ export function ExploreScreen() {
             searchPublic(q)
               .then((r) => {
                 if (!alive) return;
-                setPub({ supported: r.supported, posts: r.posts });
+                setPub({ supported: r.supported, posts: r.posts, modOmitted: r.moderation_omitted > 0 });
                 patchNodeCountsAsync(r.posts, isAlive, (updater) =>
                   setPub((cur) => (cur ? { ...cur, posts: updater(cur.posts) } : cur)),
                 );
               })
-              .catch((e) => alive && setPub({ posts: [], supported: true, error: friendlyError(e) }));
+              .catch((e) => alive && setPub({ posts: [], supported: true, error: friendlyError(e), modOmitted: false }));
           }, 500)
         : undefined;
     return () => {
@@ -174,6 +174,11 @@ export function ExploreScreen() {
                 <p style={{ color: "var(--text-secondary)", fontSize: 13, padding: "8px 16px" }}>見つかりませんでした。</p>
               ) : (
                 publicOnly.map((p) => <PostCard key={p.id} post={p} />)
+              )}
+              {!pub?.error && pub?.modOmitted && (
+                <p style={{ color: "var(--text-secondary)", fontSize: 13, padding: "8px 16px" }}>
+                  モデレーションの設定により表示していない検索候補があります。
+                </p>
               )}
             </section>
           )}

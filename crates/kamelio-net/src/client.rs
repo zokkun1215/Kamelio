@@ -18,6 +18,8 @@ pub enum NetError {
     Core(kamelio_core::error::CoreError),
     /// ノード側で拒否された。
     NodeError(String),
+    /// 応答フレームが残りの受信予算を超えるため、本文を読まずに切断した。
+    ResponseOverBudget,
     /// レスポンスの形式が不正。
     BadResponse,
 }
@@ -46,6 +48,37 @@ pub type BatchObject = (Vec<u8>, u64, Vec<u8>);
 /// 列挙の応答 1 件分(キー・版)。
 pub type KeyVersion = (Vec<u8>, u64);
 
+/// 受信ワイヤ長つきの応答。
+///
+/// `wire_bytes` はフレーム長ヘッダ 4 バイトを含む受信ワイヤ長。
+/// エラー応答・decode 不能な応答でも、読み切ったフレームの長さが入る。
+/// 残り予算を超えるフレームでは本文を読まずに切断し、予算の硬い上限として
+/// 残り予算まで使い切ったものとみなせるよう `wire_bytes` をその残量に丸め、
+/// `over_budget` を立てる(この接続は再同期していないので以後は使えない)。
+pub struct Metered<T> {
+    pub result: NetResult<T>,
+    pub wire_bytes: usize,
+    pub over_budget: bool,
+}
+
+impl<T> Metered<T> {
+    fn new(result: NetResult<T>, wire_bytes: usize, over_budget: bool) -> Self {
+        Self {
+            result,
+            wire_bytes,
+            over_budget,
+        }
+    }
+
+    fn map<U>(self, f: impl FnOnce(T) -> NetResult<U>) -> Metered<U> {
+        Metered {
+            result: self.result.and_then(f),
+            wire_bytes: self.wire_bytes,
+            over_budget: self.over_budget,
+        }
+    }
+}
+
 /// `Read + Write` をトレイトオブジェクト化するためのトレイト。
 ///
 /// TCP 直通と Tor 経由でストリーム型が異なるため、ポリシー判定後の
@@ -58,7 +91,10 @@ const POW_ATTEMPT_BUDGET: std::time::Duration = std::time::Duration::from_secs(1
 
 /// ノードの "PowRequired(<bits>)" 応答から要求ビット数を取り出す。
 fn parse_pow_required(e: &str) -> Option<u8> {
-    e.strip_prefix("PowRequired(")?.strip_suffix(')')?.parse().ok()
+    e.strip_prefix("PowRequired(")?
+        .strip_suffix(')')?
+        .parse()
+        .ok()
 }
 
 /// 型消去されたストリーム上のノードクライアント。
@@ -71,6 +107,8 @@ pub type BoxedNodeClient = NodeClient<Box<dyn IoStream>>;
 /// (`over_stream`、§5/§6 の通信モード対応)。
 pub struct NodeClient<S: Read + Write = TcpStream> {
     stream: S,
+    /// 未読の応答本文を残して切断判断をしたなど、次の応答境界が分からない。
+    broken: bool,
 }
 
 impl NodeClient<TcpStream> {
@@ -104,7 +142,10 @@ impl NodeClient<TcpStream> {
         stream.set_read_timeout(Some(CLIENT_IO_TIMEOUT))?;
         stream.set_write_timeout(Some(CLIENT_IO_TIMEOUT))?;
         stream.set_nodelay(true).ok();
-        Ok(NodeClient { stream })
+        Ok(NodeClient {
+            stream,
+            broken: false,
+        })
     }
 }
 
@@ -114,7 +155,10 @@ impl<S: Read + Write> NodeClient<S> {
     /// Tor 経由の場合は TorTransport が作ったストリームを渡す。
     /// ポリシー判定(kamelio-tor)は接続前に済ませること。
     pub fn over_stream(stream: S) -> Self {
-        NodeClient { stream }
+        NodeClient {
+            stream,
+            broken: false,
+        }
     }
 
     /// 内側のストリームを取り出す(別の型のクライアントに包み直す用)。
@@ -129,6 +173,7 @@ impl<S: Read + Write> NodeClient<S> {
     {
         NodeClient {
             stream: Box::new(self.stream),
+            broken: self.broken,
         }
     }
 
@@ -156,53 +201,126 @@ impl<S: Read + Write> NodeClient<S> {
         Ok(())
     }
 
-    fn read_chunked_deadline(&mut self, len: usize, deadline: Instant) -> std::io::Result<Vec<u8>> {
+    /// 期限つきに `len` バイトを読む。エラー時も実際に受信できたバイト数を返し、
+    /// 呼び出し側が不完全な応答の帯域を計上できるようにする。
+    fn read_chunked_deadline_metered(
+        &mut self,
+        len: usize,
+        deadline: Instant,
+    ) -> (std::io::Result<Vec<u8>>, usize) {
         let mut buf = Vec::with_capacity(len.min(READ_CHUNK));
         let mut chunk = [0u8; READ_CHUNK];
+        let mut received = 0usize;
         while buf.len() < len {
             if Instant::now() >= deadline {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "client read deadline exceeded",
-                ));
+                return (
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "client read deadline exceeded",
+                    )),
+                    received,
+                );
             }
             let want = (len - buf.len()).min(READ_CHUNK);
             let n = match self.stream.read(&mut chunk[..want]) {
                 Ok(n) => n,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
+                Err(e) => return (Err(e), received),
             };
             if n == 0 {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "connection closed mid-frame",
-                ));
+                return (
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "connection closed mid-frame",
+                    )),
+                    received,
+                );
             }
+            received += n;
             buf.extend_from_slice(&chunk[..n]);
         }
-        Ok(buf)
+        (Ok(buf), received)
     }
 
     fn roundtrip(&mut self, req: &Request) -> NetResult<Response> {
-        let payload = req.encode()?;
-        let frame_len = u32::try_from(payload.len())
+        self.roundtrip_metered(req, usize::MAX).result
+    }
+
+    /// 要求を送り、応答の実ワイヤ長つきで返す。
+    ///
+    /// `max_wire_bytes` はヘッダ 4 バイトを含むこの応答に使ってよい残量。
+    /// 宣言フレーム長が残量を超えるときは本文を読まずに接続を閉じ、
+    /// `over_budget` を立てる。本文を読まないためストリーム上に応答の残りが
+    /// 残るので、この場合以後の要求は送れない(`broken`)。
+    fn roundtrip_metered(&mut self, req: &Request, max_wire_bytes: usize) -> Metered<Response> {
+        if self.broken {
+            return Metered::new(Err(NetError::BadResponse), 0, false);
+        }
+        if max_wire_bytes == 0 {
+            return Metered::new(Err(NetError::ResponseOverBudget), 0, true);
+        }
+        let payload = match req.encode() {
+            Ok(p) => p,
+            Err(e) => return Metered::new(Err(e.into()), 0, false),
+        };
+        let frame_len = match u32::try_from(payload.len())
             .ok()
             .filter(|&n| n <= MAX_FRAME_LEN)
-            .ok_or(NetError::BadResponse)?;
+            .ok_or(NetError::BadResponse)
+        {
+            Ok(n) => n,
+            Err(e) => return Metered::new(Err(e), 0, false),
+        };
         let deadline = Instant::now() + CLIENT_FRAME_DEADLINE;
-        self.write_all_deadline(&frame_len.to_be_bytes(), deadline)?;
-        self.write_all_deadline(&payload, deadline)?;
-        let len_buf = self.read_chunked_deadline(4, deadline)?;
+        if let Err(e) = self
+            .write_all_deadline(&frame_len.to_be_bytes(), deadline)
+            .and_then(|()| self.write_all_deadline(&payload, deadline))
+        {
+            self.broken = true;
+            return Metered::new(Err(e.into()), 0, false);
+        }
+        let (header, header_wire) = self.read_chunked_deadline_metered(4, deadline);
+        let len_buf = match header {
+            Ok(b) => b,
+            Err(e) => {
+                self.broken = true;
+                return Metered::new(Err(e.into()), header_wire, false);
+            }
+        };
         let len = u32::from_be_bytes([len_buf[0], len_buf[1], len_buf[2], len_buf[3]]);
-        if len > MAX_FRAME_LEN {
-            return Err(NetError::BadResponse);
+        let declared_wire = (len as usize).saturating_add(4);
+        let over_budget = declared_wire > max_wire_bytes;
+        if len > MAX_FRAME_LEN || over_budget {
+            // 応答の残りを読み捨てないと次のフレーム境界へ再同期できない。
+            // 読み捨てると攻撃者が予算を超えて帯域を使わせられるため、ここで閉じる。
+            // 予算超過については残量まで使い切ったものと保守的に計上できるよう、
+            // 呼び出し側には残量を返す(実際に読んだのはヘッダだけでも)。
+            self.broken = true;
+            let wire_bytes = if over_budget { max_wire_bytes } else { 4 };
+            let error = if over_budget {
+                NetError::ResponseOverBudget
+            } else {
+                NetError::BadResponse
+            };
+            return Metered::new(Err(error), wire_bytes, over_budget);
         }
-        let buf = self.read_chunked_deadline(len as usize, deadline)?;
-        let resp = Response::decode(&buf)?;
+        let (body, body_wire) = self.read_chunked_deadline_metered(len as usize, deadline);
+        let wire_bytes = 4usize.saturating_add(body_wire);
+        let buf = match body {
+            Ok(b) => b,
+            Err(e) => {
+                self.broken = true;
+                return Metered::new(Err(e.into()), wire_bytes, false);
+            }
+        };
+        let resp = match Response::decode(&buf) {
+            Ok(r) => r,
+            Err(e) => return Metered::new(Err(e.into()), wire_bytes, false),
+        };
         if let Response::Error(e) = resp {
-            return Err(NetError::NodeError(e));
+            return Metered::new(Err(NetError::NodeError(e)), wire_bytes, false);
         }
-        Ok(resp)
+        Metered::new(Ok(resp), wire_bytes, false)
     }
 
     /// チャレンジを発行してもらう。
@@ -263,7 +381,9 @@ impl<S: Read + Write> NodeClient<S> {
             }) {
                 Ok(Response::Ok) => return Ok(()),
                 Ok(_) => return Err(NetError::BadResponse),
-                Err(NetError::NodeError(e)) if e.contains("ChallengeInvalid") || e.contains("ProofExpired") => {
+                Err(NetError::NodeError(e))
+                    if e.contains("ChallengeInvalid") || e.contains("ProofExpired") =>
+                {
                     last_err = NetError::NodeError(e);
                 }
                 Err(e) => return Err(e),
@@ -308,7 +428,12 @@ impl<S: Read + Write> NodeClient<S> {
     }
 
     /// 暗号文を預ける。エンベロープ id を返す。
-    pub fn deposit(&mut self, mailbox_id: &[u8], blob: &[u8], expires_at: u64) -> NetResult<[u8; 32]> {
+    pub fn deposit(
+        &mut self,
+        mailbox_id: &[u8],
+        blob: &[u8],
+        expires_at: u64,
+    ) -> NetResult<[u8; 32]> {
         match self.roundtrip(&Request::Deposit {
             mailbox_id: mailbox_id.to_vec(),
             blob: blob.to_vec(),
@@ -410,14 +535,29 @@ impl<S: Read + Write> NodeClient<S> {
 
     /// 公開オブジェクトを取得する。無ければ None。
     pub fn get_object(&mut self, kind: u64, key: &[u8]) -> NetResult<Option<(u64, Vec<u8>)>> {
-        match self.roundtrip(&crate::protocol::Request::GetObject {
-            kind,
-            key: key.to_vec(),
-        })? {
+        self.get_object_metered(kind, key, usize::MAX).result
+    }
+
+    /// `get_object` と同じだが、応答の実ワイヤ長(ヘッダ込み)を返す。
+    /// `max_wire_bytes` を超える宣言フレームは本文を読まずに切断する。
+    pub fn get_object_metered(
+        &mut self,
+        kind: u64,
+        key: &[u8],
+        max_wire_bytes: usize,
+    ) -> Metered<Option<(u64, Vec<u8>)>> {
+        self.roundtrip_metered(
+            &crate::protocol::Request::GetObject {
+                kind,
+                key: key.to_vec(),
+            },
+            max_wire_bytes,
+        )
+        .map(|resp| match resp {
             Response::Object { version, object } => Ok(Some((version, object))),
             Response::NotFound => Ok(None),
             _ => Err(NetError::BadResponse),
-        }
+        })
     }
 
     /// キーをプレフィックスで列挙する(タイムライン収集用)。
@@ -433,19 +573,39 @@ impl<S: Read + Write> NodeClient<S> {
         prefix: &[u8],
         start: Option<&[u8]>,
     ) -> NetResult<Vec<(Vec<u8>, u64)>> {
-        match self.roundtrip(&crate::protocol::Request::ListObjects {
-            kind,
-            prefix: prefix.to_vec(),
-            start: start.map(|s| s.to_vec()),
-        })? {
+        self.list_objects_from_metered(kind, prefix, start, usize::MAX)
+            .result
+    }
+
+    /// `list_objects_from` と同じだが、応答の実ワイヤ長(ヘッダ込み)を返す。
+    /// `max_wire_bytes` を超える宣言フレームは本文を読まずに切断する。
+    pub fn list_objects_from_metered(
+        &mut self,
+        kind: u64,
+        prefix: &[u8],
+        start: Option<&[u8]>,
+        max_wire_bytes: usize,
+    ) -> Metered<Vec<KeyVersion>> {
+        self.roundtrip_metered(
+            &crate::protocol::Request::ListObjects {
+                kind,
+                prefix: prefix.to_vec(),
+                start: start.map(|s| s.to_vec()),
+            },
+            max_wire_bytes,
+        )
+        .map(|resp| match resp {
             Response::Keys { keys } => Ok(keys),
             _ => Err(NetError::BadResponse),
-        }
+        })
     }
 
     /// 「みんなの投稿」の 1 ページ((キー, 投稿時刻)、新しい順)。対応していない
     /// 古いノードは `NodeError` を返す。
-    pub fn list_recent(&mut self, before: Option<(u64, Vec<u8>)>) -> NetResult<Vec<(Vec<u8>, u64)>> {
+    pub fn list_recent(
+        &mut self,
+        before: Option<(u64, Vec<u8>)>,
+    ) -> NetResult<Vec<(Vec<u8>, u64)>> {
         match self.roundtrip(&crate::protocol::Request::ListRecent { before })? {
             Response::Keys { keys } => Ok(keys),
             Response::Error(e) => Err(NetError::NodeError(e)),
@@ -454,7 +614,11 @@ impl<S: Read + Write> NodeClient<S> {
     }
 
     /// 「みんなの投稿」の検索(本文に `query` を含むもの。形は `list_recent` と同じ)。
-    pub fn search_recent(&mut self, query: &str, before: Option<(u64, Vec<u8>)>) -> NetResult<Vec<(Vec<u8>, u64)>> {
+    pub fn search_recent(
+        &mut self,
+        query: &str,
+        before: Option<(u64, Vec<u8>)>,
+    ) -> NetResult<Vec<(Vec<u8>, u64)>> {
         match self.roundtrip(&crate::protocol::Request::SearchRecent {
             query: query.to_string(),
             before,
@@ -467,7 +631,9 @@ impl<S: Read + Write> NodeClient<S> {
 
     /// 投稿への反応の数((キー, 詰めた数))。対応していない古いノードは `NodeError`。
     pub fn reaction_counts(&mut self, keys: &[Vec<u8>]) -> NetResult<Vec<(Vec<u8>, u64)>> {
-        match self.roundtrip(&crate::protocol::Request::ReactionCounts { keys: keys.to_vec() })? {
+        match self.roundtrip(&crate::protocol::Request::ReactionCounts {
+            keys: keys.to_vec(),
+        })? {
             Response::Keys { keys } => Ok(keys),
             Response::Error(e) => Err(NetError::NodeError(e)),
             _ => Err(NetError::BadResponse),
@@ -478,14 +644,29 @@ impl<S: Read + Write> NodeClient<S> {
     /// 対応していない古いノードは `NodeError` — 呼び出し側は 1 件ずつの取得に落とす。
     /// ノードの応答バジェットで省略された分は返らない(無いのと同じ扱いで取り直す)。
     pub fn get_objects(&mut self, kind: u64, keys: &[Vec<u8>]) -> NetResult<Vec<BatchObject>> {
-        match self.roundtrip(&crate::protocol::Request::GetObjects {
-            kind,
-            keys: keys.to_vec(),
-        })? {
+        self.get_objects_metered(kind, keys, usize::MAX).result
+    }
+
+    /// `get_objects` と同じだが、応答の実ワイヤ長(ヘッダ込み)を返す。
+    /// `max_wire_bytes` を超える宣言フレームは本文を読まずに切断する。
+    pub fn get_objects_metered(
+        &mut self,
+        kind: u64,
+        keys: &[Vec<u8>],
+        max_wire_bytes: usize,
+    ) -> Metered<Vec<BatchObject>> {
+        self.roundtrip_metered(
+            &crate::protocol::Request::GetObjects {
+                kind,
+                keys: keys.to_vec(),
+            },
+            max_wire_bytes,
+        )
+        .map(|resp| match resp {
             Response::Objects { items } => Ok(items),
             Response::Error(e) => Err(NetError::NodeError(e)),
             _ => Err(NetError::BadResponse),
-        }
+        })
     }
 
     /// キーのプレフィックス列挙の一括版(要求と同じ順の配列の配列)。

@@ -167,6 +167,7 @@ function ModerationSettings() {
   const [targetKind, setTargetKind] = React.useState<"account" | "post">("account");
   const [targetId, setTargetId] = React.useState("");
   const [subInput, setSubInput] = React.useState("");
+  const [confirmAdd, setConfirmAdd] = React.useState(false);
   const [busy, setBusy] = React.useState(false);
   const validHex = (v: string) => /^[0-9a-f]{64}$/.test(v.trim().toLowerCase());
   const reload = React.useCallback(() => {
@@ -207,8 +208,27 @@ function ModerationSettings() {
           <option value="post">投稿</option>
         </select>
         <input aria-label="対象 ID" value={targetId} onChange={(e) => setTargetId(e.target.value)} placeholder="64 文字の 16 進 ID" style={inputStyle} />
-        <Button disabled={busy || !validHex(targetId)} onClick={() => void run(() => modListAddTarget(targetKind, targetId.trim().toLowerCase()), "ModList に追加しました")}>追加</Button>
+        <Button disabled={busy || !validHex(targetId)} onClick={() => setConfirmAdd(true)}>追加</Button>
       </div>
+      {confirmAdd && validHex(targetId) && (
+        <div style={{ marginTop: 8, padding: 10, border: "1px solid var(--border)", borderRadius: 10 }}>
+          <div style={{ fontSize: 14, fontWeight: 700 }}>公開の ModList に追加しますか?</div>
+          <div style={{ ...muted, marginTop: 4 }}>
+            追加・削除の記録はあなたの署名つきで公開され、対象とあなたのアカウントの結び付きは誰でも確認できます。
+          </div>
+          <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 8 }}>
+            <button type="button" disabled={busy} onClick={() => setConfirmAdd(false)} style={{ background: "none", border: "1px solid var(--border)", color: "var(--text-primary)", borderRadius: 999, padding: "6px 14px", cursor: "pointer" }}>キャンセル</button>
+            <Button disabled={busy} onClick={() => {
+              const id = targetId.trim().toLowerCase();
+              setConfirmAdd(false);
+              void run(async () => {
+                await modListAddTarget(targetKind, id);
+                setTargetId("");
+              }, "ModList に追加しました");
+            }}>公開して追加</Button>
+          </div>
+        </div>
+      )}
       <div style={{ marginTop: 10, display: "grid", gap: 6 }}>
         {(own?.targets ?? []).length === 0 ? <div style={muted}>対象はまだありません</div> : own?.targets.map((t) => (
           <div key={`${t.kind}:${t.id}`} style={{ display: "flex", alignItems: "center", gap: 8, padding: "7px 0", borderBottom: "1px solid var(--border)" }}>

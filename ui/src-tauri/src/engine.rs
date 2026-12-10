@@ -478,6 +478,9 @@ pub const MAX_SENDER_MAP: usize = 64;
 pub struct StoredModFlag {
     pub key: String,
     pub author_hex: String,
+    /// 署名した端末(device ID の 16 進)。端末がリストから外れたら
+    /// その端末の過去のフラグは集計から外すため、検証時に必ず残す。
+    pub device_hex: String,
     pub target_kind: String,
     pub target_hex: String,
     pub category: u64,
@@ -555,9 +558,10 @@ pub struct AppData {
     pub notifications: Vec<Notif>,
     /// 通知を最後に見た時刻(これより新しいものが未読)。
     pub notif_seen_at: u64,
-    /// 自分がいいね・リポストした投稿のキー(表示の正本。キャッシュが間引かれても残る)。
-    pub my_likes: Vec<String>,
-    pub my_reposts: Vec<String>,
+    /// 自分のいいね・リポストの、対象ごとの最終操作(表示の正本。キャッシュが間引かれても残る)。
+    /// リンク済みの他端末の操作も同期で届いた自分の投稿からマージする(新しい操作が勝つ)。
+    pub my_like_ops: Vec<ReactionOp>,
+    pub my_repost_ops: Vec<ReactionOp>,
     pub bookmarks: Vec<Bookmark>,
     /// 自分が公開した添付(投稿・アバター)。保管期限の延長に使う。
     pub own_attachments: Vec<String>,
@@ -718,8 +722,8 @@ impl AppData {
             profile_avatar: String::new(),
             notifications: Vec::new(),
             notif_seen_at: 0,
-            my_likes: Vec::new(),
-            my_reposts: Vec::new(),
+            my_like_ops: Vec::new(),
+            my_repost_ops: Vec::new(),
             bookmarks: Vec::new(),
             own_attachments: Vec::new(),
             last_attachment_refresh: 0,
@@ -803,6 +807,21 @@ pub struct FeedCursor {
     /// 初回の起点探しの途中(0 = 済み)。このキー未満を、新しい方から続けて探す。
     /// 第三者がキーに置いたごみで探索の上限を使い切らされても、次回続きから探せる。
     pub search_below: u64,
+}
+
+/// 自分の反応(いいね・リポスト)の、対象 1 件についての最終操作。
+/// 操作は公開投稿の参照として署名つきで出るため、リンク済みの他端末の分も
+/// 同期で届く。スタンプ(投稿時刻, 端末連番, 端末)の新しい操作が今の状態
+/// (ノード側の集計と同じく時刻・連番で決め、同値は端末の順で決めうちにする)。
+#[derive(Clone)]
+pub struct ReactionOp {
+    /// 反応の対象の投稿キー。
+    pub target: String,
+    /// 最終操作が「つける」なら true(「外す」なら false)。
+    pub on: bool,
+    pub at: u64,
+    pub seq: u64,
+    pub dev: String,
 }
 
 #[derive(Clone)]
@@ -1185,6 +1204,40 @@ fn texts(v: &[String]) -> kamelio_cbor::Value {
     )
 }
 
+fn reaction_ops_cbor(ops: &[ReactionOp]) -> kamelio_cbor::Value {
+    use kamelio_cbor::Value;
+    Value::Array(
+        ops.iter()
+            .map(|o| {
+                Value::map(vec![
+                    ("t", Value::text(o.target.clone())),
+                    ("on", Value::Uint(u64::from(o.on))),
+                    ("at", Value::Uint(o.at)),
+                    ("sq", Value::Uint(o.seq)),
+                    ("dv", Value::text(o.dev.clone())),
+                ])
+            })
+            .collect(),
+    )
+}
+
+fn reaction_ops_from_cbor(v: &kamelio_cbor::Value, key: &str) -> Vec<ReactionOp> {
+    let mut out = Vec::new();
+    if let Some(kamelio_cbor::Value::Array(items)) = v.get(key) {
+        for i in items.iter().take(MAX_REACTIONS) {
+            let Some(t) = i.get_text("t") else { continue };
+            out.push(ReactionOp {
+                target: t.to_string(),
+                on: i.get_uint("on").unwrap_or(0) != 0,
+                at: i.get_uint("at").unwrap_or(0),
+                seq: i.get_uint("sq").unwrap_or(0),
+                dev: i.get_text("dv").unwrap_or("").to_string(),
+            });
+        }
+    }
+    out
+}
+
 /// アプリデータを CBOR バイト列に変換する。
 /// 返り値とエンコード中の値ツリーは破棄時にゼロ化される
 /// (端末リンク転送の共有秘密を含むため)。
@@ -1503,8 +1556,8 @@ pub fn app_data_to_cbor(d: &AppData) -> zeroize::Zeroizing<Vec<u8>> {
             ),
         ),
         ("nsa", Value::Uint(d.notif_seen_at)),
-        ("mlk", texts(&d.my_likes)),
-        ("mrp", texts(&d.my_reposts)),
+        ("mlo", reaction_ops_cbor(&d.my_like_ops)),
+        ("mro", reaction_ops_cbor(&d.my_repost_ops)),
         (
             "bmk",
             Value::Array(
@@ -1595,6 +1648,7 @@ pub fn app_data_to_cbor(d: &AppData) -> zeroize::Zeroizing<Vec<u8>> {
                         Value::map(vec![
                             ("k", Value::text(f.key.clone())),
                             ("a", Value::text(f.author_hex.clone())),
+                            ("d", Value::text(f.device_hex.clone())),
                             ("tk", Value::text(f.target_kind.clone())),
                             ("t", Value::text(f.target_hex.clone())),
                             ("c", Value::Uint(f.category)),
@@ -1910,10 +1964,27 @@ pub fn app_data_from_cbor(bytes: &[u8]) -> AppData {
         }
     }
     out.notif_seen_at = v.get_uint("nsa").unwrap_or(0);
-    out.my_likes = ad_texts(&v, "mlk");
-    out.my_likes.truncate(MAX_REACTIONS);
-    out.my_reposts = ad_texts(&v, "mrp");
-    out.my_reposts.truncate(MAX_REACTIONS);
+    out.my_like_ops = reaction_ops_from_cbor(&v, "mlo");
+    out.my_repost_ops = reaction_ops_from_cbor(&v, "mro");
+    // 移行: 操作の記録が無い頃のキーだけの記録(mlk/mrp)は、時刻 0 の「つけた」操作として
+    // 取り込む。同期で届く本物の操作は必ず時刻を持つので、そちらが新しいものとして勝つ。
+    for (legacy, ops) in [
+        (ad_texts(&v, "mlk"), &mut out.my_like_ops),
+        (ad_texts(&v, "mrp"), &mut out.my_repost_ops),
+    ] {
+        for k in legacy.into_iter().take(MAX_REACTIONS) {
+            if !ops.iter().any(|o| o.target == k) {
+                ops.push(ReactionOp {
+                    target: k,
+                    on: true,
+                    at: 0,
+                    seq: 0,
+                    dev: String::new(),
+                });
+            }
+        }
+        ops.truncate(MAX_REACTIONS);
+    }
     if let Some(Value::Array(items)) = v.get("bmk") {
         for b in items.iter().take(MAX_BOOKMARKS) {
             let (Some(k), Some(a)) = (b.get_text("k"), b.get_text("a")) else {
@@ -2085,17 +2156,20 @@ pub fn app_data_from_cbor(bytes: &[u8]) -> AppData {
     }
     if let Some(Value::Array(items)) = v.get("mfl") {
         for f in items.iter().take(MAX_STORED_MOD_FLAGS) {
-            let (Some(key), Some(author), Some(kind), Some(target)) = (
+            let (Some(key), Some(author), Some(device), Some(kind), Some(target)) = (
                 f.get_text("k"),
                 f.get_text("a").and_then(hex_to_account),
+                f.get_text("d"),
                 f.get_text("tk"),
                 f.get_text("t").and_then(hex_to_32),
             ) else { continue };
             if key.len() != 128 || !key.bytes().all(|c| c.is_ascii_hexdigit()) { continue; }
+            if device.len() != 32 || !device.bytes().all(|c| c.is_ascii_hexdigit()) { continue; }
             if !matches!(kind, "account" | "post") { continue; }
             out.mod_flags.push(StoredModFlag {
                 key: key.to_string(),
                 author_hex: hex_encode(&author),
+                device_hex: device.to_string(),
                 target_kind: kind.to_string(),
                 target_hex: hex_encode(&target),
                 category: f.get_uint("c").unwrap_or(0),
@@ -5027,13 +5101,20 @@ pub(crate) fn drain_os_notifications(state: &AppState) -> Vec<OsNotification> {
     let Ok(d) = state.app_data.lock() else {
         return Vec::new();
     };
+    let Ok(foreign) = state.foreign_posts.lock() else {
+        return Vec::new();
+    };
     if !d.notify_os {
         return Vec::new();
     }
     queued
         .iter()
         .filter(|n| social::notif_visible(&d, n))
-        .map(|n| render_os_notification(&d, n, &self_hex))
+        .map(|n| {
+            let mut n = (*n).clone();
+            n.text = social::moderated_notif_text(&d, &foreign, &n);
+            render_os_notification(&d, &n, &self_hex)
+        })
         .collect()
 }
 
@@ -6891,7 +6972,14 @@ pub(crate) fn fetch_timeline_core(state: &AppState) -> Result<Vec<PostInfo>, Str
                     // 外れた端末の同期位置も捨てる(再び加わったら最初から同期し直す)。
                     d.feed_cursors
                         .retain(|c| c.author_hex != r.author_hex || valid.contains(&c.device_hex));
-                    changed |= d.timeline.len() + d.feed_cursors.len() != before;
+                    // 端末が外れると、その端末が過去に出した ModFlag も集計しない。
+                    // 不変オブジェクト自体はノードに残るが、信頼する端末リストに
+                    // 載らない署名は新しいものと同じく無効として扱う。
+                    let flags_before = d.mod_flags.len();
+                    d.mod_flags
+                        .retain(|f| f.author_hex != r.author_hex || valid.contains(&f.device_hex));
+                    changed |= d.timeline.len() + d.feed_cursors.len() != before
+                        || d.mod_flags.len() != flags_before;
                 }
                 for c in &r.cursors {
                     match d
@@ -6966,6 +7054,10 @@ pub(crate) fn fetch_timeline_core(state: &AppState) -> Result<Vec<PostInfo>, Str
             social::notify_from_posts(d, &self_hex, &new_posts);
             // 別の端末で削除した自分の投稿を、手元の削除の記録にも入れる。
             changed |= extras::record_own_deletions(d, &self_hex, &new_posts);
+            // 自分の投稿(リンク済みの他端末の分を含む)から反応の操作をマージし、
+            // いいね・リポストの状態を端末の間で収束させる。新しい投稿が無い同期でも
+            // 行う(キャッシュ済みの投稿からの初回の取り込みがある)。
+            changed |= social::merge_own_reaction_ops(d, &self_hex);
             if changed {
                 // 表示しない著者(ブロック・フォローしていない)の分で枠を使わない。
                 let keep: std::collections::HashSet<String> = d
@@ -7999,6 +8091,39 @@ mod tests {
             assert_eq!(a2, id);
             assert_eq!(n2.len(), if u.contains("&n=") { 1 } else { 0 });
         }
+    }
+
+    #[test]
+    fn reaction_ops_roundtrip_and_legacy_migration() {
+        use kamelio_cbor::Value;
+        // 新形式: スタンプつきの操作がそのまま往復する。
+        let mut d = AppData::new();
+        d.my_like_ops.push(ReactionOp {
+            target: "aa".repeat(32),
+            on: false,
+            at: 1_700_000_000,
+            seq: 42,
+            dev: "bb".repeat(16),
+        });
+        let back = app_data_from_cbor(&app_data_to_cbor(&d));
+        assert_eq!(back.my_like_ops.len(), 1);
+        let op = &back.my_like_ops[0];
+        assert!(!op.on && op.at == 1_700_000_000 && op.seq == 42 && op.dev == "bb".repeat(16));
+        // 旧形式(mlk/mrp)は時刻 0 の「つけた」操作に移行する。
+        let legacy = kamelio_cbor::encode(&Value::map(vec![
+            ("mlk", Value::Array(vec![Value::text("cc".repeat(32))])),
+            ("mrp", Value::Array(vec![Value::text("dd".repeat(32))])),
+        ]))
+        .unwrap();
+        let migrated = app_data_from_cbor(&legacy);
+        assert_eq!(migrated.my_like_ops.len(), 1);
+        assert!(migrated.my_like_ops[0].on);
+        assert_eq!(migrated.my_like_ops[0].at, 0);
+        assert_eq!(migrated.my_repost_ops.len(), 1);
+        // 新形式に 1 度でも載れば、旧形式のキーはもう書かない。
+        let rewritten = app_data_to_cbor(&migrated);
+        let v = kamelio_cbor::decode(&rewritten).unwrap();
+        assert!(v.get("mlk").is_none() && v.get("mrp").is_none());
     }
 
     #[test]

@@ -43,6 +43,9 @@ export function HomeScreen() {
   const [supported, setSupported] = React.useState(() =>
     tab === "public" ? (useUiStore.getState().cachedPublic?.supported ?? true) : true,
   );
+  const [modOmitted, setModOmitted] = React.useState(() =>
+    tab === "public" ? (useUiStore.getState().cachedPublic?.moderation_omitted ?? 0) > 0 : false,
+  );
   const [moreBusy, setMoreBusy] = React.useState(false);
   const [hidePublicReplies, setHidePublicRepliesState] = React.useState(false);
   // タブを切り替えた後や遅れた応答で新しい結果を上書きしない。
@@ -61,7 +64,7 @@ export function HomeScreen() {
     const isLatest = () => reqIdRef.current === reqId && tabRef.current === want;
     const req =
       want === "following"
-        ? fetchTimeline().then((t) => ({ posts: t, next: null as string | null, supported: true }))
+        ? fetchTimeline().then((t) => ({ posts: t, next: null as string | null, supported: true, moderation_omitted: 0 }))
         : fetchPublicTimeline();
     return req
       .then((r) => {
@@ -78,6 +81,7 @@ export function HomeScreen() {
           else setCachedPublic(r);
         }
         setSupported(r.supported);
+        setModOmitted((cur) => (want === "public" && extendedRef.current ? cur || r.moderation_omitted > 0 : r.moderation_omitted > 0));
         setError("");
         // 反応数は裏で取得して差分だけ反映する(投稿の描画を止めない)。
         patchNodeCountsAsync(r.posts, isLatest, (updater) => {
@@ -132,6 +136,7 @@ export function HomeScreen() {
       setPosts(cached ? cached.posts : null);
       setNext(cached ? cached.next : null);
       setSupported(cached ? cached.supported : true);
+      setModOmitted((cached?.moderation_omitted ?? 0) > 0);
     }
   }, [tab, setCachedTimeline]);
 
@@ -139,6 +144,7 @@ export function HomeScreen() {
   // (足し込むだけだと、ミュートした相手の投稿が続きの部分に残る)。
   React.useEffect(() => {
     extendedRef.current = false;
+    setModOmitted(false);
   }, [feedVersion]);
 
   React.useEffect(() => {
@@ -167,6 +173,7 @@ export function HomeScreen() {
         return [...(p ?? []), ...r.posts.filter((x) => !have.has(x.key))];
       });
       setNext(r.next);
+      setModOmitted((cur) => cur || r.moderation_omitted > 0);
       patchNodeCountsAsync(
         r.posts,
         stillActive,
@@ -327,6 +334,12 @@ export function HomeScreen() {
         <Avatar name={myName} seed={me?.account} avatarRef={me?.avatar} size={40} />
         <span style={{ color: "var(--text-secondary)", fontSize: 20 }}>いまどうしてる?</span>
       </button>
+
+      {tab === "public" && modOmitted && (
+        <div style={{ padding: "8px 16px", color: "var(--text-secondary)", fontSize: 13, borderBottom: "1px solid var(--border)" }}>
+          モデレーションの設定により表示していない投稿が、この一覧の候補に含まれています。
+        </div>
+      )}
 
       {error && (
         <div role="alert" style={{ padding: "8px 16px", color: "var(--text-secondary)", fontSize: 13, borderBottom: "1px solid var(--border)" }}>

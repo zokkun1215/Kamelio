@@ -100,6 +100,25 @@ export function useExternalLinkWarning(): {
       },
     );
   }, [url, opening, close]);
+  // フォーカス管理と ESC クローズ: 開いたらキャンセル側にフォーカスを移し、
+  // ESC で閉じられるようにする。閉じたら開く前にフォーカスのあった要素へ戻す。
+  const cancelRef = React.useRef<HTMLButtonElement | null>(null);
+  React.useEffect(() => {
+    if (!url) return;
+    const previously = document.activeElement as HTMLElement | null;
+    cancelRef.current?.focus();
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        close();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      previously?.focus?.();
+    };
+  }, [url, close]);
   const externalLinkDialog = url ? (
     <div
       role="alertdialog"
@@ -153,6 +172,7 @@ export function useExternalLinkWarning(): {
         <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
           <button
             type="button"
+            ref={cancelRef}
             onClick={close}
             style={{
               background: "none",

@@ -833,8 +833,8 @@ fn transfer_app_data(d: &AppData, this_device: OwnDevice) -> Zeroizing<Vec<u8>> 
     t.blocked = d.blocked.clone();
     t.blocked_vks = d.blocked_vks.clone();
     t.device_list_version = d.device_list_version;
-    t.my_likes = d.my_likes.clone();
-    t.my_reposts = d.my_reposts.clone();
+    t.my_like_ops = d.my_like_ops.clone();
+    t.my_repost_ops = d.my_repost_ops.clone();
     t.bookmarks = d.bookmarks.clone();
     t.own_attachments = d.own_attachments.clone();
     t.revoked_devices = d.revoked_devices.clone();
@@ -853,8 +853,8 @@ fn transfer_app_data(d: &AppData, this_device: OwnDevice) -> Zeroizing<Vec<u8>> 
         } else if !t.bookmarks.is_empty() {
             t.bookmarks.clear();
         } else {
-            t.my_likes.clear();
-            t.my_reposts.clear();
+            t.my_like_ops.clear();
+            t.my_repost_ops.clear();
             let bytes = app_data_to_cbor(&t);
             return if bytes.len() <= MAX_TRANSFER_APP_BYTES {
                 bytes

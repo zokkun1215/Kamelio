@@ -4,13 +4,14 @@
 //! 署名検証・累積適用・タイムライン同期 API に載ることを確認する。
 
 use kamelio_client::moderation::{
-    apply_mod_list_versions, distribute_mod_flag, fetch_mod_flag_objects, mod_flag_key,
-    MAX_MOD_FLAGS_PER_ACCOUNT, MAX_MOD_FLAG_OBJECT_BYTES,
+    apply_mod_list_versions, distribute_mod_flag, fetch_mod_flag_objects,
+    fetch_mod_flag_objects_limited_report, mod_flag_key, MAX_MOD_FLAGS_PER_ACCOUNT,
+    MAX_MOD_FLAG_LIST_PAGE_ENTRIES, MAX_MOD_FLAG_OBJECT_BYTES,
 };
 use kamelio_client::social::kinds;
 use kamelio_client::Client;
 use kamelio_core::account::Account;
-use kamelio_core::objects::{ModTarget, MOD_CATEGORY_SPAM};
+use kamelio_core::objects::{ModFlag, ModTarget, SignedObject, MOD_CATEGORY_SPAM};
 use kamelio_delivery::MailboxNode;
 use kamelio_net::protocol::{Request, Response};
 use kamelio_net::{NodeClient, NodeServer};
@@ -121,6 +122,12 @@ fn moderation_objects_over_tcp() {
         assert!(conn
             .put_object(kinds::MOD_FLAG, b"short", 1, &flag_envelope, now + 86400)
             .is_err());
+        // 仕様の 8 KiB を越えるフラグは、内容アドレスが正しくてもノードが拒否する。
+        let oversized = vec![0u8; MAX_MOD_FLAG_OBJECT_BYTES + 1];
+        let oversized_key = mod_flag_key(&alice_aid, &oversized);
+        assert!(conn
+            .put_object(kinds::MOD_FLAG, &oversized_key, 1, &oversized, now + 86400)
+            .is_err());
     }
     let raw = {
         let mut conn = NodeClient::connect(&addr).unwrap();
@@ -136,6 +143,8 @@ fn moderation_objects_over_tcp() {
             &alice_aid,
             &alice.account().root().verifying_key(),
             now + 10,
+            &mut kamelio_client::moderation::ModFlagFetchBudget::for_account(),
+            &mut kamelio_client::moderation::ModFlagFetchBudget::for_round(),
         )
         .unwrap()
     };
@@ -147,7 +156,10 @@ fn moderation_objects_over_tcp() {
     bob.follow(alice_aid);
     let timeline = {
         let mut conn = NodeClient::connect(&addr).unwrap();
-        bob.fetch_timeline_with_moderation(&mut conn)
+        bob.fetch_timeline_with_moderation(
+            &mut conn,
+            &mut kamelio_client::moderation::ModFlagFetchBudget::for_round(),
+        )
     };
     assert_eq!(timeline.len(), 1);
     assert_eq!(timeline[0].0, alice_aid);
@@ -159,15 +171,25 @@ fn moderation_objects_over_tcp() {
 fn mod_flag_fetch_pages_beyond_single_list_page() {
     let addr = start_server();
     let now = now_secs();
-    let account = [7u8; 32];
+    let signer_account = Account::create(now).unwrap();
+    let signer = Client::new(signer_account.account, 1, 1);
+    let account = signer.account().account_id();
 
     // 1 ページ(512 件)を越える件数でも、 inclusive な start の重複を除いて
-    // 次ページへ進めることを確認する。内容アドレスさえ合えばよいので、
-    // このテストでは署名を伴わない小さなオブジェクトを使う。
+    // 次ページへ進めることを確認する。クライアントは取得時に ModFlag の
+    // エンベロープとして decode できることを要求する。署名検証はこのテストの
+    // 対象ではないので、1 度作った正規の署名形を保ったまま本文だけを変える。
+    let target = ModTarget::post([4u8; 32]);
+    let base = signer
+        .publish_mod_flag(&target, MOD_CATEGORY_SPAM, "base", now)
+        .unwrap();
+    let base = SignedObject::<ModFlag>::decode_envelope(&base).unwrap();
     {
         let mut conn = NodeClient::connect(&addr).unwrap();
         for i in 0u32..600 {
-            let object = i.to_be_bytes();
+            let mut obj = base.clone();
+            obj.payload.comment = format!("flag-{i}");
+            let object = obj.encode_envelope().unwrap();
             let key = mod_flag_key(&account, &object);
             conn.put_object(kinds::MOD_FLAG, &key, 1, &object, now + 86400)
                 .unwrap();
@@ -198,8 +220,13 @@ fn mod_flag_batch_duplicates_are_deduplicated() {
     // 1 つのフラグを複数件として数えないことを確認する。
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap().to_string();
-    let account = [8u8; 32];
-    let object = b"flag".to_vec();
+    let signer_account = Account::create(now_secs()).unwrap();
+    let signer = Client::new(signer_account.account, 1, 1);
+    let account = signer.account().account_id();
+    let target = ModTarget::post([5u8; 32]);
+    let object = signer
+        .publish_mod_flag(&target, MOD_CATEGORY_SPAM, "flag", now_secs())
+        .unwrap();
     let key = mod_flag_key(&account, &object);
     let server_key = key.clone();
     let server_object = object.clone();
@@ -337,6 +364,289 @@ fn mod_flag_fetch_budget_includes_discarded_objects() {
     let got = fetch_mod_flag_objects(&mut conn, &account).unwrap();
     assert!(got.is_empty());
     // モックサーバは次のリクエストを read して待つので、接続を閉じて終わらせる。
+    drop(conn);
+    server.join().unwrap();
+}
+
+#[test]
+fn mod_flag_fetch_reports_node_invalid_and_permanently_invalid_keys() {
+    // ノード応答レベルの不正を分ける回帰テスト:
+    // - 内容ハッシュに合わない応答はノード固有(恒久 negative cache にしない)
+    // - ハッシュの合う decode 不能は内容決定論的に不正
+    // - version!=1 はノード応答のメタデータなのでノード固有(検閲用の恒久 cache にしない)
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let now = now_secs();
+    let alice_account = Account::create(now).unwrap();
+    let alice = Client::new(alice_account.account, 1, 1);
+    let account = alice.account().account_id();
+    let target = ModTarget::post([3u8; 32]);
+    let valid_object = alice
+        .publish_mod_flag(&target, MOD_CATEGORY_SPAM, "valid", now)
+        .unwrap();
+    let valid_key = mod_flag_key(&account, &valid_object);
+    let other_valid = alice
+        .publish_mod_flag(&target, MOD_CATEGORY_SPAM, "wrong version", now + 1)
+        .unwrap();
+    let version_key = mod_flag_key(&account, &other_valid);
+    let undecodable_object = b"not a cbor modflag".to_vec();
+    let undecodable_key = mod_flag_key(&account, &undecodable_object);
+    let mismatch_key = mod_flag_key(&account, b"canonical bytes");
+    let mismatch_object = b"different bytes".to_vec();
+
+    let list_keys = vec![
+        valid_key.clone(),
+        version_key.clone(),
+        undecodable_key.clone(),
+        mismatch_key.clone(),
+    ];
+    let server = {
+        let list_keys = list_keys.clone();
+        let valid_object = valid_object.clone();
+        let other_valid = other_valid.clone();
+        let undecodable_object = undecodable_object.clone();
+        let mismatch_object = mismatch_object.clone();
+        let valid_key = valid_key.clone();
+        let version_key = version_key.clone();
+        let undecodable_key = undecodable_key.clone();
+        let mismatch_key = mismatch_key.clone();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut list_calls = 0usize;
+            loop {
+                let mut len_buf = [0u8; 4];
+                if stream.read_exact(&mut len_buf).is_err() {
+                    break;
+                }
+                let len = u32::from_be_bytes(len_buf) as usize;
+                let mut body = vec![0u8; len];
+                if stream.read_exact(&mut body).is_err() {
+                    break;
+                }
+                let request = Request::decode(&body).unwrap();
+                let (response, done) = match &request {
+                    Request::ListObjects { kind, prefix, .. } => {
+                        assert_eq!(*kind, kinds::MOD_FLAG);
+                        assert_eq!(prefix.as_slice(), &account[..]);
+                        list_calls += 1;
+                        let keys = if list_calls == 1 {
+                            list_keys.iter().cloned().map(|k| (k, 1)).collect()
+                        } else {
+                            Vec::new()
+                        };
+                        (Response::Keys { keys }, false)
+                    }
+                    Request::GetObjects { kind, keys } => {
+                        assert_eq!(*kind, kinds::MOD_FLAG);
+                        let mut items = Vec::new();
+                        for key in keys {
+                            if *key == valid_key {
+                                items.push((key.clone(), 1, valid_object.clone()));
+                            } else if *key == version_key {
+                                // 内容は正規の署名済みフラグだが、不変オブジェクトの版が違う。
+                                items.push((key.clone(), 2, other_valid.clone()));
+                            } else if *key == undecodable_key {
+                                items.push((key.clone(), 1, undecodable_object.clone()));
+                            } else if *key == mismatch_key {
+                                items.push((key.clone(), 1, mismatch_object.clone()));
+                            }
+                        }
+                        (Response::Objects { items }, true)
+                    }
+                    _ => panic!("unexpected request in invalid report test"),
+                };
+                let payload = response.encode().unwrap();
+                let len = u32::try_from(payload.len()).unwrap().to_be_bytes();
+                if stream.write_all(&len).is_err() || stream.write_all(&payload).is_err() {
+                    break;
+                }
+                if done {
+                    break;
+                }
+            }
+        })
+    };
+
+    let mut conn = NodeClient::connect(&addr).unwrap();
+    let mut account_budget = kamelio_client::moderation::ModFlagFetchBudget::for_account();
+    let mut round_budget = kamelio_client::moderation::ModFlagFetchBudget::for_round();
+    let report = fetch_mod_flag_objects_limited_report(
+        &mut conn,
+        &account,
+        &std::collections::HashSet::new(),
+        &mut account_budget,
+        &mut round_budget,
+    )
+    .unwrap();
+    assert_eq!(report.objects.len(), 1);
+    assert_eq!(report.objects[0].0, valid_key);
+    assert_eq!(report.invalid_object_keys, vec![undecodable_key]);
+    let node_invalid: std::collections::HashSet<_> = report.invalid_node_keys.iter().collect();
+    assert!(node_invalid.contains(&version_key));
+    assert!(node_invalid.contains(&mismatch_key));
+    server.join().unwrap();
+}
+
+
+fn read_mock_request(stream: &mut std::net::TcpStream) -> Option<Request> {
+    let mut len_buf = [0u8; 4];
+    stream.read_exact(&mut len_buf).ok()?;
+    let len = u32::from_be_bytes(len_buf) as usize;
+    let mut body = vec![0u8; len];
+    stream.read_exact(&mut body).ok()?;
+    Request::decode(&body).ok()
+}
+
+fn write_mock_response(stream: &mut std::net::TcpStream, response: Response) -> bool {
+    let payload = response.encode().unwrap();
+    let len = u32::try_from(payload.len()).unwrap().to_be_bytes();
+    stream.write_all(&len).is_ok() && stream.write_all(&payload).is_ok()
+}
+
+#[test]
+fn mod_flag_list_zero_length_keys_consume_byte_budget() {
+    // 長さ 0 の鍵にも CBOR エントリのオーバーヘッドを計上する回帰テスト。
+    // 予算は「正当な鍵の一覧コスト + オブジェクト本文」にちょうど合わせる。
+    // 長さ 0 鍵を 0 バイトで数える実装だと本文が取得でき、計上する実装では足りない。
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let now = now_secs();
+    let alice_account = Account::create(now).unwrap();
+    let alice = Client::new(alice_account.account, 1, 1);
+    let account = alice.account().account_id();
+    let target = ModTarget::post([6u8; 32]);
+    let valid_object = alice
+        .publish_mod_flag(&target, MOD_CATEGORY_SPAM, "budget", now)
+        .unwrap();
+    let valid_key = mod_flag_key(&account, &valid_object);
+
+    let server = {
+        let valid_key = valid_key.clone();
+        let valid_object = valid_object.clone();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            while let Some(request) = read_mock_request(&mut stream) {
+                let response = match &request {
+                    Request::ListObjects { kind, prefix, .. } => {
+                        assert_eq!(*kind, kinds::MOD_FLAG);
+                        assert_eq!(prefix.as_slice(), &account[..]);
+                        Response::Keys {
+                            keys: vec![(valid_key.clone(), 1), (Vec::new(), 1)],
+                        }
+                    }
+                    Request::GetObjects { kind, keys } => {
+                        assert_eq!(*kind, kinds::MOD_FLAG);
+                        let items = keys
+                            .iter()
+                            .filter(|key| **key == valid_key)
+                            .map(|key| (key.clone(), 1, valid_object.clone()))
+                            .collect();
+                        Response::Objects { items }
+                    }
+                    _ => panic!("unexpected request in zero-length key budget test"),
+                };
+                if !write_mock_response(&mut stream, response) {
+                    break;
+                }
+            }
+        })
+    };
+
+    let mut conn = NodeClient::connect(&addr).unwrap();
+    // 新実装の固定 32 + 正当鍵エントリ(64+24) + 本文にちょうど合わせる。
+    // 長さ 0 鍵の 24 バイトを計上すると本文の取得枠が足りなくなる。
+    let list_cost = 32 + 64 + 24;
+    let mut account_budget = kamelio_client::moderation::ModFlagFetchBudget::new(
+        8,
+        valid_object.len() + list_cost,
+    );
+    let mut round_budget = kamelio_client::moderation::ModFlagFetchBudget::new(
+        8,
+        valid_object.len() + list_cost,
+    );
+    let report = fetch_mod_flag_objects_limited_report(
+        &mut conn,
+        &account,
+        &std::collections::HashSet::new(),
+        &mut account_budget,
+        &mut round_budget,
+    )
+    .unwrap();
+    assert!(report.objects.is_empty());
+    drop(conn);
+    server.join().unwrap();
+}
+
+#[test]
+fn mod_flag_list_page_entries_are_capped() {
+    // 正直なノードの上限 512 件を越えるページは打ち切る回帰テスト。
+    // 513 件目に置かれた正当な鍵は取得対象にしない。
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let now = now_secs();
+    let alice_account = Account::create(now).unwrap();
+    let alice = Client::new(alice_account.account, 1, 1);
+    let account = alice.account().account_id();
+    let target = ModTarget::post([8u8; 32]);
+    let valid_object = alice
+        .publish_mod_flag(&target, MOD_CATEGORY_SPAM, "capped", now)
+        .unwrap();
+    let valid_key = mod_flag_key(&account, &valid_object);
+
+    let mut filler_keys = Vec::new();
+    for i in 0..MAX_MOD_FLAG_LIST_PAGE_ENTRIES {
+        let mut key = vec![0u8; 64];
+        // アカウント prefix が違うので一覧検証で落ちるが、エントリ自体は受信済み。
+        key[..32].copy_from_slice(&[8u8; 32]);
+        key[32..36].copy_from_slice(&(i as u32).to_be_bytes());
+        filler_keys.push((key, 1));
+    }
+
+    let server = {
+        let valid_key = valid_key.clone();
+        let valid_object = valid_object.clone();
+        let filler_keys = filler_keys.clone();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            while let Some(request) = read_mock_request(&mut stream) {
+                let response = match &request {
+                    Request::ListObjects { kind, prefix, .. } => {
+                        assert_eq!(*kind, kinds::MOD_FLAG);
+                        assert_eq!(prefix.as_slice(), &account[..]);
+                        let mut keys = filler_keys.clone();
+                        keys.push((valid_key.clone(), 1));
+                        Response::Keys { keys }
+                    }
+                    Request::GetObjects { kind, keys } => {
+                        assert_eq!(*kind, kinds::MOD_FLAG);
+                        let items = keys
+                            .iter()
+                            .filter(|key| **key == valid_key)
+                            .map(|key| (key.clone(), 1, valid_object.clone()))
+                            .collect();
+                        Response::Objects { items }
+                    }
+                    _ => panic!("unexpected request in page cap test"),
+                };
+                if !write_mock_response(&mut stream, response) {
+                    break;
+                }
+            }
+        })
+    };
+
+    let mut conn = NodeClient::connect(&addr).unwrap();
+    let mut account_budget = kamelio_client::moderation::ModFlagFetchBudget::for_account();
+    let mut round_budget = kamelio_client::moderation::ModFlagFetchBudget::for_round();
+    let report = fetch_mod_flag_objects_limited_report(
+        &mut conn,
+        &account,
+        &std::collections::HashSet::new(),
+        &mut account_budget,
+        &mut round_budget,
+    )
+    .unwrap();
+    assert!(report.objects.is_empty());
     drop(conn);
     server.join().unwrap();
 }

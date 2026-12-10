@@ -120,6 +120,35 @@ fn read_receipt_test_guard() -> std::sync::MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// A のアカウントを新しい端末 J にリンクする(検証コードの確認まで済ませる)。
+fn link_device_account(a: &Dev, j: &Dev) {
+    let code = devices::link_join_start_core(&j.state).unwrap();
+    devices::link_accept_start_core(&a.state, code).unwrap();
+    let mut codes = (Vec::new(), Vec::new());
+    for _ in 0..20 {
+        let js = devices::link_join_poll_core(&j.state).unwrap();
+        let as_ = devices::link_accept_poll_core(&a.state).unwrap();
+        if js.phase == "verify" && as_.phase == "verify" {
+            codes = (js.code, as_.code);
+            break;
+        }
+    }
+    assert!(!codes.0.is_empty());
+    assert_eq!(codes.0, codes.1);
+    devices::link_accept_confirm_core(&a.state).unwrap();
+    let mut ready = false;
+    for _ in 0..20 {
+        if devices::link_join_poll_core(&j.state).unwrap().phase == "ready" {
+            ready = true;
+            break;
+        }
+    }
+    assert!(ready);
+    devices::link_join_finish_core(&j.state, PASSWORD.into()).unwrap();
+    publish_identity_core(&a.state, None).unwrap();
+    publish_identity_core(&j.state, None).unwrap();
+}
+
 /// 招待 → 承認 → 最初のシード配布まで済んだ 2 人のグループを作る。
 fn accepted_group(a: &Dev, b: &Dev, b_hex: &str) -> ([u8; 32], String) {
     let gid = with_client(&a.state, |c| Ok(c.create_group())).unwrap();
@@ -2365,7 +2394,7 @@ fn reaction_generation_boundary_does_not_mutate_local_state() {
     .unwrap_err();
     assert_eq!(err, social::ACCOUNT_SWITCHED);
     assert!(
-        !a.state.app_data.lock().unwrap().my_likes.contains(&key),
+        !social::reaction_on(&a.state.app_data.lock().unwrap(), &key, true),
         "世代不一致でいいね状態を変更しない"
     );
 }
@@ -2646,7 +2675,8 @@ fn concurrent_duplicate_like_commits_once() {
         }
     });
     let d = a.state.app_data.lock().unwrap();
-    assert_eq!(d.my_likes.iter().filter(|k| **k == key).count(), 1);
+    assert!(social::reaction_on(&d, &key, true));
+    assert_eq!(d.my_like_ops.iter().filter(|o| o.target == key).count(), 1);
     assert_eq!(
         d.timeline.len(),
         before_len + 1,
@@ -2733,6 +2763,104 @@ fn contact_mutation_generation_boundary() {
     );
 }
 
+
+#[test]
+fn e2e_mod_flags_from_revoked_device_stop_counting() {
+    use kamelio_core::objects::ModTarget;
+    let node = start_node();
+    let author = device("modrev-author", &node);
+    let flagger = device("modrev-flagger", &node);
+    let flagger2 = device("modrev-flagger2", &node);
+    let viewer = device("modrev-viewer", &node);
+    let author_hex = create_account(&author, &node, "Author");
+    let flagger_hex = create_account(&flagger, &node, "Flagger");
+    create_account(&viewer, &node, "Viewer");
+    add_contact_core(&viewer.state, &author_hex).unwrap();
+    add_contact_core(&viewer.state, &flagger_hex).unwrap();
+
+    // 同じアカウントの 2 台目からフラグを公開する。
+    link_device_account(&flagger, &flagger2);
+    assert_eq!(account_hex(&flagger2), flagger_hex);
+    let flagger2_device = with_client(&flagger2.state, |c| {
+        Ok(hex_encode(&c.account().device().device_id()))
+    })
+    .unwrap();
+
+    let published = social::publish_post_core(&author.state, "端末解除の検査対象", Vec::new()).unwrap();
+    let post_id = hex_to_32(&published.id).unwrap();
+    let post_key = social::cached_key(&published);
+    moderation::publish_mod_flag_core(&flagger2.state, ModTarget::post(post_id), 4, "revocation test").unwrap();
+
+    let tl = fetch_timeline_core(&viewer.state).unwrap();
+    let flagged = tl.iter().find(|p| p.key == post_key).expect("フラグ対象の投稿");
+    assert_eq!(flagged.moderation.as_ref().map(|m| m.kind.as_str()), Some("post_flags"));
+    let zombie_flag_key = viewer
+        .state
+        .app_data
+        .lock()
+        .unwrap()
+        .mod_flags
+        .iter()
+        .find(|f| f.author_hex == flagger_hex && f.device_hex == flagger2_device)
+        .map(|f| f.key.clone())
+        .expect("revoked device flag key");
+
+    // 署名した端末を解除すると、過去のフラグも集計から外れる。
+    devices::revoke_device_core(&flagger.state, flagger2_device).unwrap();
+    let tl = fetch_timeline_core(&viewer.state).unwrap();
+    let unflagged = tl.iter().find(|p| p.key == post_key).expect("解除後の投稿");
+    assert!(unflagged.moderation.is_none(), "解除端末の過去フラグで畳まない");
+    assert!(!viewer
+        .state
+        .app_data
+        .lock()
+        .unwrap()
+        .mod_flags
+        .iter()
+        .any(|f| f.author_hex == flagger_hex));
+
+    // 次の同期ではノードに残る不変オブジェクトを 1 回だけ確かめ直し、
+    // 現在の端末リスト版に紐づけて失敗を記憶する(毎ラウンドの再検証を防ぐ)。
+    let _ = fetch_timeline_core(&viewer.state).unwrap();
+    let zombie_key_bytes = hex_decode(&zombie_flag_key).unwrap();
+    assert!(viewer
+        .state
+        .mod_flag_context_bad_keys
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(key, _)| *key == zombie_key_bytes));
+}
+
+#[test]
+fn mod_list_stale_publish_completion_does_not_clear_newer_pending() {
+    use kamelio_core::objects::ModTarget;
+    let node = start_node();
+    let a = device("modseq-a", &node);
+    create_account(&a, &node, "Alice");
+    let target = ModTarget::account([7u8; 32]);
+    moderation::mod_list_update_core(&a.state, vec![target.clone()], Vec::new()).unwrap();
+    moderation::mod_list_update_core(&a.state, Vec::new(), vec![target]).unwrap();
+    let own_seq = with_client(&a.state, |c| Ok(c.own_mod_list().seq)).unwrap();
+    assert!(own_seq >= 2);
+    let gen = gen_of(&a.state);
+    // 新版が未公開の状態を再現し、古い版の公開完了が後から届く競合を確かめる。
+    with_app_data(&a.state, |d| {
+        d.mod_list_pending_publish = true;
+        d.last_mod_list_refresh = 0;
+    })
+    .unwrap();
+    moderation::note_mod_list_published(&a.state, gen, own_seq - 1);
+    {
+        let d = a.state.app_data.lock().unwrap();
+        assert!(d.mod_list_pending_publish, "古い公開完了で pending を消さない");
+        assert_eq!(d.last_mod_list_refresh, 0, "古い公開完了で refresh 時刻を更新しない");
+    }
+    moderation::note_mod_list_published(&a.state, gen, own_seq);
+    let d = a.state.app_data.lock().unwrap();
+    assert!(!d.mod_list_pending_publish, "現行版の公開完了では pending を消す");
+    assert!(d.last_mod_list_refresh > 0);
+}
 
 #[test]
 fn e2e_moderation_cw_flags_modlist_and_generation_boundary() {
@@ -2833,8 +2961,20 @@ fn e2e_moderation_cw_flags_modlist_and_generation_boundary() {
     assert!(node
         .lock()
         .unwrap()
-        .put_object(kamelio_net::protocol::objkind::POST, &object_key, 1, plain_bytes, now() + 30 * 86400, now(), true)
+        .put_object(kamelio_net::protocol::objkind::POST, &object_key, 1, plain_bytes.clone(), now() + 30 * 86400, now(), true)
         .is_err());
+    // ModList から外れれば deny は解除され、TTL 内に隔離されていた投稿は配信へ戻る。
+    moderation::mod_list_update_core(&c.state, Vec::new(), vec![ModTarget::post(post_id)]).unwrap();
+    assert!(moderation::sync_subscribed_mod_lists(&b.state).unwrap());
+    moderation::apply_embedded_node_deny(&b.state);
+    assert_eq!(
+        node.lock()
+            .unwrap()
+            .objects
+            .get(kamelio_net::protocol::objkind::POST, &object_key, now())
+            .map(|(_, bytes)| bytes),
+        Some(plain_bytes)
+    );
 
     // 世代境界: 永続化のあと最初の put の前に世代が進むと、公開操作は拒否される。
     let before = gen_of(&c.state);
@@ -2845,4 +2985,183 @@ fn e2e_moderation_cw_flags_modlist_and_generation_boundary() {
     })
     .expect_err("世代をまたいだ公開は拒否される");
     assert_eq!(err, social::ACCOUNT_SWITCHED);
+}
+
+/// リンク済みの端末の間でいいねの状態が収束する: 片方でつけたいいねは同期で
+/// もう片方にも反映され、重ねていいねできない。端末をまたいだ操作は新しいものが勝つ。
+#[test]
+fn reactions_converge_across_linked_devices() {
+    let node = start_node();
+    let a = device("reactlinka", &node);
+    let j = device("reactlinkj", &node);
+    let _a_hex = create_account(&a, &node, "ReactLink");
+    link_device_account(&a, &j);
+
+    // A の投稿を J が見えるように同期する。
+    let post = social::publish_post_core(&a.state, "リンクのテスト", vec![]).unwrap();
+    let key = social::cached_key(&post);
+    let tl_j = fetch_timeline_core(&j.state).unwrap();
+    let seen = tl_j.iter().find(|p| p.key == key).expect("J に投稿が届く");
+    assert!(!seen.liked);
+
+    // A でいいね → J の同期で liked になる。
+    social::react_post_core(&a.state, key.clone(), "like".into()).unwrap();
+    let tl_j = fetch_timeline_core(&j.state).unwrap();
+    let seen = tl_j.iter().find(|p| p.key == key).expect("J に投稿が届く");
+    assert!(seen.liked, "別端末のいいねが同期で反映される");
+    assert!(social::reaction_on(&j.state.app_data.lock().unwrap(), &key, true));
+
+    // J では重ねていいねできない(投稿は増えない)。
+    let before = j.state.app_data.lock().unwrap().timeline.len();
+    social::react_post_core(&j.state, key.clone(), "like".into()).unwrap();
+    assert_eq!(
+        j.state.app_data.lock().unwrap().timeline.len(),
+        before,
+        "収束済みのいいねは no-op"
+    );
+
+    // 端末をまたいだ操作は新しいものが勝つ: 時刻を分けて J で取り消し → A に反映。
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    social::react_post_core(&j.state, key.clone(), "unlike".into()).unwrap();
+    let tl_a = fetch_timeline_core(&a.state).unwrap();
+    let seen = tl_a.iter().find(|p| p.key == key).expect("A で自分の投稿");
+    assert!(!seen.liked, "別端末の取り消しが新しい操作として勝つ");
+
+    // 逆方向: A で付け直し → J に反映される。
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    social::react_post_core(&a.state, key.clone(), "like".into()).unwrap();
+    let tl_j = fetch_timeline_core(&j.state).unwrap();
+    let seen = tl_j.iter().find(|p| p.key == key).expect("J に投稿が届く");
+    assert!(seen.liked, "付け直しも端末をまたいで収束する");
+}
+
+/// グループ除去: 配送に失敗しても悲観的 pending が残り、ノード復帰後の再配布で
+/// 残ったメンバーに新しい名簿が伝播する(永続化と配布の間のクラッシュで伝播が
+/// 永続的に失われる窓の修正)。
+#[test]
+fn group_removal_redistributes_after_delivery_failure() {
+    let node = start_node();
+    let a = device("grmcrash-a", &node);
+    let b = device("grmcrash-b", &node);
+    let c = device("grmcrash-c", &node);
+    let _a_hex = create_account(&a, &node, "GraceA");
+    let b_hex = create_account(&b, &node, "GraceB");
+    let c_hex = create_account(&c, &node, "GraceC");
+    // 3 人のグループ: A が作成者、B・C がメンバー。
+    let gid = with_client(&a.state, |cl| Ok(cl.create_group())).unwrap();
+    let ghex = hex_encode(&gid);
+    for (dev, hex) in [(&b, &b_hex), (&c, &c_hex)] {
+        invite_to_group_core(&a.state, ghex.clone(), hex.clone()).unwrap();
+        poll_messages_core(&dev.state).unwrap();
+        groups::accept_group_invite_core(&dev.state, &ghex).unwrap();
+        poll_messages_core(&dev.state).unwrap();
+        poll_messages_core(&a.state).unwrap();
+    }
+    // C にシードが行き渡った状態にする。
+    poll_messages_core(&c.state).unwrap();
+    poll_messages_core(&b.state).unwrap();
+
+    // ノードを殺して配送も発見もできなくしてから B を外す。
+    a.state.app_data.lock().unwrap().nodes = vec!["127.0.0.1:1".to_string()];
+    groups::remove_member_core(&a.state, &gid, &hex_to_account(&b_hex).unwrap()).unwrap();
+    // 除去は確定し、悲観的 pending が残る(ここでクラッシュしても再配布される)。
+    assert!(
+        a.state
+            .app_data
+            .lock()
+            .unwrap()
+            .pending_seed_groups
+            .iter()
+            .any(|p| p.group_hex == ghex),
+        "配送不能でも悲観的 pending が残る"
+    );
+
+    // ノード復帰 → 再配布 → C に新しい名簿(B 抜き)が届く。
+    a.state.app_data.lock().unwrap().nodes = vec![node.clone()];
+    for _ in 0..5 {
+        process_pending_seed_distributions(&a.state);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    poll_messages_core(&c.state).unwrap();
+    let c_members = with_client(&c.state, |cl| Ok(cl.group_members(&gid))).unwrap();
+    assert_eq!(
+        c_members.iter().filter(|m| m.account == hex_to_account(&b_hex).unwrap()).count(),
+        0,
+        "再配布で残ったメンバーに新しい名簿が伝播する"
+    );
+    assert!(
+        !c_members.is_empty(),
+        "C はグループに残っている"
+    );
+}
+
+/// 通常の成功経路では除去後に pending が残らない(クリアされる)。
+#[test]
+fn group_removal_clears_pending_on_success() {
+    let node = start_node();
+    let a = device("grmclear-a", &node);
+    let b = device("grmclear-b", &node);
+    let _a_hex = create_account(&a, &node, "ClearA");
+    let b_hex = create_account(&b, &node, "ClearB");
+    let (gid, ghex) = accepted_group(&a, &b, &b_hex);
+    groups::remove_member_core(&a.state, &gid, &hex_to_account(&b_hex).unwrap()).unwrap();
+    assert!(
+        a.state
+            .app_data
+            .lock()
+            .unwrap()
+            .pending_seed_groups
+            .iter()
+            .all(|p| p.group_hex != ghex),
+        "全部届いたら pending はクリアされる"
+    );
+}
+
+
+#[test]
+fn embedded_node_deny_reconcile_runs_once_even_without_diff() {
+    // ジャーナルには隔離状態が残っているが、実行時の拒否ルールは空(再起動後)の
+    // 状態では、購読 ModList から計算した空ルールとの差分は無い。それでも初回の
+    // reconcile が走り、保管済みオブジェクトが配信へ戻ることを確かめる。
+    let node_addr = start_node();
+    let d = device("deny-reconcile", &node_addr);
+    let journal = d.dir.join("embedded-node-journal.bin");
+    let t = now();
+    let account = [7u8; 32];
+    let mut post_key = account.to_vec();
+    post_key.extend_from_slice(&[1u8; 24]);
+    {
+        let mut node = kamelio_delivery::journal::open_node(&journal, t).unwrap();
+        node.put_object(
+            kamelio_net::protocol::objkind::POST,
+            &post_key,
+            1,
+            b"restored".to_vec(),
+            t + 86400,
+            t,
+            true,
+        )
+        .unwrap();
+        let restored = node.set_denied_prefixes(vec![account.to_vec()], t);
+        assert!(restored.is_empty());
+    }
+    let mut node = kamelio_delivery::journal::open_node(&journal, t + 1).unwrap();
+    assert!(node
+        .objects
+        .get(kamelio_net::protocol::objkind::POST, &post_key, t + 1)
+        .is_none());
+    let server = std::sync::Arc::new(kamelio_net::server::NodeServer::new(node));
+    *d.state.hosting_server.lock().unwrap() = Some(std::sync::Arc::clone(&server));
+    d.state.app_data.lock().unwrap().node_hosting = true;
+
+    moderation::apply_embedded_node_deny(&d.state);
+    let node = server.node();
+    assert_eq!(
+        node.lock()
+            .unwrap()
+            .objects
+            .get(kamelio_net::protocol::objkind::POST, &post_key, t + 2)
+            .map(|(_, bytes)| bytes),
+        Some(b"restored".to_vec())
+    );
 }

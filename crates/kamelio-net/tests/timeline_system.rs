@@ -104,3 +104,61 @@ fn verified_timeline_over_tcp() {
     assert_eq!(timeline2.len(), 3, "forged post excluded: {timeline2:?}");
     assert!(!timeline2.iter().any(|(_, _, c)| c.contains("fake")));
 }
+
+
+#[test]
+fn unquarantined_listed_post_is_reindexed_by_lock_free_helper() {
+    // 拒否解除の再走査は set_denied_* のロック内では行われず、材料を集めた後の
+    // kamelio-net ヘルパーが署名を確かめて索引へ戻す回帰テスト。
+    let now = now_secs();
+    let alice_account = Account::create(now).unwrap();
+    let mut alice = Client::new(alice_account.account, 4, 4);
+    let aid = alice.account().account_id();
+    let dev = alice.account().device().device_id();
+    let exp = now + 86400;
+
+    let devices = alice.account().initial_device_list(now, 30 * 86400);
+    let devices = kamelio_core::objects::SignedObject::sign(devices, alice.account().root().signing_key())
+        .unwrap()
+        .encode_envelope()
+        .unwrap();
+    let post = alice.publish_post("restored listed post", "listed", now).unwrap();
+    let post_key = social::post_key(&aid, &dev, 1);
+
+    let mut node = MailboxNode::new();
+    node.put_object(
+        social::kinds::ROOT_KEY,
+        &aid,
+        1,
+        alice.account().root().verifying_key().to_bytes(),
+        exp,
+        now,
+        true,
+    )
+    .unwrap();
+    node.put_object(social::kinds::DEVICE_LIST, &aid, 1, devices, exp, now, false)
+        .unwrap();
+    node.put_object(social::kinds::POST, &post_key, 1, post, exp, now, true)
+        .unwrap();
+    // 起動時の再構築では隔離中の投稿を索引に入れない状態を作る。
+    let quarantined = node.set_denied_prefixes(vec![aid.to_vec()], now);
+    assert!(quarantined.is_empty());
+    let server = NodeServer::new(node);
+    let node = server.node();
+
+    let restored = {
+        let mut n = node.lock().unwrap();
+        assert!(n.list_recent(None, now + 1).is_empty());
+        n.set_denied_prefixes(Vec::new(), now + 1)
+    };
+    assert_eq!(restored, vec![post_key.clone()]);
+    // ロックを解放した後のヘルパーを呼ぶまでは索引へ戻らない。
+    assert!(node.lock().unwrap().list_recent(None, now + 1).is_empty());
+    kamelio_net::reindex_restored_posts(&node, &restored);
+    assert!(node
+        .lock()
+        .unwrap()
+        .list_recent(None, now + 1)
+        .iter()
+        .any(|(key, _)| *key == post_key));
+}

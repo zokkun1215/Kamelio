@@ -75,7 +75,9 @@ pub(crate) fn sync_round(
     };
     let mut devs: Vec<DevQuery> = Vec::new();
     for author_hex in authors {
-        let Some(setup) = setups.get(author_hex) else { continue };
+        let Some(setup) = setups.get(author_hex) else {
+            continue;
+        };
         for (entry, _vk) in &setup.devices {
             let device_id = entry.device_id;
             let device_hex = hex_encode(&device_id);
@@ -86,9 +88,15 @@ pub(crate) fn sync_round(
             let prefix = [&setup.account[..], &device_id[..]].concat();
             // 前回の続きは同期位置から、起点探しは最初から(従来と同じ)。
             let (start, max_pages) = if existing.search_below == 0 {
-                ([&prefix[..], &existing.next_key.to_be_bytes()[..]].concat(), 2)
+                (
+                    [&prefix[..], &existing.next_key.to_be_bytes()[..]].concat(),
+                    2,
+                )
             } else {
-                ([&prefix[..], &0u64.to_be_bytes()[..]].concat(), MAX_LIST_PAGES)
+                (
+                    [&prefix[..], &0u64.to_be_bytes()[..]].concat(),
+                    MAX_LIST_PAGES,
+                )
             };
             devs.push(DevQuery {
                 author_hex: author_hex.clone(),
@@ -134,7 +142,11 @@ pub(crate) fn sync_round(
         }
         if let Some(setup) = setups.get(&dq.author_hex) {
             for &k in &window {
-                want_keys.push(kamelio_client::social::post_key(&setup.account, &dq.device_id, k));
+                want_keys.push(kamelio_client::social::post_key(
+                    &setup.account,
+                    &dq.device_id,
+                    k,
+                ));
             }
         }
         windows.insert((dq.author_hex.clone(), dq.device_hex.clone()), window);
@@ -155,8 +167,11 @@ pub(crate) fn sync_round(
         obj.verify(vk).ok()?;
         (obj.payload.author_id == author && obj.payload.device_id == device).then_some(obj)
     };
-    let (posts, posts_incomplete) =
-        conns.fetch_objects_verified(kamelio_net::protocol::objkind::POST, &want_keys, &key_verify);
+    let (posts, posts_incomplete) = conns.fetch_objects_verified(
+        kamelio_net::protocol::objkind::POST,
+        &want_keys,
+        &key_verify,
+    );
 
     // ---- フェーズ C2: 著者の ModFlag の取得・署名検証 ----
     let mod_flags = prefetch_mod_flags(state, &mut conns, authors, &setups, now);
@@ -180,7 +195,14 @@ pub(crate) fn sync_round(
         if let Some(p) = profiles.get(author_hex) {
             sync.profile = Some(p.clone());
         }
-        sync.valid_devices = Some(setup.list.devices.iter().map(|d| hex_encode(&d.device_id)).collect());
+        sync.valid_devices = Some(
+            setup
+                .list
+                .devices
+                .iter()
+                .map(|d| hex_encode(&d.device_id))
+                .collect(),
+        );
         sync.entries = setup.list.devices.clone();
         for (entry, vk) in &setup.devices {
             let device_id = entry.device_id;
@@ -190,13 +212,17 @@ pub(crate) fn sync_round(
             let check = |b: &[u8]| -> Option<SignedObject<PublicPost>> {
                 let obj = SignedObject::<PublicPost>::decode_envelope(b).ok()?;
                 obj.verify(vk).ok()?;
-                (obj.payload.author_id == account && obj.payload.device_id == device_id).then_some(obj)
+                (obj.payload.author_id == account && obj.payload.device_id == device_id)
+                    .then_some(obj)
             };
             let lkey = (author_hex.clone(), device_hex.clone());
             let window = windows.get(&lkey).cloned().unwrap_or_default();
-            let mut memo: HashMap<u64, Result<Option<SignedObject<PublicPost>>, ()>> = HashMap::new();
+            let mut memo: HashMap<u64, Result<Option<SignedObject<PublicPost>>, ()>> =
+                HashMap::new();
             let posts_ref = &posts;
-            let mut fetch = move |conns: &mut NodeConns, k: u64| -> Result<Option<SignedObject<PublicPost>>, ()> {
+            let mut fetch = move |conns: &mut NodeConns,
+                                  k: u64|
+                  -> Result<Option<SignedObject<PublicPost>>, ()> {
                 memo.entry(k)
                     .or_insert_with(|| {
                         if window.contains(&k) {
@@ -224,7 +250,11 @@ pub(crate) fn sync_round(
                     sync.cursors.push(existing);
                     continue;
                 };
-                let seqs: Vec<u64> = seqs.iter().copied().filter(|&k| k >= existing.next_key).collect();
+                let seqs: Vec<u64> = seqs
+                    .iter()
+                    .copied()
+                    .filter(|&k| k >= existing.next_key)
+                    .collect();
                 (existing, seqs)
             } else {
                 // 起点探し(ロジックは従来と同じ)。
@@ -236,7 +266,12 @@ pub(crate) fn sync_round(
                 let mut start_key = None;
                 let mut last_scanned = None;
                 let mut exhausted = false;
-                for (attempts, &k) in seqs.iter().rev().filter(|&&k| k < cur.search_below).enumerate() {
+                for (attempts, &k) in seqs
+                    .iter()
+                    .rev()
+                    .filter(|&&k| k < cur.search_below)
+                    .enumerate()
+                {
                     if verified >= INITIAL_BACKFILL {
                         break;
                     }
@@ -266,10 +301,16 @@ pub(crate) fn sync_round(
                     }
                     None => continue,
                 }
-                let cands: Vec<u64> = seqs.iter().copied().filter(|&k| k >= cur.next_key).collect();
+                let cands: Vec<u64> = seqs
+                    .iter()
+                    .copied()
+                    .filter(|&k| k >= cur.next_key)
+                    .collect();
                 (cur, cands)
             };
-            let accepted = advance_feed(&mut cur, &candidates, MAX_SYNC_PER_DEVICE, |k| fetch(&mut conns, k));
+            let accepted = advance_feed(&mut cur, &candidates, MAX_SYNC_PER_DEVICE, |k| {
+                fetch(&mut conns, k)
+            });
             for (key, p) in accepted {
                 sync.posts.push(CachedPost {
                     id: hex_encode(&p.post_id),
@@ -289,63 +330,232 @@ pub(crate) fn sync_round(
     out
 }
 
+/// ModFlag の端末検証失敗が内容アドレスの鍵ごとに negative cache できるか。
+/// 端末リスト文脈の失敗は、端末リスト更新後に成功しうるので残さない。
+fn mod_flag_verify_failure_is_permanent(
+    error: kamelio_client::moderation::ModFlagVerifyError,
+) -> bool {
+    matches!(
+        error,
+        kamelio_client::moderation::ModFlagVerifyError::InvalidObject
+    )
+}
+
 /// フェーズ C2: 直接フォロー中の著者が公開した ModFlag を取り、端末リストで署名検証する。
 /// フラグ自体は不変なので、ここで確かめたものは以後の表示判定に使える。
+///
+/// ここでの件数・バイト数はプロトコルの保持上限ではなく、1 回の同期で使う
+/// CPU/帯域の硬い予算。内容から不正と確定した不変オブジェクトの鍵は
+/// セッション内で negative cache し、次の同期で再検証しない。
 fn prefetch_mod_flags(
-    _state: &AppState,
+    state: &AppState,
     conns: &mut NodeConns,
     authors: &[String],
     setups: &HashMap<String, AuthorSetup>,
     now: u64,
 ) -> HashMap<String, Vec<StoredModFlag>> {
+    const MAX_NEGATIVE_MOD_FLAG_KEYS: usize = 8192;
+    const MAX_NEGATIVE_MOD_FLAG_NODE_KEYS: usize = 8192;
+    const MAX_NEGATIVE_MOD_FLAG_CONTEXT_KEYS: usize = 8192;
+
     let mut out: HashMap<String, Vec<StoredModFlag>> = HashMap::new();
+    let mut round_budget = kamelio_client::moderation::ModFlagFetchBudget::for_round();
     for author_hex in authors {
-        let Some(setup) = setups.get(author_hex) else { continue };
+        if round_budget.exhausted() {
+            break;
+        }
+        let Some(setup) = setups.get(author_hex) else {
+            continue;
+        };
+
+        // 既に検証して保持している鍵と、内容から一意に不正と確定した鍵は取り直さない。
+        // 端末リスト文脈の失敗はここに入れない(更新後に再検証する)。
+        let mut skip_keys: HashSet<Vec<u8>> = HashSet::new();
+        if let Ok(d) = state.app_data.lock() {
+            for f in d.mod_flags.iter().filter(|f| f.author_hex == *author_hex) {
+                if let Some(key) = hex_decode(&f.key) {
+                    if key.len() == kamelio_client::moderation::MOD_FLAG_KEY_LEN {
+                        skip_keys.insert(key);
+                    }
+                }
+            }
+        }
+        if let Ok(bad) = state.mod_flag_bad_keys.lock() {
+            skip_keys.extend(bad.iter().cloned());
+        }
+        // 端末リスト文脈の失敗は、この端末リスト版の間だけ再検証しない。
+        // 端末が追加・失効されて版が進めば skip 対象から外れ、1 回だけ確かめ直す。
+        if let Ok(bad) = state.mod_flag_context_bad_keys.lock() {
+            skip_keys.extend(
+                bad.iter()
+                    .filter(|(_, version)| **version == setup.list.version)
+                    .map(|(key, _)| key.clone()),
+            );
+        }
+
+        let mut account_budget = kamelio_client::moderation::ModFlagFetchBudget::for_account();
         let mut objects: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
+        let mut bad_keys = Vec::new();
+        let mut context_bad_keys = Vec::new();
         // フラグは通常ほとんど無い。応答した最大 2 ノードの和集合を取る。
         let mut answered = 0usize;
         for i in 0..conns.addrs.len() {
-            if answered >= 2 { break; }
+            if answered >= 2 || account_budget.exhausted() || round_budget.exhausted() {
+                break;
+            }
+            let addr = conns.addrs[i].clone();
+            // ノード固有の不正(内容アドレスに合わない応答)は、そのノードへの再取得だけを止める。
+            let mut node_skip_keys = skip_keys.clone();
+            if let Ok(bad) = state.mod_flag_node_bad_keys.lock() {
+                if let Some(keys) = bad.get(&addr) {
+                    node_skip_keys.extend(keys.iter().cloned());
+                }
+            }
             let Some(c) = conns.get(i) else { continue };
-            match kamelio_client::moderation::fetch_mod_flag_objects(c, &setup.account) {
-                Ok(items) => {
-                    if !items.is_empty() || answered == 0 {
+            match kamelio_client::moderation::fetch_mod_flag_objects_limited_report(
+                c,
+                &setup.account,
+                &node_skip_keys,
+                &mut account_budget,
+                &mut round_budget,
+            ) {
+                Ok(report) => {
+                    // 予算超過で応答本文を読み捨てずに切断した場合は、フレーム境界へ
+                    // 再同期できない。この回の後続取得で同じ接続を使わない。
+                    if report.transport_broken {
+                        conns.mark_failed(i);
+                    }
+                    if !report.objects.is_empty() || answered == 0 {
                         answered += 1;
                     }
-                    for (key, _version, bytes) in items {
-                        objects.entry(key).or_insert(bytes);
+                    for key in report.invalid_object_keys {
+                        skip_keys.insert(key.clone());
+                        bad_keys.push(key);
+                    }
+                    if !report.invalid_node_keys.is_empty() {
+                        if let Ok(mut bad) = state.mod_flag_node_bad_keys.lock() {
+                            let mut total: usize =
+                                bad.values().map(std::collections::HashSet::len).sum();
+                            for key in report.invalid_node_keys {
+                                if total >= MAX_NEGATIVE_MOD_FLAG_NODE_KEYS {
+                                    break;
+                                }
+                                if bad.entry(addr.clone()).or_default().insert(key) {
+                                    total += 1;
+                                }
+                            }
+                        }
+                    }
+                    for (key, _version, bytes) in report.objects {
+                        // 内容アドレスなので、検証済みの同じ鍵を別ノードから取り直す必要はない。
+                        skip_keys.insert(key.clone());
+                        // 2 ノード和集合では、鍵と内容ハッシュの合わない bytes を
+                        // 先に入れてしまうと後続ノードの正しいオブジェクトを poison する。
+                        // クライアント層でも弾くが、ここでも照合して不正な先入れを残さない。
+                        if key.get(32..) == Some(&kamelio_crypto::hash::sha256(&bytes)[..]) {
+                            objects.entry(key).or_insert(bytes);
+                        }
                     }
                 }
                 Err(_) => conns.mark_failed(i),
             }
         }
-        if objects.is_empty() { continue; }
+        if objects.is_empty() {
+            if !bad_keys.is_empty() {
+                if let Ok(mut bad) = state.mod_flag_bad_keys.lock() {
+                    for key in bad_keys {
+                        if bad.len() >= MAX_NEGATIVE_MOD_FLAG_KEYS {
+                            break;
+                        }
+                        bad.insert(key);
+                    }
+                }
+            }
+            continue;
+        }
+
         let mut flags = Vec::new();
         for (key, bytes) in objects {
-            if flags.len() >= MAX_STORED_MOD_FLAGS_PER_ACCOUNT { break; }
-            let Ok(obj) = SignedObject::<ModFlag>::decode_envelope(&bytes) else { continue };
-            if kamelio_client::moderation::verify_mod_flag_with_device_list(
+            if flags.len() >= MAX_STORED_MOD_FLAGS_PER_ACCOUNT {
+                break;
+            }
+            // 内容から一意に決まる不正だけを negative cache する。端末リストに
+            // 端末が無い・まだ有効でない等の失敗は、端末リスト更新後に再検証する。
+            let Ok(obj) = SignedObject::<ModFlag>::decode_envelope(&bytes) else {
+                bad_keys.push(key);
+                continue;
+            };
+            let device_id = match kamelio_client::moderation::verify_mod_flag_with_device_list(
                 &obj,
                 &setup.account,
                 &setup.list,
                 now,
-            )
-            .is_err()
-            {
+            ) {
+                Ok(device_id) => device_id,
+                Err(error) => {
+                    if mod_flag_verify_failure_is_permanent(error) {
+                        bad_keys.push(key);
+                    } else {
+                        context_bad_keys.push((key, setup.list.version));
+                    }
+                    continue;
+                }
+            };
+            let f = &obj.payload;
+            let expected = kamelio_client::moderation::mod_flag_key(&setup.account, &bytes);
+            if !f.target_kind.is_known() || expected.as_slice() != key.as_slice() {
+                bad_keys.push(key);
                 continue;
             }
-            let f = &obj.payload;
-            if !f.target_kind.is_known() { continue; }
-            let expected = kamelio_client::moderation::mod_flag_key(&setup.account, &bytes);
-            if expected.as_slice() != key.as_slice() { continue; }
             flags.push(StoredModFlag {
                 key: hex_encode(&key),
                 author_hex: hex_encode(&setup.account),
+                device_hex: hex_encode(&device_id),
                 target_kind: f.target_kind.as_str().to_string(),
                 target_hex: hex_encode(&f.target),
                 category: f.category,
                 created_at: f.created_at,
             });
+        }
+        if !bad_keys.is_empty() {
+            if let Ok(mut bad) = state.mod_flag_bad_keys.lock() {
+                // 負の記憶も有界にする。満杯でも同期予算自体は別にあるため、
+                // ここでは新しい鍵を諦めるだけにする(既存の記憶を追い出さない)。
+                for key in bad_keys {
+                    if bad.len() >= MAX_NEGATIVE_MOD_FLAG_KEYS {
+                        break;
+                    }
+                    bad.insert(key);
+                }
+            }
+        }
+        if !context_bad_keys.is_empty() {
+            if let Ok(mut bad) = state.mod_flag_context_bad_keys.lock() {
+                // 同じ著者の古い端末リスト版の記憶はもう skip に使わないので先に掃除する。
+                // 満杯のときは最も古い版を落とし、新しい失敗を必ず覚えられるようにする
+                // (覚えられないと同じ不正フラグの検証を毎回やり直す)。
+                bad.retain(|key, version| {
+                    !(key.starts_with(&setup.account) && *version < setup.list.version)
+                });
+                for (key, version) in context_bad_keys {
+                    if let Some(existing) = bad.get_mut(&key) {
+                        *existing = version;
+                        continue;
+                    }
+                    if bad.len() >= MAX_NEGATIVE_MOD_FLAG_CONTEXT_KEYS {
+                        let oldest = bad
+                            .iter()
+                            .min_by_key(|(_, version)| **version)
+                            .map(|(key, _)| key.clone());
+                        if let Some(oldest) = oldest {
+                            bad.remove(&oldest);
+                        }
+                    }
+                    if bad.len() < MAX_NEGATIVE_MOD_FLAG_CONTEXT_KEYS {
+                        bad.insert(key, version);
+                    }
+                }
+            }
         }
         if !flags.is_empty() {
             flags.sort_by_key(|f| (std::cmp::Reverse(f.created_at), f.key.clone()));
@@ -370,7 +580,9 @@ fn prefetch_device_lists(
     let mut out: HashMap<String, AuthorSetup> = HashMap::new();
     let mut missing: Vec<(String, AccountId)> = Vec::new();
     for author_hex in authors {
-        let Some(account) = hex_to_account(author_hex) else { continue };
+        let Some(account) = hex_to_account(author_hex) else {
+            continue;
+        };
         if let Some((list, rv)) = device_list_cache_hit(state, &account) {
             if now < list.expires_at {
                 insert_setup(&mut out, author_hex, account, list, rv);
@@ -398,7 +610,9 @@ fn prefetch_device_lists(
     // キャッシュにも入れておく(端末リスト以外の経路でも使う)。
     if let Ok(mut cache) = state.root_vk_cache.lock() {
         for (k, vk) in &roots {
-            let Ok(acc) = <[u8; 32]>::try_from(k.as_slice()) else { continue };
+            let Ok(acc) = <[u8; 32]>::try_from(k.as_slice()) else {
+                continue;
+            };
             if cache.len() >= ROOT_VK_CACHE_CAP && !cache.contains_key(&acc) {
                 cache.clear();
             }
@@ -430,7 +644,9 @@ fn prefetch_device_lists(
     );
     for (author_hex, account) in &missing {
         let key = account.to_vec();
-        let Some((list, hash)) = lists.get(&key) else { continue };
+        let Some((list, hash)) = lists.get(&key) else {
+            continue;
+        };
         // 巻き戻しゲート(クライアントのロック下。通らないものは採用しない)。
         if with_client(state, |c| {
             c.accept_device_list_gate(account, list.version, *hash)
@@ -484,7 +700,14 @@ fn insert_setup(
         })
         .collect();
     let _ = rv;
-    out.insert(author_hex.to_string(), AuthorSetup { account, list, devices });
+    out.insert(
+        author_hex.to_string(),
+        AuthorSetup {
+            account,
+            list,
+            devices,
+        },
+    );
 }
 
 /// フェーズ A 補助: プロフィールの一括取得(表示名・アバター用)。
@@ -527,13 +750,18 @@ fn prefetch_profiles(
     );
     let mut out = HashMap::new();
     for (author_hex, account) in targets {
-        let Some(p) = profiles.get(account.as_slice()) else { continue };
+        let Some(p) = profiles.get(account.as_slice()) else {
+            continue;
+        };
         out.insert(
             author_hex,
             (
                 p.display_name.chars().take(MAX_PROFILE_CHARS).collect(),
                 p.bio.chars().take(MAX_PROFILE_CHARS).collect(),
-                p.avatar_ref.clone().filter(|r| media::is_image_ref(r)).unwrap_or_default(),
+                p.avatar_ref
+                    .clone()
+                    .filter(|r| media::is_image_ref(r))
+                    .unwrap_or_default(),
             ),
         );
     }
@@ -592,20 +820,21 @@ fn prefetch_listings(
                     conn_dead = true;
                     break;
                 };
-                let results = match c.list_objects_multi(kamelio_net::protocol::objkind::POST, &items) {
-                    Ok(r) => r,
-                    Err(kamelio_net::client::NetError::NodeError(_)) => {
-                        // マルチ列挙を知らない古いノード。従来の単発列挙に切り替える
-                        // (集めた分はマージ済みで、重複は集合が潰す)。
-                        restart_legacy = true;
-                        break;
-                    }
-                    Err(_) => {
-                        conns.mark_failed(i);
-                        conn_dead = true;
-                        break;
-                    }
-                };
+                let results =
+                    match c.list_objects_multi(kamelio_net::protocol::objkind::POST, &items) {
+                        Ok(r) => r,
+                        Err(kamelio_net::client::NetError::NodeError(_)) => {
+                            // マルチ列挙を知らない古いノード。従来の単発列挙に切り替える
+                            // (集めた分はマージ済みで、重複は集合が潰す)。
+                            restart_legacy = true;
+                            break;
+                        }
+                        Err(_) => {
+                            conns.mark_failed(i);
+                            conn_dead = true;
+                            break;
+                        }
+                    };
                 node_answered = true;
                 if results.len() != batch.len() {
                     // 形の合わない応答は信用しない。
@@ -697,4 +926,20 @@ fn prefetch_listings(
         .into_iter()
         .map(|(k, set)| (k, set.into_iter().collect()))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn device_list_context_mod_flag_failure_is_not_negative_cached() {
+        use kamelio_client::moderation::ModFlagVerifyError;
+        assert!(!mod_flag_verify_failure_is_permanent(
+            ModFlagVerifyError::DeviceListContext
+        ));
+        assert!(mod_flag_verify_failure_is_permanent(
+            ModFlagVerifyError::InvalidObject
+        ));
+    }
 }

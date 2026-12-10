@@ -58,6 +58,9 @@ pub const CHALLENGE_TTL_SECS: u64 = 60;
 /// メールボックスごとの上限(1024)だけでは 10 万メールボックス × 1024 件で
 /// 数 GiB を恒久占有されうるため、全体上限と期限切れ一括掃除を併用する。
 pub const MAX_TOTAL_CONSUMED: usize = 65_536;
+/// 配信拒否の解除 1 回で署名を検証し直す投稿数の上限。
+/// 通常の put/backlog の取り込みと同じく、ロックの外で少しずつ確かめる。
+pub const RESTORED_REINDEX_CAP: usize = 64;
 
 #[derive(Debug, PartialEq)]
 pub enum DeliveryError {
@@ -159,7 +162,9 @@ impl Mailbox {
     fn shrink_envelopes(&mut self) {
         if self.envelopes.is_empty() {
             self.envelopes = Vec::new();
-        } else if self.envelopes.capacity() > 16 && self.envelopes.len() * 4 < self.envelopes.capacity() {
+        } else if self.envelopes.capacity() > 16
+            && self.envelopes.len() * 4 < self.envelopes.capacity()
+        {
             self.envelopes.shrink_to_fit();
         }
     }
@@ -280,6 +285,23 @@ pub struct ListedBacklog {
     pub more: bool,
 }
 
+/// 隔離から配信へ戻った投稿の、ロック外での署名検証に必要な材料。
+pub struct RestoredPost {
+    pub key: Vec<u8>,
+    pub object: Vec<u8>,
+    /// 「みんなの投稿」へ入れる必要がある場合だけ Some(既に索引済みなら None)。
+    pub listed: Option<([u8; 32], u64)>,
+    /// 反応の索引へ入れる必要があるか(既に取り込み済みなら false)。
+    pub reacts: bool,
+}
+
+/// 同じ著者の復帰候補。ルート鍵・端末リストは著者ごとに 1 回だけ検証する。
+pub struct RestoredAuthorBacklog {
+    pub root: Vec<u8>,
+    pub devices: Vec<u8>,
+    pub posts: Vec<RestoredPost>,
+}
+
 impl Default for MailboxNode {
     fn default() -> Self {
         Self::new()
@@ -367,8 +389,14 @@ pub fn routable_discovered_addr(addr: &str) -> bool {
     if !is_ip_literal && !lower.contains('.') {
         return false;
     }
-    const LOCAL_SUFFIXES: [&str; 6] =
-        [".internal", ".lan", ".home.arpa", ".localdomain", ".intranet", ".home"];
+    const LOCAL_SUFFIXES: [&str; 6] = [
+        ".internal",
+        ".lan",
+        ".home.arpa",
+        ".localdomain",
+        ".intranet",
+        ".home",
+    ];
     if LOCAL_SUFFIXES.iter().any(|s| lower.ends_with(s)) {
         return false;
     }
@@ -516,8 +544,7 @@ impl MailboxNode {
         }
         if self.mailboxes.contains_key(mailbox_id) {
             // 上書き: 旧 delete 鍵の証明が必須。
-            let (challenge, expiry, proof) =
-                overwrite_proof.ok_or(DeliveryError::ProofInvalid)?;
+            let (challenge, expiry, proof) = overwrite_proof.ok_or(DeliveryError::ProofInvalid)?;
             // 証明は新しいケイパビリティに束縛される(経路上での差し替え・
             // 削除要求の証明の流用による乗っ取りを防ぐ)。
             let req = ProofRequest::RegisterOverwrite {
@@ -594,7 +621,14 @@ impl MailboxNode {
                 continue;
             }
             added += 1;
-            self.peers.insert(a, PeerInfo { seen_at: now, added_at: now, ..PeerInfo::default() });
+            self.peers.insert(
+                a,
+                PeerInfo {
+                    seen_at: now,
+                    added_at: now,
+                    ..PeerInfo::default()
+                },
+            );
         }
         self.bound_peers();
     }
@@ -630,9 +664,15 @@ impl MailboxNode {
     /// つながらなかった。未確認のものは 2 回、確認済みのものは続けて 6 回で外す
     /// (運用者の指定は外さない)。外したものはしばらく告知されても受け付けない。
     pub fn peer_unreachable(&mut self, addr: &str, now: u64) {
-        let Some(p) = self.peers.get_mut(addr) else { return };
+        let Some(p) = self.peers.get_mut(addr) else {
+            return;
+        };
         p.fails = p.fails.saturating_add(1);
-        let limit = if p.verified_at > 0 { PEER_FAILS_VERIFIED } else { PEER_FAILS_UNVERIFIED };
+        let limit = if p.verified_at > 0 {
+            PEER_FAILS_VERIFIED
+        } else {
+            PEER_FAILS_UNVERIFIED
+        };
         if !p.trusted && p.fails >= limit {
             self.peers.remove(addr);
             if self.rejected_peers.len() >= MAX_REJECTED_PEERS {
@@ -641,8 +681,10 @@ impl MailboxNode {
                     self.rejected_peers.clear();
                 }
             }
-            self.rejected_peers
-                .insert(addr.to_ascii_lowercase(), now.saturating_add(REJECTED_PEER_TTL_SECS));
+            self.rejected_peers.insert(
+                addr.to_ascii_lowercase(),
+                now.saturating_add(REJECTED_PEER_TTL_SECS),
+            );
         }
     }
 
@@ -663,7 +705,12 @@ impl MailboxNode {
         if unverified.len() > MAX_UNVERIFIED_PEERS {
             let mut keyed: Vec<(u64, String)> = unverified
                 .into_iter()
-                .map(|a| (u64::from_le_bytes(kamelio_crypto::rng::random_bytes::<8>()), a))
+                .map(|a| {
+                    (
+                        u64::from_le_bytes(kamelio_crypto::rng::random_bytes::<8>()),
+                        a,
+                    )
+                })
                 .collect();
             keyed.sort_unstable();
             for (_, a) in keyed.into_iter().skip(MAX_UNVERIFIED_PEERS) {
@@ -702,10 +749,20 @@ impl MailboxNode {
                 .peers
                 .iter()
                 .filter(|(a, p)| !p.listed() && is_onion_addr(a))
-                .map(|(a, _)| (u64::from_le_bytes(kamelio_crypto::rng::random_bytes::<8>()), a))
+                .map(|(a, _)| {
+                    (
+                        u64::from_le_bytes(kamelio_crypto::rng::random_bytes::<8>()),
+                        a,
+                    )
+                })
                 .collect();
             onions.sort_unstable();
-            out.extend(onions.into_iter().take(MAX_UNVERIFIED_LISTED).map(|(_, a)| a.clone()));
+            out.extend(
+                onions
+                    .into_iter()
+                    .take(MAX_UNVERIFIED_LISTED)
+                    .map(|(_, a)| a.clone()),
+            );
         }
         out
     }
@@ -731,12 +788,23 @@ impl MailboxNode {
             .peers
             .iter()
             .filter(|(a, p)| !p.listed() && usable(a))
-            .map(|(a, _)| (u64::from_le_bytes(kamelio_crypto::rng::random_bytes::<8>()), a))
+            .map(|(a, _)| {
+                (
+                    u64::from_le_bytes(kamelio_crypto::rng::random_bytes::<8>()),
+                    a,
+                )
+            })
             .collect();
         u.sort();
         (
-            v.into_iter().take(verified).map(|(_, a)| a.clone()).collect(),
-            u.into_iter().take(unverified).map(|(_, a)| a.clone()).collect(),
+            v.into_iter()
+                .take(verified)
+                .map(|(_, a)| a.clone())
+                .collect(),
+            u.into_iter()
+                .take(unverified)
+                .map(|(_, a)| a.clone())
+                .collect(),
         )
     }
 
@@ -881,7 +949,14 @@ impl MailboxNode {
         proof: &[u8; HMAC_LEN],
         now: u64,
     ) -> DeliveryResult<Vec<Envelope>> {
-        self.verify(mailbox_id, challenge, expiry, proof, &ProofRequest::Read, now)?;
+        self.verify(
+            mailbox_id,
+            challenge,
+            expiry,
+            proof,
+            &ProofRequest::Read,
+            now,
+        )?;
         let mbox = self
             .mailboxes
             .get_mut(mailbox_id)
@@ -928,7 +1003,14 @@ impl MailboxNode {
         if envelope_ids.len() > MAX_IDS_PER_REQUEST {
             return Err(DeliveryError::CapacityExceeded);
         }
-        self.verify(mailbox_id, challenge, expiry, proof, &ProofRequest::Ack(envelope_ids), now)?;
+        self.verify(
+            mailbox_id,
+            challenge,
+            expiry,
+            proof,
+            &ProofRequest::Ack(envelope_ids),
+            now,
+        )?;
         self.remove_envelopes(mailbox_id, envelope_ids)
     }
 
@@ -945,15 +1027,18 @@ impl MailboxNode {
         if envelope_ids.len() > MAX_IDS_PER_REQUEST {
             return Err(DeliveryError::CapacityExceeded);
         }
-        self.verify(mailbox_id, challenge, expiry, proof, &ProofRequest::Delete(envelope_ids), now)?;
+        self.verify(
+            mailbox_id,
+            challenge,
+            expiry,
+            proof,
+            &ProofRequest::Delete(envelope_ids),
+            now,
+        )?;
         self.remove_envelopes(mailbox_id, envelope_ids)
     }
 
-    fn remove_envelopes(
-        &mut self,
-        mailbox_id: &[u8],
-        ids: &[[u8; 32]],
-    ) -> DeliveryResult<usize> {
+    fn remove_envelopes(&mut self, mailbox_id: &[u8], ids: &[[u8; 32]]) -> DeliveryResult<usize> {
         let mbox = self
             .mailboxes
             .get_mut(mailbox_id)
@@ -1044,7 +1129,10 @@ impl MailboxNode {
             // 登録は同期を確かめてから応答する(失うと公開 ID が再起動後に未登録に戻り、
             // 第三者が先に登録して乗っ取れる)。ただし同期はノードのロック下で行わず、
             // 札を渡して、呼び出し側(サーバ)がロックを手放してから待つ。
-            match j.append(&crate::journal::Record::Mailbox { id: mailbox_id, caps }) {
+            match j.append(&crate::journal::Record::Mailbox {
+                id: mailbox_id,
+                caps,
+            }) {
                 Ok(()) => self.sync_ticket = Some(j.ticket()),
                 Err(_) => {
                     // 記録できない登録は受け付けない(メモリ上の変更も取り消す)。
@@ -1180,10 +1268,13 @@ impl MailboxNode {
             if object.as_slice() != DELETED_MARKER {
                 return Err(DeliveryError::ProofInvalid);
             }
-            let stored = self
-                .objects
-                .stored(kind, key)
-                .map(|o| (o.version, o.object.as_slice() == DELETED_MARKER, o.expires_at));
+            let stored = self.objects.stored(kind, key).map(|o| {
+                (
+                    o.version,
+                    o.object.as_slice() == DELETED_MARKER,
+                    o.expires_at,
+                )
+            });
             match stored {
                 // 既に保管中の印の再 put(期限の延長だけ)は確かめ直さない(再起動で削除の索引から
                 // 外れても、著者が印を延長できるように)。
@@ -1223,7 +1314,10 @@ impl MailboxNode {
                 && !self.reactions.author_deleted(key)
                 && self.objects.stored(kind, key).is_some_and(|o| o.version != 1 && o.object == object)
                 && kamelio_core::objects::SignedObject::<kamelio_core::objects::PublicPost>::decode_envelope(&object).is_ok();
-            if let Err(e) = self.objects.put_immutable(kind, key, version, object, expires_at, now) {
+            if let Err(e) = self
+                .objects
+                .put_immutable(kind, key, version, object, expires_at, now)
+            {
                 if let Some((v, exp)) = revert {
                     self.objects.restore_meta(kind, key, v, exp);
                 }
@@ -1234,7 +1328,10 @@ impl MailboxNode {
                     self.objects.restore_meta(kind, key, 1, e);
                 }
             }
-        } else if let Err(e) = self.objects.put(kind, key, version, object, expires_at, now) {
+        } else if let Err(e) = self
+            .objects
+            .put(kind, key, version, object, expires_at, now)
+        {
             if let Some((v, exp)) = revert {
                 self.objects.restore_meta(kind, key, v, exp);
             }
@@ -1268,7 +1365,10 @@ impl MailboxNode {
             return;
         }
         if let Some(j) = self.journal.as_mut() {
-            let _ = j.append(&crate::journal::Record::Remove { mailbox: mailbox_id, ids });
+            let _ = j.append(&crate::journal::Record::Remove {
+                mailbox: mailbox_id,
+                ids,
+            });
         }
         self.maybe_compact();
     }
@@ -1276,7 +1376,11 @@ impl MailboxNode {
     /// ジャーナルが生きているデータに比べて大きくなりすぎたら書き直す。
     fn maybe_compact(&mut self) {
         let live = self.total_bytes.saturating_add(self.objects.total_bytes());
-        if !self.journal.as_ref().is_some_and(|j| j.needs_compaction(live)) {
+        if !self
+            .journal
+            .as_ref()
+            .is_some_and(|j| j.needs_compaction(live))
+        {
             return;
         }
         if let Some(mut j) = self.journal.take() {
@@ -1287,25 +1391,40 @@ impl MailboxNode {
 
     #[cfg(test)]
     pub(crate) fn force_compact_for_test(&mut self) -> std::io::Result<()> {
-        let mut j = self.journal.take().ok_or_else(|| std::io::Error::other("no journal"))?;
+        let mut j = self
+            .journal
+            .take()
+            .ok_or_else(|| std::io::Error::other("no journal"))?;
         let r = j.compact(self);
         self.journal = Some(j);
         r
     }
 
     /// 運用者の配信拒否リストを設定する(§23.4)。キーがいずれかの接頭辞で始まる
-    /// 公開オブジェクトは、保管中のものを消し、以後の公開を拒否し、取得・一覧にも
-    /// 出さない。アカウント ID(32 バイト)を指定すればそのアカウントの公開物
+    /// 公開オブジェクトは、保管中のものを TTL の間隔離し、以後の公開を拒否し、
+    /// 取得・一覧にも出さない。拒否が解除されれば期限内のものは配信へ戻す。
+    /// アカウント ID(32 バイト)を指定すればそのアカウントの公開物
     /// (プロフィール・端末リスト・投稿など)すべて、投稿キー(56 バイト)なら 1 件。
     /// 暗号文のメールボックスはアカウントと結びつかないので対象外。
-    pub fn set_denied_prefixes(&mut self, prefixes: Vec<Vec<u8>>) {
-        self.set_denied_objects(prefixes, Vec::new());
+    #[must_use]
+    pub fn set_denied_prefixes(&mut self, prefixes: Vec<Vec<u8>>, now: u64) -> Vec<Vec<u8>> {
+        self.set_denied_objects(prefixes, Vec::new(), now)
     }
 
     /// キー接頭辞と投稿 ID の拒否リストをまとめて設定する。アカウント ID などの
     /// キー接頭辞と post_id は別名空間で、post_id は保管・公開時に投稿本文を
     /// デコードして照合する。
-    pub fn set_denied_objects(&mut self, prefixes: Vec<Vec<u8>>, post_ids: Vec<[u8; 32]>) {
+    ///
+    /// 戻り値は隔離から配信へ戻った投稿のキー。署名検証は重いのでこのメソッドでは
+    /// 行わず、呼び出し側がノードのロックを手放してから検証し、`recent_insert` /
+    /// `reaction_apply` で索引へ戻すこと(kamelio-net の `reindex_restored_posts`)。
+    #[must_use]
+    pub fn set_denied_objects(
+        &mut self,
+        prefixes: Vec<Vec<u8>>,
+        post_ids: Vec<[u8; 32]>,
+        now: u64,
+    ) -> Vec<Vec<u8>> {
         let prefixes: Vec<Vec<u8>> = prefixes
             .into_iter()
             .filter(|p| !p.is_empty() && p.len() <= crate::objects::MAX_OBJECT_KEY_LEN)
@@ -1313,28 +1432,40 @@ impl MailboxNode {
         let denied_post_ids: std::collections::HashSet<[u8; 32]> = post_ids.into_iter().collect();
         let post_id_denied = |kind: u64, object: &[u8]| {
             kind == crate::recent::kinds::POST
+                && !denied_post_ids.is_empty()
                 && kamelio_core::objects::SignedObject::<kamelio_core::objects::PublicPost>::decode_envelope(object)
                     .map(|obj| denied_post_ids.contains(&obj.payload.post_id))
                     .unwrap_or(false)
         };
-        let removed = self
-            .objects
-            .remove_matching(|kind, key, object| {
-                prefixes.iter().any(|p| key.starts_with(p)) || post_id_denied(kind, object)
-            });
-        // 消したことをジャーナルにも残す(期限 0 の更新 = 再生時に期限切れとして捨てられる)。
-        // 残さないと、拒否リストから外した後の再起動で、消したはずのものが戻る。
+        let changed = self.objects.set_quarantined_matching(|kind, key, object| {
+            prefixes.iter().any(|p| key.starts_with(p)) || post_id_denied(kind, object)
+        });
+        // 隔離から配信へ戻る投稿だけを索引へ再投入する対象にする。全件再構築は
+        // 拒否リスト更新のたびに高価な署名検証をやり直すので行わない。
+        let mut restored_posts: Vec<Vec<u8>> = changed
+            .iter()
+            .filter(|(kind, _key, version, quarantined)| {
+                *kind == crate::recent::kinds::POST && *version == 1 && !*quarantined
+            })
+            .map(|(_, key, _, _)| key.clone())
+            .collect();
+        restored_posts.retain(|key| {
+            self.objects
+                .stored(crate::recent::kinds::POST, key)
+                .is_some_and(|s| s.expires_at > now)
+        });
+        // 隔離状態の変化をジャーナルにも残す。消す方式と違い、拒否解除では
+        // 期限内のオブジェクトを配信へ戻すため、再起動の前後でも同じ隔離状態を
+        // 再現する必要がある。期限切れは再生後の通常の掃除で落ちる。
         let mut append_failed = false;
         if let Some(j) = self.journal.as_mut() {
-            for (kind, key, version) in &removed {
-                if j
-                    .append(&crate::journal::Record::ObjectMeta {
-                        kind: *kind,
-                        key,
-                        version: *version,
-                        expires_at: 0,
-                    })
-                    .is_err()
+            for (kind, key, _version, quarantined) in &changed {
+                if j.append(&crate::journal::Record::ObjectQuarantine {
+                    kind: *kind,
+                    key,
+                    quarantined: *quarantined,
+                })
+                .is_err()
                 {
                     append_failed = true;
                 }
@@ -1343,8 +1474,8 @@ impl MailboxNode {
         self.denied_post_ids = denied_post_ids;
         self.denied_prefixes = prefixes;
         if append_failed {
-            // 消した記録を書けなかった。このままクラッシュ・再起動すると消したはず
-            // のものが戻るので、肥大の条件を待たずに生きている状態だけで書き直す。
+            // 隔離状態を書けなかった。このままクラッシュ・再起動すると配信/非配信が
+            // 食い違うので、肥大の条件を待たずに生きている状態だけで書き直す。
             if let Some(mut j) = self.journal.take() {
                 let _ = j.compact(self);
                 self.journal = Some(j);
@@ -1352,6 +1483,7 @@ impl MailboxNode {
         } else {
             self.maybe_compact();
         }
+        restored_posts
     }
 
     /// 新規登録に要求する計算証明の強さ(ビット数、0 で無効)を設定する(§23.5)。
@@ -1402,27 +1534,74 @@ impl MailboxNode {
         self.recent.contains(key, created_at)
     }
 
+    /// 検証に使ったルート鍵・端末リストが、期限のある現行保管物と一致するか。
+    /// ロックの外で署名を確かめている間に、無認証 put で身元が差し替えられた
+    /// 投稿を索引へ入れないための再検査。
+    fn verification_inputs_current(
+        &self,
+        author: &[u8; 32],
+        root: &[u8],
+        devices: &[u8],
+        now: u64,
+    ) -> bool {
+        use crate::recent::kinds;
+        let live_matches = |kind: u64, expected: &[u8]| {
+            self.objects
+                .stored(kind, author)
+                .is_some_and(|s| s.expires_at > now && s.object == expected)
+        };
+        live_matches(kinds::ROOT_KEY, root) && live_matches(kinds::DEVICE_LIST, devices)
+    }
+
     /// 署名を確かめた投稿を「みんなの投稿」に載せる。保管中の中身が確かめたもの
-    /// (`object`)と同じで、拒否されていないときだけ(検証中に差し替えられたものは載せない)。
-    pub fn recent_insert(&mut self, key: &[u8], object: &[u8], author: [u8; 32], created_at: u64, now: u64) {
+    /// (`object`)と同じで、拒否されておらず、検証に使ったルート鍵・端末リストが
+    /// 現行保管物と同じときだけ(検証中に差し替えられたものは載せない)。
+    #[allow(clippy::too_many_arguments)]
+    pub fn recent_insert(
+        &mut self,
+        key: &[u8],
+        object: &[u8],
+        author: [u8; 32],
+        created_at: u64,
+        now: u64,
+        expected_root: &[u8],
+        expected_devices: &[u8],
+    ) {
         let stored = self
             .objects
             .stored(crate::recent::kinds::POST, key)
             .is_some_and(|s| s.expires_at > now && s.object == object);
-        if stored && !self.is_denied(key) {
-            self.recent
-                .insert_with_text(key, author, created_at, crate::recent::search_text(object));
+        if stored
+            && self.verification_inputs_current(&author, expected_root, expected_devices, now)
+            && !self.is_denied(key)
+            && !self.is_denied_post_object(crate::recent::kinds::POST, object)
+        {
+            self.recent.insert_with_text(
+                key,
+                author,
+                created_at,
+                crate::recent::search_text(object),
+            );
         }
     }
 
     /// 「みんなの投稿」を新しい順に 1 ページ返す((キー, 投稿時刻))。消えた・拒否された
     /// 投稿は飛ばす。
-    pub fn list_recent(&mut self, before: Option<&(u64, Vec<u8>)>, now: u64) -> Vec<(Vec<u8>, u64)> {
+    pub fn list_recent(
+        &mut self,
+        before: Option<&(u64, Vec<u8>)>,
+        now: u64,
+    ) -> Vec<(Vec<u8>, u64)> {
         self.search_recent(before, "", now)
     }
 
     /// 「みんなの投稿」のうち、本文に `query` を含むもの(新しい順に 1 ページ)。
-    pub fn search_recent(&mut self, before: Option<&(u64, Vec<u8>)>, query: &str, now: u64) -> Vec<(Vec<u8>, u64)> {
+    pub fn search_recent(
+        &mut self,
+        before: Option<&(u64, Vec<u8>)>,
+        query: &str,
+        now: u64,
+    ) -> Vec<(Vec<u8>, u64)> {
         let objects = &self.objects;
         let denied = &self.denied_prefixes;
         self.recent.search(before, query, |k| {
@@ -1464,22 +1643,42 @@ impl MailboxNode {
                 if !c.more && now < c.at.saturating_add(RECHECK_SECS) {
                     return None;
                 }
-                BacklogCheck { at: now, more: false, ..*c }
+                BacklogCheck {
+                    at: now,
+                    more: false,
+                    ..*c
+                }
             }
             Some(c) if now < c.window_at.saturating_add(MIN_INTERVAL_SECS) => {
                 if c.changes >= MAX_CHANGES_PER_INTERVAL {
                     return None;
                 }
-                BacklogCheck { fingerprint: fp, changes: c.changes + 1, at: now, more: false, ..*c }
+                BacklogCheck {
+                    fingerprint: fp,
+                    changes: c.changes + 1,
+                    at: now,
+                    more: false,
+                    ..*c
+                }
             }
-            _ => BacklogCheck { fingerprint: fp, window_at: now, changes: 0, at: now, more: false },
+            _ => BacklogCheck {
+                fingerprint: fp,
+                window_at: now,
+                changes: 0,
+                at: now,
+                more: false,
+            },
         };
         if self.backlog_checked.len() >= 4096 && !self.backlog_checked.contains_key(&author) {
             self.backlog_checked.clear();
         }
         self.backlog_checked.insert(author, check);
         // 別の端末リストで確かめられなかったものは、今の端末リストで確かめ直す。
-        if self.backlog_rejected.get(&author).is_some_and(|(f, _)| *f != fp) {
+        if self
+            .backlog_rejected
+            .get(&author)
+            .is_some_and(|(f, _)| *f != fp)
+        {
             self.backlog_rejected.remove(&author);
         }
         let rejected = self.backlog_rejected.get(&author).map(|(_, s)| s);
@@ -1492,13 +1691,18 @@ impl MailboxNode {
             .filter(|(k, _)| {
                 !self.is_denied(k)
                     && !rejected.is_some_and(|s| s.contains(k))
-                    && self.objects.stored(crate::recent::kinds::POST, k).is_some_and(|s| s.version == 1)
+                    && self
+                        .objects
+                        .stored(crate::recent::kinds::POST, k)
+                        .is_some_and(|s| s.version == 1)
             })
             .collect();
         let mut cands: Vec<(u64, Vec<u8>, Vec<u8>)> = scanned
             .iter()
             .filter_map(|(k, p)| listed_candidate(k, p).map(|(_, at)| (at, k.clone(), p.clone())))
-            .filter(|(at, k, _)| *at <= now.saturating_add(MAX_FUTURE_SECS) && !self.recent.contains(k, *at))
+            .filter(|(at, k, _)| {
+                *at <= now.saturating_add(MAX_FUTURE_SECS) && !self.recent.contains(k, *at)
+            })
             .collect();
         cands.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
         cands.truncate(PER_AUTHOR_CAP);
@@ -1538,13 +1742,17 @@ impl MailboxNode {
 
     /// その著者の反応の投稿の取り込みが途中か(次の put で続きを取り込む)。
     pub fn backlog_more(&self, author: &[u8]) -> bool {
-        let Ok(author): Result<[u8; 32], _> = author.try_into() else { return false };
+        let Ok(author): Result<[u8; 32], _> = author.try_into() else {
+            return false;
+        };
         self.backlog_checked.get(&author).is_some_and(|c| c.more)
     }
 
     /// 取り込み直しで確かめられなかった投稿を記録する(同じ端末リストでは確かめ直さない)。
     pub fn backlog_rejected(&mut self, author: &[u8], fingerprint: u64, keys: Vec<Vec<u8>>) {
-        let Ok(author): Result<[u8; 32], _> = author.try_into() else { return };
+        let Ok(author): Result<[u8; 32], _> = author.try_into() else {
+            return;
+        };
         if keys.is_empty() {
             return;
         }
@@ -1567,19 +1775,147 @@ impl MailboxNode {
         }
     }
 
+    /// 隔離から配信へ戻った投稿のうち、索引へ入れる必要があるものを集める。
+    /// 署名検証は行わず、オブジェクトと検証用のルート鍵・端末リストの写しを返す。
+    /// 呼び出し側はロックの外で署名を確かめ、再びロックを取って投入する。
+    /// 既に索引へ入っている投稿は除き、全体で `RESTORED_REINDEX_CAP` 件までに区切る。
+    pub fn restored_backlog(&self, keys: &[Vec<u8>], now: u64) -> Vec<RestoredAuthorBacklog> {
+        use crate::recent::{decode_post_candidate, kinds, LISTED_VISIBILITY, MAX_FUTURE_SECS};
+        use std::collections::VecDeque;
+
+        type VerificationInputs = HashMap<[u8; 32], Option<(Vec<u8>, Vec<u8>)>>;
+
+        struct Candidate {
+            key: Vec<u8>,
+            object: Vec<u8>,
+            created_at: u64,
+            listed: Option<([u8; 32], u64)>,
+            reacts: bool,
+        }
+
+        // 著者ごとに検証材料を 1 回だけ取り、live な ROOT_KEY/DEVICE_LIST が無い著者は
+        // 64 件の検証枠を消費する前に外す。重複キーもここで除く。
+        let mut inputs: VerificationInputs = HashMap::new();
+        let mut seen: std::collections::HashSet<&[u8]> = std::collections::HashSet::new();
+        let mut by_author: std::collections::BTreeMap<[u8; 32], Vec<Candidate>> =
+            std::collections::BTreeMap::new();
+        for key in keys {
+            if !seen.insert(key.as_slice()) || key.len() != 56 {
+                continue;
+            }
+            let Some(author) = key.get(..32).and_then(|a| <[u8; 32]>::try_from(a).ok()) else {
+                continue;
+            };
+            let input = inputs
+                .entry(author)
+                .or_insert_with(|| self.listed_verification_inputs(&author, now));
+            if input.is_none() {
+                continue;
+            }
+            let Some(stored) = self.objects.stored(kinds::POST, key) else {
+                continue;
+            };
+            if stored.version != 1
+                || stored.expires_at <= now
+                || stored.quarantined
+                || self.is_denied(key)
+            {
+                continue;
+            }
+            let Some(obj) = decode_post_candidate(key, &stored.object) else {
+                continue;
+            };
+            // 未来すぎる時刻の投稿は verify_post_with でも載らない。検証枠を使わせない。
+            if obj.payload.created_at > now.saturating_add(MAX_FUTURE_SECS) {
+                continue;
+            }
+            let listed = (obj.payload.visibility == LISTED_VISIBILITY)
+                .then_some((obj.payload.author_id, obj.payload.created_at))
+                .filter(|(_, at)| !self.recent_contains(key, *at));
+            let reacts = crate::reactions::has_reactions(&obj.payload) && !self.reaction_seen(key);
+            if listed.is_none() && !reacts {
+                continue;
+            }
+            by_author.entry(author).or_default().push(Candidate {
+                key: key.clone(),
+                object: stored.object.clone(),
+                created_at: obj.payload.created_at,
+                listed,
+                reacts,
+            });
+        }
+
+        // 著者ごとに新しい順へ並べ、著者間は round robin で 64 件まで選ぶ。
+        // 入力順(オブジェクトキー順では古い連番が先になりやすい)や 1 人の連投に
+        // 上限を食わせないため。
+        let mut queues: Vec<([u8; 32], VecDeque<Candidate>)> = by_author
+            .into_iter()
+            .map(|(author, mut posts)| {
+                posts.sort_by(|a, b| {
+                    b.created_at
+                        .cmp(&a.created_at)
+                        .then_with(|| b.key.cmp(&a.key))
+                });
+                (author, posts.into_iter().collect())
+            })
+            .collect();
+        let mut selected: std::collections::BTreeMap<[u8; 32], Vec<RestoredPost>> =
+            std::collections::BTreeMap::new();
+        let mut count = 0usize;
+        while count < RESTORED_REINDEX_CAP {
+            let mut progressed = false;
+            for (author, queue) in &mut queues {
+                if count >= RESTORED_REINDEX_CAP {
+                    break;
+                }
+                let Some(c) = queue.pop_front() else {
+                    continue;
+                };
+                progressed = true;
+                count += 1;
+                selected.entry(*author).or_default().push(RestoredPost {
+                    key: c.key,
+                    object: c.object,
+                    listed: c.listed,
+                    reacts: c.reacts,
+                });
+            }
+            if !progressed {
+                break;
+            }
+        }
+        selected
+            .into_iter()
+            .filter_map(|(author, posts)| {
+                inputs
+                    .get(&author)
+                    .and_then(|v| v.clone())
+                    .map(|(root, devices)| RestoredAuthorBacklog {
+                        root,
+                        devices,
+                        posts,
+                    })
+            })
+            .collect()
+    }
+
     /// 保管中の投稿から「みんなの投稿」を作り直す(起動時)。新しいものから確かめ、
     /// 上限まで載ったら(または確かめる件数の上限で)止める。
     pub fn rebuild_recent(&mut self, now: u64) {
         use crate::recent::{
-            kinds, listed_candidate, verify_devices, verify_listed_with, VerifiedDevices, MAX_FUTURE_SECS, PER_AUTHOR_CAP,
-            RECENT_CAP,
+            kinds, listed_candidate, verify_devices, verify_listed_with, VerifiedDevices,
+            MAX_FUTURE_SECS, PER_AUTHOR_CAP, RECENT_CAP,
         };
         let mut cands: Vec<(u64, Vec<u8>, [u8; 32])> = self
             .objects
             .iter()
             // 版 1 の投稿だけ(一覧に出せるのは版 1 だけ。版の上がった投稿で著者の枠を使わない)。
             .filter(|((kind, key), s)| {
-                *kind == kinds::POST && s.version == 1 && s.expires_at > now && !self.is_denied(key)
+                *kind == kinds::POST
+                    && s.version == 1
+                    && s.expires_at > now
+                    && !s.quarantined
+                    && !self.is_denied(key)
             })
             .filter_map(|((_, key), s)| {
                 listed_candidate(key, &s.object).map(|(author, at)| (at, key.clone(), author))
@@ -1603,7 +1939,11 @@ impl MailboxNode {
             if self.recent.len() >= RECENT_CAP {
                 break;
             }
-            let Some(post) = self.objects.stored(kinds::POST, &key).map(|s| s.object.clone()) else {
+            let Some(post) = self
+                .objects
+                .stored(kinds::POST, &key)
+                .map(|s| s.object.clone())
+            else {
                 continue;
             };
             let devices = verified.entry(author).or_insert_with(|| {
@@ -1632,12 +1972,21 @@ impl MailboxNode {
         object: &[u8],
         post: &kamelio_core::objects::PublicPost,
         now: u64,
+        expected_root: &[u8],
+        expected_devices: &[u8],
     ) {
+        let author = key.get(..32).and_then(|a| <[u8; 32]>::try_from(a).ok());
         let stored = self
             .objects
             .stored(crate::recent::kinds::POST, key)
             .is_some_and(|s| s.expires_at > now && s.object == object);
-        if stored {
+        if stored
+            && author.is_some_and(|a| {
+                self.verification_inputs_current(&a, expected_root, expected_devices, now)
+            })
+            && !self.is_denied(key)
+            && !self.is_denied_post_object(crate::recent::kinds::POST, object)
+        {
             self.reactions.apply(key, post);
         }
     }
@@ -1687,7 +2036,13 @@ impl MailboxNode {
         let mut cands: Vec<(u64, Vec<u8>)> = self
             .objects
             .iter()
-            .filter(|((kind, key), s)| *kind == kinds::POST && s.version == 1 && s.expires_at > now && !self.is_denied(key))
+            .filter(|((kind, key), s)| {
+                *kind == kinds::POST
+                    && s.version == 1
+                    && s.expires_at > now
+                    && !s.quarantined
+                    && !self.is_denied(key)
+            })
             .filter_map(|((_, key), s)| {
                 let o = kamelio_core::objects::SignedObject::<kamelio_core::objects::PublicPost>::decode_envelope(&s.object)
                     .ok()?;
@@ -1702,7 +2057,9 @@ impl MailboxNode {
         // 端末リストは著者ごとに 1 回だけ確かめる(投稿ごとに繰り返すと起動が遅くなる)。
         let mut inputs: HashMap<Vec<u8>, Option<VerifiedDevices>> = HashMap::new();
         for (_, key) in cands {
-            let Some(author) = key.get(..32) else { continue };
+            let Some(author) = key.get(..32) else {
+                continue;
+            };
             let devices = inputs.entry(author.to_vec()).or_insert_with(|| {
                 self.listed_verification_inputs(&key, now)
                     .and_then(|(root, devices)| verify_devices(&root, &devices, now))
@@ -1736,7 +2093,7 @@ impl MailboxNode {
     }
 
     /// 投稿 ID で拒否された公開投稿か(put の入力だけを見る。保管済みのものは
-    /// `set_denied_prefixes` の時点で取り除かれる)。
+    /// `set_denied_objects` の時点で TTL の間隔離される)。
     fn is_denied_post_object(&self, kind: u64, object: &[u8]) -> bool {
         kind == crate::recent::kinds::POST
             && !self.denied_post_ids.is_empty()
@@ -1788,6 +2145,13 @@ impl MailboxNode {
                 expires_at: o.expires_at,
                 at: 0,
             })?;
+            if o.quarantined {
+                f(&Record::ObjectQuarantine {
+                    kind: *kind,
+                    key,
+                    quarantined: true,
+                })?;
+            }
         }
         Ok(())
     }
@@ -1960,43 +2324,76 @@ mod tests {
     #[test]
     fn identical_reregistration_is_idempotent_and_excluded_peers_stay_out() {
         let mut node = MailboxNode::new();
-        let caps = || Caps { read: [1; 32], ack: [2; 32], delete: [3; 32] };
+        let caps = || Caps {
+            read: [1; 32],
+            ack: [2; 32],
+            delete: [3; 32],
+        };
         node.register(b"m", caps(), None, 1000).unwrap();
         // 同じ鍵なら証明なしで成功(やり直し)。違う鍵なら上書きの証明が要る。
         node.register(b"m", caps(), None, 1001).unwrap();
-        let other = Caps { read: [9; 32], ack: [2; 32], delete: [3; 32] };
+        let other = Caps {
+            read: [9; 32],
+            ack: [2; 32],
+            delete: [3; 32],
+        };
         assert!(node.register(b"m", other, None, 1002).is_err());
         // 除外したアドレスは、他から告知されてもピア表に入らない。
         node.exclude_peer("abc.onion:9393");
-        node.announce_peers(vec!["ABC.onion:9393".to_string(), "x.example:1".to_string()], 5);
-        assert!(!node.list_peers().iter().any(|a| a.eq_ignore_ascii_case("abc.onion:9393")));
+        node.announce_peers(
+            vec!["ABC.onion:9393".to_string(), "x.example:1".to_string()],
+            5,
+        );
+        assert!(!node
+            .list_peers()
+            .iter()
+            .any(|a| a.eq_ignore_ascii_case("abc.onion:9393")));
     }
 
     #[test]
-    fn denied_prefixes_remove_and_block_objects() {
+    fn denied_prefixes_quarantine_and_restore_objects() {
         let mut node = MailboxNode::new();
         let acct = [5u8; 32];
         let mut post = acct.to_vec();
         post.extend_from_slice(&[0u8; 24]);
-        node.put_object(4, &post, 1, b"p".to_vec(), 2000, 1000, true).unwrap();
-        node.put_object(1, &acct, 1, b"profile".to_vec(), 2000, 1000, false).unwrap();
-        node.put_object(1, &[6u8; 32], 1, b"other".to_vec(), 2000, 1000, false).unwrap();
-        node.set_denied_prefixes(vec![acct.to_vec()]);
-        // 保管中のものは消え、以後の公開は拒否される。他のアカウントには影響しない。
+        node.put_object(4, &post, 1, b"p".to_vec(), 2000, 1000, true)
+            .unwrap();
+        node.put_object(1, &acct, 1, b"profile".to_vec(), 2000, 1000, false)
+            .unwrap();
+        node.put_object(1, &[6u8; 32], 1, b"other".to_vec(), 2000, 1000, false)
+            .unwrap();
+        let _restored = node.set_denied_prefixes(vec![acct.to_vec()], 1000);
+        // 配信には出ないが TTL 内では保管したまま。以後の公開は拒否される。
         assert!(node.objects.get(4, &post, 1001).is_none());
         assert!(node.objects.get(1, &acct, 1001).is_none());
         assert!(node.objects.get(1, &[6u8; 32], 1001).is_some());
+        assert_eq!(node.objects.len(), 3);
         assert_eq!(
             node.put_object(4, &post, 1, b"p".to_vec(), 2000, 1000, true),
             Err(DeliveryError::Denied)
         );
         assert!(node.is_denied(&post));
+        // 拒否を外せば期限内のものは配信へ戻る。期限切れは通常どおり落ちる。
+        let _restored = node.set_denied_prefixes(Vec::new(), 1001);
+        assert_eq!(node.objects.get(4, &post, 1001).unwrap().1, b"p".to_vec());
+        assert_eq!(
+            node.objects.get(1, &acct, 1001).unwrap().1,
+            b"profile".to_vec()
+        );
+        assert!(node.objects.get(4, &post, 2001).is_none());
+        assert!(node.objects.get(1, &acct, 2001).is_none());
+        assert!(node.objects.get(1, &[6u8; 32], 2001).is_none());
+        assert_eq!(node.objects.len(), 0);
     }
 
     #[test]
     fn registration_pow_is_required_only_for_new_mailboxes_when_enabled() {
         let mut node = MailboxNode::new();
-        let caps = || Caps { read: [1; 32], ack: [2; 32], delete: [3; 32] };
+        let caps = || Caps {
+            read: [1; 32],
+            ack: [2; 32],
+            delete: [3; 32],
+        };
         node.set_register_pow_bits(10);
         assert_eq!(
             node.register_with_pow(b"m", caps(), None, None, 1000),
@@ -2005,14 +2402,20 @@ mod tests {
         let (ch, exp) = node.issue_challenge(1000);
         let nonce = crate::pow::solve(b"m", &ch, exp, 10).unwrap();
         // 別の ID 向けの証明は通らない。
-        assert!(node.register_with_pow(b"x", caps(), None, Some((&ch, exp, nonce)), 1000).is_err()
-            || crate::pow::verify(b"x", &ch, exp, nonce, 10));
-        node.register_with_pow(b"m", caps(), None, Some((&ch, exp, nonce)), 1000).unwrap();
+        assert!(
+            node.register_with_pow(b"x", caps(), None, Some((&ch, exp, nonce)), 1000)
+                .is_err()
+                || crate::pow::verify(b"x", &ch, exp, nonce, 10)
+        );
+        node.register_with_pow(b"m", caps(), None, Some((&ch, exp, nonce)), 1000)
+            .unwrap();
         // 既存メールボックスの(同じ鍵での)再登録には不要。
-        node.register_with_pow(b"m", caps(), None, None, 1001).unwrap();
+        node.register_with_pow(b"m", caps(), None, None, 1001)
+            .unwrap();
         // 無効(0)なら従来どおり。
         node.set_register_pow_bits(0);
-        node.register_with_pow(b"n", caps(), None, None, 1002).unwrap();
+        node.register_with_pow(b"n", caps(), None, None, 1002)
+            .unwrap();
     }
 
     #[test]
@@ -2035,20 +2438,40 @@ mod tests {
         assert!(node.list_peers().is_empty());
         node.peer_reachable("a.example.com:1", 101);
         node.peer_reachable("b.example.com:2", 102);
-        assert_eq!(node.list_peers(), vec!["b.example.com:2".to_string(), "a.example.com:1".to_string()]);
+        assert_eq!(
+            node.list_peers(),
+            vec!["b.example.com:2".to_string(), "a.example.com:1".to_string()]
+        );
         // 不正なもの・手元のネットワークを指すものは入らない
-        node.announce_peers(vec!["garbage".to_string(), "127.0.0.1:9393".to_string(), "10.0.0.1:22".to_string()], 100);
+        node.announce_peers(
+            vec![
+                "garbage".to_string(),
+                "127.0.0.1:9393".to_string(),
+                "10.0.0.1:22".to_string(),
+            ],
+            100,
+        );
         assert_eq!(node.gossip_targets(10, 10, |_| true).1.len(), 0);
         // 1 回の告知で新しく保留に入るのは MAX_NEW_PER_ANNOUNCE 件まで、保留全体は
         // MAX_UNVERIFIED_PEERS 件まで。偽のアドレスを流し続けても確かめたものは押し出されない。
-        let v: Vec<String> = (0..MAX_ANNOUNCE_BATCH).map(|i| format!("x{i}.example.com:9000")).collect();
+        let v: Vec<String> = (0..MAX_ANNOUNCE_BATCH)
+            .map(|i| format!("x{i}.example.com:9000"))
+            .collect();
         node.announce_peers(v, 200);
-        assert_eq!(node.gossip_targets(0, 1000, |_| true).1.len(), MAX_NEW_PER_ANNOUNCE);
+        assert_eq!(
+            node.gossip_targets(0, 1000, |_| true).1.len(),
+            MAX_NEW_PER_ANNOUNCE
+        );
         for batch in 0..(MAX_PEERS / MAX_NEW_PER_ANNOUNCE + 4) {
-            let v: Vec<String> = (0..MAX_NEW_PER_ANNOUNCE).map(|i| format!("n{batch}x{i}.example.com:9000")).collect();
+            let v: Vec<String> = (0..MAX_NEW_PER_ANNOUNCE)
+                .map(|i| format!("n{batch}x{i}.example.com:9000"))
+                .collect();
             node.announce_peers(v, 300);
         }
-        assert_eq!(node.gossip_targets(0, 10_000, |_| true).1.len(), MAX_UNVERIFIED_PEERS);
+        assert_eq!(
+            node.gossip_targets(0, 10_000, |_| true).1.len(),
+            MAX_UNVERIFIED_PEERS
+        );
         assert_eq!(node.list_peers().len(), 2);
         // 未確認は 2 回、確認済みは続けて 6 回つながらなければ外す。運用者の指定は外さない。
         node.add_trusted_peers(vec!["seed.example.com:1".to_string()], 400);
@@ -2057,18 +2480,32 @@ mod tests {
             node.peer_unreachable("seed.example.com:1", 400);
         }
         assert!(!node.list_peers().contains(&"a.example.com:1".to_string()));
-        assert!(node.list_peers().contains(&"seed.example.com:1".to_string()));
+        assert!(node
+            .list_peers()
+            .contains(&"seed.example.com:1".to_string()));
         let pending = node.gossip_targets(0, 1, |_| true).1[0].clone();
         node.peer_unreachable(&pending, 400);
         node.peer_unreachable(&pending, 400);
-        assert!(!node.gossip_targets(0, 10_000, |_| true).1.contains(&pending));
+        assert!(!node
+            .gossip_targets(0, 10_000, |_| true)
+            .1
+            .contains(&pending));
         // 外したものは、しばらく告知し直されても受け付けない(任意のホストへ接続を繰り返させない)。
         node.announce_peers(vec![pending.clone()], 401);
-        assert!(!node.gossip_targets(0, 10_000, |_| true).1.contains(&pending));
+        assert!(!node
+            .gossip_targets(0, 10_000, |_| true)
+            .1
+            .contains(&pending));
         node.announce_peers(vec![pending.clone()], 400 + REJECTED_PEER_TTL_SECS);
-        assert!(node.gossip_targets(0, 10_000, |_| true).1.contains(&pending));
+        assert!(node
+            .gossip_targets(0, 10_000, |_| true)
+            .1
+            .contains(&pending));
         // 確かめたものは確かめた時刻の古い順に巡回する。接続しないものは枠に数えない。
-        assert_eq!(node.gossip_targets(1, 0, |_| true).0, vec!["b.example.com:2".to_string()]);
+        assert_eq!(
+            node.gossip_targets(1, 0, |_| true).0,
+            vec!["b.example.com:2".to_string()]
+        );
         assert_eq!(
             node.gossip_targets(1, 0, |a| a != "b.example.com:2").0,
             vec!["seed.example.com:1".to_string()]
@@ -2081,20 +2518,40 @@ mod tests {
     #[test]
     fn unverified_onions_are_listed_only_when_the_node_cannot_check_them() {
         let mut node = MailboxNode::new();
-        node.announce_peers(vec!["abcdef.onion:9393".to_string(), "c.example.com:1".to_string()], 10);
+        node.announce_peers(
+            vec![
+                "abcdef.onion:9393".to_string(),
+                "c.example.com:1".to_string(),
+            ],
+            10,
+        );
         assert!(node.list_peers().is_empty());
         node.set_list_unverified_onions(true);
         assert_eq!(node.list_peers(), vec!["abcdef.onion:9393".to_string()]);
         node.peer_reachable("c.example.com:1", 11);
-        assert_eq!(node.list_peers(), vec!["c.example.com:1".to_string(), "abcdef.onion:9393".to_string()]);
+        assert_eq!(
+            node.list_peers(),
+            vec![
+                "c.example.com:1".to_string(),
+                "abcdef.onion:9393".to_string()
+            ]
+        );
         // 告知し直しても保留の期間は延びない(期間を過ぎたら外れ、告知されれば入り直す)。
-        node.announce_peers(vec!["abcdef.onion:9393".to_string()], 10 + UNVERIFIED_TTL_SECS - 1);
+        node.announce_peers(
+            vec!["abcdef.onion:9393".to_string()],
+            10 + UNVERIFIED_TTL_SECS - 1,
+        );
         assert!(node.list_peers().contains(&"abcdef.onion:9393".to_string()));
-        node.announce_peers(vec!["other.onion:9393".to_string()], 10 + UNVERIFIED_TTL_SECS);
+        node.announce_peers(
+            vec!["other.onion:9393".to_string()],
+            10 + UNVERIFIED_TTL_SECS,
+        );
         assert!(!node.list_peers().contains(&"abcdef.onion:9393".to_string()));
         assert!(node.list_peers().contains(&"other.onion:9393".to_string()));
         // 一覧に載せる未確認の .onion は上限まで。
-        let many: Vec<String> = (0..MAX_NEW_PER_ANNOUNCE).map(|i| format!("o{i}.onion:9393")).collect();
+        let many: Vec<String> = (0..MAX_NEW_PER_ANNOUNCE)
+            .map(|i| format!("o{i}.onion:9393"))
+            .collect();
         for t in 0..4u64 {
             let batch: Vec<String> = many.iter().map(|a| format!("{t}{a}")).collect();
             node.announce_peers(batch, 10 + UNVERIFIED_TTL_SECS + t);
@@ -2118,19 +2575,31 @@ mod tests {
         (node, mbox, master)
     }
 
-    fn prove_for(master: &[u8; 32], mbox: &[u8], req: ProofRequest<'_>, ch: &[u8; 32], exp: u64) -> [u8; HMAC_LEN] {
+    fn prove_for(
+        master: &[u8; 32],
+        mbox: &[u8],
+        req: ProofRequest<'_>,
+        ch: &[u8; 32],
+        exp: u64,
+    ) -> [u8; HMAC_LEN] {
         let cap = mailbox::derive_capability(master, b"node-1", mbox, req.capability()).unwrap();
         mailbox::prove(&cap, mbox, &req, ch, exp)
     }
 
     fn overwrite_req(c: &Caps) -> ProofRequest<'_> {
-        ProofRequest::RegisterOverwrite { read: &c.read, ack: &c.ack, delete: &c.delete }
+        ProofRequest::RegisterOverwrite {
+            read: &c.read,
+            ack: &c.ack,
+            delete: &c.delete,
+        }
     }
 
     #[test]
     fn deposit_fetch_ack_flow() {
         let (mut node, mbox, master) = setup();
-        let id = node.deposit(&mbox, b"ciphertext".to_vec(), 1000, 2000).unwrap();
+        let id = node
+            .deposit(&mbox, b"ciphertext".to_vec(), 1000, 2000)
+            .unwrap();
 
         let (ch, exp) = node.issue_challenge(1000);
         let proof = prove_for(&master, &mbox, ProofRequest::Read, &ch, exp);
@@ -2140,15 +2609,24 @@ mod tests {
         // 取得しても消えない(§7.3)。
         let (ch2, exp2) = node.issue_challenge(1002);
         let proof2 = prove_for(&master, &mbox, ProofRequest::Read, &ch2, exp2);
-        assert_eq!(node.fetch(&mbox, &ch2, exp2, &proof2, 1002).unwrap().len(), 1);
+        assert_eq!(
+            node.fetch(&mbox, &ch2, exp2, &proof2, 1002).unwrap().len(),
+            1
+        );
 
         // Ack で削除される。
         let (ch3, exp3) = node.issue_challenge(1003);
         let proof3 = prove_for(&master, &mbox, ProofRequest::Ack(&[id]), &ch3, exp3);
-        assert_eq!(node.ack(&mbox, &[id], &ch3, exp3, &proof3, 1003).unwrap(), 1);
+        assert_eq!(
+            node.ack(&mbox, &[id], &ch3, exp3, &proof3, 1003).unwrap(),
+            1
+        );
         let (ch4, exp4) = node.issue_challenge(1004);
         let proof4 = prove_for(&master, &mbox, ProofRequest::Read, &ch4, exp4);
-        assert!(node.fetch(&mbox, &ch4, exp4, &proof4, 1004).unwrap().is_empty());
+        assert!(node
+            .fetch(&mbox, &ch4, exp4, &proof4, 1004)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -2157,7 +2635,8 @@ mod tests {
         node.deposit(&mbox, b"x".to_vec(), 1000, 2000).unwrap();
         let (ch, exp) = node.issue_challenge(1000);
         // read の証明は正しい操作で作る必要がある。delete 用鍵の証明で read はできない。
-        let delete_cap = mailbox::derive_capability(&master, b"node-1", &mbox, MailboxOp::Delete).unwrap();
+        let delete_cap =
+            mailbox::derive_capability(&master, b"node-1", &mbox, MailboxOp::Delete).unwrap();
         let bad = mailbox::prove(&delete_cap, &mbox, &ProofRequest::Delete(&[]), &ch, exp);
         assert!(matches!(
             node.fetch(&mbox, &ch, exp, &bad, 1000),
@@ -2206,16 +2685,24 @@ mod tests {
         let (ch, exp) = node.issue_challenge(1600);
         let proof = prove_for(&master, &mbox, ProofRequest::Read, &ch, exp);
         // 期限切れのエンベロープは返さない。
-        assert!(node.fetch(&mbox, &ch, exp, &proof, 1601).unwrap().is_empty());
+        assert!(node
+            .fetch(&mbox, &ch, exp, &proof, 1601)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
     fn delete_op_for_revoke() {
         let (mut node, mbox, master) = setup();
-        let id = node.deposit(&mbox, b"to-revoke".to_vec(), 1000, 2000).unwrap();
+        let id = node
+            .deposit(&mbox, b"to-revoke".to_vec(), 1000, 2000)
+            .unwrap();
         let (ch, exp) = node.issue_challenge(1000);
         let proof = prove_for(&master, &mbox, ProofRequest::Delete(&[id]), &ch, exp);
-        assert_eq!(node.delete(&mbox, &[id], &ch, exp, &proof, 1000).unwrap(), 1);
+        assert_eq!(
+            node.delete(&mbox, &[id], &ch, exp, &proof, 1000).unwrap(),
+            1
+        );
     }
 
     #[test]
@@ -2237,7 +2724,6 @@ mod tests {
         ));
     }
 
-
     #[test]
     fn fetch_response_is_paged_within_frame_budget() {
         // 1 MiB 級の blob を複数預けても、1 回の応答は予算内に収まる
@@ -2251,7 +2737,10 @@ mod tests {
         let (ch, exp) = node.issue_challenge(1000);
         let proof = prove_for(&master, &mbox, ProofRequest::Read, &ch, exp);
         let page = node.fetch(&mbox, &ch, exp, &proof, 1000).unwrap();
-        let bytes: usize = page.iter().map(|e| e.blob.len() + FETCH_ENTRY_OVERHEAD).sum();
+        let bytes: usize = page
+            .iter()
+            .map(|e| e.blob.len() + FETCH_ENTRY_OVERHEAD)
+            .sum();
         assert_eq!(page.len(), 1, "only one 1 MiB envelope fits the budget");
         assert!(bytes <= MAX_FETCH_BYTES);
         // 受領確認すると次のページが返る(進行が保証される)。
@@ -2271,7 +2760,10 @@ mod tests {
         let (mut node, mbox, master) = setup();
         let mut ids = Vec::new();
         for i in 0..10u32 {
-            ids.push(node.deposit(&mbox, i.to_be_bytes().to_vec(), 1000, 2000).unwrap());
+            ids.push(
+                node.deposit(&mbox, i.to_be_bytes().to_vec(), 1000, 2000)
+                    .unwrap(),
+            );
         }
         let (ch, exp) = node.issue_challenge(1000);
         let proof = prove_for(&master, &mbox, ProofRequest::Read, &ch, exp);
@@ -2284,11 +2776,15 @@ mod tests {
     fn envelope_expiry_is_capped() {
         // 遠未来の期限は MAX_ENVELOPE_TTL_SECS に丸められ、恒久占有できない。
         let (mut node, mbox, master) = setup();
-        node.deposit(&mbox, b"junk".to_vec(), 1000, u64::MAX).unwrap();
+        node.deposit(&mbox, b"junk".to_vec(), 1000, u64::MAX)
+            .unwrap();
         let later = 1000 + MAX_ENVELOPE_TTL_SECS;
         let (ch, exp) = node.issue_challenge(later);
         let proof = prove_for(&master, &mbox, ProofRequest::Read, &ch, exp);
-        assert!(node.fetch(&mbox, &ch, exp, &proof, later).unwrap().is_empty());
+        assert!(node
+            .fetch(&mbox, &ch, exp, &proof, later)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -2323,7 +2819,8 @@ mod tests {
         // 実メモリが計上をすり抜けない。
         let (mut node, mbox, _) = setup();
         for i in 0..100u32 {
-            node.deposit(&mbox, i.to_be_bytes()[2..].to_vec(), 1000, 2000).unwrap();
+            node.deposit(&mbox, i.to_be_bytes()[2..].to_vec(), 1000, 2000)
+                .unwrap();
         }
         assert_eq!(node.total_bytes, 100 * (2 + ENVELOPE_OVERHEAD));
         // 上限 = 件数 1024 か計上バイトの早い方。
@@ -2345,9 +2842,14 @@ mod tests {
     #[test]
     fn mailbox_count_capped() {
         let mut node = MailboxNode::new();
-        let caps = Caps { read: [1; 32], ack: [2; 32], delete: [3; 32] };
+        let caps = Caps {
+            read: [1; 32],
+            ack: [2; 32],
+            delete: [3; 32],
+        };
         for i in 0..MAX_MAILBOXES as u64 {
-            node.register(&i.to_be_bytes(), caps.clone(), None, 1000).unwrap();
+            node.register(&i.to_be_bytes(), caps.clone(), None, 1000)
+                .unwrap();
         }
         assert!(matches!(
             node.register(b"one-more", caps.clone(), None, 1000),
@@ -2377,7 +2879,11 @@ mod tests {
     fn register_overwrite_requires_proof() {
         let (mut node, mbox, master) = setup();
         // 証明なしの上書きは乗っ取りとして拒否。
-        let evil = Caps { read: [9; 32], ack: [9; 32], delete: [9; 32] };
+        let evil = Caps {
+            read: [9; 32],
+            ack: [9; 32],
+            delete: [9; 32],
+        };
         assert!(matches!(
             node.register(&mbox, evil.clone(), None, 1000),
             Err(DeliveryError::ProofInvalid)
@@ -2404,8 +2910,16 @@ mod tests {
         // 経路上の攻撃者が正規の上書き登録要求の新ケイパビリティを差し替えても、
         // 証明が新ケイパビリティに束縛されているため拒否される。
         let (mut node, mbox, master) = setup();
-        let mine = Caps { read: [1; 32], ack: [2; 32], delete: [3; 32] };
-        let evil = Caps { read: [9; 32], ack: [9; 32], delete: [9; 32] };
+        let mine = Caps {
+            read: [1; 32],
+            ack: [2; 32],
+            delete: [3; 32],
+        };
+        let evil = Caps {
+            read: [9; 32],
+            ack: [9; 32],
+            delete: [9; 32],
+        };
         let (ch, exp) = node.issue_challenge(1000);
         let delete_cap =
             mailbox::derive_capability(&master, b"node-1", &mbox, MailboxOp::Delete).unwrap();
@@ -2423,7 +2937,11 @@ mod tests {
         let id = node.deposit(&mbox, b"x".to_vec(), 1000, 2000).unwrap();
         let (ch, exp) = node.issue_challenge(1000);
         let del = prove_for(&master, &mbox, ProofRequest::Delete(&[id]), &ch, exp);
-        let evil = Caps { read: [9; 32], ack: [9; 32], delete: [9; 32] };
+        let evil = Caps {
+            read: [9; 32],
+            ack: [9; 32],
+            delete: [9; 32],
+        };
         assert!(matches!(
             node.register(&mbox, evil, Some((&ch, exp, &del)), 1000),
             Err(DeliveryError::ProofInvalid)
@@ -2450,7 +2968,11 @@ mod tests {
     #[test]
     fn overwrite_proof_challenge_single_use() {
         let (mut node, mbox, master) = setup();
-        let evil = Caps { read: [9; 32], ack: [9; 32], delete: [9; 32] };
+        let evil = Caps {
+            read: [9; 32],
+            ack: [9; 32],
+            delete: [9; 32],
+        };
         let (ch, exp) = node.issue_challenge(1000);
         let delete_cap =
             mailbox::derive_capability(&master, b"node-1", &mbox, MailboxOp::Delete).unwrap();
@@ -2458,10 +2980,16 @@ mod tests {
         node.register(&mbox, evil.clone(), Some((&ch, exp, &proof)), 1000)
             .unwrap();
         // 全く同じ登録の再送は、状態を変えない冪等な成功(ケイパビリティが同一)。
-        assert!(node.register(&mbox, evil.clone(), Some((&ch, exp, &proof)), 1000).is_ok());
+        assert!(node
+            .register(&mbox, evil.clone(), Some((&ch, exp, &proof)), 1000)
+            .is_ok());
         // 同じチャレンジで別の鍵に差し替えようとするのは拒否(リプレイ防止)。
         // 現在の delete 鍵(evil のもの)で正しく作った証明でも、チャレンジは消費済み。
-        let evil2 = Caps { read: [8; 32], ack: [8; 32], delete: [8; 32] };
+        let evil2 = Caps {
+            read: [8; 32],
+            ack: [8; 32],
+            delete: [8; 32],
+        };
         let proof2 = mailbox::prove(&evil.delete, &mbox, &overwrite_req(&evil2), &ch, exp);
         assert!(matches!(
             node.register(&mbox, evil2, Some((&ch, exp, &proof2)), 1000),
@@ -2523,19 +3051,24 @@ mod tests {
                 seen_fresh = true;
             }
         }
-        assert!(seen_fresh, "fresh envelope must surface despite unacked junk");
+        assert!(
+            seen_fresh,
+            "fresh envelope must surface despite unacked junk"
+        );
     }
 
     #[test]
     fn re_register_keeps_queued_envelopes() {
         let (mut node, mbox, master) = setup();
-        node.deposit(&mbox, b"waiting".to_vec(), 1000, 2000).unwrap();
+        node.deposit(&mbox, b"waiting".to_vec(), 1000, 2000)
+            .unwrap();
         let caps = node.mailboxes[&mbox].caps.clone();
         let (ch, exp) = node.issue_challenge(1000);
         let delete_cap =
             mailbox::derive_capability(&master, b"node-1", &mbox, MailboxOp::Delete).unwrap();
         let proof = mailbox::prove(&delete_cap, &mbox, &overwrite_req(&caps), &ch, exp);
-        node.register(&mbox, caps, Some((&ch, exp, &proof)), 1000).unwrap();
+        node.register(&mbox, caps, Some((&ch, exp, &proof)), 1000)
+            .unwrap();
         assert_eq!(node.mailboxes[&mbox].envelopes.len(), 1);
     }
 
@@ -2546,26 +3079,39 @@ mod tests {
         // 自作のチャレンジ(MAC 不正)。
         let fake = [7u8; 32];
         let p = prove_for(&master, &mbox, ProofRequest::Read, &fake, exp);
-        assert!(matches!(node.fetch(&mbox, &fake, exp, &p, 1000), Err(DeliveryError::ChallengeInvalid)));
+        assert!(matches!(
+            node.fetch(&mbox, &fake, exp, &p, 1000),
+            Err(DeliveryError::ChallengeInvalid)
+        ));
         // 期限の改ざん(延命)。
         let p = prove_for(&master, &mbox, ProofRequest::Read, &ch, exp + 1000);
-        assert!(matches!(node.fetch(&mbox, &ch, exp + 1000, &p, 1000), Err(DeliveryError::ChallengeInvalid)));
+        assert!(matches!(
+            node.fetch(&mbox, &ch, exp + 1000, &p, 1000),
+            Err(DeliveryError::ChallengeInvalid)
+        ));
         // MAC 部分の改ざん。
         ch[20] ^= 1;
         let p = prove_for(&master, &mbox, ProofRequest::Read, &ch, exp);
-        assert!(matches!(node.fetch(&mbox, &ch, exp, &p, 1000), Err(DeliveryError::ChallengeInvalid)));
+        assert!(matches!(
+            node.fetch(&mbox, &ch, exp, &p, 1000),
+            Err(DeliveryError::ChallengeInvalid)
+        ));
         // 別ノード(別鍵)のチャレンジは使えない。
         let mut other = MailboxNode::new();
         let (och, oexp) = other.issue_challenge(1000);
         let p = prove_for(&master, &mbox, ProofRequest::Read, &och, oexp);
-        assert!(matches!(node.fetch(&mbox, &och, oexp, &p, 1000), Err(DeliveryError::ChallengeInvalid)));
+        assert!(matches!(
+            node.fetch(&mbox, &och, oexp, &p, 1000),
+            Err(DeliveryError::ChallengeInvalid)
+        ));
     }
 
     #[test]
     fn unknown_mailbox_rejected() {
         let (mut node, _mbox, master) = setup();
         let (ch, exp) = node.issue_challenge(1000);
-        let cap = mailbox::derive_capability(&master, b"node-1", b"other", MailboxOp::Read).unwrap();
+        let cap =
+            mailbox::derive_capability(&master, b"node-1", b"other", MailboxOp::Read).unwrap();
         let proof = mailbox::prove(&cap, b"other", &ProofRequest::Read, &ch, exp);
         assert!(matches!(
             node.fetch(b"other", &ch, exp, &proof, 1000),

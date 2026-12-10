@@ -130,26 +130,24 @@ pub(crate) fn remove_member_core_impl(
     // 1. 残るメンバーと外すメンバーの発見を、名簿変更より先に全部行う。
     //    発見できない端末があっても pending 配布で追いかけるため、
     //    名簿変更と配布生成は atomic に進める。
+    // 発見できない端末があっても悲観的 pending の再配布で追いかける。
+    // 残るメンバーの発見失敗はクリア判定に使う(届いていないのに保留を外さない)。
     let mut jobs: Vec<PeerJob> = Vec::new();
-    let mut missing_discovery = false;
+    let mut member_incomplete = false;
     for acc in &recipients {
         match discover_peer_devices(state, &nodes, acc, now) {
             Ok(found) => jobs.extend(found),
-            Err(_) => missing_discovery = true,
+            Err(_) => member_incomplete = true,
         }
     }
-    let removed_jobs = match discover_peer_devices(state, &nodes, account, now) {
-        Ok(found) => found,
-        Err(_) => {
-            missing_discovery = true;
-            Vec::new()
-        }
-    };
+    let removed_jobs = discover_peer_devices(state, &nodes, account, now).unwrap_or_default();
 
     // 2. 世代確認・名簿変更・配布暗号化・水位整理・pending 記録・永続化を
     //    1 つの critical section で完了する。
     let mut prepared: Vec<(Vec<Destination>, Vec<u8>)> = Vec::new();
-    let mut wrap_failed = 0usize;
+    // メンバー向けの配布物の数(prepared の先頭)。除去通知(後ろ)は再配布の対象外なので、
+    // その配送失敗は保留のクリア判定に入れない。
+    let mut member_blobs = 0usize;
     {
         let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
         send_gate_locked(state, &own)?;
@@ -173,16 +171,19 @@ pub(crate) fn remove_member_core_impl(
             }
             bind_job_session_vks(c, &jobs);
             bind_job_session_vks(c, &removed_jobs);
+            // 暗号化に失敗した端末の分は pending の再配布で追いかける。
             for job in &jobs {
                 match c.send_group_distribution(&job.peer, gid, false, now) {
-                    Ok(blob) => prepared.push((job.dests.clone(), blob)),
-                    Err(_) => wrap_failed += 1,
+                    Ok(blob) => {
+                        prepared.push((job.dests.clone(), blob));
+                        member_blobs += 1;
+                    }
+                    Err(_) => member_incomplete = true,
                 }
             }
             for job in &removed_jobs {
-                match c.send_group_distribution(&job.peer, gid, true, now) {
-                    Ok(blob) => prepared.push((job.dests.clone(), blob)),
-                    Err(_) => wrap_failed += 1,
+                if let Ok(blob) = c.send_group_distribution(&job.peer, gid, true, now) {
+                    prepared.push((job.dests.clone(), blob));
                 }
             }
             let mine = c.account().account_id();
@@ -202,28 +203,34 @@ pub(crate) fn remove_member_core_impl(
         let group_hex = hex_encode(gid);
         with_app_data(state, |d| {
             prune_group_read_to_roster(d, &group_hex, &roster_hex);
-            if missing_discovery || wrap_failed > 0 {
-                mark_seed_pending(d, &group_hex, now);
-            }
+            // 配布の成否に関わらず、ここで必ず保留を立てる(悲観的)。永続化と配布の
+            // 間でクラッシュすると pending の記録が無いまま伝播が永続的に失われた。
+            // 全部届いたら後で外す。再配布は現在の名簿(= 除去済み)に対して行われるので
+            // 重ねて配っても正しい。
+            mark_seed_pending(d, &group_hex, now);
         })?;
         crate::persist_vault_locked(state)?;
     }
 
-    // 3. 永続化後に配送する。届かなかった端末があるときは再配布を pending に残す。
+    // 3. 永続化後に配送する。全部届いたら保留を外す(届かない端末があれば残り、
+    //    ポーリングの再配布に引き継がれる)。
     ensure_generation_current(state, gen)?;
     let expires = now + 30 * 86400;
-    let mut delivery_incomplete = false;
-    for (dests, blob) in &prepared {
-        if deposit_to_dests(state, dests, blob, expires) == 0 {
-            delivery_incomplete = true;
+    for (i, (dests, blob)) in prepared.iter().enumerate() {
+        // 届かなかった端末分は保留のまま再配布に回す。除去通知(prepared の後ろ)は
+        // 再配布されないので、そちらの失敗はクリア判定に入れない。
+        if deposit_to_dests(state, dests, blob, expires) == 0 && i < member_blobs {
+            member_incomplete = true;
         }
     }
-    if delivery_incomplete {
+    if !member_incomplete {
         let group_hex = hex_encode(gid);
         if let Ok(_persist) = state.persist_lock.lock() {
             if ensure_generation_locked(state, gen).is_ok() {
-                let _ = with_app_data(state, |d| mark_seed_pending(d, &group_hex, now))
-                    .and_then(|_| crate::persist_vault_locked(state));
+                let _ = with_app_data(state, |d| {
+                    d.pending_seed_groups.retain(|p| p.group_hex != group_hex);
+                })
+                .and_then(|_| crate::persist_vault_locked(state));
             }
         }
     }

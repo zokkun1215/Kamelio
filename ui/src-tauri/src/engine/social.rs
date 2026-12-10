@@ -440,7 +440,7 @@ pub(crate) fn aggregate(d: &AppData, self_hex: &str) -> Agg {
     let mut shown_reposts = HashSet::new();
     for ((actor, t), (_, on, pid)) in &rep {
         let active = if *actor == self_hex {
-            d.my_reposts.iter().any(|k| k == t)
+            reaction_on(d, t, false)
         } else {
             *on
         };
@@ -466,8 +466,8 @@ pub(crate) fn aggregate(d: &AppData, self_hex: &str) -> Agg {
 pub(crate) fn post_info(d: &AppData, p: &CachedPost, self_hex: &str, agg: &Agg) -> PostInfo {
     let key = cached_key(p);
     let (name, avatar, verified) = identity_of(d, &p.author_hex, self_hex);
-    let liked = d.my_likes.contains(&key);
-    let reposted = d.my_reposts.contains(&key);
+    let liked = reaction_on(d, &key, true);
+    let reposted = reaction_on(d, &key, false);
     PostInfo {
         id: p.id.clone(),
         key: key.clone(),
@@ -561,7 +561,7 @@ pub fn liked_posts(state: tauri::State<AppState>) -> Result<Vec<PostInfo>, Strin
     let agg = aggregate(&d, &self_hex);
     let foreign = state.foreign_posts.lock().map_err(|_| "lock poisoned")?;
     let mut out = Vec::new();
-    for k in &d.my_likes {
+    for k in d.my_like_ops.iter().filter(|o| o.on).map(|o| &o.target) {
         if let Some(p) = find_cached(&d, &foreign, k) {
             if let Some(info) = crate::engine::moderation::visible_post_info(&d, &p, &self_hex, &agg) {
                 out.push(info);
@@ -745,7 +745,7 @@ fn distribute_to(state: &AppState, nodes: &[String], job: &PostDistribution) -> 
     }
 }
 
-type PostLocalUpdate = Box<dyn FnOnce(&mut AppData)>;
+type PostLocalUpdate = Box<dyn FnOnce(&mut AppData, &CachedPost)>;
 /// 確定直前の状態検査(永続化ロックの内側で評価する)。
 /// false なら投稿を作らず no-op 成功とする。
 type PostLocalCheck = Box<dyn FnOnce(&AppData) -> bool>;
@@ -892,7 +892,7 @@ fn publish_post_with_impl(
             // 反応状態などのローカル更新も同じ永続化トランザクションに載せる。
             // ここまで来た後は配布の成否でロールバックしない(投稿連鎖と状態が分かれない)。
             if let Some(update) = local_update {
-                update(d);
+                update(d, &cached);
             }
         })?;
         // 連鎖状態を先に永続化する。失敗したら配布しない。
@@ -1343,6 +1343,94 @@ fn react_post_with(
     react_post_with_impl(state, key, action, app, || {})
 }
 
+/// 反応の操作を対象ごとの最終状態にマージする。スタンプ(時刻, 連番, 端末)の
+/// 新しい操作だけが効く(古い操作・同じ操作の再マージでは false)。一覧はスタンプの
+/// 新しい順に保ち、上限を超えたら古い操作から落とす。
+pub(crate) fn merge_reaction_op(
+    ops: &mut Vec<ReactionOp>,
+    target: &str,
+    on: bool,
+    at: u64,
+    seq: u64,
+    dev: &str,
+) -> bool {
+    if let Some(o) = ops.iter_mut().find(|o| o.target == target) {
+        if (o.at, o.seq, o.dev.as_str()) >= (at, seq, dev) {
+            return false;
+        }
+        o.on = on;
+        o.at = at;
+        o.seq = seq;
+        o.dev = dev.to_string();
+    } else {
+        ops.push(ReactionOp {
+            target: target.to_string(),
+            on,
+            at,
+            seq,
+            dev: dev.to_string(),
+        });
+    }
+    // スタンプの新しい順に並べ直して上限をかける(操作は稀なので毎回ソートでよい)。
+    ops.sort_by(|x, y| (y.at, y.seq, y.dev.as_str()).cmp(&(x.at, x.seq, x.dev.as_str())));
+    ops.truncate(MAX_REACTIONS);
+    true
+}
+
+/// 今の反応の状態(ついていれば true)。操作の記録がなければ false。
+pub(crate) fn reaction_on(d: &AppData, target: &str, is_like: bool) -> bool {
+    let ops = if is_like {
+        &d.my_like_ops
+    } else {
+        &d.my_repost_ops
+    };
+    ops.iter().find(|o| o.target == target).is_some_and(|o| o.on)
+}
+
+/// 同期で届いた自分の投稿(リンク済みの他端末の分を含む)から反応の操作をマージする。
+/// これで端末をまたいだいいね・リポストの状態が収束する(同じ投稿に別端末から
+/// 重ねていいねできてしまう問題の修正)。自分の投稿は端末リストで署名を確かめたものだけが
+/// キャッシュに入るので、ここでは内容をそのまま信用してよい。
+pub(crate) fn merge_own_reaction_ops(d: &mut AppData, self_hex: &str) -> bool {
+    // いったん集めてからマージする(timeline を読みながら ops を変更できない)。
+    let mut found: Vec<(bool, String, bool, u64, u64, String)> = Vec::new();
+    for p in d.timeline.iter().chain(d.inbound.iter()) {
+        if p.author_hex != self_hex {
+            continue;
+        }
+        for r in &p.refs {
+            let parsed = [
+                (REF_LIKE, true, true),
+                (REF_UNLIKE, true, false),
+                (REF_REPOST, false, true),
+                (REF_UNREPOST, false, false),
+            ]
+            .iter()
+            .find_map(|(pre, is_like, on)| r.strip_prefix(pre).map(|t| (*is_like, t, *on)));
+            if let Some((is_like, target, on)) = parsed {
+                found.push((
+                    is_like,
+                    target.to_string(),
+                    on,
+                    p.at,
+                    p.key_seq,
+                    p.device_hex.clone(),
+                ));
+            }
+        }
+    }
+    let mut changed = false;
+    for (is_like, target, on, at, seq, dev) in found {
+        let ops = if is_like {
+            &mut d.my_like_ops
+        } else {
+            &mut d.my_repost_ops
+        };
+        changed |= merge_reaction_op(ops, &target, on, at, seq, &dev);
+    }
+    changed
+}
+
 pub(crate) fn react_post_with_impl(
     state: &AppState,
     key: String,
@@ -1361,20 +1449,10 @@ pub(crate) fn react_post_with_impl(
         _ => return Err("bad action".into()),
     };
     let is_like = matches!(action.as_str(), "like" | "unlike");
-    // no-op 判定は世代と同じ persist_lock の下で行う。切り替わっていたら
-    // 旧アカウントの状態を触らない。
-    let already = {
-        let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
-        ensure_generation_locked(state, gen)?;
-        with_app_data(state, |d| {
-            let set = if is_like { &d.my_likes } else { &d.my_reposts };
-            set.contains(&key) == add
-        })?
-    };
-    if already {
-        return Ok(());
-    }
-    // テストはここで並行操作を両方通過させられる。本番では no-op。
+    // no-op 判定は publish の critical section 内の再検査だけを権威にする。
+    // ここで事前判定して早期 return すると、直前の操作(取り消しなど)の確定を待たずに
+    // 並んで飛んできた後の操作が古い状態を読んで黙って捨てられる(連打で
+    // 付け直しが消える問題)。世代の検査は publish 側でも行われる。
     before_publish();
     // ローカルの反応状態は publish の critical section 内で更新し、投稿連鎖の確定と
     // 1 つの Vault 永続化トランザクションにする。no-op 判定も同じ critical section で
@@ -1390,21 +1468,14 @@ pub(crate) fn react_post_with_impl(
         app,
         Some(gen),
         &[],
-        Some(Box::new(move |d: &AppData| {
-            let set = if is_like { &d.my_likes } else { &d.my_reposts };
-            set.contains(&check_key) != add
-        })),
-        Some(Box::new(move |d: &mut AppData| {
-            let set = if is_like {
-                &mut d.my_likes
+        Some(Box::new(move |d: &AppData| reaction_on(d, &check_key, is_like) != add)),
+        Some(Box::new(move |d: &mut AppData, post: &CachedPost| {
+            let ops = if is_like {
+                &mut d.my_like_ops
             } else {
-                &mut d.my_reposts
+                &mut d.my_repost_ops
             };
-            set.retain(|k| *k != mutation_key);
-            if add {
-                set.insert(0, mutation_key.clone());
-                set.truncate(MAX_REACTIONS);
-            }
+            merge_reaction_op(ops, &mutation_key, add, post.at, post.key_seq, &post.device_hex);
         })),
         || {},
         None,
@@ -2890,6 +2961,28 @@ pub(crate) fn notif_visible(d: &AppData, n: &Notif) -> bool {
         .any(|w| text.contains(&w.to_lowercase()))
 }
 
+/// 通知に保存してある投稿本文の抜粋を、表示時点のモデレーション判定に通して返す。
+/// 返信・引用・メンションの抜粋は通知を作った時点の写しなので、後から対象の投稿が
+/// Hidden/Fold になってもそのまま残る。表示・OS 通知へ出す直前に必ずこの関数を通し、
+/// 折りたたまれる投稿の本文は出さない。判定材料(投稿本体)が手元に無いときも、
+/// 安全側に抜粋を出さない。
+pub(crate) fn moderated_notif_text(
+    d: &AppData,
+    foreign: &std::collections::VecDeque<CachedPost>,
+    n: &Notif,
+) -> String {
+    if !matches!(n.kind.as_str(), "reply" | "quote" | "mention") || n.text.is_empty() {
+        return n.text.clone();
+    }
+    let Some(post) = find_cached(d, foreign, &n.post_key) else {
+        return String::new();
+    };
+    match crate::engine::moderation::decision_for_post(d, &post) {
+        kamelio_client::moderation::ModerationDecision::Show => n.text.clone(),
+        _ => String::new(),
+    }
+}
+
 #[derive(Serialize)]
 pub struct NotifInfo {
     pub id: String,
@@ -2907,6 +3000,7 @@ pub struct NotifInfo {
 pub fn list_notifications(state: tauri::State<AppState>) -> Result<Vec<NotifInfo>, String> {
     let self_hex = with_client(&state, |c| Ok(hex_encode(&c.account().account_id())))?;
     let d = state.app_data.lock().map_err(|_| "lock poisoned")?;
+    let foreign = state.foreign_posts.lock().map_err(|_| "lock poisoned")?;
     let mut out: Vec<NotifInfo> = d
         .notifications
         .iter()
@@ -2930,7 +3024,7 @@ pub fn list_notifications(state: tauri::State<AppState>) -> Result<Vec<NotifInfo
                 actor_name: name,
                 actor_avatar: avatar,
                 post_key: n.post_key.clone(),
-                text: n.text.clone(),
+                text: moderated_notif_text(&d, &foreign, n),
                 at: n.at,
                 unread: n.at > d.notif_seen_at,
             }
@@ -3170,6 +3264,9 @@ pub struct PublicPage {
     pub next: Option<String>,
     /// つながっているノードが「みんなの投稿」に対応しているか。
     pub supported: bool,
+    /// このページの候補のうち、購読中 ModList などのモデレーションで
+    /// 表示から外した件数(ミュート・返信フィルタは含めない)。
+    pub moderation_omitted: usize,
 }
 
 /// 投稿を「みんなの投稿」に載せるか(いいね・リポストとその取り消しは載せない)。
@@ -3235,6 +3332,7 @@ pub(crate) fn search_public_core(
             posts: Vec::new(),
             next: None,
             supported: true,
+            moderation_omitted: 0,
         });
     }
     if q.chars().count() > kamelio_delivery::recent::MAX_QUERY_CHARS {
@@ -3306,6 +3404,7 @@ fn recent_page_core(
                 posts: Vec::new(),
                 next: None,
                 supported: false,
+                moderation_omitted: 0,
             });
         }
         return Err("ノードに接続できませんでした".into());
@@ -3424,10 +3523,16 @@ fn recent_page_core(
         .filter_map(|p| crate::engine::moderation::visible_post_info(&d, p, self_hex, &agg))
         .collect();
     out.sort_by_key(|p| std::cmp::Reverse(p.at));
+    let moderation_omitted = posts
+        .iter()
+        .filter(|p| displayable(p, &agg) && !extras::is_muted(&d, p, self_hex))
+        .count()
+        .saturating_sub(out.len());
     Ok(PublicPage {
         posts: out,
         next,
         supported: true,
+        moderation_omitted,
     })
 }
 

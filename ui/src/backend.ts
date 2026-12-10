@@ -477,12 +477,14 @@ export interface PublicPage {
   next: string | null;
   /** つながっているノードが「みんなの投稿」に対応しているか。 */
   supported: boolean;
+  /** モデレーションで表示から外した候補の件数。 */
+  moderation_omitted: number;
 }
 
 /** 「みんなの投稿」(ノードが受け取った、投稿者が掲載を選んだ投稿。新しい順)。 */
 export async function fetchPublicTimeline(before?: string): Promise<PublicPage> {
   if (inTauri()) return invoke<PublicPage>("fetch_public_timeline", { before: before ?? null });
-  return { posts: mock.posts.filter((p) => !mock.isReaction(p)).map((p) => ({ ...p })), next: null, supported: true };
+  return { posts: mock.posts.filter((p) => !mock.isReaction(p)).map((p) => ({ ...p })), next: null, supported: true, moderation_omitted: 0 };
 }
 
 let mockListPublicly = true;
@@ -925,6 +927,7 @@ export async function searchPublic(query: string, before?: string): Promise<Publ
     posts: mock.posts.filter((p) => !mock.isReaction(p) && q && p.body.toLowerCase().includes(q)).map((p) => ({ ...p })),
     next: null,
     supported: true,
+    moderation_omitted: 0,
   };
 }
 
