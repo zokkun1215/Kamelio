@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "kamelio",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "identifier": "com.kamelio.app",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -26,7 +26,9 @@
   "plugins": {
     "updater": {
       "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEExRTg1ODNEQkUyQjcyM0YKUldRL2NpdStQVmpvb1ZQeTFXd0FwS1h3SWxEbTl3WDJjWisyaDhhSjc4TENXa2hUaldjbXVQSG0K",
-      "endpoints": ["https://kamelio.top/updates/latest.json"],
+      "endpoints": [
+        "https://kamelio.top/updates/latest.json"
+      ],
       "requireSignedVersion": true,
       "windows": {
         "installMode": "passive"
