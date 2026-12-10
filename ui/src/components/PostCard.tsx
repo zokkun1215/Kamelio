@@ -370,7 +370,12 @@ function EmbeddedPost({ postKey }: { postKey: string }) {
               <RichText text={p.body} mentions={p.mentions} />
             </div>
           )}
-          {p.poll && <PollView post={p} />}
+          {p.poll && (
+            // 埋め込みの投票でも、投じた・取り消したあとキャッシュを捨てる —
+            // 捨てないと画面を行き来したときに古い集計の写しが残る
+            // (取消しが一部だけ失敗したときも次の表示で再同期される)。
+            <PollView post={p} onChanged={() => forgetPost(p.key)} />
+          )}
           <MediaGrid atts={p.atts} maxHeight={200} />
         </>
       )}

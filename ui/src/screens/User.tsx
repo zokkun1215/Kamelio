@@ -402,7 +402,7 @@ export function UserScreen() {
             </div>
           ) : (
             <>
-              {pinned && <PostCard post={pinned} onChanged={load} pinned />}
+              {pinned && <PostCard key={pinned.key} post={pinned} onChanged={load} pinned />}
               {shownPosts.filter((p) => p.key !== pinned?.key).map((p) => (
                 <PostCard key={p.key} post={p} onChanged={load} />
               ))}

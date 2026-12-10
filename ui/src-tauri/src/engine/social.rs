@@ -504,6 +504,7 @@ pub(crate) fn aggregate(d: &AppData, self_hex: &str) -> Agg {
         .collect();
     // 通知で確かめた削除(投稿が押し出されても残る記録)も常に効かせる。
     deleted.extend(d.inbound_deleted.iter().cloned());
+    deleted.extend(d.inbound_deleted_speculative.iter().cloned());
     // 自分の操作の重ね合わせを 1 度だけ作る。操作は新しい順に並んでいるので、
     // 対象ごとに最初に現れたものが最新の状態。これを毎回の描画で投稿ごとに
     // なめ直すと、操作の育ったアカウントでは確保だけで描画が数秒止まる。
@@ -585,9 +586,9 @@ pub(crate) fn aggregate(d: &AppData, self_hex: &str) -> Agg {
             } else if let Some(t) = r.strip_prefix(REF_REPLY).map(identity_of_post_key) {
                 *replies.entry(t).or_default() += 1;
             } else if let Some(rest) = r.strip_prefix(REF_VOTE) {
-                // 複数の vt: 参照を持つ投稿は数えない(vote_target_of と同じ規則。
+                // vt: 単体の投稿だけを数える(vote_target_of と同じ規則。
                 // 数える側と検証する側がずれると対象ごとの枠を迂回できる)。
-                let single = p.refs.iter().filter(|x| x.starts_with(REF_VOTE)).count() == 1;
+                let single = p.refs.len() == 1;
                 if p.body.is_empty() && single {
                     if let Some((target, text)) = split_vote_ref(rest) {
                         if let Some(choices) = parse_vote_choices(text) {
@@ -1937,7 +1938,11 @@ pub(crate) fn merge_vote_op(
         *n <= MAX_VOTE_OPS_PER_TARGET
     });
     ops.truncate(MAX_REACTIONS);
-    true
+    // 実際に残ったかで返す — 対象の枠で即座に追い出される古い操作の
+    // マージでは変更なしとし、新着がなくても Vault の書き込みが
+    // 毎回走らないようにする。
+    ops.iter()
+        .any(|o| identity_of_post_key(&o.post_key) == post_id_key)
 }
 
 /// 今の反応の状態(ついていれば true)。操作の記録がなければ false。
@@ -1964,7 +1969,7 @@ pub(crate) fn vote_op_deleted(d: &AppData, post_key: &str) -> bool {
     }
     // 通知で確かめた削除の記録も見る(集計と同じ。見ないと表示では
     // 未投票なのに「同じ選択肢で投票済み」と判定する不整合が起きうる)。
-    if d.inbound_deleted.contains(&id) {
+    if is_inbound_deleted(d, &id) {
         return true;
     }
     let Some(k) = parse_post_key(post_key) else {
@@ -2055,6 +2060,7 @@ pub(crate) fn merge_own_reaction_ops(d: &mut AppData, self_hex: &str) -> bool {
         .map(|k| identity_of_post_key(k))
         .collect();
     deleted_ids.extend(d.inbound_deleted.iter().cloned());
+    deleted_ids.extend(d.inbound_deleted_speculative.iter().cloned());
     for x in d.timeline.iter().chain(d.inbound.iter()) {
         for t in x.refs.iter().filter_map(|r| r.strip_prefix(REF_DELETE)) {
             if t.split('.').next() == Some(x.author_hex.as_str()) {
@@ -2923,7 +2929,31 @@ pub(crate) const MAX_INBOUND_VOTES_PER_TARGET: usize = 64;
 pub(crate) const MAX_INBOUND_VOTES_PER_AUTHOR_TARGET: usize = 4;
 /// 確かめた削除の対象の保持数(同一性キー)。超えたら古いものから忘れる。
 /// 削除はめったにない操作なので、反応よりずっと大きな枠で十分に効く。
-pub(crate) const MAX_INBOUND_DELETED: usize = 4096;
+// 保護レーン(実績のある削除 — 手元の投稿を実際に消した、またはフォロー中の
+// 著者のもの)は大きく。投機的レーン(対象未知のフォロー外のもの)は小さく
+// 分けて、シビルによる量産で保護レーンを追い出せないようにする。
+pub(crate) const MAX_INBOUND_DELETED: usize = 2048;
+pub(crate) const MAX_INBOUND_DELETED_SPECULATIVE: usize = 256;
+pub(crate) const MAX_INBOUND_DELETED_SPECULATIVE_PER_AUTHOR: usize = 16;
+
+/// 同一性キー(authorHex.deviceHex.postIdHex)の形を緩く検査する。
+pub(crate) fn valid_identity_key(x: &str) -> bool {
+    if x.len() > 180 {
+        return false;
+    }
+    let mut it = x.split('.');
+    let hexish = |s: &str| !s.is_empty() && s.len() <= 96 && s.bytes().all(|b| b.is_ascii_hexdigit());
+    matches!(it.next(), Some(a) if hexish(a))
+        && matches!(it.next(), Some(dev) if hexish(dev))
+        && matches!(it.next(), Some(id) if hexish(id))
+        && it.next().is_none()
+}
+
+/// 削除が記録されているか(保護・投機の両レーン)。
+pub(crate) fn is_inbound_deleted(d: &AppData, id: &str) -> bool {
+    d.inbound_deleted.iter().any(|x| x == id)
+        || d.inbound_deleted_speculative.iter().any(|x| x == id)
+}
 /// 削除記録の著者ごとの上限(1 人の攻撃者で全体を追い出せないように)。
 pub(crate) const MAX_INBOUND_DELETED_PER_AUTHOR: usize = 64;
 
@@ -3115,10 +3145,11 @@ fn vote_target_of(p: &CachedPost) -> Option<String> {
     if !p.body.is_empty() {
         return None;
     }
-    // 投票は 1 投稿に 1 件だけ。複数の vt: 参照を持つ投稿は投票として扱わない。
-    // 検証は最初の参照しか見ないため、2 件目以降を数えると対象ごとの枠を
-    // 囮の参照で迂回できてしまう(集計側も同じ規則)。
-    if p.refs.iter().filter(|r| r.starts_with(REF_VOTE)).count() != 1 {
+    // 投票は vt: の参照だけを 1 件持つ投稿だけ。複数の vt: はもちろん、他の
+    // 参照(ul:・dl: 等)との抱き合わせも投票として扱わない — 抱き合わせると
+    // 関わり判定(ul: で自分に関わる装作)や受付のゲート(削除の記録で通過)を
+    // 潜って、投票の受付枠の検査を正当な票以外に使わせられる(集計側も同じ規則)。
+    if p.refs.len() != 1 {
         return None;
     }
     p.refs.iter().find_map(|r| {
@@ -3212,6 +3243,11 @@ pub(crate) fn author_valid_delete_targets_pub(p: &CachedPost) -> Vec<String> {
     author_valid_delete_targets(p)
 }
 
+/// cached_identity の公開版(タイムライン同期のフィルタから使う)。
+pub(crate) fn cached_identity_pub(p: &CachedPost) -> String {
+    cached_identity(p)
+}
+
 /// record_deletions_in の公開版(タイムライン同期から使う)。
 pub(crate) fn record_deletions_pub(d: &mut AppData, targets: &[String]) -> bool {
     record_deletions_in(d, targets)
@@ -3238,46 +3274,90 @@ fn author_valid_delete_targets(p: &CachedPost) -> Vec<String> {
 fn record_deletions_in(d: &mut AppData, targets: &[String]) -> bool {
     let mut changed = false;
     for t in targets {
-        if !d.inbound_deleted.iter().any(|x| x == t) {
-            d.inbound_deleted.push(t.clone());
-            changed = true;
+        if !valid_identity_key(t) {
+            continue;
         }
+        // 手元の投稿を実際に消す実績のある削除は保護レーンへ。対象が未知の
+        // フォロー外のものは投機的レーン(小さい共有枠)へ — シビルが架空の
+        // 対象への削除を量産しても、実績のある取消しの記録は追い出せない。
+        let mut removed = false;
         let before = d.inbound.len();
         d.inbound.retain(|x| cached_identity(x) != *t);
-        changed |= d.inbound.len() != before;
-        // (cached_identity は対象ごとに inbound 全体で 1 巡するだけなので、
-        // 挿入側の per-insert 走査ほど熱くない)
+        removed |= d.inbound.len() != before;
+        // タイムラインからも消す — 残っていると記録を失ったときに集計で
+        // 復活する。同期側でも記録済みのものは再投入しない(fetch_timeline)。
+        let before_tl = d.timeline.len();
+        d.timeline.retain(|x| cached_identity(x) != *t);
+        removed |= d.timeline.len() != before_tl;
+        changed |= removed;
+
+        let author = t.split('.').next().unwrap_or("");
+        let followed = d.contacts.iter().any(|c| c.account_hex == author && c.follow);
+        let protected = removed || followed;
+
+        // 既に保護レーンにあるなら何もしない。投機的レーンにあり、今回
+        // 保護の条件を満たすなら昇格させる。
+        if d.inbound_deleted.iter().any(|x| x == t) {
+            continue;
+        }
+        let in_spec = d.inbound_deleted_speculative.iter().position(|x| x == t);
+        if protected {
+            if let Some(i) = in_spec {
+                d.inbound_deleted_speculative.remove(i);
+            }
+            d.inbound_deleted.push(t.clone());
+        } else if in_spec.is_none() {
+            d.inbound_deleted_speculative.push(t.clone());
+        } else {
+            continue;
+        }
+        changed = true;
     }
-    // 著者ごとの枠を適用する。後ろ(新しいもの)から数えて、枠を超える
-    // 古いものを落とす。同一性キーの著者部は先頭の hex(固定長)。
+    prune_deletion_lane(
+        &mut d.inbound_deleted,
+        MAX_INBOUND_DELETED_PER_AUTHOR,
+        MAX_INBOUND_DELETED,
+    );
+    prune_deletion_lane(
+        &mut d.inbound_deleted_speculative,
+        MAX_INBOUND_DELETED_SPECULATIVE_PER_AUTHOR,
+        MAX_INBOUND_DELETED_SPECULATIVE,
+    );
+    changed
+}
+
+/// レーンの間引き。著者ごとの枠を新しいものから数えて超えた古いものを落とし、
+/// 全体の上限では全体で古いものを落とす。(攻撃者が自分の取消しの記録を自分で
+/// 追い出して自分の票を復活させることは防げないが、それは自業自得で
+/// 第三者の取消しは守られる)
+fn prune_deletion_lane(lane: &mut Vec<String>, per_author: usize, total: usize) {
     let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
-    let mut drop_flags = vec![false; d.inbound_deleted.len()];
-    for (i, x) in d.inbound_deleted.iter().enumerate().rev() {
+    let mut drop_flags = vec![false; lane.len()];
+    for (i, x) in lane.iter().enumerate().rev() {
         let author = x.split('.').next().unwrap_or("");
         let n = counts.entry(author).or_insert(0);
         *n += 1;
-        if *n > MAX_INBOUND_DELETED_PER_AUTHOR {
+        if *n > per_author {
             drop_flags[i] = true;
         }
     }
     let mut idx = 0;
-    d.inbound_deleted.retain(|_| {
+    lane.retain(|_| {
         let keep = !drop_flags[idx];
         idx += 1;
         keep
     });
-    if d.inbound_deleted.len() > MAX_INBOUND_DELETED {
-        let drop = d.inbound_deleted.len() - MAX_INBOUND_DELETED;
-        d.inbound_deleted.drain(..drop);
+    if lane.len() > total {
+        let drop = lane.len() - total;
+        lane.drain(..drop);
     }
-    changed
 }
 
 fn insert_inbound(d: &mut AppData, p: &CachedPost) -> bool {
     // 削除が確かめられている投稿は入れない(取消し済みの投票の再通知で
     // 復活させない)。著者一致の削除は受け取った時点で記録して適用する。
     let pid = cached_identity(p);
-    if d.inbound_deleted.contains(&pid) {
+    if is_inbound_deleted(d, &pid) {
         return false;
     }
     let del = author_valid_delete_targets(p);
@@ -3372,6 +3452,18 @@ fn check_vote_target(
         let Ok(d) = ctx.state.app_data.lock() else {
             return VoteTargetCheck::Unverified;
         };
+        // 削除が記録済みの対象への投票は受け付けない — 作者が取り消した
+        // 投票(消されているはずの対象)への票は集計に残らないのに受付枠だけを
+        // 食う。自分の削除(deleted_posts)と届いた削除の記録の両方を見る。
+        // 同一性は連番を落としたキーで見る(ミラー位置の表記ずれを吸収)。
+        let target_id = identity_of_post_key(target);
+        let gone = is_inbound_deleted(&d, &target_id)
+            || d.deleted_posts.iter().any(|x| {
+                identity_of_post_key(x) == target_id || *x == target_id
+            });
+        if gone {
+            return VoteTargetCheck::Invalid;
+        }
         let Ok(foreign) = ctx.state.foreign_posts.lock() else {
             return VoteTargetCheck::Unverified;
         };
@@ -3414,9 +3506,9 @@ fn check_vote_target(
                 // 取り直した結果は poll の有効・無効に関わらず写しに反映する
                 // (「poll なし確定」・期限切れも確定なので、確定しないと
                 // 通知のたびに取り直しが走る)。
-                if usable(&p) {
-                    remember_foreign_for_viewer(ctx.state, ctx.scope, std::slice::from_ref(&p)).ok();
-                }
+                // 取れた写しは usable かどうかに関わらず覚える。覚えないと
+                // 無効な対象への投票の通知のたびに取り直しが走る(通信の増幅)。
+                remember_foreign_for_viewer(ctx.state, ctx.scope, std::slice::from_ref(&p)).ok();
                 update_bookmark_from_post(ctx.state, ctx.scope, &p);
                 if usable(&p) {
                     VoteTargetCheck::Valid
@@ -3770,7 +3862,7 @@ fn process_claim(
                     d.blocked.contains(&author_hex)
                         // 削除が確かめられている投稿は確かめ直さない
                         // (再通知のたびにネットワークを叩かない)。
-                        || d.inbound_deleted.contains(&key_id)
+                        || is_inbound_deleted(&d, &key_id)
                         || d.inbound
                             .iter()
                             .any(|p| p.id == id && p.author_hex == author_hex && p.device_hex == device_hex)
@@ -3859,7 +3951,7 @@ fn process_claim(
             let fresh_devices: Vec<crate::engine::ContactDevice> = dl
                 .devices
                 .iter()
-                .take(64)
+                .take(crate::engine::MAX_CONTACT_DEVICES)
                 .map(|d| crate::engine::ContactDevice {
                     device_id_hex: hex_encode(&d.device_id),
                     vk_hex: hex_encode(&d.verify_key),
@@ -4689,7 +4781,7 @@ fn recent_page_core(
         if !is_reaction_only(&p)
             && !posts
                 .iter()
-                .any(|x| x.id == p.id && x.author_hex == p.author_hex)
+                .any(|x| x.id == p.id && x.author_hex == p.author_hex && x.device_hex == p.device_hex)
         {
             posts.push(p);
         }
@@ -5337,9 +5429,13 @@ mod tests {
         let bob = "22".repeat(32);
         let eve = "33".repeat(32);
         let mut d = AppData::new();
-        // Bob(正当な投票者)の取消しの記録。
+        // Bob(正当な投票者)の取消しの記録。対象の票が手元にある状態で届く
+        // (実績のある削除なので保護レーンに入る)。
         let bob_key = post_key_str(&bob, &"cc".repeat(16), 1, &"dd".repeat(32));
         let bob_id = identity_of_post_key(&bob_key);
+        let mut bob_vote = post(&"dd".repeat(32), &bob, "", 10, vec!["vt:x:0".into()]);
+        bob_vote.device_hex = "cc".repeat(16);
+        d.inbound.push(bob_vote);
         record_deletions_pub(&mut d, std::slice::from_ref(&bob_id));
         assert!(d.inbound_deleted.contains(&bob_id));
         // Eve が自分の投稿への削除を上限の 2 倍量産する。
@@ -5847,4 +5943,134 @@ mod tests {
         assert!(state.foreign_posts.lock().unwrap().is_empty());
         assert!(state.app_data.lock().unwrap().notifications.is_empty());
     }
+    /// vt: と他の参照(ul:/dl:)を抱き合わせた投稿は投票ではない — 抱き合わせると
+    /// 関わり判定や受付ゲートを潜って投票の受付枠を正当な票以外に消費させられる。
+    #[test]
+    fn bundled_refs_are_not_votes() {
+        let me = "11".repeat(32);
+        let bob = "22".repeat(32);
+        let mut d = AppData::new();
+        let poll_key = post_key_str(&me, &"aa".repeat(16), 1, &"bb".repeat(32));
+        let dummy_target = post_key_str(&bob, &"cc".repeat(16), 1, &"dd".repeat(32));
+        // vt: 単体のものは投票。
+        let pure = post("v1", &bob, "", 10, vec![format!("vt:{poll_key}:0")]);
+        assert!(vote_target_of(&pure).is_some());
+        // ul: との抱き合わせは投票ではない。
+        let bundled_ul = post(
+            "v2",
+            &bob,
+            "",
+            10,
+            vec![format!("ul:{poll_key}"), format!("vt:{dummy_target}:0")],
+        );
+        assert!(vote_target_of(&bundled_ul).is_none(), "ul: 抱き合わせは投票でない");
+        // dl: との抱き合わせも投票ではない。
+        let bundled_dl = post(
+            "v3",
+            &bob,
+            "",
+            10,
+            vec![format!("dl:{poll_key}"), format!("vt:{dummy_target}:0")],
+        );
+        assert!(vote_target_of(&bundled_dl).is_none(), "dl: 抱き合わせは投票でない");
+        // 集計でも数えない: poll を用意して抱き合わせの「投票」を入れても total は増えない。
+        let mut poll_post = post(&"bb".repeat(32), &me, "質問", 1, vec![]);
+        poll_post.device_hex = "aa".repeat(16);
+        poll_post.key_seq = 1;
+        poll_post.poll = Some(kamelio_core::objects::Poll {
+            options: vec!["はい".into(), "いいえ".into()],
+            end: u64::MAX,
+            multi: false,
+        });
+        d.timeline = vec![poll_post];
+        assert!(insert_inbound(&mut d, &pure));
+        assert!(insert_inbound(&mut d, &bundled_ul));
+        let agg = aggregate(&d, &me);
+        let pid = identity_of_post_key(&poll_key);
+        let total = agg.votes.get(&pid).map(|v| v.len()).unwrap_or(0);
+        assert_eq!(total, 1, "pure な投票だけが数えられる");
+    }
+
+    /// フォロー外のシビルが投機的な削除を量産しても、実績のある取消しの記録
+    /// (保護レーン)は追い出されない。
+    #[test]
+    fn speculative_deletions_cannot_flush_protected_records() {
+        let me = "11".repeat(32);
+        let bob = "22".repeat(32);
+        let mut d = AppData::new();
+        // bob はフォロー外(連絡先に入れない)。bob の投票を inbound に持っている状態で
+        // bob の取消しが届く — 対象を実際に消すので保護レーンに入る。
+        let poll_key = post_key_str(&me, &"aa".repeat(16), 1, &"bb".repeat(32));
+        let vdev = "cc".repeat(16);
+        let vid_post = "dd".repeat(32);
+        let vote_key = post_key_str(&bob, &vdev, 1, &vid_post);
+        let mut vote = post(&vid_post, &bob, "", 10, vec![format!("vt:{poll_key}:0")]);
+        vote.device_hex = vdev.clone();
+        assert!(insert_inbound(&mut d, &vote));
+        let tomb = post("t1", &bob, "", 11, vec![format!("dl:{vote_key}")]);
+        assert!(insert_inbound(&mut d, &tomb));
+        let vid = identity_of_post_key(&vote_key);
+        assert!(
+            d.inbound_deleted.contains(&vid),
+            "実績のある取消しは保護レーンに入る"
+        );
+        // 64 のシビルがそれぞれ 16 件ずつ架空の対象への削除を入れる(著者ごと枠は 16)。
+        for s in 0..64u32 {
+            let sybil = format!("{:064x}", 0x1000 + s);
+            for n in 0..16u32 {
+                let fake_key = post_key_str(&sybil, &"ee".repeat(16), 1, &format!("{:064x}", n + s * 16));
+                let t = post(&format!("ft{}", n), &sybil, "", 20, vec![format!("dl:{fake_key}")]);
+                insert_inbound(&mut d, &t);
+            }
+        }
+        assert!(
+            d.inbound_deleted.contains(&vid),
+            "保護レーンの取消しは投機的な洪水で追い出されない"
+        );
+        // 投機的レーンは小さい共有枠に収まっている。
+        assert!(
+            d.inbound_deleted_speculative.len() <= MAX_INBOUND_DELETED_SPECULATIVE,
+            "投機的レーンは共有枠内: {}",
+            d.inbound_deleted_speculative.len()
+        );
+        // 取消し済みの票は復活しない。
+        assert!(!insert_inbound(&mut d, &vote));
+    }
+
+    /// 削除の記録はタイムラインからも対象を外す — 残っていると記録を失ったとき
+    /// 集計で復活する。
+    #[test]
+    fn recorded_deletion_removes_from_timeline() {
+        let bob = "22".repeat(32);
+        let mut d = AppData::new();
+        let vid_post = "dd".repeat(32);
+        let mut vote = post(&vid_post, &bob, "", 10, vec!["vt:x:0".into()]);
+        vote.device_hex = "cc".repeat(16);
+        d.timeline = vec![vote.clone()];
+        let vote_key = post_key_str(&bob, &"cc".repeat(16), 1, &vid_post);
+        record_deletions_in(&mut d, &[identity_of_post_key(&vote_key)]);
+        assert!(
+            !d.timeline.iter().any(|p| p.id == vid_post),
+            "タイムラインからも外れる"
+        );
+    }
+
+    /// merge_vote_op は枠で即座に追い出される古い操作では変更なし(false)を返す。
+    #[test]
+    fn merge_vote_op_evicted_immediately_returns_false() {
+        let target = post_key_str(&"11".repeat(32), &"aa".repeat(16), 1, &"bb".repeat(32));
+        let mut ops: Vec<VoteOp> = Vec::new();
+        // 対象の枠(MAX_VOTE_OPS_PER_TARGET)を新しい操作で埋める。
+        for i in 0..MAX_VOTE_OPS_PER_TARGET {
+            let key = post_key_str(&"22".repeat(32), &"cc".repeat(16), 1, &format!("{:064x}", i + 1));
+            assert!(merge_vote_op(&mut ops, &target, &key, &[0], 1000 + i as u64, i as u64, "d"));
+        }
+        // それより古い操作は入れても即座に枠から溢れる — 変更なしと返るべき。
+        let old_key = post_key_str(&"22".repeat(32), &"cc".repeat(16), 1, &"ff".repeat(32));
+        assert!(
+            !merge_vote_op(&mut ops, &target, &old_key, &[0], 1, 0, "d"),
+            "即座に追い出される古い操作では false"
+        );
+    }
+
 }

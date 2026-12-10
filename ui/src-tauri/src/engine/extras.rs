@@ -211,10 +211,14 @@ fn claim_in_bounds(c: &social::Claim) -> bool {
     }
 }
 
-fn pending_notice_author(c: &social::Claim) -> Option<String> {
+/// 通知の送信端末の検証鍵(認証済み)。未信頼の通知の著者上限は
+/// post key の名乗りではなくこちらで数える — 名乗りは攻撃者が自由に書ける
+/// ため、名乗りで数えると 1 台の端末が多数の著者を名乗って未知通知の枠を
+/// 全部占めたり、フォロー中の著者を名乗ってその著者の新しい端末からの
+/// 本物の通知を追い出したりできる。
+fn pending_notice_vk(c: &social::Claim) -> Option<String> {
     match c {
-        social::Claim::Notice(key, _) => social::parse_post_key(key)
-            .map(|k| hex_encode(&k.author)),
+        social::Claim::Notice(_, vk) => Some(vk.clone()),
         _ => None,
     }
 }
@@ -264,23 +268,23 @@ fn prune_pending_claims(d: &mut AppData) {
         let mut counts: HashMap<String, usize> = HashMap::new();
         let mut over: Option<String> = None;
         for c in &d.pending_claims {
-            let Some(author) = pending_notice_author(c) else {
+            let Some(vk) = pending_notice_vk(c) else {
                 continue;
             };
             if pending_notice_trusted(&trusted, c) {
                 continue;
             }
-            let n = counts.entry(author.clone()).or_insert(0);
+            let n = counts.entry(vk.clone()).or_insert(0);
             *n += 1;
             if *n > MAX_PENDING_NOTICES_PER_AUTHOR {
-                over = Some(author);
+                over = Some(vk);
                 break;
             }
         }
-        let Some(author) = over else { break };
+        let Some(vk) = over else { break };
         drop_oldest_claim(d, |c| {
             !pending_notice_trusted(&trusted, c)
-                && pending_notice_author(c).as_deref() == Some(author.as_str())
+                && pending_notice_vk(c).as_deref() == Some(vk.as_str())
         });
     }
     // フォロー外の保留は小さく区切る。シビルが未知の著者を増やしても、
@@ -288,12 +292,12 @@ fn prune_pending_claims(d: &mut AppData) {
     while d
         .pending_claims
         .iter()
-        .filter(|c| pending_notice_author(c).is_some() && !pending_notice_trusted(&trusted, c))
+        .filter(|c| pending_notice_vk(c).is_some() && !pending_notice_trusted(&trusted, c))
         .count()
         > MAX_PENDING_UNKNOWN_NOTICES
     {
         drop_oldest_claim(d, |c| {
-            pending_notice_author(c).is_some() && !pending_notice_trusted(&trusted, c)
+            pending_notice_vk(c).is_some() && !pending_notice_trusted(&trusted, c)
         });
     }
     // 反応通知とそれ以外が互いの枠を食い尽くさないようにする。片方が少ないときは
@@ -302,7 +306,7 @@ fn prune_pending_claims(d: &mut AppData) {
         let notices = d
             .pending_claims
             .iter()
-            .filter(|c| pending_notice_author(c).is_some())
+            .filter(|c| pending_notice_vk(c).is_some())
             .count();
         let nonnotices = d.pending_claims.len() - notices;
         let nonnotice_cap = MAX_PENDING_CLAIMS.saturating_sub(PENDING_NOTICE_SOFT_CAP);
@@ -316,16 +320,16 @@ fn prune_pending_claims(d: &mut AppData) {
             let has_untrusted = d
                 .pending_claims
                 .iter()
-                .any(|c| pending_notice_author(c).is_some() && !pending_notice_trusted(&trusted, c));
+                .any(|c| pending_notice_vk(c).is_some() && !pending_notice_trusted(&trusted, c));
             if has_untrusted {
                 drop_oldest_claim(d, |c| {
-                    pending_notice_author(c).is_some() && !pending_notice_trusted(&trusted, c)
+                    pending_notice_vk(c).is_some() && !pending_notice_trusted(&trusted, c)
                 });
             } else {
-                drop_oldest_claim(d, |c| pending_notice_author(c).is_some());
+                drop_oldest_claim(d, |c| pending_notice_vk(c).is_some());
             }
         } else {
-            drop_oldest_claim(d, |c| pending_notice_author(c).is_none());
+            drop_oldest_claim(d, |c| pending_notice_vk(c).is_none());
         }
     }
 }
@@ -871,11 +875,25 @@ pub(crate) fn delete_post_core(state: &AppState, key: String) -> Result<(), Stri
 }
 
 fn delete_post_with(state: &AppState, key: String, app: Option<&tauri::AppHandle>) -> Result<(), String> {
+    delete_post_with_gen(state, key, app, None)
+}
+
+fn delete_post_with_gen(
+    state: &AppState,
+    key: String,
+    app: Option<&tauri::AppHandle>,
+    expect_gen: Option<u64>,
+) -> Result<(), String> {
     let key = key.trim().to_ascii_lowercase();
     let k = social::parse_post_key(&key).ok_or("bad post key")?;
     // 世代を先に読み、以後はこの世代のアカウントだけを扱う(途中で切り替わったら、削除の
     // 投稿を別のアカウントの連鎖に出さない — 出すと 2 つのアカウントの結びつきが分かる)。
+    // 呼び出し側が操作を始めた世代を渡すときは、その世代に縛る(取消しの連続した
+    // 削除が途中の切り替えで別アカウントに紛れないように)。
     let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
+    if expect_gen.is_some_and(|g| g != gen) {
+        return Err(social::ACCOUNT_SWITCHED.into());
+    }
     let self_acc = with_same_client(state, gen, |c| Ok(c.account().account_id()))?;
     if k.author != self_acc {
         return Err("自分の投稿だけを削除できます".into());
@@ -1038,10 +1056,14 @@ fn withdraw_vote_with(state: &AppState, target: &str, app: Option<&tauri::AppHan
         Ok(hex_encode(&c.account().account_id()))
     })?;
     let (keys, ended) = {
-        let d = state.app_data.lock().map_err(|_| "lock poisoned")?;
+        // アカウント切り替えは persist_lock を持って行われるので、先にそれを
+        // 取ってから世代とデータを読む — 読み取りの途中で切り替わって
+        // 世代とデータの裂けた組合せを見ない。
+        let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
         if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
             return Err(social::ACCOUNT_SWITCHED.into());
         }
+        let d = state.app_data.lock().map_err(|_| "lock poisoned")?;
         let id = social::identity_of_post_key(&target);
         let mut keys: Vec<String> = Vec::new();
         // 操作の記録(対象ごと 4 件まで)にあるもの。
@@ -1087,8 +1109,9 @@ fn withdraw_vote_with(state: &AppState, target: &str, app: Option<&tauri::AppHan
     }
     for key in keys {
         // 既に削除済みのものは delete_post_with の側で素通りになる。
-        // 世代の確認は delete_post_with がそれぞれで行う(途中で切り替わったらそこで止まる)。
-        delete_post_with(state, key, app)?;
+        // 世代は操作を始めたものに縛る — 途中で切り替わったら続きは出さない
+        // (別アカウントの連鎖に元アカウントの削除が紛れない)。
+        delete_post_with_gen(state, key, app, Some(gen))?;
     }
     Ok(())
 }
@@ -1823,7 +1846,10 @@ mod tests {
         let one_count = d
             .pending_claims
             .iter()
-            .filter(|c| pending_notice_author(c).as_deref() == Some(one.as_str()))
+            .filter(|c| {
+                matches!(c, social::Claim::Notice(key, _)
+                    if social::parse_post_key(key).is_some_and(|k| hex_encode(&k.author) == one))
+            })
             .count();
         assert_eq!(one_count, MAX_PENDING_NOTICES_PER_AUTHOR);
         // 未知の著者を増やした洪水でも、フォロー中の通知とフォロー/DM/招待のレーンは残る。
@@ -1855,7 +1881,7 @@ mod tests {
             .pending_claims
             .iter()
             .filter(|c| {
-                pending_notice_author(c)
+                pending_notice_vk(c)
                     .is_some_and(|author| author != trusted_author)
             })
             .count();
@@ -1993,4 +2019,39 @@ mod tests {
         );
         forget_identities(&viewer_b);
     }
+    /// 1 台の端末が多数の架空の著者を名乗っても、未信頼の通知は送信端末の鍵ごとの
+    /// 枠に絞られる。名乗りの著者で数えると、1 台で未知通知の枠を全部占められた。
+    #[test]
+    fn untrusted_notice_cap_is_per_sender_key_not_claimed_author() {
+        let mut d = AppData::new();
+        // 1 台の攻撃端末("attacker-key")が 64 件の異なる著者を名乗る通知を送る。
+        queue_claims(
+            &mut d,
+            (0..64u32)
+                .map(|i| {
+                    social::Claim::Notice(
+                        social::post_key_str(&format!("{:064x}", i + 1), &"dd".repeat(16), 1, &"ee".repeat(32)),
+                        "attacker-key".into(),
+                    )
+                })
+                .collect(),
+        );
+        let count = d
+            .pending_claims
+            .iter()
+            .filter(|c| matches!(c, social::Claim::Notice(_, vk) if vk == "attacker-key"))
+            .count();
+        assert_eq!(
+            count, MAX_PENDING_NOTICES_PER_AUTHOR,
+            "1 台の端末は著者をいくつ名乗っても端末ごとの枠に絞られる: {count}"
+        );
+        // 別の端末からの未知の通知は残る(同じ著者を名乗っても端末が違えば別の枠)。
+        let other = social::Claim::Notice(
+            social::post_key_str(&format!("{:064x}", 1), &"dd".repeat(16), 9, &"ee".repeat(32)),
+            "other-key".into(),
+        );
+        queue_claims(&mut d, vec![other.clone()]);
+        assert!(d.pending_claims.contains(&other), "別端末の通知は追い出されない");
+    }
+
 }

@@ -59,6 +59,11 @@ pub use social::PostInfo;
 // ---------------------------------------------------------------------------
 
 /// 連絡先の端末情報。検証鍵は受信メッセージの帰属判定に使う。
+/// 連絡先ごとに保持する端末の上限。リンクできる端末数 + ディスカバリの
+/// ばらつき分。DM の名乗り・追加・復号・転送のすべてでこの上限に揃える
+/// (揃っていないと、転送のサイズ上限を超えて端末リンクが壊れる)。
+pub(crate) const MAX_CONTACT_DEVICES: usize = kamelio_client::social::MAX_LINKED_DEVICES + 3;
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct ContactDevice {
     pub device_id_hex: String,
@@ -623,6 +628,10 @@ pub struct AppData {
     /// 削除の投稿自体がキャッシュから押し出されても取消しが巻き戻らないよう、
     /// 対象の同一性だけは有界に永続化する。
     pub inbound_deleted: Vec<String>,
+    /// 投機的な削除の記録(対象が手元に無く、著者もフォロー外のもの)。
+    /// 本実績のある削除(inbound_deleted)とは分けて小さく抑える — シビルが
+    /// 架空の対象への削除を量産しても、実績のある取消しの記録を追い出せない。
+    pub inbound_deleted_speculative: Vec<String>,
     /// 固定した自分の投稿のキー(空 = 無し)とヘッダー画像の参照。プロフィールの拡張で公開する。
     pub pinned_post: String,
     pub profile_header: String,
@@ -763,6 +772,7 @@ impl AppData {
             followers: Vec::new(),
             inbound: Vec::new(),
             inbound_deleted: Vec::new(),
+            inbound_deleted_speculative: Vec::new(),
             pinned_post: String::new(),
             profile_header: String::new(),
             profile_ext_version: 0,
@@ -1662,6 +1672,24 @@ pub fn app_data_to_cbor(d: &AppData) -> zeroize::Zeroizing<Vec<u8>> {
             Value::Array(d.blocked.iter().map(|b| Value::text(b.clone())).collect()),
         ),
         (
+            "idel",
+            Value::Array(
+                d.inbound_deleted
+                    .iter()
+                    .map(|b| Value::text(b.clone()))
+                    .collect(),
+            ),
+        ),
+        (
+            "idels",
+            Value::Array(
+                d.inbound_deleted_speculative
+                    .iter()
+                    .map(|b| Value::text(b.clone()))
+                    .collect(),
+            ),
+        ),
+        (
             "lkn",
             Value::Array(
                 d.lookup_nodes
@@ -2061,6 +2089,17 @@ pub fn app_data_from_cbor(bytes: &[u8]) -> AppData {
     out.blocked = ad_texts(&v, "blk");
     out.blocked.retain(|b| hex_to_account(b).is_some());
     out.blocked.truncate(MAX_BLOCKED);
+    // 削除の記録。形式の合わないものは捨て、上限に収める(いずれも
+    // ネットワークから学び直せる知識なので、欠けても安全性は下がるだけ)。
+    out.inbound_deleted = ad_texts(&v, "idel");
+    out.inbound_deleted
+        .retain(|x| social::valid_identity_key(x));
+    out.inbound_deleted.truncate(social::MAX_INBOUND_DELETED);
+    out.inbound_deleted_speculative = ad_texts(&v, "idels");
+    out.inbound_deleted_speculative
+        .retain(|x| social::valid_identity_key(x));
+    out.inbound_deleted_speculative
+        .truncate(social::MAX_INBOUND_DELETED_SPECULATIVE);
     out.lookup_nodes = ad_texts(&v, "lkn");
     out.lookup_nodes
         .retain(|a| valid_node_addr(a) && kamelio_delivery::routable_discovered_addr(a));
@@ -2094,7 +2133,7 @@ pub fn app_data_from_cbor(bytes: &[u8]) -> AppData {
             }
             let mut devices = Vec::new();
             if let Some(Value::Array(ds)) = c.get("devices") {
-                for d in ds {
+                for d in ds.iter().take(MAX_CONTACT_DEVICES) {
                     let id = d.get("id").and_then(|x| x.as_text()).unwrap_or("");
                     let vk = d.get("vk").and_then(|x| x.as_text()).unwrap_or("");
                     if !id.is_empty() && !vk.is_empty() {
@@ -4077,7 +4116,7 @@ pub(crate) fn add_contact_core(state: &AppState, account_hex: &str) -> Result<()
             let devices: Vec<ContactDevice> = list
                 .devices
                 .iter()
-                .take(kamelio_client::social::MAX_LINKED_DEVICES + 3)
+                .take(MAX_CONTACT_DEVICES)
                 .map(|d| ContactDevice {
                     device_id_hex: hex_encode(&d.device_id),
                     vk_hex: hex_encode(&d.verify_key),
@@ -7209,7 +7248,7 @@ pub(crate) fn fetch_timeline_core(state: &AppState) -> Result<Vec<PostInfo>, Str
                         let fresh: Vec<ContactDevice> = r
                             .entries
                             .iter()
-                            .take(kamelio_client::social::MAX_LINKED_DEVICES + 3)
+                            .take(MAX_CONTACT_DEVICES)
                             .map(|e| ContactDevice {
                                 device_id_hex: hex_encode(&e.device_id),
                                 vk_hex: hex_encode(&e.verify_key),
@@ -7244,9 +7283,14 @@ pub(crate) fn fetch_timeline_core(state: &AppState) -> Result<Vec<PostInfo>, Str
                     // post_id は投稿者が自由に決められる値なので、他人の post_id を
                     // 写した投稿で重複排除をすり抜けさせない。同一性は
                     // (著者, 端末, post_id) で見る(連番の位置は同一視する)。
-                    if !d.timeline.iter().any(|x| {
-                        x.author_hex == p.author_hex && x.device_hex == p.device_hex && x.id == p.id
-                    }) {
+                    // 削除が記録済みの投稿は連鎖に残っていても再投入しない
+                    // (記録が消えない限り取消し済みの票は復活しない)。
+                    let pid = social::cached_identity_pub(p);
+                    if !social::is_inbound_deleted(d, &pid)
+                        && !d.timeline.iter().any(|x| {
+                            x.author_hex == p.author_hex && x.device_hex == p.device_hex && x.id == p.id
+                        })
+                    {
                         let mut p = p.clone();
                         // 投稿時刻は投稿者が決める値なので、未来の日付で枠を占有させない。
                         p.at = p.at.min(now.saturating_add(MAX_CLOCK_SKEW_SECS));
@@ -8514,6 +8558,24 @@ mod tests {
         assert_eq!(bookmark.poll.as_ref().unwrap().options, vec!["甲", "乙", "丙"]);
         assert_eq!(bookmark.created_at, at);
         assert_eq!(bookmark.device_sequence, 6);
+    }
+
+    
+    /// 削除の記録(保護・投機の両レーン)は Vault に永続化される — ないと再起動で
+    /// 取消しの知識が消え、inbound に残った取消し済みの票が復活する。
+    #[test]
+    fn deletion_records_roundtrip() {
+        let mut d = AppData::new();
+        d.inbound_deleted.push(format!("{}.{}.{}", "aa".repeat(32), "bb".repeat(16), 5));
+        d.inbound_deleted_speculative
+            .push(format!("{}.{}.{}", "cc".repeat(32), "dd".repeat(16), 7));
+        let bytes = app_data_to_cbor(&d);
+        let back = app_data_from_cbor(&bytes);
+        assert_eq!(back.inbound_deleted, d.inbound_deleted, "保護レーンが残る");
+        assert_eq!(
+            back.inbound_deleted_speculative, d.inbound_deleted_speculative,
+            "投機的レーンが残る"
+        );
     }
 
     #[test]

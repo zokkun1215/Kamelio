@@ -840,6 +840,7 @@ fn transfer_app_data(d: &AppData, this_device: OwnDevice) -> Zeroizing<Vec<u8>> 
     t.my_vote_ops = d.my_vote_ops.clone();
     t.deleted_posts = d.deleted_posts.clone();
     t.inbound_deleted = d.inbound_deleted.clone();
+    t.inbound_deleted_speculative = d.inbound_deleted_speculative.clone();
     t.bookmarks = d.bookmarks.clone();
     t.own_attachments = d.own_attachments.clone();
     t.revoked_devices = d.revoked_devices.clone();
@@ -853,7 +854,10 @@ fn transfer_app_data(d: &AppData, this_device: OwnDevice) -> Zeroizing<Vec<u8>> 
         if bytes.len() <= MAX_TRANSFER_APP_BYTES {
             return bytes;
         }
-        if !t.inbound_deleted.is_empty() {
+        if !t.inbound_deleted_speculative.is_empty() {
+            // 投機的な記録は最も犠牲にできる(学び直せる・そもそも不確か)。
+            t.inbound_deleted_speculative.clear();
+        } else if !t.inbound_deleted.is_empty() {
             let drop = (t.inbound_deleted.len() / 4).max(1);
             t.inbound_deleted.drain(..drop);
         } else if !t.messages.is_empty() {
