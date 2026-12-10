@@ -71,6 +71,7 @@ import { DesktopDownloadLink } from "../components/DesktopDownload";
 import { VerifyDialog } from "./Conversation";
 import { clearMediaCache } from "../components/Media";
 import { clearPostCache } from "../components/PostCard";
+import { openExternalUrl } from "../external-link";
 import {
   checkForUpdates,
   getCurrentAppVersion,
@@ -1071,6 +1072,39 @@ export function SettingsScreen() {
           ))}
         </dl>
       </Section>
+
+      <div
+        style={{
+          padding: 16,
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 12,
+          flexWrap: "wrap",
+          fontSize: 13,
+          color: "var(--text-secondary)",
+        }}
+      >
+        <span>オープンソース (AGPL-3.0)</span>
+        <button
+          type="button"
+          onClick={() =>
+            void openExternalUrl("https://github.com/zokkun1215/Kamelio").catch(logFailure("openExternalUrl"))
+          }
+          style={{
+            background: "none",
+            border: "none",
+            padding: 0,
+            color: "var(--blue)",
+            fontSize: 13,
+            fontWeight: 700,
+            cursor: "pointer",
+            textDecoration: "underline",
+          }}
+        >
+          GitHub (zokkun1215/Kamelio)
+        </button>
+      </div>
     </div>
   );
 }
