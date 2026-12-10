@@ -132,7 +132,7 @@ export function PostDetailScreen() {
           </button>
           {replies.length === 0 ? (
             <div style={{ padding: "16px", color: "var(--text-secondary)", fontSize: 13, textAlign: "center" }}>
-              返信はまだありません(届いていない返信は表示されません)
+              返信はまだありません(この端末に届いた返信のみ表示されます)
             </div>
           ) : (
             replies.map((r) => <PostCard key={r.key} post={r} onChanged={reload} />)

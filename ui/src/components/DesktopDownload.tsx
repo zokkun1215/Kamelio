@@ -52,7 +52,7 @@ export function DesktopDownloadLink() {
     >
       <div style={{ fontSize: 14, fontWeight: 700 }}>パソコンではデスクトップ版がおすすめです</div>
       <p style={{ fontSize: 12, color: "var(--text-secondary)", margin: "4px 0 10px", lineHeight: "17px" }}>
-        閉じてもメッセージを受け取れて通知が届き、ブラウザの掃除でデータが消えることもありません。通信を Tor で隠せるのもデスクトップ版だけです
+        アプリを閉じてもメッセージの受信や通知ができ、ブラウザのデータ削除でアカウント情報が消える心配もありません。Tor による匿名通信にも対応しています。
       </p>
       <a
         href="/updates/"

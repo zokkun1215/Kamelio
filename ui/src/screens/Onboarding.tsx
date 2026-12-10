@@ -271,7 +271,7 @@ export function OnboardingScreen() {
             </div>
             <h1 style={{ fontSize: 31, fontWeight: 800, margin: "24px 0 8px" }}>kamelio</h1>
             <p style={{ ...lead, textAlign: "center" }}>
-              分散型でエンドツーエンド暗号化された SNS。
+              分散型のエンドツーエンド暗号化 SNS。
               <br />
               アカウントを管理できるのは、あなただけです。
             </p>
@@ -447,7 +447,7 @@ export function OnboardingScreen() {
                 />
                 {mode === "create" && (
                   <div style={{ color: "var(--text-secondary)", fontSize: 12, marginTop: 4 }}>
-                    投稿を「みんな」に載せるには名前が必要です(身元の公開に使われます)
+                    投稿を「みんな」に表示するには表示名が必要です(プロフィールの公開に使われます)
                   </div>
                 )}
               </label>

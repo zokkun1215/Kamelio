@@ -99,7 +99,7 @@ export function ExploreScreen() {
           />
         </div>
         <p style={{ color: "var(--text-secondary)", fontSize: 13, margin: "8px 4px 0", lineHeight: "18px" }}>
-          kamelio には中央の検索サーバーがありません。名前と本文は、手元に届いている投稿と連絡先、それにつながっている
+          kamelio には中央の検索サーバーがありません。名前や本文は、手元の投稿・連絡先と、接続中の
           ノードの「みんなの投稿」から探します。知らない相手は、アカウント ID か招待リンクを貼り付けるとノードから直接見つけられます。
         </p>
       </div>
@@ -177,7 +177,7 @@ export function ExploreScreen() {
               )}
               {!pub?.error && pub?.modOmitted && (
                 <p style={{ color: "var(--text-secondary)", fontSize: 13, padding: "8px 16px" }}>
-                  モデレーションの設定により表示していない検索候補があります。
+                  モデレーション設定により非表示になっている検索結果があります。
                 </p>
               )}
             </section>
@@ -186,8 +186,8 @@ export function ExploreScreen() {
       )}
       {!query.trim() && (
         <div className="empty-state">
-          <strong>何を探しますか?</strong>
-          名前・投稿の言葉・#タグ、または相手のアカウント ID・招待リンクを入力してください。
+          <strong>何を探しますか？</strong>
+          名前・投稿のキーワード・#タグ、または相手のアカウント ID・招待リンクを入力してください。
         </div>
       )}
     </div>

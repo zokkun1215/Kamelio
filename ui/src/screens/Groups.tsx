@@ -143,8 +143,8 @@ export function GroupsScreen() {
               <div style={{ fontWeight: 700, fontSize: 15 }}>グループの招待</div>
               <div style={{ color: "var(--text-secondary)", fontSize: 13 }}>
                 {inv.verified
-                  ? `${inv.inviter_name} さんから。参加すると以後のメッセージを読み書きできます`
-                  : `${inv.inviter_name} を名乗る未確認の相手から。参加すると以後のメッセージを読み書きできます`}
+                  ? `${inv.inviter_name} さんからの招待です。参加すると以降のメッセージを送受信できます。`
+                  : `${inv.inviter_name} を名乗る未確認の相手からの招待です。参加すると以降のメッセージを送受信できます。`}
               </div>
               {!inv.verified && (
                 <div role="alert" style={{ color: "var(--red)", fontSize: 12, marginTop: 4, lineHeight: "16px", fontWeight: 600 }}>
@@ -408,8 +408,8 @@ function GroupConversation({
               <>
                 <span style={{ fontSize: 13 }}>
                   {isCreator
-                    ? "解散すると全員がグループから外れ、履歴も消えます。よろしいですか?"
-                    : "退出すると、このグループの履歴はこの端末から消えます。よろしいですか?"}
+                    ? "解散すると全員がグループから外れ、履歴も消えます。よろしいですか？"
+                    : "退出すると、このグループの履歴はこの端末から消えます。よろしいですか？"}
                 </span>
                 <Button variant="secondary" style={{ height: 32, fontSize: 13 }} onClick={() => setConfirmLeave(false)}>
                   やめる
@@ -425,7 +425,7 @@ function GroupConversation({
             )}
           </div>
           <p style={{ color: "var(--text-secondary)", fontSize: 12, margin: "8px 0 0", lineHeight: "16px" }}>
-            メンバーの追加・削除ができるのは作成者だけです。作成者が外したメンバーは、以後のメッセージを読めません。
+            メンバーの追加・削除ができるのは作成者だけです。作成者が外したメンバーは、以降のメッセージを読めなくなります。
           </p>
         </section>
       )}

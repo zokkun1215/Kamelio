@@ -48,18 +48,18 @@ function describe(n: NotifInfo): React.ReactNode {
       return who ? <>{who}があなたをグループに招待しました</> : <>グループへの招待が届いています(未確認の相手)</>;
     case "dm":
       return who ? (
-        <>{who}からメッセージが届いています{n.text ? `:「${n.text}」` : ""}</>
+        <>{who}からメッセージが届いています{n.text ? `：「${n.text}」` : ""}</>
       ) : (
-        <>新しいメッセージが届いています{n.text ? `:「${n.text}」` : ""}</>
+        <>新しいメッセージが届いています{n.text ? `：「${n.text}」` : ""}</>
       );
     case "group_message":
       return who ? (
-        <>{who}からグループにメッセージがあります{n.text ? `:「${n.text}」` : ""}</>
+        <>{who}からグループメッセージが届いています{n.text ? `：「${n.text}」` : ""}</>
       ) : (
-        <>グループに新しいメッセージがあります{n.text ? `:「${n.text}」` : ""}</>
+        <>新しいグループメッセージが届いています{n.text ? `：「${n.text}」` : ""}</>
       );
     case "group_removed":
-      return <>グループ {n.text.slice(0, 8)} から外れました</>;
+      return <>グループ {n.text.slice(0, 8)} のメンバーから外れました</>;
     case "device_linked":
       return <>新しい端末をリンクしました({n.text.slice(0, 8)})</>;
     case "device_revoked":

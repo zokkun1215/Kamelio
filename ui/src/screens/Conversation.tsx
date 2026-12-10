@@ -202,7 +202,7 @@ function RealConversation({ account }: { account: string }) {
       </ScreenHeader>
       {confirmBlock && (
         <div role="alertdialog" aria-label="ブロックの確認" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, padding: "12px 16px", borderBottom: "1px solid var(--border)", backgroundColor: "var(--surface)", fontSize: 14 }}>
-          <span>この相手をブロックしますか?相手には通知されません。設定からいつでも解除できます。</span>
+          <span>この相手をブロックしますか？ 相手には通知されず、設定からいつでも解除できます。</span>
           <span style={{ display: "flex", gap: 8, flexShrink: 0 }}>
             <button type="button" onClick={() => setConfirmBlock(false)} style={{ background: "none", border: "none", cursor: "pointer", color: "var(--text-secondary)", fontSize: 14 }}>
               キャンセル

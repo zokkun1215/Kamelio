@@ -88,8 +88,8 @@ export function ListsScreen() {
       ) : lists.length === 0 ? (
         <div className="empty-state">
           <strong>リストはまだありません</strong>
-          リストを作って、ユーザーページの「リストに追加」から人を入れると、その人たちの投稿だけを読めます。
-          リストはこの端末だけのもので、入れた相手には知られません。
+          リストを作成してユーザーページの「リストに追加」からアカウントを追加すると、そのアカウントの投稿だけをまとめて読めます。
+          リストはこの端末だけの設定で、追加した相手には知られません。
         </div>
       ) : (
         lists.map((l) => (
@@ -248,7 +248,7 @@ export function ListScreen() {
             </Button>
             {confirmDelete ? (
               <>
-                <span style={{ fontSize: 13 }}>削除しますか?</span>
+                <span style={{ fontSize: 13 }}>削除しますか？</span>
                 <Button variant="secondary" style={{ height: 32, fontSize: 13 }} onClick={() => setConfirmDelete(false)}>
                   やめる
                 </Button>
@@ -290,7 +290,7 @@ export function ListScreen() {
         !list || list.members.length === 0 ? (
           <div className="empty-state">
             <strong>メンバーはいません</strong>
-            ユーザーページの「リストに追加」から人を入れられます。
+            ユーザーページの「リストに追加」からアカウントを追加できます。
           </div>
         ) : (
           list.members.map((m) => (

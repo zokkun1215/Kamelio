@@ -146,7 +146,7 @@ export function useExternalLinkWarning(): {
         }}
         onClick={(e) => e.stopPropagation()}
       >
-        <h2 style={{ fontSize: 17, fontWeight: 800, margin: "0 0 8px" }}>外部サイトを開きますか?</h2>
+        <h2 style={{ fontSize: 17, fontWeight: 800, margin: "0 0 8px" }}>外部サイトを開きますか？</h2>
         <p style={{ fontSize: 13, color: "var(--text-secondary)", margin: "0 0 12px", lineHeight: "18px" }}>
           このリンクは kamelio の外のサイトへ移動します。開く前に URL を確認してください。
         </p>

@@ -200,7 +200,7 @@ function ModerationSettings() {
       </p>
       <strong style={{ fontSize: 15 }}>自分の ModList</strong>
       <div style={{ ...muted, marginTop: 4 }}>
-        版 {own?.seq ?? 0}{own?.pending_publish ? "・公開処理中" : ""}{own && own.published_seq < own.seq ? "・未公開の変更あり" : ""}
+        バージョン {own?.seq ?? 0}{own?.pending_publish ? "・公開処理中" : ""}{own && own.published_seq < own.seq ? "・未公開の変更あり" : ""}
       </div>
       <div style={{ display: "grid", gridTemplateColumns: "130px 1fr auto", gap: 8, marginTop: 8 }}>
         <select aria-label="対象の種類" value={targetKind} onChange={(e) => setTargetKind(e.target.value as "account" | "post")} style={{ ...inputStyle, background: "var(--black)" }}>
@@ -212,9 +212,9 @@ function ModerationSettings() {
       </div>
       {confirmAdd && validHex(targetId) && (
         <div style={{ marginTop: 8, padding: 10, border: "1px solid var(--border)", borderRadius: 10 }}>
-          <div style={{ fontSize: 14, fontWeight: 700 }}>公開の ModList に追加しますか?</div>
+          <div style={{ fontSize: 14, fontWeight: 700 }}>公開 ModList に追加しますか？</div>
           <div style={{ ...muted, marginTop: 4 }}>
-            追加・削除の記録はあなたの署名つきで公開され、対象とあなたのアカウントの結び付きは誰でも確認できます。
+            追加・削除の記録はあなたの署名つきで公開され、誰が追加したか誰でも確認できます。
           </div>
           <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 8 }}>
             <button type="button" disabled={busy} onClick={() => setConfirmAdd(false)} style={{ background: "none", border: "1px solid var(--border)", color: "var(--text-primary)", borderRadius: 999, padding: "6px 14px", cursor: "pointer" }}>キャンセル</button>
@@ -248,7 +248,7 @@ function ModerationSettings() {
           <div key={x.account} style={{ display: "flex", alignItems: "center", gap: 8, padding: "7px 0", borderBottom: "1px solid var(--border)" }}>
             <div style={{ flex: 1, minWidth: 0 }}>
               <div className="truncate" style={{ fontWeight: 700, fontSize: 14 }}>{x.name || `@${x.account.slice(0, 8)}`}</div>
-              <div style={{ color: "var(--text-secondary)", fontSize: 12 }}>{x.target_count} 件・版 {x.seq || "未取得"}</div>
+              <div style={{ color: "var(--text-secondary)", fontSize: 12 }}>{x.target_count} 件・{x.seq ? `バージョン ${x.seq}` : "未取得"}</div>
             </div>
             <button type="button" disabled={busy} onClick={() => void run(() => unsubscribeModList(x.account), "購読を解除しました")} style={{ background: "none", border: "none", color: "var(--red)", cursor: "pointer", fontWeight: 700 }}>解除</button>
           </div>
@@ -330,7 +330,7 @@ export function SettingsScreen() {
     setReadReceiptsState(next);
     try {
       await setReadReceipts(next);
-      showToast(next ? "既読水位を送ります" : "既読水位を送りません");
+      showToast(next ? "既読を送ります" : "既読を送りません");
     } catch (e) {
       setReadReceiptsState(!next);
       showToast(friendlyError(e));
@@ -690,7 +690,7 @@ export function SettingsScreen() {
             <p style={muted}>
               {updateState.lastResult === "latest"
                 ? "このバージョンは最新です。"
-                : "起動時と 24 時間ごとに自動で確認します。確認に失敗しても次回の確認まで待ちます。"}
+                : "起動時と 24 時間ごとに自動で更新を確認します。"}
             </p>
           )}
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
@@ -752,7 +752,7 @@ export function SettingsScreen() {
           <input
             className="text-input"
             aria-label="ノードのアドレス"
-            placeholder="例: node1.example.com:9000"
+            placeholder="例: 192.0.2.1:9393 または xxxxx.onion:9393"
             value={nodeInput}
             onChange={(e) => setNodeInput(e.target.value)}
             onKeyDown={(e) => {
@@ -903,8 +903,8 @@ export function SettingsScreen() {
           />
         </div>
         <p style={muted}>
-          開いた会話では、見たメッセージの時刻まで読んだことを相手に伝えます(グループでは「既読 n」)。
-          オフにしても、相手から届いた既読の表示は続きます。既読はオンライン活動を会話相手に明かします。
+          会話を開くと、読んだメッセージまで既読になったことを相手に伝えます(グループでは既読人数が表示されます)。
+          オフにしても、相手からの既読は引き続き表示されます。既読を送ると、アプリを使っている時間帯が会話相手に伝わる場合があります。
         </p>
         <div style={{ display: "flex", alignItems: "center", gap: 10, margin: "16px 0 8px" }}>
           <strong style={{ fontSize: 14 }}>通知を表示</strong>
@@ -915,7 +915,7 @@ export function SettingsScreen() {
           />
         </div>
         <p style={muted}>
-          アプリを隠している間も、DM・グループ・反応などの新着を OS の通知で知らせます。
+          アプリをバックグラウンドにしている間も、メッセージや返信・いいねなどの新着を OS の通知でお知らせします。
         </p>
         <div style={{ display: "flex", alignItems: "center", gap: 10, margin: "16px 0 8px" }}>
           <strong style={{ fontSize: 14 }}>通知に本文を表示</strong>
@@ -1036,7 +1036,7 @@ export function SettingsScreen() {
             </select>
           </div>
           <p style={muted}>
-            マウス・キーボード・タッチの操作がない時間がこの長さ続くと、自動的にロックします。操作がある限りロックされません。
+            設定した時間、マウス・キーボード・タッチ操作がない場合に自動でロックします。操作を続けている間はロックされません。
           </p>
           {runtime() === "desktop" && (
             <>
@@ -1049,7 +1049,7 @@ export function SettingsScreen() {
                 />
               </div>
               <p style={muted}>
-                オンにすると、閉じるボタンでトレイに隠した時点ですぐロックします(自動ロックの時間を待ちません)。トレイでのノード運用はロック中も続きます。
+                オンにすると、ウィンドウを閉じた時点ですぐにロックします(自動ロックの時間を待ちません)。タスクトレイでのノード運用はロック中も続きます。
               </p>
             </>
           )}
@@ -1376,7 +1376,7 @@ function DevicesSection() {
           <div style={{ minWidth: 0 }}>
             <div style={{ fontWeight: 700, fontSize: 15 }}>
               {d.this ? "この端末" : "リンク済みの端末"}
-              {d.pending_transfer ? <span style={{ color: "var(--text-secondary)", fontSize: 12, fontWeight: 400 }}> · 転送を再送待ち</span> : null}
+              {d.pending_transfer ? <span style={{ color: "var(--text-secondary)", fontSize: 12, fontWeight: 400 }}> · 転送の再送待ち</span> : null}
             </div>
             <div style={{ color: "var(--text-secondary)", fontSize: 12, fontFamily: "ui-monospace, Consolas, monospace" }}>
               {d.device.slice(0, 16)}

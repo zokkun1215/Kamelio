@@ -224,7 +224,7 @@ pub(crate) fn upload_media_core(state: &AppState, data: String) -> Result<String
     }
     let stored = put_objects(state, &nodes, &objects, gen)?;
     if stored == 0 {
-        return Err("どのノードにも画像を置けませんでした".into());
+        return Err("どのノードにも画像をアップロードできませんでした".into());
     }
     Ok(format!(
         "km1|{mime}|{}|{}|{}|{}|{}",

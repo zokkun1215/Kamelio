@@ -133,7 +133,7 @@ export function UpdateNotice() {
             {desktop ? (
               <>
                 <p style={{ color: "var(--text-secondary)", fontSize: 13, margin: "0 0 12px" }}>
-                  ダウンロードと署名の検証は自動で行われます。インストールはあなたが再起動を選んだときだけ実行されます。
+                  ダウンロードと署名の検証は自動で行われます。インストールは「再起動して適用」を押したときだけ実行されます。
                 </p>
                 {downloading && (
                   <div style={{ marginBottom: 12 }}>

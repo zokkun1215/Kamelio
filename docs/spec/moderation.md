@@ -35,7 +35,7 @@
 
 - ラベル: `kamelio-mod-flag-v1`
 - body: `{ "target_kind": "post"|"account", "target": bytes(32), "category": uint, "created_at": uint, "comment": text(最大 140 字) }`
-- category: 1=スパム, 2=違法, 3=センシティブ未処理, 4=ハラスメント, 5=その他
+- category: 1=スパム, 2=違法, 3=センシティブな内容(閲覧注意なし), 4=ハラスメント, 5=その他
 - version は 1 固定(不変)
 - サイズ上限を厳格に(コメントは切り詰めず超過は作成時エラー)
 

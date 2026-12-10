@@ -655,7 +655,7 @@ function PostBody({
   const quote = state.repost_of && (state.body.trim() || state.atts.length > 0) ? state.repost_of : null;
   const mod = state.moderation;
   const folded = !!mod && !opened;
-  const categoryName = (n: number) => ({ 1: "スパム", 2: "違法", 3: "センシティブ未処理", 4: "ハラスメント", 5: "その他" })[n] ?? "その他";
+  const categoryName = (n: number) => ({ 1: "スパム", 2: "違法", 3: "センシティブな内容", 4: "ハラスメント", 5: "その他" })[n] ?? "その他";
   const foldText = mod?.kind === "cw"
     ? `閲覧注意${mod.text ? `: ${mod.text}` : ""}`
     : mod?.kind === "post_flags"
@@ -761,12 +761,12 @@ function PostBody({
           <div onClick={(e) => e.stopPropagation()} style={{ marginTop: 8, padding: 12, border: "1px solid var(--border)", borderRadius: 12 }}>
             <div style={{ fontWeight: 700, fontSize: 15 }}>この投稿にフラグを付ける</div>
             <div style={{ color: "var(--text-secondary)", fontSize: 13, marginTop: 4 }}>
-              フラグは公開の発言になり、あなたのアカウントに結び付きます。
+              付けたフラグは公開され、あなたのアカウントからの報告であることが誰でも確認できます。
             </div>
             <select aria-label="フラグの種類" value={flagCategory} onChange={(e) => setFlagCategory(Number(e.target.value))} style={{ width: "100%", marginTop: 8, padding: 8, background: "var(--black)", color: "var(--text-primary)", border: "1px solid var(--border)", borderRadius: 8 }}>
               {[1, 2, 3, 4, 5].map((n) => <option key={n} value={n}>{categoryName(n)}</option>)}
             </select>
-            <textarea aria-label="フラグのコメント(任意)" value={flagComment} onChange={(e) => setFlagComment(e.target.value.slice(0, 140))} placeholder="コメント(任意・140 字まで)" rows={2} style={{ width: "100%", boxSizing: "border-box", marginTop: 8, padding: 8, background: "none", color: "var(--text-primary)", border: "1px solid var(--border)", borderRadius: 8, resize: "none", fontFamily: "inherit" }} />
+            <textarea aria-label="フラグのコメント(任意)" value={flagComment} onChange={(e) => setFlagComment(e.target.value.slice(0, 140))} placeholder="コメント(任意・140 文字まで)" rows={2} style={{ width: "100%", boxSizing: "border-box", marginTop: 8, padding: 8, background: "none", color: "var(--text-primary)", border: "1px solid var(--border)", borderRadius: 8, resize: "none", fontFamily: "inherit" }} />
             <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 8 }}>
               <button type="button" onClick={() => setFlagging(false)} style={{ background: "none", border: "1px solid var(--border)", color: "var(--text-primary)", borderRadius: 999, padding: "6px 14px", cursor: "pointer" }}>キャンセル</button>
               <button type="button" onClick={() => void sendFlag()} style={{ background: "var(--blue)", border: "none", color: "#fff", borderRadius: 999, padding: "6px 14px", cursor: "pointer", fontWeight: 700 }}>公開する</button>
@@ -782,7 +782,7 @@ function PostBody({
             }}
             style={{ marginTop: 6, padding: 10, border: "1px solid var(--border)", borderRadius: 12, background: "var(--surface)", color: "var(--text-primary)", cursor: "pointer", textAlign: "left", fontSize: 14 }}
           >
-            {foldText} — {folded ? "タップして表示" : "タップして隠す"}
+            {foldText} — {folded ? "表示する" : "隠す"}
           </button>
         )}
         {!folded && state.body && (

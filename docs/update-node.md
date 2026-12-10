@@ -22,9 +22,9 @@
 | `npm run deploy` | 両方(ノード → ブラウザ版の順) |
 | `npm run deploy:check` | 反映されているかを確かめるだけ(読み取りのみ。SSH は使わない) |
 
-```
-O:\Project\Kamelio>cd ui
-O:\Project\Kamelio\ui>npm run deploy:node
+```sh
+cd ui
+npm run deploy:node
 ```
 
 最後に次のように出れば完了です。
@@ -58,7 +58,7 @@ O:\Project\Kamelio\ui>npm run deploy:node
 
 ```json
 {
-  "key": "G:/keys/ssh-key-2026-12-05.key",
+  "key": "C:/Users/you/.ssh/kamelio.key",
   "ssh": "ubuntu@168.138.222.165",
   "node": "168.138.222.165:9393"
 }
@@ -175,7 +175,7 @@ curl http://168.138.222.165:9393/kamelio-node.json
 
 ## 初回だけ: サーバーが GitHub から取り込めるようにする
 
-リポジトリが非公開なので、サーバーに読み取り専用の鍵(Deploy key)を登録します。
+リポジトリが非公開の場合、サーバーに読み取り専用の鍵(Deploy key)を登録します。
 `git pull` で `Permission denied (publickey)` と出るときもこの手順です。
 
 1. サーバーで鍵を作り、公開鍵を表示する
@@ -246,8 +246,8 @@ journalctl -u kamelio-node -n 50 --no-pager
 ```
 
 起動オプション(`ExecStart`)に、新しい版で名前が変わった・無くなったオプションが無いかを、
-`crates/kamelio-node/src/main.rs` 冒頭の「使い方」と見比べます(知らないオプションは
-エラーにならず無視されるので、効いていないだけのこともあります)。手で戻すときは次のとおりです。
+`crates/kamelio-node/src/main.rs` 冒頭の「使い方」と見比べます(未知のオプションや値の欠けたフラグがあると、
+ノードは終了コード 2 で起動を拒否します)。手で戻すときは次のとおりです。
 
 ```sh
 sudo install -m755 /usr/local/bin/kamelio-node.prev /usr/local/bin/kamelio-node

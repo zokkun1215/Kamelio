@@ -1,8 +1,8 @@
-# kamelio セッション — KIKA v1 + Double Ratchet
+# kamelio セッション — KIKA v2 + Double Ratchet
 
 概要書 §15 / §16 に対応。実装: `kamelio-session` クレート。
 
-## KIKA v1(初回鍵合意)
+## KIKA(初回鍵合意)
 
 PQXDH 型のハイブリッド構成。X25519 の DH 群と ML-KEM-1024 の共有秘密を
 HKDF で統合し、**どちらか一方の方式が残っていれば秘密性が保たれる**。
@@ -92,7 +92,7 @@ Signal の Double Ratchet 構成。
   ルート鍵に混ぜ込むことで、初期合意時点の耐量子性を確保する方針
 - ヘッダー暗号化(メタデータ保護)の鍵導出は用意済み(`header_key` /
   `next_header_key`)だが、ワイヤ形式への適用は将来作業
-- グループセッション(§15 の MLS 参照箇所)は未実装
+- グループセッションは MLS ではなく Sender Keys + Camellia-256/GCM(`kamelio-group` クレート、ADR 0004)として実装済み
 
 ## セッション確立シーケンス
 

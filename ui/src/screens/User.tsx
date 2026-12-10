@@ -323,7 +323,7 @@ export function UserScreen() {
           )}
           {confirmBlock ? (
             <span style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 13 }}>
-              ブロックしますか?
+              ブロックしますか？
               <button type="button" onClick={() => setConfirmBlock(false)} style={{ background: "none", border: "none", color: "var(--text-secondary)", cursor: "pointer" }}>
                 キャンセル
               </button>

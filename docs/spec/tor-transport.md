@@ -50,8 +50,12 @@ clearnet へのフォールバック経路は存在しない。`connect_decision
 
 ## 5. オニオンサービスの公開(ノード運用者向け)
 
-arti 0.48 のサービス側 API は experimental(ADR 0002)。ノードの
-オニオン公開は tor デーモンで行う:
+`kamelio-node --onion <ニックネーム>`(feature `onion`)を使うと、内蔵 Arti の
+`launch_onion_service` で直接 Tor オニオンサービスとして公開できます(アプリの
+「このアプリをノードにする」も同じ仕組み)。サービス鍵は Arti のキーストアに
+永続化され、再起動後も `.onion` アドレスが維持されます。
+
+代替として、外部の `tor` デーモンで公開することもできます:
 
 ```
 # torrc の例(kamelio-node は 127.0.0.1:9711 にバインド)

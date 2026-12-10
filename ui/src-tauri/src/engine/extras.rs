@@ -1291,7 +1291,7 @@ pub(crate) fn publish_profile_ext_with(
         }
     }
     if !checked {
-        return Err("ノードから現在のプロフィールを確かめられませんでした".into());
+        return Err("ノードから現在のプロフィールを取得できませんでした".into());
     }
     let now = now();
     let (version, header, pinned) = {
@@ -1619,7 +1619,7 @@ pub fn set_list_member(
         l.members.retain(|m| m.account_hex != hex);
         if member {
             if l.members.len() >= MAX_LIST_MEMBERS {
-                return Err(format!("1 つのリストに入れられるのは {MAX_LIST_MEMBERS} 人までです"));
+                return Err(format!("1 つのリストに追加できるのは {MAX_LIST_MEMBERS} 人までです"));
             }
             l.members.push(ListMember {
                 account_hex: hex.clone(),

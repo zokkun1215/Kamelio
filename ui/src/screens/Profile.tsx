@@ -382,7 +382,7 @@ function EditProfileModal({ onClose }: { onClose: () => void }) {
         </label>
         <p style={{ color: "var(--text-secondary)", fontSize: 13, lineHeight: "18px", margin: 0 }}>
           表示名・自己紹介・アイコン・ヘッダーはルート鍵で署名してノードに公開され、あなたのアカウント ID を知る人なら誰でも見られます。
-          画像は暗号化して置かれますが、復号鍵もプロフィールに載るため公開情報です。
+          画像は暗号化して保存されますが、復号鍵もプロフィールに載るため公開情報です。
         </p>
       </div>
     </div>

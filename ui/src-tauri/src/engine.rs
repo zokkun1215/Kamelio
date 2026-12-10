@@ -5113,7 +5113,7 @@ fn send_group_envelope_with_gen(
         return Ok(());
     }
     if jobs.is_empty() {
-        return Err("メッセージは保存しましたが、メンバーの端末を発見できませんでした".into());
+        return Err("メッセージは保存しましたが、メンバーの端末が見つかりませんでした".into());
     }
     if wrap_failed == 0 && delivery_failed == 0 {
         return Ok(());
@@ -6003,7 +6003,7 @@ fn send_dm_core_impl(
                 "メッセージは保存しましたが、暗号化 {wrap_failed} 件に失敗し、どの配送先にも届けられませんでした"
             ));
         }
-        return Err("メッセージは保存しましたが、どの配送先にも届けられませんでした。相手のノードが落ちている可能性があります".into());
+        return Err("メッセージは保存しましたが、どの配送先にも届けられませんでした。相手のノードに接続できない可能性があります".into());
     }
     if wrap_failed > 0 {
         return Err(format!(

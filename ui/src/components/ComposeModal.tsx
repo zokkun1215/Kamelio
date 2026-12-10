@@ -352,7 +352,7 @@ export function ComposeModal() {
                         void submit();
                       }
                     }}
-                    placeholder={i > 0 ? "続きを書く" : replyTo ? "返信を書く" : quote ? "コメントを付ける" : "いまどうしてる?"}
+                    placeholder={i > 0 ? "続きを書く" : replyTo ? "返信を書く" : quote ? "コメントを付ける" : "いまどうしてる？"}
                     rows={i === 0 ? 4 : 2}
                     style={{
                       flex: 1,
@@ -487,7 +487,7 @@ export function ComposeModal() {
                 複数選択可
               </label>
             </div>
-            {!pollValid && <div role="alert" style={{ color: "var(--yellow)", fontSize: 13, marginTop: 6 }}>選択肢は重複のない 2〜4 件を入力してください(各 50 字まで)</div>}
+            {!pollValid && <div role="alert" style={{ color: "var(--yellow)", fontSize: 13, marginTop: 6 }}>選択肢は重複のない 2〜4 件を入力してください(各 50 文字まで)</div>}
           </div>
         )}
         <div style={{ display: "flex", alignItems: "center", gap: 6, color: "var(--blue)", fontSize: 13, fontWeight: 700, padding: "8px 0 0 52px" }}>
@@ -500,7 +500,7 @@ export function ComposeModal() {
             aria-label="下書きの破棄"
             style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, marginTop: 12, padding: 12, borderRadius: 12, backgroundColor: "var(--surface)", fontSize: 15 }}
           >
-            <span>下書きを破棄しますか?</span>
+            <span>下書きを破棄しますか？</span>
             <span style={{ display: "flex", gap: 8 }}>
               <Button variant="secondary" style={{ height: 32 }} onClick={() => setConfirmDiscard(false)}>
                 編集を続ける

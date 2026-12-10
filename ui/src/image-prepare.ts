@@ -478,7 +478,7 @@ export async function prepareImage(file: File, maxDim = 2048): Promise<string> {
 /** GIF をそのまま送る上限(アニメーションを保つ)。 */
 const MAX_GIF_BYTES = 5 * 1024 * 1024;
 const MAX_GIF_DIM = 2048;
-const GIF_OVERSIZE_ERROR = "GIF の画面サイズが大きすぎます(2048×2048 まで)";
+const GIF_OVERSIZE_ERROR = "GIF の画像サイズが大きすぎます(2048×2048 まで)";
 
 /** MP4 のブランド(エンジンの sniff_mime と同じ。QuickTime 独自の qt は含まない)。 */
 const MP4_BRANDS = ["isom", "iso2", "iso4", "iso5", "iso6", "mp41", "mp42", "avc1", "dash", "M4V "];

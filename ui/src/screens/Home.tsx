@@ -214,7 +214,7 @@ export function HomeScreen() {
     <div>
       <ScreenHeader
         title="ホーム"
-        subtitle={tab === "following" ? "フォロー中のアカウントの投稿(新しい順)" : "掲載を選んだ人の投稿(つながっているノードが受け取ったもの)"}
+        subtitle={tab === "following" ? "フォロー中のアカウントの投稿(新しい順)" : "「みんな」への掲載を許可した投稿(接続中のノードに届いたもの)"}
         leading={
           mobile ? (
             <button
@@ -332,12 +332,12 @@ export function HomeScreen() {
         }}
       >
         <Avatar name={myName} seed={me?.account} avatarRef={me?.avatar} size={40} />
-        <span style={{ color: "var(--text-secondary)", fontSize: 20 }}>いまどうしてる?</span>
+        <span style={{ color: "var(--text-secondary)", fontSize: 20 }}>いまどうしてる？</span>
       </button>
 
       {tab === "public" && modOmitted && (
         <div style={{ padding: "8px 16px", color: "var(--text-secondary)", fontSize: 13, borderBottom: "1px solid var(--border)" }}>
-          モデレーションの設定により表示していない投稿が、この一覧の候補に含まれています。
+          モデレーション設定により非表示になっている投稿があります。
         </div>
       )}
 
@@ -358,7 +358,7 @@ export function HomeScreen() {
       ) : tab === "public" && !supported ? (
         <div className="empty-state">
           <strong>「みんな」に対応したノードにつながっていません</strong>
-          つながっているノードが古い版のため、一覧を取得できません。フォロー中のタブは使えます。
+          接続中のノードが古いバージョンのため、一覧を取得できません。「フォロー中」タブは引き続き使えます。
         </div>
       ) : posts.length === 0 ? (
         tab === "following" ? (
@@ -370,7 +370,7 @@ export function HomeScreen() {
         ) : (
           <div className="empty-state">
             <strong>まだ投稿がありません</strong>
-            掲載を選んだ人の新しい投稿が、ここに表示されます。
+            「みんな」への掲載を許可した新しい投稿が、ここに表示されます。
           </div>
         )
       ) : (

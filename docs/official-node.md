@@ -34,7 +34,7 @@
 
 ## 必要なもの
 
-- 常時起動のサーバー(VPS など。固定 IP またはドメイン)
+- 常時起動のサーバー(VPS など。固定 IP。ブラウザ版を HTTPS で併設する場合はドメインも必要)
 - 開放する TCP ポート(既定例では 9393)
 - Rust ツールチェイン(rustup)
 
@@ -58,7 +58,7 @@ Wants=network-online.target
 User=kamelio
 # --advertise には外部から到達できる IP アドレスを書く(アプリは DNS 名に接続しない)。
 # 2 台目以降は --seed で既存の公式ノードを教えると PEX 網にすぐ参加する。
-ExecStart=/usr/local/bin/kamelio-node 0.0.0.0:9393     --advertise 203.0.113.10:9393     --state /var/lib/kamelio/node-journal.bin
+ExecStart=/usr/local/bin/kamelio-node 0.0.0.0:9393 --advertise 203.0.113.10:9393 --state /var/lib/kamelio/node-journal.bin
 Restart=always
 RestartSec=5
 # ノードは暗号文の保管だけを行う。--state を付けると保管内容を永続化し、
