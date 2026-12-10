@@ -649,11 +649,17 @@ fn e2e_public_timeline() {
         .iter()
         .any(|p| p.id == first.id));
 
-    // いいね・リポストは載せない。
+    // いいねは載せないが、リポストは載る(リポストした人が掲載を選んでいる)。
     social::react_post_core(&b.state, first_key.clone(), "like".into()).unwrap();
     social::react_post_core(&b.state, first_key.clone(), "repost".into()).unwrap();
     let page = social::public_timeline_core(&a.state, None).unwrap();
-    assert_eq!(page.posts.len(), 1, "反応は一覧に出ない");
+    assert_eq!(page.posts.len(), 2, "いいねは出ないがリポストは出る");
+    let repost = page
+        .posts
+        .iter()
+        .find(|p| p.author == b_hex && p.repost_of.as_deref() == Some(first_key.as_str()))
+        .expect("リポストが一覧に出る");
+    assert_eq!(repost.body, "");
 
     // フォローしていない相手(B)の返信も、「みんなの投稿」から見つけて通知にする。
     social::publish_post_core(
@@ -690,7 +696,7 @@ fn e2e_public_timeline() {
     {
         let mut n = handle.lock().unwrap();
         n.rebuild_recent(now());
-        assert_eq!(n.list_recent(None, now()).len(), 2);
+        assert_eq!(n.list_recent(None, now()).len(), 3);
     }
     // ブロックした相手の投稿は出さない。
     with_app_data(&b.state, |d| d.blocked.push(a_hex.clone())).unwrap();

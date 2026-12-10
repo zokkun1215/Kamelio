@@ -451,6 +451,10 @@ pub(crate) struct Agg {
     votes: HashMap<String, Vec<VoteCast>>,
     /// 表示するリポスト投稿(各リポスト者・対象ごとに、最後の操作がリポストのもの)。
     shown_reposts: HashSet<String>,
+    /// 集計の対象にリポスト・取り消しがあった (著者, 対象) の組。
+    /// 手元に連鎖がある相手だけが入る — ここに無い組は「取り消されたか不明」で、
+    /// 「取り消された」とは言えない(フォロー外のリポストを隠す根拠にはならない)。
+    known_repost_pairs: HashSet<(String, String)>,
     /// 著者自身が削除した投稿のキー。
     pub deleted: HashSet<String>,
 }
@@ -543,7 +547,9 @@ pub(crate) fn aggregate(d: &AppData, self_hex: &str) -> Agg {
     }
     let mut reposts: HashMap<String, usize> = HashMap::new();
     let mut shown_reposts = HashSet::new();
+    let mut known_repost_pairs = HashSet::new();
     for ((actor, t), (_, on, pid)) in &rep {
+        known_repost_pairs.insert(((*actor).to_string(), (*t).to_string()));
         let active = if *actor == self_hex {
             reaction_on(d, t, false)
         } else {
@@ -565,6 +571,7 @@ pub(crate) fn aggregate(d: &AppData, self_hex: &str) -> Agg {
         reposts,
         votes,
         shown_reposts,
+        known_repost_pairs,
         deleted,
     }
 }
@@ -672,7 +679,15 @@ pub(crate) fn displayable(p: &CachedPost, agg: &Agg) -> bool {
     // (中身は元の投稿なので、削除後も出すと消したはずの投稿が残って見える)。
     if p.body.trim().is_empty() && atts_of(&p.refs).is_empty() {
         if let Some(t) = ref_target(&p.refs, REF_REPOST) {
-            return agg.shown_reposts.contains(&p.id) && !agg.deleted.contains(t);
+            // 集計に連鎖のある相手(フォロー中・自分)は、取り消されていない最新の
+            // リポストだけを出す(従来どおり)。集計に無い相手 — 「みんなの投稿」や
+            // ユーザーページでネットワークから直接取ったフォロー外のリポスト — は
+            // 取り消されたと言える根拠がないので、有効だったものとして出す。
+            let known = agg
+                .known_repost_pairs
+                .contains(&(p.author_hex.clone(), t.to_string()));
+            let active_or_unknown = !known || agg.shown_reposts.contains(&p.id);
+            return active_or_unknown && !agg.deleted.contains(t);
         }
     }
     true
@@ -4014,15 +4029,15 @@ pub struct PublicPage {
 }
 
 /// 投稿を「みんなの投稿」に載せるか(いいね・リポストとその取り消しは載せない)。
-pub(crate) fn listed_visibility(d: &AppData, body: &str, refs: &[String]) -> &'static str {
-    // いいね・取り消し・削除と、本文の無いリポストは載せない(引用リポストは載せる)。
+pub(crate) fn listed_visibility(d: &AppData, _body: &str, refs: &[String]) -> &'static str {
+    // いいね・取り消し・削除は載せない。リポストは通常の投稿と同じ規則で載せる
+    // (リポストした人が掲載を選んでいれば載る。2026-12-11 利用者の判断 — 以前は
+    // 本文の無いリポストも載せなかったが、みんなの投稿で見つけられる方が期待に合う)。
     let reaction = refs.iter().any(|r| {
         [REF_LIKE, REF_UNLIKE, REF_UNREPOST, REF_DELETE, REF_VOTE]
             .iter()
             .any(|p| r.starts_with(p))
-    }) || (body.trim().is_empty()
-        && atts_of(refs).is_empty()
-        && refs.iter().any(|r| r.starts_with(REF_REPOST)));
+    });
     if d.list_publicly && !reaction {
         kamelio_delivery::recent::LISTED_VISIBILITY
     } else {
