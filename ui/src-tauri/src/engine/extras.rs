@@ -95,7 +95,7 @@ pub struct UserList {
 // ---------------------------------------------------------------------------
 
 fn enc_post(p: &CachedPost) -> Value {
-    Value::map(vec![
+    let mut m = vec![
         ("id", Value::text(p.id.clone())),
         ("a", Value::text(p.author_hex.clone())),
         ("d", Value::text(p.device_hex.clone())),
@@ -106,11 +106,22 @@ fn enc_post(p: &CachedPost) -> Value {
         ("ds", Value::Uint(p.device_sequence)),
         ("r", texts(&p.refs)),
         ("cw", Value::text(p.cw.clone().unwrap_or_default())),
+    ];
+    if let Some(e) = poll_entry(p) {
+        m.push(e);
+    }
+    Value::map(m)
+}
+
+/// 投稿の CBOR に入れる poll の項目。poll 不明(旧版の保存分)ならキー自体を出さない
+/// (Null を書くと読み直しで「poll なし確定」に化けてしまう)。
+fn poll_entry(p: &CachedPost) -> Option<(&'static str, Value)> {
+    p.poll_known.then(|| {
         (
             "poll",
             p.poll.as_ref().map(poll_to_cbor).unwrap_or(Value::Null),
-        ),
-    ])
+        )
+    })
 }
 
 fn dec_post(p: &Value) -> Option<CachedPost> {
@@ -298,7 +309,24 @@ fn prune_pending_claims(d: &mut AppData) {
         // 予約を超えている側を落とす。合計が上限を超えている以上、必ずどちらかは
         // 予約を超えている(両方なら通知側から落とす)。
         let drop_notice = notices > PENDING_NOTICE_SOFT_CAP || nonnotices <= nonnotice_cap;
-        drop_oldest_claim(d, |c| pending_notice_author(c).is_some() == drop_notice);
+        if drop_notice {
+            // 通知を落とすときは信頼できないもの(フォロー中の既知の端末と
+            // 確かめられない送信元)から先に落とす。区別なしに古い順で落とすと、
+            // フォロー外の洪水で信頼できる通知の方が先に追い出される。
+            let has_untrusted = d
+                .pending_claims
+                .iter()
+                .any(|c| pending_notice_author(c).is_some() && !pending_notice_trusted(&trusted, c));
+            if has_untrusted {
+                drop_oldest_claim(d, |c| {
+                    pending_notice_author(c).is_some() && !pending_notice_trusted(&trusted, c)
+                });
+            } else {
+                drop_oldest_claim(d, |c| pending_notice_author(c).is_some());
+            }
+        } else {
+            drop_oldest_claim(d, |c| pending_notice_author(c).is_none());
+        }
     }
 }
 
@@ -434,6 +462,7 @@ pub(crate) fn record_own_deletions(d: &mut AppData, self_hex: &str, posts: &[Cac
         let drop = d.deleted_posts.len() - MAX_DELETED;
         d.deleted_posts.drain(..drop);
     }
+    changed |= social::purge_deleted_vote_ops(d);
     changed
 }
 
@@ -456,6 +485,7 @@ pub(crate) fn encode(d: &AppData) -> Vec<(&'static str, Value)> {
             ),
         ),
         ("inb", Value::Array(d.inbound.iter().map(enc_post).collect())),
+        ("idl", texts(&d.inbound_deleted)),
         ("pcl", Value::Array(d.pending_claims.iter().map(enc_claim).collect())),
         (
             "ppo",
@@ -512,6 +542,9 @@ pub(crate) fn encode(d: &AppData) -> Vec<(&'static str, Value)> {
 
 pub(crate) fn decode(v: &Value, out: &mut AppData) {
     out.deleted_posts = ad_texts(v, "dlp");
+    // 削除の対象の同一性(有界。著者一致のものだけが入る)。
+    out.inbound_deleted = ad_texts(v, "idl");
+    out.inbound_deleted.truncate(crate::engine::social::MAX_INBOUND_DELETED);
     out.deleted_posts.retain(|k| social::parse_post_key(k).is_some());
     out.deleted_posts.truncate(MAX_DELETED);
     if let Some(Value::Array(items)) = v.get("flw") {
@@ -856,7 +889,13 @@ fn delete_post_with(state: &AppState, key: String, app: Option<&tauri::AppHandle
         }
         let own = own_node_addrs(state);
         let d = state.app_data.lock().map_err(|_| "lock poisoned")?;
-        if d.deleted_posts.contains(&key) {
+        // 照合はすべて同一性で(連番の違う表記で消した・消された投稿とすれ違わない)。
+        let del_id = social::identity_of_post_key(&key);
+        if d
+            .deleted_posts
+            .iter()
+            .any(|x| social::identity_of_post_key(x) == del_id)
+        {
             return Ok(());
         }
         // 確定済みの削除の投稿(記録の前に落ちた場合や、同期した別の端末のもの)。
@@ -864,13 +903,19 @@ fn delete_post_with(state: &AppState, key: String, app: Option<&tauri::AppHandle
         let tomb = d
             .timeline
             .iter()
-            .find(|p| p.author_hex == self_hex && p.refs.contains(&tomb_ref))
+            .find(|p| {
+                p.author_hex == self_hex
+                    && p.refs.iter().any(|r| {
+                        r.strip_prefix(social::REF_DELETE)
+                            .is_some_and(|t| social::identity_of_post_key(t) == del_id)
+                    })
+            })
             .map(social::cached_key);
         // 投稿が触れていた相手(削除を知らせて、相手の手元からも消してもらう)。
         let targets = d
             .timeline
             .iter()
-            .find(|p| social::cached_key(p) == key)
+            .find(|p| social::cached_identity(p) == del_id)
             .map(social::notice_targets);
         // 確定済みの削除の投稿がまだ配布待ちなら、その中身(印の前に置く)。
         let tomb_bytes = tomb
@@ -913,8 +958,12 @@ fn delete_post_with(state: &AppState, key: String, app: Option<&tauri::AppHandle
                 let drop = d.deleted_posts.len() - MAX_DELETED;
                 d.deleted_posts.drain(..drop);
             }
-            d.timeline.retain(|p| social::cached_key(p) != key);
-            let unpinned = d.pinned_post == key;
+            // 照合は同一性で(連番の違う表記で消したとき正規表記の写しが残らないように)。
+            let del_id = social::identity_of_post_key(&key);
+            d.timeline
+                .retain(|p| social::cached_identity(p) != del_id);
+            social::purge_deleted_vote_ops(d);
+            let unpinned = social::identity_of_post_key(&d.pinned_post) == del_id;
             if unpinned {
                 d.pinned_post.clear();
             }
@@ -981,16 +1030,52 @@ pub(crate) fn withdraw_vote_core(state: &AppState, target: &str) -> Result<(), S
 fn withdraw_vote_with(state: &AppState, target: &str, app: Option<&tauri::AppHandle>) -> Result<(), String> {
     let target = target.trim().to_ascii_lowercase();
     social::parse_post_key(&target).ok_or("bad post key")?;
-    let keys: Vec<String> = {
+    let (keys, ended) = {
         let d = state.app_data.lock().map_err(|_| "lock poisoned")?;
         let id = social::identity_of_post_key(&target);
-        d.my_vote_ops
+        let self_hex = crate::engine::with_client(state, |c| {
+            Ok(hex_encode(&c.account().account_id()))
+        })
+        .unwrap_or_default();
+        let mut keys: Vec<String> = Vec::new();
+        // 操作の記録(対象ごと 4 件まで)にあるもの。
+        for o in d
+            .my_vote_ops
             .iter()
             .filter(|o| social::identity_of_post_key(&o.target) == id)
             .filter(|o| !social::vote_op_deleted(&d, &o.post_key))
-            .map(|o| o.post_key.clone())
-            .collect()
+        {
+            keys.push(o.post_key.clone());
+        }
+        // 操作の枠から溢れた分も、タイムライン・通知のキャッシュから拾う。
+        // 5 回以上投票し直したあとでも、古い票が残って取消しが効かない
+        // 状態にならないように。
+        for p in d.timeline.iter().chain(d.inbound.iter()) {
+            if p.author_hex != self_hex {
+                continue;
+            }
+            let Some(t) = social::vote_target_of_pub(p) else {
+                continue;
+            };
+            if social::identity_of_post_key(&t) != id {
+                continue;
+            }
+            let key = social::cached_key(p);
+            if !social::vote_op_deleted(&d, &key) && !keys.iter().any(|k| social::identity_of_post_key(k) == social::identity_of_post_key(&key)) {
+                keys.push(key);
+            }
+        }
+        // 終了した poll の取消しは結果を確定後に変えてしまうので断る
+        // (対象が手元に無い・確かめられないときは従来どおり通す)。
+        let foreign = state.foreign_posts.lock().map_err(|_| "lock poisoned")?;
+        let ended = social::find_cached_full_pub(&d, &foreign, &target)
+            .and_then(|(p, _)| p.poll)
+            .is_some_and(|poll| crate::engine::now() > poll.end);
+        (keys, ended)
     };
+    if ended {
+        return Err("終了した投票は取り消せません".into());
+    }
     if keys.is_empty() {
         return Err("取り消す投票がありません".into());
     }
@@ -1201,10 +1286,14 @@ pub(crate) fn publish_profile_ext_with(
                 Some(ExtChange::Header(h)) => d.profile_header = h.clone(),
                 Some(ExtChange::Pinned(p)) => d.pinned_post = p.clone(),
                 Some(ExtChange::Unpin(k)) => {
-                    let on_node = seen
-                        .as_ref()
-                        .is_some_and(|s| sanitize_ext(&self_hex, &s.header_ref, &s.pinned).1 == *k);
-                    if d.pinned_post == *k {
+                    // 照合は同一性で(連番の違う表記で固定・削除されても外れるように)。
+                    let kid = social::identity_of_post_key(k);
+                    let on_node = seen.as_ref().is_some_and(|s| {
+                        social::identity_of_post_key(
+                            &sanitize_ext(&self_hex, &s.header_ref, &s.pinned).1,
+                        ) == kid
+                    });
+                    if social::identity_of_post_key(&d.pinned_post) == kid {
                         d.pinned_post.clear();
                     } else if !on_node {
                         unchanged = true;
@@ -1321,11 +1410,17 @@ pub(crate) fn pin_post_core(state: &AppState, key: &str, app: Option<&tauri::App
         if k.author != self_acc {
             return Err("自分の投稿だけを固定できます".into());
         }
+        // 削除の確認は同一性で(エイリアス表記で消した投稿を固定できないように)。
+        let kid = social::identity_of_post_key(&key);
         let deleted = state
             .app_data
             .lock()
             .map_err(|_| "lock poisoned")
-            .map(|d| own_deleted_keys(&d).contains(&key))?;
+            .map(|d| {
+                own_deleted_keys(&d)
+                    .iter()
+                    .any(|x| social::identity_of_post_key(x) == kid)
+            })?;
         if deleted {
             return Err("削除した投稿は固定できません".into());
         }

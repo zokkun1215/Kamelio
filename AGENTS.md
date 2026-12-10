@@ -609,7 +609,10 @@ social.rs。匿名性のため、誰が誰をフォロー/ミュート/リスト
 - **削除は取消し**(いいねと同じ意味)。VoteOp は投票投稿の post key を持ち、
   その投稿が `dl:` で削除されたら自分の集計からも外れる。VoteOp は対象ごと最新 4 件まで保持し、
   最新が削除・end 超過・不正なら 1 つ前の有効投票に戻る。Vault の旧 VoteOp(post key なし)は
-  削除連動できないため引き継がない(読み捨て。再投票すればよい)
+  削除連動できないため引き継がない(読み捨て。再投票すればよい)。
+  **削除済みの VoteOp は ops から除く**(残すと 4 件の枠を食い潰し、枠から溢れた古い票が
+  取消し・収束できなくなる)。`merge_own_reaction_ops` も削除済みの投票投稿をマージしない
+  (同期で取消しが巻き戻らない)
 - 通知経路の投票フラッド対策: vt: 通知は対象が実在する poll と確かめたものだけ inbound に入れる。
   inbound は投票レーン(著者×対象・対象ごと・総数の cap)と非投票を分け、投票洪水で他の反応を
   押し出さない。pending_claims もフォロー外の notice 著者ごと・未知 notice 総数を制限し、
@@ -617,24 +620,45 @@ social.rs。匿名性のため、誰が誰をフォロー/ミュート/リスト
   **pending の信頼判定は送信端末の検証鍵で行う**(post key の名乗りは誰でも書ける。
   フォロー中のアカウントの、手元で既知の端末鍵からの通知だけが信頼で、未知の端末は
   未信頼扱い=枠が小さいだけで、検証時に端末リストを取り直して正当に処理される)。
-  削除の通知は対象が未知でも捨てず試し直す(通知は順不同。投票より先に届いた削除を
-  捨てると取消しが永久に効かない)
+  連絡先の端末リストはタイムライン同期ごとに検証済みの最新で更新する(更新しないと
+  新端末が恒久的に未信頼に落ち、失効端末が信頼の枠を使い続ける)。待ち行列の間引きは
+  未信頼の通知を先に落とす(フォロー外の洪水で信頼できる通知を追い出さない)
+- **削除は確かめた時点で対象の同一性を記録する**(`inbound_deleted`、4096 件まで有界に
+  Vault 永続化)。記録は著者一致(dl: の対象著者 = 削除の投稿の著者)のものだけで、
+  対象の有無に関わらない — 届く順序に関わらず取消しが効き、削除の投稿自体が
+  待ち行列やキャッシュから押し出されても取消し済みの投票・反応が復活しない。
+  削除が記録された投稿は insert_inbound で弾かれ、再通知でも入らない。
+  第三者の投稿に書かれた他人の投稿への dl: は無効で記録も受付もしない
 - 自分の投票は `VoteOp` として `my_vote_ops` に永続化し、リンク済み端末の自分の投票投稿も
   `merge_own_reaction_ops` でマージする(いいね・リポストと同じ端末間収束)。投票は publish の
   critical section 内で終了時刻と選択を再検査する
 - 投票だけの投稿はタイムライン一覧に出さない。結果は自分が投票するまで隠し、終了後は結果だけを表示する。
   返信・引用には投票を載せず、投票つき投稿は編集できない。ミュート語句は本文だけでなく投票選択肢にも適用する。
   **投票の取り消しは `withdraw_vote`**(投票画面の「投票を取り消す」— 対象に投じた自分の
-  投票投稿をすべて削除する。投票投稿は一覧に出ないため通常の削除メニューに辿り着けない)
+  投票投稿をすべて削除する。投票投稿は一覧に出ないため通常の削除メニューに辿り着けない)。
+  操作の枠(対象ごと 4 件)から溢れた票もタイムライン・inbound のキャッシュから拾って
+  消す(5 回以上投票し直したあとでも古い票が残らない)。**終了後の取り消しは断る**
+  (確定した結果を変えない。対象が手元に無く確かめられないときは従来どおり通す)。
+  端末リンクの転送には my_vote_ops・deleted_posts・inbound_deleted も含める
 - ブックマークは poll・署名済みスタンプを保存する。poll 不明の旧ブックマークは確定扱いせず、
   表示・投票ともにまずネットワークから取り直す(届かなければ表示だけ写しに戻る)。
   **タイムライン/inbound のキャッシュも同様**で、投票機能前の版が保存したエントリは
-  poll の有無が不明(`poll_known=false`)として確定扱いせず、投票の対象確認では取り直す
-  (Vault には poll キーを必ず書くので、キーの有無が新版・旧版の区別になる)
+  poll の有無が不明(`poll_known=false`)として確定扱いせず、投票の対象確認では取り直す。
+  **Vault への書き方も対称にする**: poll 不明ならキー自体を書かない(無条件に null を
+  書くと、読み直したとき「poll なし確定」に化けて旧キャッシュの poll に二度と投票できない)。
+  取り直しに成功したらタイムライン/inbound/ブックマークの写しも確定した内容で更新する
+- inbound の投票は対象の確認時に**投票自体の有効性(created_at ≦ end・選択肢が正規)
+  も検査する**(集計に乗らない無効な票で対象ごとの枠を埋め、正当なフォロー外の票を
+  押し出させない)
+- **post_id は投稿者が自由に選べる**ため、重複排除・通知 ID・返信の既読集合はすべて
+  (著者, 端末, post_id) で行う。post_id だけで重複排除すると、他人の post_id を写した
+  投稿で本物の投票・削除・返信を検閲できる
 - **受容リスク(docs/spec/poll.md「信頼モデルと限界」)**: created_at は署名者の
   自己申告で、改造クライアントは backdating・終了前署名の遅延公開で締切を実質破れる
   (受信時刻証明がない分散システムの限界)。「1 アカウント 1 票」はシビルに対して成立せず、
-  集計は信頼グラフ内で同期できた範囲の目安。コードでは対策せず、仕様書に正直に記載して受容
+  集計は信頼グラフ内で同期できた範囲の目安。コードでは対策せず、仕様書に正直に記載して受容。
+  削除の時刻は数えていない — 正直なクライアントは終了後の取り消しを断るが、改造クライアントは
+  終了後に削除を出して結果を変えられる(created_at の限界と同じ構造で、受容)
 - 回帰テスト: `votes_converge_across_linked_devices`、
   `votes_count_latest_valid_action_per_account`、
   `votes_multi_selection_and_own_operation_overlay`、
@@ -646,6 +670,13 @@ social.rs。匿名性のため、誰が誰をフォロー/ミュート/リスト
   `claim_queue_notice_flood_does_not_evict_protected_lanes`、
   `legacy_bookmark_marks_poll_unknown_and_legacy_vote_op_is_dropped`、
   `vote_reference_uses_canonical_post_key`、`vote_deletion_falls_back_to_previous_vote`、
+  `withdraw_vote_removes_all_own_votes`、
+  `withdraw_vote_after_many_revotes_removes_everything`(枠を超えた投票し直し後の取消し)、
+  `deletion_notice_before_vote_applies_immediately`(届く順序に依らない取消し)、
+  `cancelled_vote_does_not_revive_after_tombstone_evicted`(墓標の押し出しで復活しない)、
+  `foreign_author_cannot_delete_others_posts_via_refs`(dl: の著者一致)、
+  `same_post_id_across_authors_stays_distinct`(post_id 衝突)、
+  `indeterminate_poll_survives_save_reload_cycle`(poll 不明の往復)、
   `noticed_vote_to_non_poll_is_not_stored`、`future_dated_poll_survives_restart`、
   `votes_with_mirrored_key_alias_converge`、`own_vote_op_matches_across_key_alias`、
   `vote_cancellation_matches_across_key_alias`、`deletion_matches_across_key_alias`、

@@ -3189,10 +3189,53 @@ fn withdraw_vote_removes_all_own_votes() {
     assert_eq!(seen.poll.as_ref().unwrap().my_votes, vec![2]);
 }
 
+/// 対象ごとの操作の枠(4 件)を超えて投票し直したあとも、取り消しは
+/// キャッシュにある自分の票をすべて消す。古い票が復活したり、
+/// 二度と取り消せなくなったりしない。
+#[test]
+fn withdraw_vote_after_many_revotes_removes_everything() {
+    let node = start_node();
+    let a = device("votew5", &node);
+    let _ = create_account(&a, &node, "VoteWithdraw5");
+    let poll = kamelio_core::objects::Poll {
+        options: vec!["甲".into(), "乙".into(), "丙".into()],
+        end: now() + 86400,
+        multi: false,
+    };
+    let post = social::publish_poll_post_core(&a.state, "投票し直しのテスト", poll).unwrap();
+    let key = social::cached_key(&post);
+    // 5 回投票し直す(操作の枠 4 件を 1 件超える)。
+    for choice in [0u32, 1, 2, 0, 1] {
+        social::vote_post_core(&a.state, key.clone(), vec![choice]).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+    }
+    social::vote_post_core(&a.state, key.clone(), vec![2]).unwrap();
+    extras::withdraw_vote_core(&a.state, &key).unwrap();
+    let tl = fetch_timeline_core(&a.state).unwrap();
+    let seen = tl.iter().find(|p| p.key == key).expect("投票つき投稿");
+    let poll = seen.poll.as_ref().unwrap();
+    assert!(
+        poll.my_votes.is_empty(),
+        "枠を超えた投票し直しのあとも、取り消しで自分の投票は残らない"
+    );
+    assert_eq!(poll.total, 0);
+    // 操作の記録が削除済みで占有されていない(取り消し不能に陥らない)。
+    {
+        let d = a.state.app_data.lock().unwrap();
+        assert!(
+            !d.my_vote_ops
+                .iter()
+                .any(|o| social::identity_of_post_key(&o.target) == social::identity_of_post_key(&key)),
+            "削除済みの操作は ops から除かれる"
+        );
+    }
+    assert!(extras::withdraw_vote_core(&a.state, &key).is_err());
+}
+
 /// 削除の通知が投票の通知より先に処理されても、対象が未知のうちは捨てずに
 /// 試し直し、投票が届いたあとで取消しが効く(通知の届く順序は決まっていない)。
 #[test]
-fn deletion_notice_before_vote_is_retried_then_applies() {
+fn deletion_notice_before_vote_applies_immediately() {
     let node = start_node();
     let a = device("delrace-a", &node);
     let b = device("delrace-b", &node);
@@ -3239,27 +3282,33 @@ fn deletion_notice_before_vote_is_retried_then_applies() {
         vec![social::Claim::Notice(tomb_key.clone(), vk_hex.clone())],
     );
     let _ = social::process_claims(&a.state);
-    // 対象の投票がまだ未知なので、削除の通知は捨てられず待ち行列に残る。
+    // 著者一致の削除は対象の到着を待たず即座に記録される(届く順序に関わらず
+    // 取消しが効く)。対象未知での試し直しは要らない。
+    let vote_id = social::identity_of_post_key(&vote_key);
     {
         let d = a.state.app_data.lock().unwrap();
         assert!(
-            d.pending_claims.iter().any(|c| matches!(c, social::Claim::Notice(k, _) if *k == tomb_key)),
-            "対象未知の削除通知は試し直しに残る"
+            !d.pending_claims.iter().any(|c| matches!(c, social::Claim::Notice(k, _) if *k == tomb_key)),
+            "削除の通知は確かめた時点で適用される(待ち行列に残らない)"
         );
         assert!(
-            !d.inbound.iter().any(|p| p.refs.iter().any(|r| r.starts_with(social::REF_DELETE))),
-            "まだ削除は反映されない"
+            d.inbound_deleted.iter().any(|x| *x == vote_id),
+            "削除の対象は記録される"
         );
     }
-    // 投票の通知を通常どおり受け取る(投票が inbound に入る)。
+    // 投票の通知を通常どおり受け取る。削除が先に記録されているので、
+    // 投票は inbound に入らない(復活しない)。
     poll_messages_core(&a.state).unwrap();
-    // 削除の通知を確かめ直すと、今度は対象があるので反映される。
     for _ in 0..8 {
         if !social::process_claims(&a.state) {
             break;
         }
     }
     let d = a.state.app_data.lock().unwrap();
+    assert!(
+        !d.inbound.iter().any(|p| social::cached_identity(p) == vote_id),
+        "取消し済みの投票は inbound に入らない"
+    );
     let agg = social::aggregate(&d, &_a_hex);
     let info = social::post_info(&d, &post, &_a_hex, &agg);
     let poll = info.poll.as_ref().unwrap();

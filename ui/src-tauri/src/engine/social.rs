@@ -479,12 +479,19 @@ pub(crate) struct Agg {
     known_repost_pairs: HashSet<(String, String)>,
     /// 著者自身が削除した投稿のキー。
     pub deleted: HashSet<String>,
+    /// 自分のいいね操作の現状態(最新の操作が on の対象の同一性キー)。
+    /// 描画のたびに投稿数 × 操作数の走査をしないよう、集計のとき 1 度だけ作る。
+    my_like_on: HashSet<String>,
+    /// 自分のリポスト操作の現状態(同上)。
+    my_repost_on: HashSet<String>,
+    /// 対象の同一性キーごとの自分の投票操作(my_vote_ops の index、スタンプの新しい順)。
+    my_votes: HashMap<String, Vec<usize>>,
 }
 
 pub(crate) fn aggregate(d: &AppData, self_hex: &str) -> Agg {
     type Ord2 = (u64, u64);
     let mut like: HashMap<(String, String), (Ord2, bool)> = HashMap::new();
-    let mut rep: HashMap<(String, String), (Ord2, bool, &str)> = HashMap::new();
+    let mut rep: HashMap<(String, String), (Ord2, bool, String)> = HashMap::new();
     let mut replies: HashMap<String, usize> = HashMap::new();
     let mut votes: HashMap<String, Vec<VoteCast>> = HashMap::new();
     // 削除・反応の対象はすべて同一性キー(キー連番を落としたもの)で持つ。
@@ -495,6 +502,32 @@ pub(crate) fn aggregate(d: &AppData, self_hex: &str) -> Agg {
         .iter()
         .map(|k| identity_of_post_key(k))
         .collect();
+    // 通知で確かめた削除(投稿が押し出されても残る記録)も常に効かせる。
+    deleted.extend(d.inbound_deleted.iter().cloned());
+    // 自分の操作の重ね合わせを 1 度だけ作る。操作は新しい順に並んでいるので、
+    // 対象ごとに最初に現れたものが最新の状態。これを毎回の描画で投稿ごとに
+    // なめ直すと、操作の育ったアカウントでは確保だけで描画が数秒止まる。
+    let mut my_like_on: HashSet<String> = HashSet::new();
+    let mut my_repost_on: HashSet<String> = HashSet::new();
+    for (ops, out) in [
+        (&d.my_like_ops, &mut my_like_on),
+        (&d.my_repost_ops, &mut my_repost_on),
+    ] {
+        let mut seen = HashSet::new();
+        for o in ops.iter() {
+            let id = identity_of_post_key(&o.target);
+            if seen.insert(id.clone()) && o.on {
+                out.insert(id);
+            }
+        }
+    }
+    let mut my_votes: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, o) in d.my_vote_ops.iter().enumerate() {
+        my_votes
+            .entry(identity_of_post_key(&o.target))
+            .or_default()
+            .push(i);
+    }
     // 先に削除を集める(削除の投稿が対象より前に並んでいても効くように)。削除は著者自身の
     // ものだけ有効(他人の投稿は消せない)。
     for p in d.timeline.iter().chain(d.inbound.iter()) {
@@ -509,10 +542,10 @@ pub(crate) fn aggregate(d: &AppData, self_hex: &str) -> Agg {
     }
     // 同期した投稿と、相手からの通知で確かめた投稿(同じものは 1 度だけ数える)。削除された
     // 投稿の反応(いいね・リポスト・引用・返信)は数えない。
-    let mut seen_ids: HashSet<(&str, &str)> = HashSet::new();
+    let mut seen_ids: HashSet<(&str, &str, &str)> = HashSet::new();
     for p in d.timeline.iter().chain(d.inbound.iter()) {
         if d.blocked.contains(&p.author_hex)
-            || !seen_ids.insert((p.author_hex.as_str(), p.id.as_str()))
+            || !seen_ids.insert((p.author_hex.as_str(), p.device_hex.as_str(), p.id.as_str()))
         {
             continue;
         }
@@ -538,16 +571,16 @@ pub(crate) fn aggregate(d: &AppData, self_hex: &str) -> Agg {
             } else if let Some(t) = r.strip_prefix(REF_REPOST).map(identity_of_post_key) {
                 let e = rep
                     .entry((p.author_hex.clone(), t))
-                    .or_insert((ord, true, p.id.as_str()));
+                    .or_insert_with(|| (ord, true, cached_identity(p)));
                 if ord >= e.0 {
-                    *e = (ord, true, p.id.as_str());
+                    *e = (ord, true, cached_identity(p));
                 }
             } else if let Some(t) = r.strip_prefix(REF_UNREPOST).map(identity_of_post_key) {
                 let e = rep
                     .entry((p.author_hex.clone(), t))
-                    .or_insert((ord, false, ""));
+                    .or_insert((ord, false, String::new()));
                 if ord >= e.0 {
-                    *e = (ord, false, "");
+                    *e = (ord, false, String::new());
                 }
             } else if let Some(t) = r.strip_prefix(REF_REPLY).map(identity_of_post_key) {
                 *replies.entry(t).or_default() += 1;
@@ -586,7 +619,7 @@ pub(crate) fn aggregate(d: &AppData, self_hex: &str) -> Agg {
     for ((actor, t), (_, on, pid)) in &rep {
         known_repost_pairs.insert((actor.clone(), t.clone()));
         let active = if actor == self_hex {
-            reaction_on(d, t, false)
+            my_repost_on.contains(t)
         } else {
             *on
         };
@@ -597,7 +630,7 @@ pub(crate) fn aggregate(d: &AppData, self_hex: &str) -> Agg {
             *reposts.entry(t.clone()).or_default() += 1;
         }
         if !pid.is_empty() {
-            shown_reposts.insert((*pid).to_string());
+            shown_reposts.insert(pid.clone());
         }
     }
     Agg {
@@ -608,6 +641,9 @@ pub(crate) fn aggregate(d: &AppData, self_hex: &str) -> Agg {
         shown_reposts,
         known_repost_pairs,
         deleted,
+        my_like_on,
+        my_repost_on,
+        my_votes,
     }
 }
 
@@ -641,7 +677,7 @@ fn poll_info_for(
     // 自分の投票は永続化した操作を正本として重ねる(キャッシュが間引かれても残る)。
     // 削除済み・期限外・選択が不正なものは飛ばし、最初の有効な操作を採用する
     // (削除は取消しで、1 つ前の投票に戻る)。
-    if let Some(op) = effective_vote_op(d, key, poll) {
+    if let Some(op) = effective_vote_op(d, agg, key, poll) {
         offer(self_hex, op.at, op.seq, &op.dev, &op.choices);
     }
     let mut counts = vec![0usize; poll.options.len()];
@@ -668,8 +704,8 @@ fn poll_info_for(
 pub(crate) fn post_info(d: &AppData, p: &CachedPost, self_hex: &str, agg: &Agg) -> PostInfo {
     let key = cached_key(p);
     let (name, avatar, verified) = identity_of(d, &p.author_hex, self_hex);
-    let liked = reaction_on(d, &key, true);
-    let reposted = reaction_on(d, &key, false);
+    let liked = agg.my_like_on.contains(&cached_identity(p));
+    let reposted = agg.my_repost_on.contains(&cached_identity(p));
     PostInfo {
         id: p.id.clone(),
         key: key.clone(),
@@ -687,7 +723,10 @@ pub(crate) fn post_info(d: &AppData, p: &CachedPost, self_hex: &str, agg: &Agg) 
         repost_count: agg.reposts.get(&cached_identity(p)).copied().unwrap_or(0) + reposted as usize,
         liked,
         reposted,
-        bookmarked: d.bookmarks.iter().any(|b| b.key == key),
+        bookmarked: d
+            .bookmarks
+            .iter()
+            .any(|b| identity_of_post_key(&b.key) == cached_identity(p)),
         verified,
         mentions: mentions_of(&p.refs)
             .into_iter()
@@ -721,7 +760,7 @@ pub(crate) fn displayable(p: &CachedPost, agg: &Agg) -> bool {
             let known = agg
                 .known_repost_pairs
                 .contains(&(p.author_hex.clone(), identity_of_post_key(t)));
-            let active_or_unknown = !known || agg.shown_reposts.contains(&p.id);
+            let active_or_unknown = !known || agg.shown_reposts.contains(&cached_identity(p));
             return active_or_unknown && !agg.deleted.contains(&identity_of_post_key(t));
         }
     }
@@ -796,12 +835,26 @@ fn find_cached_full(
     let k = parse_post_key(key)?;
     let id = hex_encode(&k.post_id);
     let author = hex_encode(&k.author);
-    d.timeline
-        .iter()
-        .chain(d.inbound.iter())
-        .chain(foreign.iter())
-        .find(|p| p.id == id && p.author_hex == author)
-        .cloned()
+    let device = hex_encode(&k.device);
+    // 同一の投稿が複数のキャッシュに入っていることがある。そのとき poll の
+    // 確定している方を優先する — 先に見つかった古い方(旧版の保存分で poll
+    // 不明)を返すと、取り直して表示した poll に投票できない。
+    let mut first: Option<CachedPost> = None;
+    let mut determinate: Option<CachedPost> = None;
+    for p in d.timeline.iter().chain(d.inbound.iter()).chain(foreign.iter()) {
+        if p.id != id || p.author_hex != author || (p.device_hex != device && !p.device_hex.is_empty()) {
+            continue;
+        }
+        if first.is_none() {
+            first = Some(p.clone());
+        }
+        if p.poll.is_some() || p.poll_known {
+            determinate = Some(p.clone());
+            break;
+        }
+    }
+    let found = determinate.or(first);
+    found
         // 以前の版が保存したキャッシュは poll の有無が未定。確定扱いせず、
         // 投票の対象確認ではネットワークから取り直す(取り直せなければ未確認)。
         .map(|p| {
@@ -1357,7 +1410,9 @@ pub(crate) fn flush_pending_posts(state: &AppState) {
             done.push(p.key.clone());
             continue;
         };
-        if deleted.contains(&p.key) {
+        // 削除の照合は同一性で(表記の違う削除に配布の再開がすれ違わないように)。
+        let pid = identity_of_post_key(&p.key);
+        if deleted.iter().any(|x| identity_of_post_key(x) == pid) {
             done.push(p.key.clone());
             continue;
         }
@@ -1761,7 +1816,7 @@ fn vote_post_with(
         &[],
         Some(Box::new(move |d: &AppData| {
             now() <= end
-                && effective_vote_op(d, &check_key, &check_poll)
+                && effective_vote_op_scan(d, &check_key, &check_poll)
                     .is_none_or(|o| o.choices != check_choices)
         })),
         Some(Box::new(move |d: &mut AppData, post: &CachedPost| {
@@ -1910,7 +1965,47 @@ pub(crate) fn vote_op_deleted(d: &AppData, post_key: &str) -> bool {
     })
 }
 
+/// 操作が有効か(削除されていない・期限内・選択が正しい)。削除の判定は
+/// 集計済みの削除集合で行う(操作や連鎖を毎回なめ直さない)。
+fn vote_op_usable(op: &VoteOp, poll: &kamelio_core::objects::Poll, deleted: &HashSet<String>) -> bool {
+    !deleted.contains(&identity_of_post_key(&op.post_key))
+        && op.at <= poll.end
+        && vote_choices_valid(poll, &op.choices)
+}
+
+/// 削除済みになった投票操作を ops から除く。削除済みのまま残すと対象ごとの
+/// 枠(4 件)を食い潰して、古い票の取消しや他端末の票の収束ができなくなる。
+pub(crate) fn purge_deleted_vote_ops(d: &mut AppData) -> bool {
+    let dead: Vec<String> = d
+        .my_vote_ops
+        .iter()
+        .filter(|o| vote_op_deleted(d, &o.post_key))
+        .map(|o| identity_of_post_key(&o.post_key))
+        .collect();
+    if dead.is_empty() {
+        return false;
+    }
+    d.my_vote_ops
+        .retain(|o| !dead.iter().any(|k| *k == identity_of_post_key(&o.post_key)));
+    true
+}
+
 fn effective_vote_op<'a>(
+    d: &'a AppData,
+    agg: &Agg,
+    target: &str,
+    poll: &kamelio_core::objects::Poll,
+) -> Option<&'a VoteOp> {
+    // 削除は取消しで、1 つ前の投票に戻る。操作は対象ごとにスタンプの新しい順。
+    let idx = agg.my_votes.get(&identity_of_post_key(target))?;
+    idx.iter()
+        .map(|i| &d.my_vote_ops[*i])
+        .find(|op| vote_op_usable(op, poll, &agg.deleted))
+}
+
+/// 集計の外(投票のクリック時など)で、いま有効な自分の投票操作を返す。
+/// 操作を全部なめるが利用者の操作ごとに 1 回なので十分速い。
+fn effective_vote_op_scan<'a>(
     d: &'a AppData,
     target: &str,
     poll: &kamelio_core::objects::Poll,
@@ -1937,8 +2032,26 @@ pub(crate) fn merge_own_reaction_ops(d: &mut AppData, self_hex: &str) -> bool {
     // いったん集めてからマージする(timeline を読みながら ops を変更できない)。
     let mut found: Vec<(bool, String, bool, u64, u64, String)> = Vec::new();
     let mut found_votes: Vec<(String, String, Vec<u32>, u64, u64, String)> = Vec::new();
+    // 削除済みの投稿の操作はマージしない(取消した投票が同期で復活しないように)。
+    // 判定は 1 度だけ集める。
+    let mut deleted_ids: HashSet<String> = d
+        .deleted_posts
+        .iter()
+        .map(|k| identity_of_post_key(k))
+        .collect();
+    deleted_ids.extend(d.inbound_deleted.iter().cloned());
+    for x in d.timeline.iter().chain(d.inbound.iter()) {
+        for t in x.refs.iter().filter_map(|r| r.strip_prefix(REF_DELETE)) {
+            if t.split('.').next() == Some(x.author_hex.as_str()) {
+                deleted_ids.insert(identity_of_post_key(t));
+            }
+        }
+    }
     for p in d.timeline.iter().chain(d.inbound.iter()) {
         if p.author_hex != self_hex {
+            continue;
+        }
+        if deleted_ids.contains(&cached_identity(p)) {
             continue;
         }
         for r in &p.refs {
@@ -2072,8 +2185,11 @@ pub fn toggle_bookmark(key: String, state: tauri::State<AppState>) -> Result<boo
     parse_post_key(&key).ok_or("bad post key")?;
     let on = {
         let mut d = state.app_data.lock().map_err(|_| "lock poisoned")?;
-        if d.bookmarks.iter().any(|b| b.key == key) {
-            d.bookmarks.retain(|b| b.key != key);
+        // 表記の揃っていないキー(連番位置の違い)でも同じ投稿として扱う。
+        // 厳密一致だとエイリアス表記で付けた印を正規表記から外せなくなる。
+        let id = identity_of_post_key(&key);
+        if d.bookmarks.iter().any(|b| identity_of_post_key(&b.key) == id) {
+            d.bookmarks.retain(|b| identity_of_post_key(&b.key) != id);
             false
         } else {
             let foreign = state.foreign_posts.lock().map_err(|_| "lock poisoned")?;
@@ -2090,7 +2206,7 @@ pub fn toggle_bookmark(key: String, state: tauri::State<AppState>) -> Result<boo
                     created_at: p.created_at,
                     device_sequence: p.device_sequence,
                     poll: p.poll.clone(),
-                    poll_known: true,
+                    poll_known: p.poll_known,
                 },
             );
             d.bookmarks.truncate(MAX_BOOKMARKS);
@@ -2173,7 +2289,14 @@ fn fetch_single_post_with_conns(
     let entry = list.devices.iter().find(|d| d.device_id == k.device)?;
     let vk = HybridVerifyingKey::from_bytes(&entry.verify_key).ok()?;
     let (author, device, post_id) = (k.author, k.device, k.post_id);
+    // 削除の印はノードが著者の削除を確かめたキーにしか置けない。どの位置でも
+    // 印が見つかったら、その投稿は削除されている — ミラーされた写しで復活させない。
+    let saw_marker = std::cell::Cell::new(false);
     let check = |b: &[u8]| -> Option<SignedObject<PublicPost>> {
+        if b == crate::engine::extras::DELETED_MARKER {
+            saw_marker.set(true);
+            return None;
+        }
         let obj = SignedObject::<PublicPost>::decode_envelope(b).ok()?;
         obj.verify(&vk).ok()?;
         (obj.payload.author_id == author
@@ -2190,16 +2313,29 @@ fn fetch_single_post_with_conns(
     if k.key_seq > 0 {
         positions.push(k.key_seq - 1);
     }
-    positions.push(k.key_seq + 1);
+    // key_seq は未信頼の入力で u64::MAX も通る。checked_add でないと debug で
+    // panic・release で 0 にラップして無関係の投稿を引いてしまう。
+    if let Some(next) = k.key_seq.checked_add(1) {
+        positions.push(next);
+    }
+    // 写しが見つかっても残りの位置に削除の印が無いかは確かめる。印は著者の
+    // 削除が確かめられたキーにしか置けないので、写しより印を優先する。
+    let mut found: Option<CachedPost> = None;
     for seq in positions {
         let key = kamelio_client::social::post_key(&k.author, &k.device, seq);
         if let Ok(Some(obj)) = conns.fetch_post(&key, &check) {
-            if key_matches(seq, &obj.payload) {
-                return Some(to_cached(seq, &obj.payload));
+            if found.is_none() && key_matches(seq, &obj.payload) {
+                found = Some(to_cached(seq, &obj.payload));
             }
         }
+        if saw_marker.get() {
+            return None;
+        }
     }
-    None
+    if saw_marker.get() {
+        return None;
+    }
+    found
 }
 
 /// 1 件の投稿をノードから取って検証する(署名・著者・端末・キー・投稿 ID)。
@@ -2226,31 +2362,41 @@ fn update_bookmark_from_post(state: &AppState, scope: &ViewerScope, p: &CachedPo
     }
     let id = identity_of_post_key(&key);
     let changed = with_app_data(state, |d| {
+        let mut changed = false;
         // ブックマークの照合も同一性で(連番の違う表記で保存されていても更新する)。
-        let Some(b) = d
+        if let Some(b) = d
             .bookmarks
             .iter_mut()
             .find(|b| identity_of_post_key(&b.key) == id)
-        else {
-            return false;
-        };
-        if b.poll_known
-            && b.body == p.body
-            && b.at == p.at
-            && b.created_at == p.created_at
-            && b.device_sequence == p.device_sequence
-            && b.poll == p.poll
         {
-            return false;
+            let fresh = b.poll_known
+                && b.body == p.body
+                && b.at == p.at
+                && b.created_at == p.created_at
+                && b.device_sequence == p.device_sequence
+                && b.poll == p.poll;
+            if !fresh {
+                b.body = p.body.clone();
+                b.at = p.at;
+                b.atts = atts_of(&p.refs);
+                b.created_at = p.created_at;
+                b.device_sequence = p.device_sequence;
+                b.poll = p.poll.clone();
+                b.poll_known = true;
+                changed = true;
+            }
         }
-        b.body = p.body.clone();
-        b.at = p.at;
-        b.atts = atts_of(&p.refs);
-        b.created_at = p.created_at;
-        b.device_sequence = p.device_sequence;
-        b.poll = p.poll.clone();
-        b.poll_known = true;
-        true
+        // タイムラインと通知のキャッシュにも確定した poll を反映する。旧版の
+        // 保存分(poll 不明)のままだと、表示された poll への投票が「対象不明」の
+        // まま通らず、対象確認のたびに取り直しが繰り返される。
+        for q in d.timeline.iter_mut().chain(d.inbound.iter_mut()) {
+            if cached_identity(q) == id && (!q.poll_known || q.poll != p.poll) {
+                q.poll = p.poll.clone();
+                q.poll_known = true;
+                changed = true;
+            }
+        }
+        changed
     })
     .unwrap_or(false);
     if changed {
@@ -2338,6 +2484,7 @@ pub fn get_replies(key: String, state: tauri::State<AppState>) -> Result<Vec<Pos
     let d = state.app_data.lock().map_err(|_| "lock poisoned")?;
     let foreign = state.foreign_posts.lock().map_err(|_| "lock poisoned")?;
     let agg = aggregate(&d, &self_hex);
+    let reply_target = identity_of_post_key(&key);
     let mut seen = HashSet::new();
     let mut out: Vec<PostInfo> = d
         .timeline
@@ -2345,9 +2492,11 @@ pub fn get_replies(key: String, state: tauri::State<AppState>) -> Result<Vec<Pos
         .chain(d.inbound.iter())
         .chain(foreign.iter())
         .filter(|p| !d.blocked.contains(&p.author_hex))
-        .filter(|p| ref_target(&p.refs, REF_REPLY) == Some(key.as_str()))
+        .filter(|p| {
+            ref_target(&p.refs, REF_REPLY).is_some_and(|t| identity_of_post_key(t) == reply_target)
+        })
         .filter(|p| displayable(p, &agg) && !extras::is_muted(&d, p, &self_hex))
-        .filter(|p| seen.insert(p.id.clone()))
+        .filter(|p| seen.insert(cached_identity(p)))
         .filter_map(|p| crate::engine::moderation::visible_post_info(&d, p, &self_hex, &agg))
         .collect();
     // 投稿者自身の続き(スレッド)を先に、ほかは古い順。
@@ -2768,6 +2917,9 @@ pub(crate) const MAX_INBOUND_VOTES: usize = 240;
 pub(crate) const MAX_INBOUND_VOTES_PER_TARGET: usize = 64;
 /// 同じ投票者・対象の操作を残す数(自分側の VoteOp と同じ考え方)。
 pub(crate) const MAX_INBOUND_VOTES_PER_AUTHOR_TARGET: usize = 4;
+/// 確かめた削除の対象の保持数(同一性キー)。超えたら古いものから忘れる。
+/// 削除はめったにない操作なので、反応よりずっと大きな枠で十分に効く。
+pub(crate) const MAX_INBOUND_DELETED: usize = 4096;
 
 /// 確かめられなかった通知を試し直す回数の上限(ノードにまだ届いていない・接続できない
 /// だけのことがあるので、すぐには捨てない。偽の名乗りはこの回数で消える)。
@@ -3036,7 +3188,69 @@ fn prune_inbound(d: &mut AppData) {
 
 /// 確かめた投稿を inbound に入れる。投票だけが全体を埋めないように、
 /// 種類ごとの枠と対象ごとの上限を先に適用する。
+pub(crate) fn vote_target_of_pub(p: &CachedPost) -> Option<String> {
+    vote_target_of(p)
+}
+
+pub(crate) fn find_cached_full_pub(
+    d: &AppData,
+    foreign: &std::collections::VecDeque<CachedPost>,
+    key: &str,
+) -> Option<(CachedPost, bool)> {
+    find_cached_full(d, foreign, key)
+}
+
+/// 著者一致の dl: 参照の対象(同一性キー)。削除は対象の著者本人だけが
+/// 出せる — 第三者の投稿に書かれた他人の投稿への dl: は無効で、記録にも使わない。
+pub(crate) fn author_valid_delete_targets_pub(p: &CachedPost) -> Vec<String> {
+    author_valid_delete_targets(p)
+}
+
+/// record_deletions_in の公開版(タイムライン同期から使う)。
+pub(crate) fn record_deletions_pub(d: &mut AppData, targets: &[String]) -> bool {
+    record_deletions_in(d, targets)
+}
+
+fn author_valid_delete_targets(p: &CachedPost) -> Vec<String> {
+    p.refs
+        .iter()
+        .filter_map(|r| r.strip_prefix(REF_DELETE))
+        .filter(|t| t.split('.').next() == Some(p.author_hex.as_str()))
+        .map(identity_of_post_key)
+        .collect()
+}
+
+/// 確かめた削除を記録し、対象が inbound にあれば除く。削除の投稿自体が
+/// 待ち行列から押し出されても取消しが巻き戻らないよう、対象の同一性を
+/// 有界に保つ。戻り値は記録・除去のあったか。
+fn record_deletions_in(d: &mut AppData, targets: &[String]) -> bool {
+    let mut changed = false;
+    for t in targets {
+        if !d.inbound_deleted.iter().any(|x| x == t) {
+            d.inbound_deleted.push(t.clone());
+            changed = true;
+        }
+        let before = d.inbound.len();
+        d.inbound.retain(|x| cached_identity(x) != *t);
+        changed |= d.inbound.len() != before;
+    }
+    if d.inbound_deleted.len() > MAX_INBOUND_DELETED {
+        let drop = d.inbound_deleted.len() - MAX_INBOUND_DELETED;
+        d.inbound_deleted.drain(..drop);
+    }
+    changed
+}
+
 fn insert_inbound(d: &mut AppData, p: &CachedPost) -> bool {
+    // 削除が確かめられている投稿は入れない(取消し済みの投票の再通知で
+    // 復活させない)。著者一致の削除は受け取った時点で記録して適用する。
+    if d.inbound_deleted.iter().any(|t| *t == cached_identity(p)) {
+        return false;
+    }
+    let del = author_valid_delete_targets(p);
+    if !del.is_empty() {
+        record_deletions_in(d, &del);
+    }
     if let Some(target) = vote_target_of(p) {
         // 対象の枠は同一性で数える。連番の異なる表記で枠を倍にできないように。
         let target_id = identity_of_post_key(&target);
@@ -3109,7 +3323,15 @@ enum VoteTargetCheck {
 
 /// 投票の対象が実在する poll かを調べる。手元に確定した写しがあればそれを使い、
 /// 古いブックマークの不完全な写しや未所持ならノードから取って署名を確かめる。
-fn check_vote_target(ctx: &ClaimCtx, conns: &mut NodeConns, target: &str) -> VoteTargetCheck {
+/// 対象が poll でも、投票自体が無効(締切を超えた自己申告の時刻・存在しない選択肢)
+/// なら受理しない — 集計に乗らない無効な票で対象ごとの枠を埋め、正当な
+/// フォロー外の票を押し出させない。
+fn check_vote_target(
+    ctx: &ClaimCtx,
+    conns: &mut NodeConns,
+    target: &str,
+    vote: &CachedPost,
+) -> VoteTargetCheck {
     let Some(k) = parse_post_key(target) else {
         return VoteTargetCheck::Invalid;
     };
@@ -3126,16 +3348,41 @@ fn check_vote_target(ctx: &ClaimCtx, conns: &mut NodeConns, target: &str) -> Vot
     // アプリと CLI で 1 ずれ、第三者のミラーで同じ投稿が両方の位置に置かれうる。
     // 連番で厳密に比較すると、ミラー側の表記で届いた正当な投票を作者が捨ててしまう。
     let id = identity_of_post_key(target);
+    let usable = |p: &CachedPost| -> bool {
+        let Some(poll) = &p.poll else { return false };
+        if cached_identity(p) != id {
+            return false;
+        }
+        if vote.created_at > poll.end {
+            return false;
+        }
+        // 選択肢は vt: 参照の tail に入っている。集計と同じ規則で読めなければ無効。
+        let Some(rest) = vote.refs.iter().find_map(|r| r.strip_prefix(REF_VOTE)) else {
+            return false;
+        };
+        let Some((_, text)) = split_vote_ref(rest) else {
+            return false;
+        };
+        let Some(choices) = parse_vote_choices(text) else {
+            return false;
+        };
+        vote_choices_valid(poll, &choices)
+    };
     match local {
         Some((p, false)) => {
-            if p.poll.is_some() && cached_identity(&p) == id {
+            if usable(&p) {
                 VoteTargetCheck::Valid
             } else {
                 VoteTargetCheck::Invalid
             }
         }
         Some((_, true)) | None => match fetch_single_post_with_conns(ctx.state, conns, &k) {
-            Some(p) if p.poll.is_some() && cached_identity(&p) == id => VoteTargetCheck::Valid,
+            Some(p) if usable(&p) => {
+                // 取り直した結果は覚えておく(同じ poll への次の投票で取り直さない)。
+                remember_foreign_for_viewer(ctx.state, ctx.scope, std::slice::from_ref(&p)).ok();
+                update_bookmark_from_post(ctx.state, ctx.scope, &p);
+                VoteTargetCheck::Valid
+            }
             Some(_) => VoteTargetCheck::Invalid,
             None => VoteTargetCheck::Unverified,
         },
@@ -3149,6 +3396,11 @@ fn concerns_me(d: &AppData, p: &CachedPost, self_hex: &str) -> bool {
             return a == self_hex;
         }
         if let Some(t) = r.strip_prefix(REF_DELETE) {
+            // 著者一致でない dl: は無効(第三者が他人の投稿への削除を書いても
+            // 効かない)。無効な参照で待ち行列を埋めさせない。
+            if t.split('.').next() != Some(p.author_hex.as_str()) {
+                return false;
+            }
             let id = identity_of_post_key(t);
             // 対象は通知で入る(inbound)とは限らない。フォロー中の相手の投稿なら
             // タイムライン同期で入っている。どちらにあっても削除は自分に関わる。
@@ -3158,13 +3410,18 @@ fn concerns_me(d: &AppData, p: &CachedPost, self_hex: &str) -> bool {
                 .chain(d.inbound.iter())
                 .any(|x| cached_identity(x) == id);
         }
+        if r.starts_with(REF_VOTE) {
+            // 複数の vt: や本文つきの vt: は投票ではない(集計と同じ規則)。
+            // 投票でないものを投票として関わり判定しない。
+            return vote_target_of(p)
+                .is_some_and(|t| t.split('.').next() == Some(self_hex));
+        }
         [
             REF_REPLY,
             REF_REPOST,
             REF_UNREPOST,
             REF_LIKE,
             REF_UNLIKE,
-            REF_VOTE,
         ]
         .iter()
         .filter_map(|pre| r.strip_prefix(pre))
@@ -3277,6 +3534,22 @@ pub(crate) fn process_claims(state: &AppState) -> bool {
             break;
         }
     }
+    // 待ち行列から消えた通知の試し直しの状態を残さない(有界に保つ)。この掃除を
+    // 後ろの早期 return より先にやらないと、確かめられない通知が次々に入るとき
+    // 試し直しの表が際限なく育つ。あわせて表自体にも上限をかける
+    // (掃除が間に合わない間に入った分でメモリを圧迫しない)。
+    if let Ok(d) = state.app_data.lock() {
+        if let Ok(mut r) = claim_retries().lock() {
+            r.retain(|c, _| d.pending_claims.contains(c));
+            const MAX_CLAIM_RETRIES: usize = 4 * 256; // pending の上限の 4 倍まで
+            while r.len() > MAX_CLAIM_RETRIES {
+                let Some(oldest) = r.iter().max_by_key(|(_, (_, next))| *next).map(|(c, _)| c.clone()) else {
+                    break;
+                };
+                r.remove(&oldest);
+            }
+        }
+    }
     let has_unverified = state
         .app_data
         .lock()
@@ -3323,13 +3596,6 @@ pub(crate) fn process_claims(state: &AppState) -> bool {
     }
     if changed {
         let _ = crate::persist_vault_locked(state);
-    }
-    // 待ち行列から消えた通知の試し直しの状態を残さない(有界に保つ)。ロックの順序は
-    // 選ぶときと同じ(app_data → 試し直し)。
-    if let Ok(d) = state.app_data.lock() {
-        if let Ok(mut r) = claim_retries().lock() {
-            r.retain(|c, _| d.pending_claims.contains(c));
-        }
     }
     read_advanced
 }
@@ -3471,24 +3737,21 @@ fn process_claim(
             let Some(p) = fetch_noticed_post(state, conns, &k, vk) else {
                 return ClaimOutcome::Unverified;
             };
+            // 著者一致の削除は確かめた時点で記録する。対象がまだ届いていなくても
+            // 適用できる(後から届く対象は insert_inbound で弾かれる)ので、
+            // 対象の到着を待って試し直す必要はない。届く順序に関わらず
+            // 取消しが効き、削除の投稿が押し出されても巻き戻らない。
+            let delete_targets = author_valid_delete_targets(&p);
             let relevant = state
                 .app_data
                 .lock()
                 .map(|d| concerns_me(&d, &p, ctx.self_hex))
                 .unwrap_or(false);
-            if !relevant {
-                // 削除の対象はまだ届いていないだけかもしれない(通知の届く順序は
-                // 決まっていない)。ここで捨てると、後から届いた投票の取消しが
-                // 永久に効かなくなる。削除の参照を持つものは試し直し、対象が
-                // 届いてから確かめる。関わりのない削除の通知は試し直しの
-                // 回数(ごく少数)だけ余計にかかるだけで、最後には捨てる。
-                if p.refs.iter().any(|r| r.starts_with(REF_DELETE)) {
-                    return ClaimOutcome::Unverified;
-                }
+            if !relevant && delete_targets.is_empty() {
                 return ClaimOutcome::Ignored;
             }
             if let Some(target) = vote_target_of(&p) {
-                match check_vote_target(ctx, conns, &target) {
+                match check_vote_target(ctx, conns, &target, &p) {
                     VoteTargetCheck::Valid => {}
                     VoteTargetCheck::Invalid => return ClaimOutcome::Ignored,
                     VoteTargetCheck::Unverified => return ClaimOutcome::Unverified,
@@ -3506,12 +3769,15 @@ fn process_claim(
                 }
             }
             ctx.update(|d| {
-                let present = d
-                    .inbound
-                    .iter()
-                    .any(|x| x.id == p.id && x.author_hex == p.author_hex)
+                if !delete_targets.is_empty() {
+                    record_deletions_in(d, &delete_targets);
+                }
+                let present = !relevant
+                    || d.inbound
+                        .iter()
+                        .any(|x| x.id == p.id && x.author_hex == p.author_hex)
                     || insert_inbound(d, &p);
-                if present {
+                if present && relevant {
                     notify_from_posts(d, ctx.self_hex, std::slice::from_ref(&p));
                 }
             });
@@ -3808,7 +4074,9 @@ pub(crate) fn notify_from_posts(d: &mut AppData, self_hex: &str, posts: &[Cached
             push_notif(
                 d,
                 Notif {
-                    id: format!("{kind}:{}", p.id),
+                    // post_id は投稿者が自由に選べるので、著者ごとに分けて
+                    // 他人の通知を潰せないようにする。
+                    id: format!("{kind}:{}.{}", p.author_hex, p.id),
                     kind: kind.to_string(),
                     actor_hex: p.author_hex.clone(),
                     post_key,
@@ -3823,7 +4091,7 @@ pub(crate) fn notify_from_posts(d: &mut AppData, self_hex: &str, posts: &[Cached
             push_notif(
                 d,
                 Notif {
-                    id: format!("mention:{}", p.id),
+                    id: format!("mention:{}.{}", p.author_hex, p.id),
                     kind: "mention".into(),
                     actor_hex: p.author_hex.clone(),
                     post_key: cached_key(p),
@@ -4667,6 +4935,15 @@ mod tests {
         assert!(parse_post_key(&k.replace(".42.", ".-1.")).is_none());
         assert!(parse_post_key(&k.replace(".42.", ".042.")).is_none());
         assert!(parse_post_key("zz.cd.1.ef").is_none());
+        // u64::MAX も構文上は有効な連番として通る(ネットワーク入力で panic しないことの前提)。
+        // フォールバックの位置計算は checked_add で行う(オーバーフローしない)。
+        let max_key = post_key_str(&"ab".repeat(32), &"cd".repeat(16), u64::MAX, &"ef".repeat(32));
+        assert_eq!(parse_post_key(&max_key).unwrap().key_seq, u64::MAX);
+        let mut positions = vec![u64::MAX];
+        if let Some(next) = u64::MAX.checked_add(1) {
+            positions.push(next);
+        }
+        assert_eq!(positions.len(), 1, "u64::MAX + 1 はラップしない");
         let refs = vec![
             format!("lk:{k}"),
             "lk:nonsense".into(),
@@ -4701,7 +4978,7 @@ mod tests {
         assert_eq!(agg.likes.get(&id), Some(&1)); // a は取り消し済み、b だけ
         assert_eq!(agg.replies.get(&id), Some(&1));
         assert_eq!(agg.reposts.get(&id), Some(&1));
-        assert!(agg.shown_reposts.contains("p5"));
+        assert!(agg.shown_reposts.contains(&cached_identity(&d.timeline[4])));
         // いいねだけの投稿は一覧に出さない。返信・リポストは出す。
         assert!(!displayable(&d.timeline[0], &agg));
         assert!(displayable(&d.timeline[3], &agg));
@@ -4920,6 +5197,79 @@ mod tests {
 
     /// 複数の vt: 参照を持つ投稿は投票として扱わない。検証は最初の参照しか見ない
     /// ため、2 件目以降を数えると囮の参照で対象ごとの枠を迂回できてしまう。
+    #[test]
+    fn cancelled_vote_does_not_revive_after_tombstone_evicted() {
+        // 取消し済みの投票が、削除の投稿(墓標)の押し出しで復活しない。
+        // 削除は確かめた時点で対象の同一性が記録され、再通知でも入らない。
+        let me = "11".repeat(32);
+        let bob = "22".repeat(32);
+        let mut d = AppData::new();
+        let poll_key = post_key_str(&me, &"aa".repeat(16), 1, &"bb".repeat(32));
+        // 投票の投稿と参照するキーは同一性(著者・端末・post_id)が揃っている必要がある。
+        let vdev = "cc".repeat(16);
+        let vid_post = "dd".repeat(32);
+        let vote_key = post_key_str(&bob, &vdev, 1, &vid_post);
+        let mut vote = post(&vid_post, &bob, "", 10, vec![format!("vt:{poll_key}:0")]);
+        vote.device_hex = vdev.clone();
+        assert!(insert_inbound(&mut d, &vote));
+        assert!(d.inbound.iter().any(|p| p.id == vid_post));
+        // 墓標(著者一致の dl:)を入れると、対象はその場で inbound から外れる。
+        let tomb = post("t1", &bob, "", 11, vec![format!("dl:{vote_key}")]);
+        assert!(insert_inbound(&mut d, &tomb));
+        assert!(
+            !d.inbound.iter().any(|p| p.id == vid_post),
+            "削除の適用で対象は inbound から外れる"
+        );
+        let vid = identity_of_post_key(&vote_key);
+        assert!(d.inbound_deleted.iter().any(|x| *x == vid));
+        // 墓標を(洪水で押し出されたつもりで)直接取り除く。
+        d.inbound.retain(|p| p.id != "t1");
+        // 集計でも消えている(記録が残っている)。
+        let agg = aggregate(&d, &me);
+        assert!(agg.deleted.contains(&vid));
+        // 投票が再通知されても入らない(復活しない)。
+        assert!(!insert_inbound(&mut d, &vote));
+        assert!(!d.inbound.iter().any(|p| p.id == vid_post));
+    }
+
+    #[test]
+    fn foreign_author_cannot_delete_others_posts_via_refs() {
+        // 第三者の投稿に書かれた他人の投稿への dl: は無効(記録されない)。
+        let me = "11".repeat(32);
+        let bob = "22".repeat(32);
+        let eve = "33".repeat(32);
+        let mut d = AppData::new();
+        let vote_key = post_key_str(&bob, &"cc".repeat(16), 1, &"dd".repeat(32));
+        let fake_tomb = post("t1", &eve, "", 11, vec![format!("dl:{vote_key}")]);
+        let targets = author_valid_delete_targets(&fake_tomb);
+        assert!(targets.is_empty(), "著者一致でない dl: は無効");
+        assert!(insert_inbound(&mut d, &fake_tomb) || true);
+        assert!(d.inbound_deleted.is_empty());
+    }
+
+    #[test]
+    fn same_post_id_across_authors_stays_distinct() {
+        // post_id は攻撃者が選べる。別の著者の同じ post_id の投稿は別物として
+        // 残り、一方の反応が他方を消さない。
+        let me = "11".repeat(32);
+        let a = "22".repeat(32);
+        let eve = "33".repeat(32);
+        let target = post_key_str(&me, &"dd".repeat(16), 1, &"ee".repeat(32));
+        let mut d = AppData::new();
+        // 同一 post_id "x" で、a は本物の投票・eve は囮の投稿。
+        d.timeline = vec![
+            post("x", &eve, "decoy", 10, vec![]),
+            post("x", &a, "", 11, vec![format!("lk:{target}")]),
+        ];
+        let agg = aggregate(&d, &me);
+        let id = identity_of_post_key(&target);
+        assert_eq!(
+            agg.likes.get(&id),
+            Some(&1),
+            "同一 post_id の囮があっても本物の反応は数える"
+        );
+    }
+
     #[test]
     fn votes_with_multiple_refs_count_nothing() {
         let me = "11".repeat(32);

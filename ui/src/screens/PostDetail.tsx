@@ -109,7 +109,7 @@ export function PostDetailScreen() {
           {ancestors.map((a) => (
             <PostCard key={a.id} post={a} onChanged={reload} threadLine />
           ))}
-          <PostCard post={post} onChanged={reload} />
+          <PostCard key={post.key} post={post} onChanged={reload} />
           <button
             type="button"
             onClick={() => openCompose(post)}

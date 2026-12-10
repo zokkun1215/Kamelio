@@ -59,7 +59,7 @@ pub use social::PostInfo;
 // ---------------------------------------------------------------------------
 
 /// 連絡先の端末情報。検証鍵は受信メッセージの帰属判定に使う。
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ContactDevice {
     pub device_id_hex: String,
     pub vk_hex: String,
@@ -619,6 +619,10 @@ pub struct AppData {
     /// 自分の投稿への反応・自分へのメンション(相手からの通知で確かめた投稿)。
     /// フォローしていない相手の反応も数と返信の表示に使う。
     pub inbound: Vec<CachedPost>,
+    /// 確かめた削除の対象の同一性キー(著者一致の dl: 参照を持つ投稿から)。
+    /// 削除の投稿自体がキャッシュから押し出されても取消しが巻き戻らないよう、
+    /// 対象の同一性だけは有界に永続化する。
+    pub inbound_deleted: Vec<String>,
     /// 固定した自分の投稿のキー(空 = 無し)とヘッダー画像の参照。プロフィールの拡張で公開する。
     pub pinned_post: String,
     pub profile_header: String,
@@ -758,6 +762,7 @@ impl AppData {
             deleted_posts: Vec::new(),
             followers: Vec::new(),
             inbound: Vec::new(),
+            inbound_deleted: Vec::new(),
             pinned_post: String::new(),
             profile_header: String::new(),
             profile_ext_version: 0,
@@ -1197,7 +1202,15 @@ const MAX_CONTACTS: usize = 200;
 const MAX_NODES: usize = 8;
 
 fn hex_encode(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
+    // 1 バイトごとに format! するとヒープ確保がバイト数だけ走る。同一性の照合は
+    // 描画・同期のたびに繰り返し呼ばれるので、1 回の確保で書き切る。
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(b.len() * 2);
+    for &x in b {
+        out.push(HEX[(x >> 4) as usize] as char);
+        out.push(HEX[(x & 0xf) as usize] as char);
+    }
+    out
 }
 
 fn hex_decode(s: &str) -> Option<Vec<u8>> {
@@ -1618,7 +1631,7 @@ pub fn app_data_to_cbor(d: &AppData) -> zeroize::Zeroizing<Vec<u8>> {
                 d.timeline
                     .iter()
                     .map(|p| {
-                        Value::map(vec![
+                        let mut m = vec![
                             ("id", Value::text(p.id.clone())),
                             ("a", Value::text(p.author_hex.clone())),
                             ("d", Value::text(p.device_hex.clone())),
@@ -1629,11 +1642,17 @@ pub fn app_data_to_cbor(d: &AppData) -> zeroize::Zeroizing<Vec<u8>> {
                             ("ds", Value::Uint(p.device_sequence)),
                             ("r", texts(&p.refs)),
                             ("cw", Value::text(p.cw.clone().unwrap_or_default())),
-                            (
+                        ];
+                        // poll 不明(旧版の保存分)はキー自体を出さない。Null を書くと
+                        // 読み直したとき「poll なし確定」に化けて、旧キャッシュの poll に
+                        // 二度と投票できなくなる。
+                        if p.poll_known {
+                            m.push((
                                 "poll",
                                 p.poll.as_ref().map(poll_to_cbor).unwrap_or(Value::Null),
-                            ),
-                        ])
+                            ));
+                        }
+                        Value::map(m)
                     })
                     .collect(),
             ),
@@ -1695,7 +1714,7 @@ pub fn app_data_to_cbor(d: &AppData) -> zeroize::Zeroizing<Vec<u8>> {
                 d.bookmarks
                     .iter()
                     .map(|b| {
-                        Value::map(vec![
+                        let mut m = vec![
                             ("k", Value::text(b.key.clone())),
                             ("a", Value::text(b.author_hex.clone())),
                             ("body", Value::text(b.body.clone())),
@@ -1703,11 +1722,14 @@ pub fn app_data_to_cbor(d: &AppData) -> zeroize::Zeroizing<Vec<u8>> {
                             ("att", texts(&b.atts)),
                             ("ca", Value::Uint(b.created_at)),
                             ("ds", Value::Uint(b.device_sequence)),
-                            (
+                        ];
+                        if b.poll_known {
+                            m.push((
                                 "poll",
                                 b.poll.as_ref().map(poll_to_cbor).unwrap_or(Value::Null),
-                            ),
-                        ])
+                            ));
+                        }
+                        Value::map(m)
                     })
                     .collect(),
             ),
@@ -3836,6 +3858,15 @@ fn refresh_own_posts_impl(
         .filter(|k| k.author == account && k.device == device_id)
         .map(|k| k.key_seq)
         .collect();
+    // 削除の照合は post_id でも行う。連番の表記が位置とずれて記録されると
+    // (エイリアス表記で消した場合)、連番だけの照合では削除したはずの投稿を
+    // 延々と置き直してしまう。post_id は署名された中身なので位置に依らない。
+    let deleted_post_ids: std::collections::HashSet<[u8; 32]> = deleted
+        .iter()
+        .filter_map(|k| social::parse_post_key(k))
+        .filter(|k| k.author == account && k.device == device_id)
+        .map(|k| k.post_id)
+        .collect();
     // 置き直せなかった投稿: (拒否したノード, 通信の失敗があったか)。
     let mut unstored: Vec<(Vec<usize>, bool)> = Vec::new();
     for key_seq in (lowest..=top).rev() {
@@ -3903,6 +3934,13 @@ fn refresh_own_posts_impl(
                 && p.device_id == device_id
                 && key_ok
             {
+                // 削除済みの投稿(連番の表記ずれで pre-check をすり抜けたもの)は
+                // 置き直さず、印を置き直す側に回す。
+                if deleted_post_ids.contains(&p.post_id) {
+                    bytes = None;
+                    source = None;
+                    break;
+                }
                 bytes = Some(b);
                 source = Some(si);
                 break;
@@ -7150,6 +7188,31 @@ pub(crate) fn fetch_timeline_core(state: &AppState) -> Result<Vec<PostInfo>, Str
                     changed |= d.timeline.len() + d.feed_cursors.len() != before
                         || d.mod_flags.len() != flags_before;
                 }
+                // 連絡先の端末リストを同期で確かめた最新のものに更新する。
+                // 更新しないと、相手の新しい端末からの通知がいつまでも未信頼の
+                // 小さい枠に落ち、逆に失効した端末が信頼の枠を使い続けられる。
+                // entries は署名と巻き戻しの検査を通った最新のリスト。
+                if !r.entries.is_empty() {
+                    if let Some(c) = d
+                        .contacts
+                        .iter_mut()
+                        .find(|c| c.account_hex == r.author_hex)
+                    {
+                        let fresh: Vec<ContactDevice> = r
+                            .entries
+                            .iter()
+                            .take(64)
+                            .map(|e| ContactDevice {
+                                device_id_hex: hex_encode(&e.device_id),
+                                vk_hex: hex_encode(&e.verify_key),
+                            })
+                            .collect();
+                        if c.devices != fresh {
+                            c.devices = fresh;
+                            changed = true;
+                        }
+                    }
+                }
                 for c in &r.cursors {
                     match d
                         .feed_cursors
@@ -7170,10 +7233,21 @@ pub(crate) fn fetch_timeline_core(state: &AppState) -> Result<Vec<PostInfo>, Str
                     }
                 }
                 for p in &r.posts {
-                    if !d.timeline.iter().any(|x| x.id == p.id) {
+                    // post_id は投稿者が自由に決められる値なので、他人の post_id を
+                    // 写した投稿で重複排除をすり抜けさせない。同一性は
+                    // (著者, 端末, post_id) で見る(連番の位置は同一視する)。
+                    if !d.timeline.iter().any(|x| {
+                        x.author_hex == p.author_hex && x.device_hex == p.device_hex && x.id == p.id
+                    }) {
                         let mut p = p.clone();
                         // 投稿時刻は投稿者が決める値なので、未来の日付で枠を占有させない。
                         p.at = p.at.min(now.saturating_add(MAX_CLOCK_SKEW_SECS));
+                        // 連鎖に載った削除も記録する(削除の投稿がキャッシュから
+                        // 押し出されても取消しが巻き戻らないように)。
+                        let del = social::author_valid_delete_targets_pub(&p);
+                        if !del.is_empty() {
+                            changed |= social::record_deletions_pub(d, &del);
+                        }
                         new_posts.push(p.clone());
                         d.timeline.push(p);
                         changed = true;
@@ -8293,6 +8367,81 @@ mod tests {
         let rewritten = app_data_to_cbor(&migrated);
         let v = kamelio_cbor::decode(&rewritten).unwrap();
         assert!(v.get("mlk").is_none() && v.get("mrp").is_none());
+    }
+
+    #[test]
+    fn indeterminate_poll_survives_save_reload_cycle() {
+        // poll 不明(旧版の保存分)のキャッシュは、保存・読み直しを経ても
+        // 「poll なし確定」に化けない。化けると旧キャッシュの poll に二度と
+        // 投票できなくなる(エンコードが無条件に "poll": null を書いていた)。
+        let mut d = AppData::new();
+        let at = 1_700_000_001;
+        d.timeline.push(CachedPost {
+            id: "cc".repeat(32),
+            author_hex: "aa".repeat(32),
+            device_hex: "bb".repeat(16),
+            body: "旧版の投稿".into(),
+            at,
+            created_at: at,
+            key_seq: 7,
+            device_sequence: 6,
+            refs: Vec::new(),
+            cw: None,
+            poll: None,
+            poll_known: false, // 旧版の保存分(不明)
+        });
+        d.inbound.push(CachedPost {
+            id: "dd".repeat(32),
+            author_hex: "aa".repeat(32),
+            device_hex: "bb".repeat(16),
+            body: "".into(),
+            at,
+            created_at: at,
+            key_seq: 8,
+            device_sequence: 7,
+            refs: Vec::new(),
+            cw: None,
+            poll: None,
+            poll_known: false,
+        });
+        d.bookmarks.push(Bookmark {
+            key: social::post_key_str(&"aa".repeat(32), &"bb".repeat(16), 7, &"cc".repeat(32)),
+            author_hex: "aa".repeat(32),
+            body: "旧版の投稿".into(),
+            at,
+            atts: Vec::new(),
+            created_at: at,
+            device_sequence: 6,
+            poll: None,
+            poll_known: false,
+        });
+        let bytes = app_data_to_cbor(&d);
+        let back = app_data_from_cbor(&bytes);
+        assert!(
+            !back.timeline[0].poll_known,
+            "timeline: 不明のまま(確定に化けない)"
+        );
+        assert!(!back.inbound[0].poll_known, "inbound: 不明のまま");
+        assert!(!back.bookmarks[0].poll_known, "bookmark: 不明のまま");
+        // 確定している(poll あり・なし確定)ものは往復で保たれる。
+        let mut d2 = AppData::new();
+        d2.timeline.push(CachedPost {
+            id: "ee".repeat(32),
+            author_hex: "aa".repeat(32),
+            device_hex: "bb".repeat(16),
+            body: "確定".into(),
+            at,
+            created_at: at,
+            key_seq: 9,
+            device_sequence: 8,
+            refs: Vec::new(),
+            cw: None,
+            poll: None,
+            poll_known: true, // poll なし確定
+        });
+        let back2 = app_data_from_cbor(&app_data_to_cbor(&d2));
+        assert!(back2.timeline[0].poll_known, "確定は確定のまま");
+        assert!(back2.timeline[0].poll.is_none());
     }
 
     #[test]
