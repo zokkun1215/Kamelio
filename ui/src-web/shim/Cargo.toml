@@ -2,6 +2,7 @@
 name = "kamelio-tauri-shim"
 version = "0.1.0"
 edition = "2021"
+license = "AGPL-3.0-only"
 description = "ブラウザ版で共有エンジンの tauri::{State, AppHandle, Manager, command} を代替する最小の層"
 publish = false
 

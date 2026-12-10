@@ -2,6 +2,7 @@
 name = "kamelio-node"
 version = "0.1.0"
 edition.workspace = true
+license.workspace = true
 description = "kamelio mailbox node server binary"
 
 [[bin]]

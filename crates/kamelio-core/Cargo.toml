@@ -2,6 +2,7 @@
 name = "kamelio-core"
 version = "0.1.0"
 edition.workspace = true
+license.workspace = true
 description = "kamelio core: account identity, key hierarchy, prekeys, recovery phrase, vault, signed objects"
 
 [dependencies]

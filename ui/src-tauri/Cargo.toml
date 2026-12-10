@@ -2,6 +2,7 @@
 name = "kamelio-app-host"
 version = "0.1.0"
 edition = "2021"
+license = "AGPL-3.0-only"
 rust-version = "1.89"  # std::fs::File::try_lock
 
 # kamelio ワークスペースに取り込まれないよう独立させる

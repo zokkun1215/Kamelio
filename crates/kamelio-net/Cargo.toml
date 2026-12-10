@@ -2,6 +2,7 @@
 name = "kamelio-net"
 version = "0.1.0"
 edition.workspace = true
+license.workspace = true
 description = "kamelio network transport: wire protocol and TCP transport for mailbox nodes"
 
 [dependencies]

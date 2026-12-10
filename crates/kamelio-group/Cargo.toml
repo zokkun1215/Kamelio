@@ -2,6 +2,7 @@
 name = "kamelio-group"
 version = "0.1.0"
 edition = "2021"
+license.workspace = true
 description = "kamelio group messaging: Sender Keys with Camellia-256/GCM (spec section 20, ADR 0004)"
 
 [dependencies]
