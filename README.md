@@ -4,7 +4,7 @@
 
 - ブラウザ版: https://kamelio.top
 - 紹介ページ: https://kamelio.top/lp.html
-- Windows 版（自動更新あり）: https://kamelio.top/updates/
+- デスクトップ版（Windows / Linux: AppImage・Flatpak・`.deb`・`.rpm`）: https://kamelio.top/updates/
 
 設計の概要は [docs/overview.md](docs/overview.md)、プロトコル仕様は [docs/spec/](docs/spec/)、設計判断の記録は [docs/adr/](docs/adr/) に置いています。
 
