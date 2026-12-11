@@ -55,13 +55,20 @@ import { getMutes, muteAccount, setMutedWords,
   unblockAccount,
   verificationCode,
   getOwnModList,
+  getModerationPolicy,
   listModListSubscriptions,
+  listOwnModFlags,
   modListAddTarget,
   modListRemoveTarget,
+  retractModFlag,
+  setModerationPolicy,
   subscribeModList,
+  syncModListsNow,
   unsubscribeModList,
   type AccountInfo,
   type ModListSubscriptionInfo,
+  type ModerationPolicyInfo,
+  type OwnModFlagInfo,
   type OwnModListInfo,
   type ContactInfo,
   type DevicesView,
@@ -163,31 +170,40 @@ function hostingStatusText(h: NodeHostingInfo): string {
 }
 
 
-// 分散モデレーションの設定。自分の ModList と購読先を管理する。
+// 分散モデレーションの設定。自分の ModList・購読先・表示ポリシー・自分のフラグを管理する。
 function ModerationSettings() {
   const showToast = useUiStore((s) => s.showToast);
+  const bumpFeed = useUiStore((s) => s.bumpFeed);
   const [own, setOwn] = React.useState<OwnModListInfo | null>(null);
   const [subs, setSubs] = React.useState<ModListSubscriptionInfo[]>([]);
+  const [ownFlags, setOwnFlags] = React.useState<OwnModFlagInfo[]>([]);
+  const [policy, setPolicy] = React.useState<ModerationPolicyInfo>({ account_threshold: 2, sensitive_mode: "fold" });
+  const [expandedSub, setExpandedSub] = React.useState<string | null>(null);
   const [targetKind, setTargetKind] = React.useState<"account" | "post">("account");
   const [targetId, setTargetId] = React.useState("");
   const [subInput, setSubInput] = React.useState("");
   const [confirmAdd, setConfirmAdd] = React.useState(false);
   const [busy, setBusy] = React.useState(false);
   const validHex = (v: string) => /^[0-9a-f]{64}$/.test(v.trim().toLowerCase());
+  const categoryName = (n: number) => ({ 1: "スパム", 2: "違法", 3: "センシティブな内容", 4: "ハラスメント", 5: "その他" })[n] ?? "その他";
   const reload = React.useCallback(() => {
-    void Promise.all([getOwnModList(), listModListSubscriptions()])
-      .then(([o, ss]) => {
+    void Promise.all([getOwnModList(), listModListSubscriptions(), listOwnModFlags(), getModerationPolicy()])
+      .then(([o, ss, fl, pol]) => {
         setOwn(o);
         setSubs(ss);
+        setOwnFlags(fl);
+        setPolicy(pol);
       })
       .catch((e) => showToast(friendlyError(e)));
   }, [showToast]);
   React.useEffect(() => reload(), [reload]);
   const run = async (f: () => Promise<unknown>, done: string) => {
+    if (busy) return;
     setBusy(true);
     try {
       await f();
       showToast(done);
+      bumpFeed();
       reload();
     } catch (e) {
       showToast(friendlyError(e));
@@ -195,14 +211,67 @@ function ModerationSettings() {
       setBusy(false);
     }
   };
+  const savePolicy = async (nextThreshold: number, nextSensitive: "fold" | "show" | "hide") => {
+    const prev = policy;
+    setPolicy({ account_threshold: nextThreshold, sensitive_mode: nextSensitive });
+    try {
+      await setModerationPolicy(nextThreshold, nextSensitive);
+      bumpFeed();
+      showToast("表示ポリシーを保存しました");
+    } catch (e) {
+      setPolicy(prev);
+      showToast(friendlyError(e));
+    }
+  };
   const inputStyle: React.CSSProperties = { width: "100%", boxSizing: "border-box", padding: "9px 10px", borderRadius: 8, border: "1px solid var(--border)", background: "none", color: "var(--text-primary)", fontSize: 14 };
   return (
     <Section icon="shield" title="モデレーション">
       <p style={muted}>
         自分の ModList に入れたアカウント・投稿は、購読している人の画面で表示されません。
-        変更はバックグラウンドで公開され、ノードに行き渡るまで少し時間がかかります。
+        ユーザーページや投稿の「…」メニューからも直接追加・購読できます。
       </p>
-      <strong style={{ fontSize: 15 }}>自分の ModList</strong>
+
+      <strong style={{ fontSize: 15 }}>表示ポリシー(この端末)</strong>
+      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, marginTop: 8, marginBottom: 16 }}>
+        <label style={{ fontSize: 13, color: "var(--text-secondary)" }}>
+          アカウントフラグのしきい値
+          <select
+            aria-label="アカウントフラグのしきい値"
+            value={policy.account_threshold}
+            onChange={(e) => void savePolicy(Number(e.target.value), (policy.sensitive_mode as "fold" | "show" | "hide") || "fold")}
+            style={{ ...inputStyle, background: "var(--black)", marginTop: 4 }}
+          >
+            {[1, 2, 3, 4, 5, 10].map((n) => (
+              <option key={n} value={n}>{n} 人以上のフラグで折りたたむ</option>
+            ))}
+          </select>
+        </label>
+        <label style={{ fontSize: 13, color: "var(--text-secondary)" }}>
+          センシティブフラグの扱い
+          <select
+            aria-label="センシティブフラグの扱い"
+            value={policy.sensitive_mode}
+            onChange={(e) => void savePolicy(policy.account_threshold, e.target.value as "fold" | "show" | "hide")}
+            style={{ ...inputStyle, background: "var(--black)", marginTop: 4 }}
+          >
+            <option value="fold">折りたたんで表示</option>
+            <option value="show">そのまま表示</option>
+            <option value="hide">完全に非表示</option>
+          </select>
+        </label>
+      </div>
+
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+        <strong style={{ fontSize: 15 }}>自分の ModList</strong>
+        <Button
+          variant="secondary"
+          disabled={busy}
+          style={{ height: 30, fontSize: 12 }}
+          onClick={() => void run(() => syncModListsNow(), "ModList を同期しました")}
+        >
+          今すぐ同期
+        </Button>
+      </div>
       <div style={{ ...muted, marginTop: 4 }}>
         バージョン {own?.seq ?? 0}{own?.pending_publish ? "・公開処理中" : ""}{own && own.published_seq < own.seq ? "・未公開の変更あり" : ""}
       </div>
@@ -236,27 +305,100 @@ function ModerationSettings() {
       <div style={{ marginTop: 10, display: "grid", gap: 6 }}>
         {(own?.targets ?? []).length === 0 ? <div style={muted}>対象はまだありません</div> : own?.targets.map((t) => (
           <div key={`${t.kind}:${t.id}`} style={{ display: "flex", alignItems: "center", gap: 8, padding: "7px 0", borderBottom: "1px solid var(--border)" }}>
-            <span style={{ color: "var(--text-secondary)", fontSize: 13, width: 90 }}>{t.kind === "account" ? "アカウント" : "投稿"}</span>
-            <code className="truncate" style={{ flex: 1, fontSize: 12 }}>{t.id}</code>
-            <button type="button" disabled={busy} onClick={() => void run(() => modListRemoveTarget(t.kind, t.id), "ModList から削除しました")} style={{ background: "none", border: "none", color: "var(--red)", cursor: "pointer", fontWeight: 700 }}>削除</button>
+            <span style={{ color: "var(--text-secondary)", fontSize: 13, width: 76, flexShrink: 0 }}>{t.kind === "account" ? "アカウント" : "投稿"}</span>
+            <div style={{ flex: 1, minWidth: 0 }}>
+              {t.name && <div className="truncate" style={{ fontWeight: 700, fontSize: 13 }}>{t.name}</div>}
+              <code className="truncate" style={{ display: "block", fontSize: 12, color: t.name ? "var(--text-secondary)" : "inherit" }}>{t.id}</code>
+            </div>
+            <button type="button" disabled={busy} onClick={() => void run(() => modListRemoveTarget(t.kind, t.id), "ModList から削除しました")} style={{ background: "none", border: "none", color: "var(--red)", cursor: "pointer", fontWeight: 700, flexShrink: 0 }}>削除</button>
           </div>
         ))}
       </div>
+
       <strong style={{ display: "block", fontSize: 15, marginTop: 18 }}>購読している ModList</strong>
       <div style={{ display: "grid", gridTemplateColumns: "1fr auto", gap: 8, marginTop: 8 }}>
         <input aria-label="購読するアカウント ID" value={subInput} onChange={(e) => setSubInput(e.target.value)} placeholder="アカウント ID(64 文字の 16 進)" style={inputStyle} />
-        <Button disabled={busy || !validHex(subInput) || subs.length >= 32} onClick={() => void run(() => subscribeModList(subInput.trim().toLowerCase()), "購読を追加しました")}>購読</Button>
+        <Button
+          disabled={busy || !validHex(subInput) || subs.length >= 32}
+          onClick={() =>
+            void run(async () => {
+              const id = subInput.trim().toLowerCase();
+              await subscribeModList(id);
+              setSubInput("");
+              await syncModListsNow().catch(() => {});
+            }, "購読を追加しました")
+          }
+        >
+          購読
+        </Button>
       </div>
       <div style={{ marginTop: 10, display: "grid", gap: 6 }}>
-        {subs.length === 0 ? <div style={muted}>購読しているリストはありません</div> : subs.map((x) => (
-          <div key={x.account} style={{ display: "flex", alignItems: "center", gap: 8, padding: "7px 0", borderBottom: "1px solid var(--border)" }}>
-            <div style={{ flex: 1, minWidth: 0 }}>
-              <div className="truncate" style={{ fontWeight: 700, fontSize: 14 }}>{x.name || `@${x.account.slice(0, 8)}`}</div>
-              <div style={{ color: "var(--text-secondary)", fontSize: 12 }}>{x.target_count} 件・{x.seq ? `バージョン ${x.seq}` : "未取得"}</div>
+        {subs.length === 0 ? <div style={muted}>購読しているリストはありません</div> : subs.map((x) => {
+          const isExpanded = expandedSub === x.account;
+          return (
+            <div key={x.account} style={{ padding: "7px 0", borderBottom: "1px solid var(--border)" }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <div className="truncate" style={{ fontWeight: 700, fontSize: 14 }}>{x.name || `@${x.account.slice(0, 8)}`}</div>
+                  <div style={{ color: "var(--text-secondary)", fontSize: 12 }}>{x.target_count} 件・{x.seq ? `バージョン ${x.seq}` : "未取得"}</div>
+                </div>
+                {x.target_count > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setExpandedSub(isExpanded ? null : x.account)}
+                    style={{ background: "none", border: "none", color: "var(--blue)", cursor: "pointer", fontSize: 12, fontWeight: 700, flexShrink: 0 }}
+                  >
+                    {isExpanded ? "閉じる" : "中身を見る"}
+                  </button>
+                )}
+                <button type="button" disabled={busy} onClick={() => void run(() => unsubscribeModList(x.account), "購読を解除しました")} style={{ background: "none", border: "none", color: "var(--red)", cursor: "pointer", fontWeight: 700, flexShrink: 0 }}>解除</button>
+              </div>
+              {isExpanded && (
+                <div style={{ marginTop: 8, padding: "8px 10px", backgroundColor: "var(--surface)", borderRadius: 8, display: "grid", gap: 4 }}>
+                  {x.targets.map((t) => (
+                    <div key={`${t.kind}:${t.id}`} style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12 }}>
+                      <span style={{ color: "var(--text-secondary)", width: 64, flexShrink: 0 }}>{t.kind === "account" ? "アカウント" : "投稿"}</span>
+                      <span className="truncate" style={{ flex: 1 }}>
+                        {t.name ? `${t.name} (${t.id.slice(0, 8)}…)` : t.id}
+                      </span>
+                    </div>
+                  ))}
+                  {x.target_count > x.targets.length && (
+                    <div style={{ fontSize: 11, color: "var(--text-secondary)" }}>ほか {x.target_count - x.targets.length} 件</div>
+                  )}
+                </div>
+              )}
             </div>
-            <button type="button" disabled={busy} onClick={() => void run(() => unsubscribeModList(x.account), "購読を解除しました")} style={{ background: "none", border: "none", color: "var(--red)", cursor: "pointer", fontWeight: 700 }}>解除</button>
-          </div>
-        ))}
+          );
+        })}
+      </div>
+
+      <strong style={{ display: "block", fontSize: 15, marginTop: 18 }}>自分が付けたフラグ</strong>
+      <div style={{ marginTop: 8, display: "grid", gap: 6 }}>
+        {ownFlags.length === 0 ? (
+          <div style={muted}>付けたフラグはありません</div>
+        ) : (
+          ownFlags.map((f) => (
+            <div key={`${f.target_kind}:${f.target_hex}`} style={{ display: "flex", alignItems: "center", gap: 8, padding: "7px 0", borderBottom: "1px solid var(--border)" }}>
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <div style={{ fontSize: 13, fontWeight: 700 }}>
+                  {f.target_kind === "account" ? "アカウント" : "投稿"} · {categoryName(f.category)}
+                </div>
+                <div className="truncate" style={{ fontSize: 12, color: "var(--text-secondary)", fontFamily: f.target_name ? "inherit" : "ui-monospace, Consolas, monospace" }}>
+                  {f.target_name ? `${f.target_name} (${f.target_hex.slice(0, 8)}…)` : f.target_hex}
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void run(() => retractModFlag(f.target_kind as "account" | "post", f.target_hex), "フラグを取り消しました")}
+                style={{ background: "none", border: "none", color: "var(--red)", cursor: "pointer", fontSize: 13, fontWeight: 700, flexShrink: 0 }}
+              >
+                取り消す
+              </button>
+            </div>
+          ))
+        )}
       </div>
     </Section>
   );
@@ -1751,8 +1893,8 @@ function DevicesSection() {
       })}
       {confirmRevoke && (
         <p style={{ ...muted, fontSize: 12 }}>
-          解除した端末は端末リストから外れ、新しいメッセージは届かなくなります。ただし、リンクした端末はルート鍵を
-          持っているため、紛失・盗難の場合はアカウントを作り直すことをおすすめします。
+          解除した端末は端末リストから外れ、新しい投稿やメッセージの送受信ができなくなります(解除前の過去投稿は残ります)。
+          ただし、リンクした端末はルート鍵を持っているため、紛失・盗難の場合はアカウントを作り直すことをおすすめします。
         </p>
       )}
       {!linking ? (

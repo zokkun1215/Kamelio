@@ -22,8 +22,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 struct AuthorSetup {
     account: AccountId,
     list: DeviceList,
-    /// (端末の項目, 検証鍵) — 検証可能な端末だけ、MAX_DEVICES_PER_AUTHOR まで。
-    devices: Vec<(kamelio_core::objects::DeviceListEntry, HybridVerifyingKey)>,
+    /// 投稿の検証対象端末: (device_id, 検証鍵, None=現役 / Some(max_seq_ex)=引退済み)。
+    post_devices: Vec<([u8; 16], HybridVerifyingKey, Option<u64>)>,
 }
 
 /// フェーズ B の問い合わせ 1 件分(1 端末)。
@@ -78,8 +78,7 @@ pub(crate) fn sync_round(
         let Some(setup) = setups.get(author_hex) else {
             continue;
         };
-        for (entry, _vk) in &setup.devices {
-            let device_id = entry.device_id;
+        for &(device_id, _, _) in &setup.post_devices {
             let device_hex = hex_encode(&device_id);
             let existing = cursor_of(author_hex, &device_hex);
             if existing.broken {
@@ -162,10 +161,13 @@ pub(crate) fn sync_round(
         device.copy_from_slice(&key[32..48]);
         let author_hex = hex_encode(&author);
         let setup = setups.get(&author_hex)?;
-        let (_entry, vk) = setup.devices.iter().find(|(e, _)| e.device_id == device)?;
+        let (_, vk, max_seq) = setup.post_devices.iter().find(|(id, _, _)| *id == device)?;
         let obj = SignedObject::<PublicPost>::decode_envelope(bytes).ok()?;
         obj.verify(vk).ok()?;
-        (obj.payload.author_id == author && obj.payload.device_id == device).then_some(obj)
+        (obj.payload.author_id == author
+            && obj.payload.device_id == device
+            && max_seq.is_none_or(|m| obj.payload.device_sequence < m))
+            .then_some(obj)
     };
     let (posts, posts_incomplete) = conns.fetch_objects_verified(
         kamelio_net::protocol::objkind::POST,
@@ -184,6 +186,7 @@ pub(crate) fn sync_round(
             cursors: Vec::new(),
             posts: Vec::new(),
             valid_devices: None,
+            post_valid_devices: None,
             profile: None,
             entries: Vec::new(),
             mod_flags: mod_flags.get(author_hex).cloned().unwrap_or_default(),
@@ -203,16 +206,24 @@ pub(crate) fn sync_round(
                 .map(|d| hex_encode(&d.device_id))
                 .collect(),
         );
+        sync.post_valid_devices = Some(
+            setup
+                .post_devices
+                .iter()
+                .map(|(id, _, max_seq)| (hex_encode(id), *max_seq))
+                .collect(),
+        );
         sync.entries = setup.list.devices.clone();
-        for (entry, vk) in &setup.devices {
-            let device_id = entry.device_id;
+        for &(device_id, ref vk, max_seq) in &setup.post_devices {
             let device_hex = hex_encode(&device_id);
-            // 署名・著者・端末の検査に通るものだけを候補にする(従来と同じ)。
+            // 署名・著者・端末の検査に通るものだけを候補にする(引退済み端末は上限連番未満のみ)。
             let account = setup.account;
             let check = |b: &[u8]| -> Option<SignedObject<PublicPost>> {
                 let obj = SignedObject::<PublicPost>::decode_envelope(b).ok()?;
                 obj.verify(vk).ok()?;
-                (obj.payload.author_id == account && obj.payload.device_id == device_id)
+                (obj.payload.author_id == account
+                    && obj.payload.device_id == device_id
+                    && max_seq.is_none_or(|m| obj.payload.device_sequence < m))
                     .then_some(obj)
             };
             let lkey = (author_hex.clone(), device_hex.clone());
@@ -693,23 +704,37 @@ fn insert_setup(
     list: DeviceList,
     rv: HybridVerifyingKey,
 ) {
-    let devices = list
+    let mut post_devices: Vec<([u8; 16], HybridVerifyingKey, Option<u64>)> = list
         .devices
         .iter()
         .take(MAX_DEVICES_PER_AUTHOR)
         .filter_map(|d| {
             HybridVerifyingKey::from_bytes(&d.verify_key)
                 .ok()
-                .map(|vk| (d.clone(), vk))
+                .map(|vk| (d.device_id, vk, None))
         })
         .collect();
+    for r in list
+        .retired_devices
+        .iter()
+        .take(kamelio_core::objects::MAX_RETIRED_DEVICES)
+    {
+        if r.max_sequence_exclusive == 0
+            || post_devices.iter().any(|(id, _, _)| *id == r.device_id)
+        {
+            continue;
+        }
+        if let Ok(vk) = HybridVerifyingKey::from_bytes(&r.verify_key) {
+            post_devices.push((r.device_id, vk, Some(r.max_sequence_exclusive)));
+        }
+    }
     let _ = rv;
     out.insert(
         author_hex.to_string(),
         AuthorSetup {
             account,
             list,
-            devices,
+            post_devices,
         },
     );
 }

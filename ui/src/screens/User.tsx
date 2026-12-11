@@ -13,12 +13,20 @@ import {
   fetchUser,
   followAccount,
   getLists,
+  getOwnModList,
   isInviteLink,
+  listModListSubscriptions,
+  modListAddTarget,
+  modListRemoveTarget,
   muteAccount,
   patchNodeCountsAsync,
+  publishModFlag,
   setListMember,
+  subscribeModList,
+  syncModListsNow,
   unblockAccount,
   unfollowAccount,
+  unsubscribeModList,
   type ListInfo,
   type UserView,
 } from "../backend";
@@ -102,6 +110,86 @@ export function UserScreen() {
   const [busy, setBusy] = React.useState(false);
   const [confirmBlock, setConfirmBlock] = React.useState(false);
   const [listing, setListing] = React.useState(false);
+  const [modSubscribed, setModSubscribed] = React.useState(false);
+  const [inOwnModList, setInOwnModList] = React.useState(false);
+  const [flagging, setFlagging] = React.useState(false);
+  const [flagCategory, setFlagCategory] = React.useState(1);
+  const [flagComment, setFlagComment] = React.useState("");
+  const [modBusy, setModBusy] = React.useState(false);
+  const categoryName = (n: number) => ({ 1: "スパム", 2: "違法", 3: "センシティブな内容", 4: "ハラスメント", 5: "その他" })[n] ?? "その他";
+
+  React.useEffect(() => {
+    if (!user || user.is_self) return;
+    let alive = true;
+    void Promise.all([listModListSubscriptions(), getOwnModList()])
+      .then(([subs, own]) => {
+        if (!alive) return;
+        setModSubscribed(subs.some((s) => s.account === user.account));
+        setInOwnModList(own.targets.some((t) => t.kind === "account" && t.id === user.account));
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [user]);
+
+  const toggleModSubscribe = async () => {
+    if (!user || modBusy) return;
+    setModBusy(true);
+    try {
+      if (modSubscribed) {
+        await unsubscribeModList(user.account);
+        setModSubscribed(false);
+        showToast("ModList の購読を解除しました");
+      } else {
+        await subscribeModList(user.account);
+        setModSubscribed(true);
+        void syncModListsNow().catch(() => {});
+        showToast("このアカウントの ModList を購読しました");
+      }
+      bumpFeed();
+    } catch (e) {
+      showToast(friendlyError(e));
+    } finally {
+      setModBusy(false);
+    }
+  };
+
+  const toggleOwnModList = async () => {
+    if (!user || modBusy) return;
+    setModBusy(true);
+    try {
+      if (inOwnModList) {
+        await modListRemoveTarget("account", user.account);
+        setInOwnModList(false);
+        showToast("自分の ModList から削除しました");
+      } else {
+        await modListAddTarget("account", user.account);
+        setInOwnModList(true);
+        showToast("自分の ModList に追加しました");
+      }
+      bumpFeed();
+    } catch (e) {
+      showToast(friendlyError(e));
+    } finally {
+      setModBusy(false);
+    }
+  };
+
+  const sendAccountFlag = async () => {
+    if (!user || modBusy) return;
+    setModBusy(true);
+    try {
+      await publishModFlag("account", user.account, flagCategory, flagComment.trim());
+      setFlagging(false);
+      setFlagComment("");
+      showToast("アカウントにフラグを公開しました");
+    } catch (e) {
+      showToast(friendlyError(e));
+    } finally {
+      setModBusy(false);
+    }
+  };
   const [tab, setTab] = React.useState<"posts" | "replies">("posts");
   const reqRef = React.useRef(0);
 
@@ -319,6 +407,30 @@ export function UserScreen() {
               >
                 {user.muted ? "ミュートを解除" : "ミュート"}
               </button>
+              <button
+                type="button"
+                disabled={modBusy}
+                onClick={() => void toggleModSubscribe()}
+                style={{ background: "none", border: "none", color: modSubscribed ? "var(--blue)" : "var(--text-secondary)", fontSize: 13, fontWeight: 700, cursor: "pointer" }}
+              >
+                {modSubscribed ? "ModList 購読中" : "ModList を購読"}
+              </button>
+              <button
+                type="button"
+                disabled={modBusy}
+                onClick={() => void toggleOwnModList()}
+                style={{ background: "none", border: "none", color: inOwnModList ? "var(--red)" : "var(--text-secondary)", fontSize: 13, fontWeight: 700, cursor: "pointer" }}
+              >
+                {inOwnModList ? "ModList から削除" : "ModList に追加"}
+              </button>
+              <button
+                type="button"
+                disabled={modBusy}
+                onClick={() => setFlagging((v) => !v)}
+                style={{ background: "none", border: "none", color: "var(--text-secondary)", fontSize: 13, fontWeight: 700, cursor: "pointer" }}
+              >
+                フラグ
+              </button>
             </>
           )}
           {confirmBlock ? (
@@ -344,6 +456,22 @@ export function UserScreen() {
         {listing && (
           <div style={{ marginBottom: 12 }}>
             <ListPicker account={user.account} onClose={() => setListing(false)} />
+          </div>
+        )}
+        {flagging && (
+          <div style={{ marginBottom: 12, padding: 12, border: "1px solid var(--border)", borderRadius: 12 }}>
+            <div style={{ fontWeight: 700, fontSize: 14 }}>このアカウントにフラグを付ける</div>
+            <div style={{ color: "var(--text-secondary)", fontSize: 12, marginTop: 4 }}>
+              付けたフラグは公開され、設定画面からあとで取り消すこともできます。
+            </div>
+            <select aria-label="フラグの種類" value={flagCategory} onChange={(e) => setFlagCategory(Number(e.target.value))} style={{ width: "100%", marginTop: 8, padding: 8, background: "var(--black)", color: "var(--text-primary)", border: "1px solid var(--border)", borderRadius: 8 }}>
+              {[1, 2, 3, 4, 5].map((n) => <option key={n} value={n}>{categoryName(n)}</option>)}
+            </select>
+            <textarea aria-label="フラグのコメント(任意)" value={flagComment} onChange={(e) => setFlagComment(e.target.value.slice(0, 140))} placeholder="コメント(任意・140 文字まで)" rows={2} style={{ width: "100%", boxSizing: "border-box", marginTop: 8, padding: 8, background: "none", color: "var(--text-primary)", border: "1px solid var(--border)", borderRadius: 8, resize: "none", fontFamily: "inherit" }} />
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 8 }}>
+              <button type="button" disabled={modBusy} onClick={() => setFlagging(false)} style={{ background: "none", border: "1px solid var(--border)", color: "var(--text-primary)", borderRadius: 999, padding: "6px 14px", cursor: "pointer" }}>キャンセル</button>
+              <button type="button" disabled={modBusy} onClick={() => void sendAccountFlag()} style={{ background: "var(--blue)", border: "none", color: "#fff", borderRadius: 999, padding: "6px 14px", cursor: "pointer", fontWeight: 700 }}>公開する</button>
+            </div>
           </div>
         )}
       </div>

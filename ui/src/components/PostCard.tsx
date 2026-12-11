@@ -6,7 +6,7 @@ import { MediaGrid } from "./Media";
 import { RichText } from "./RichText";
 import { useUiStore } from "../store";
 import { fallbackOnError, friendlyError, fullDateTime, reltime } from "../format";
-import { deletePost, getPost, muteAccount, pinPost, publishModFlag, reactPost, toggleBookmark, votePost, withdrawVote, type PostInfo } from "../backend";
+import { deletePost, getPost, modListAddTarget, muteAccount, pinPost, publishModFlag, reactPost, toggleBookmark, votePost, withdrawVote, type PostInfo } from "../backend";
 
 // DESIGN.md §4 Post Card + Action Icons 準拠
 
@@ -361,7 +361,10 @@ function EmbeddedPost({ postKey }: { postKey: string }) {
       </div>
       {p.moderation ? (
         <div style={{ color: "var(--text-secondary)", fontSize: 14, marginTop: 4 }}>
-          {p.moderation.kind === "cw" ? `閲覧注意${p.moderation.text ? `: ${p.moderation.text}` : ""}` : "信頼するアカウントがフラグを付けています"}。開いて確認できます
+          {p.moderation.kind === "cw"
+            ? `閲覧注意${p.moderation.text ? `: ${p.moderation.text}` : ""}`
+            : `信頼するアカウントがフラグを付けています(${p.moderation.count} 件: ${p.moderation.categories.map((n) => ({ 1: "スパム", 2: "違法", 3: "センシティブな内容", 4: "ハラスメント", 5: "その他" })[n] ?? "その他").join("・")})`}
+          。開いて確認できます
         </div>
       ) : (
         <>
@@ -571,6 +574,16 @@ function PostBody({
           label: `${state.author_name} さんをミュート`,
           icon: "mute",
           onClick: () => void run(() => muteAccount(state.author, true), "ミュートしました"),
+        },
+        {
+          label: "この投稿を ModList に追加",
+          icon: "shield",
+          onClick: () => void run(async () => { await modListAddTarget("post", state.id); }, "投稿を自分の ModList に追加しました"),
+        },
+        {
+          label: "投稿者を ModList に追加",
+          icon: "shield",
+          onClick: () => void run(async () => { await modListAddTarget("account", state.author); }, "アカウントを自分の ModList に追加しました"),
         },
       ];
   const confirmItems: MenuItem[] = [

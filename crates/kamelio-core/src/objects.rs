@@ -153,6 +153,9 @@ pub fn check_version(
 /// 端末リストの有効期間の既定値(秒)。§17: 初期設定では 14 日。
 pub const DEVICE_LIST_DEFAULT_TTL_SECS: u64 = 14 * 24 * 60 * 60;
 
+/// 端末リストに載せる引退済み端末の上限(検証鍵は約 2 KiB あるため有界化)。
+pub const MAX_RETIRED_DEVICES: usize = 8;
+
 /// 端末リストの 1 エントリ。
 #[derive(Clone)]
 pub struct DeviceListEntry {
@@ -161,6 +164,18 @@ pub struct DeviceListEntry {
     pub ikx_public: [u8; 32],
     pub pq_encapsulation: Vec<u8>,
     pub added_epoch: u64,
+}
+
+/// 解除済み(引退済み)端末の検証情報。
+/// 解除前の過去投稿(`device_sequence < max_sequence_exclusive`)の検証にのみ使い、
+/// 新規投稿・DM・グループ・ModFlag はすべて拒否する。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RetiredDevice {
+    pub device_id: crate::keys::DeviceId,
+    pub verify_key: Vec<u8>,
+    /// この連番未満の投稿のみ有効とする(0 は 1 件も許可しない)。
+    pub max_sequence_exclusive: u64,
+    pub retired_at: u64,
 }
 
 /// 端末リスト。ルート鍵で署名される(§13.2)。
@@ -173,6 +188,8 @@ pub struct DeviceList {
     /// 次期ルート鍵コミットメント(§13.3)。
     pub next_root_commitment: [u8; 32],
     pub devices: Vec<DeviceListEntry>,
+    /// 解除済み端末の過去投稿検証用エントリ(空なら CBOR に出力しない)。
+    pub retired_devices: Vec<RetiredDevice>,
 }
 
 fn entry_to_cbor(e: &DeviceListEntry) -> Value {
@@ -185,11 +202,20 @@ fn entry_to_cbor(e: &DeviceListEntry) -> Value {
     ])
 }
 
+fn retired_to_cbor(r: &RetiredDevice) -> Value {
+    Value::map(vec![
+        ("device_id", Value::bytes(r.device_id.to_vec())),
+        ("verify_key", Value::bytes(r.verify_key.clone())),
+        ("max_seq", Value::Uint(r.max_sequence_exclusive)),
+        ("retired_at", Value::Uint(r.retired_at)),
+    ])
+}
+
 impl SignedPayload for DeviceList {
     const LABEL: &'static str = labels::LABEL_DEVICE_LIST;
 
     fn encode_body(&self) -> CoreResult<Value> {
-        Ok(Value::map(vec![
+        let mut fields = vec![
             ("account", Value::bytes(self.account.to_vec())),
             ("version", Value::Uint(self.version)),
             ("created_at", Value::Uint(self.created_at)),
@@ -202,11 +228,20 @@ impl SignedPayload for DeviceList {
                 "devices",
                 Value::Array(self.devices.iter().map(entry_to_cbor).collect()),
             ),
-        ]))
+        ];
+        if !self.retired_devices.is_empty() {
+            fields.push((
+                "retired",
+                Value::Array(self.retired_devices.iter().map(retired_to_cbor).collect()),
+            ));
+        }
+        Ok(Value::map(fields))
     }
 
     fn decode_body(v: &Value) -> CoreResult<Self> {
-        if v.as_map().map(|m| m.len()) != Some(6) {
+        let has_retired = v.get("retired").is_some();
+        let expected_len = if has_retired { 7 } else { 6 };
+        if v.as_map().map(|m| m.len()) != Some(expected_len) {
             return Err(CoreError::MalformedObject("device list fields"));
         }
         let need = |k: &str| v.get(k).ok_or(CoreError::MalformedObject("device list field"));
@@ -275,6 +310,54 @@ impl SignedPayload for DeviceList {
                 })
             })
             .collect::<CoreResult<Vec<_>>>()?;
+        let retired_devices = if has_retired {
+            let arr = need("retired")?
+                .as_array()
+                .ok_or(CoreError::MalformedObject("device list retired"))?;
+            if arr.len() > MAX_RETIRED_DEVICES {
+                return Err(CoreError::MalformedObject("device list retired limit"));
+            }
+            let mut out = Vec::with_capacity(arr.len());
+            for r in arr {
+                if r.as_map().map(|m| m.len()) != Some(4) {
+                    return Err(CoreError::MalformedObject("retired entry fields"));
+                }
+                let id = r
+                    .get_bytes("device_id")
+                    .ok_or(CoreError::MalformedObject("retired device_id"))?;
+                if id.len() != 16 {
+                    return Err(CoreError::MalformedObject("retired device_id len"));
+                }
+                let mut device_id = [0u8; 16];
+                device_id.copy_from_slice(id);
+                if devices.iter().any(|d| d.device_id == device_id)
+                    || out.iter().any(|x: &RetiredDevice| x.device_id == device_id)
+                {
+                    return Err(CoreError::MalformedObject("retired device duplicate"));
+                }
+                let vk_bytes = r
+                    .get_bytes("verify_key")
+                    .ok_or(CoreError::MalformedObject("retired verify_key"))?;
+                let parsed_vk = HybridVerifyingKey::from_bytes(vk_bytes)
+                    .map_err(|_| CoreError::MalformedObject("retired verify_key"))?;
+                if crate::keys::device_id_of(&parsed_vk) != device_id {
+                    return Err(CoreError::MalformedObject("retired device_id mismatch"));
+                }
+                out.push(RetiredDevice {
+                    device_id,
+                    verify_key: vk_bytes.to_vec(),
+                    max_sequence_exclusive: r
+                        .get_uint("max_seq")
+                        .ok_or(CoreError::MalformedObject("retired max_seq"))?,
+                    retired_at: r
+                        .get_uint("retired_at")
+                        .ok_or(CoreError::MalformedObject("retired retired_at"))?,
+                });
+            }
+            out
+        } else {
+            Vec::new()
+        };
         Ok(DeviceList {
             account,
             version: need("version")?
@@ -288,6 +371,7 @@ impl SignedPayload for DeviceList {
                 .ok_or(CoreError::MalformedObject("device list expires_at"))?,
             next_root_commitment: next_root,
             devices,
+            retired_devices,
         })
     }
 
@@ -306,6 +390,29 @@ impl DeviceList {
             return Err(CoreError::DeviceRevokedOrUnknown);
         }
         Ok(())
+    }
+
+    /// 公開投稿の署名検証に使える検証鍵を返す。
+    /// 現役端末は全連番、引退済み端末は `post_seq < max_sequence_exclusive` のみ許可する。
+    /// DM・グループ・ModFlag には使わないこと。
+    pub fn post_verify_key(
+        &self,
+        device_id: &crate::keys::DeviceId,
+        post_seq: u64,
+        now: u64,
+    ) -> CoreResult<&[u8]> {
+        if now >= self.expires_at {
+            return Err(CoreError::Expired);
+        }
+        if let Some(d) = self.devices.iter().find(|d| &d.device_id == device_id) {
+            return Ok(&d.verify_key);
+        }
+        if let Some(r) = self.retired_devices.iter().find(|r| &r.device_id == device_id) {
+            if post_seq < r.max_sequence_exclusive {
+                return Ok(&r.verify_key);
+            }
+        }
+        Err(CoreError::DeviceRevokedOrUnknown)
     }
 }
 
@@ -591,6 +698,8 @@ pub const MOD_LIST_MAX_TARGETS_PER_VERSION: usize = 4096;
 /// ModFlag コメントの最大文字数(Unicode 文字数)。
 pub const MOD_FLAG_MAX_COMMENT_CHARS: usize = 140;
 
+/// ModFlag category: フラグの取り消し(撤回)。同じ対象への過去の自分のフラグを無効化する。
+pub const MOD_CATEGORY_RETRACT: u64 = 0;
 /// ModFlag category: スパム。
 pub const MOD_CATEGORY_SPAM: u64 = 1;
 /// ModFlag category: 違法。
@@ -1287,17 +1396,50 @@ mod tests {
                 pq_encapsulation: pk.pq_encapsulation,
                 added_epoch: 1000,
             }],
+            retired_devices: Vec::new(),
         }
     }
 
     #[test]
     fn envelope_roundtrip_device_list() {
         let root = HybridSigningKey::generate();
-        let obj = SignedObject::sign(sample_device_list(), &root).unwrap();
+        let list = sample_device_list();
+        let obj = SignedObject::sign(list.clone(), &root).unwrap();
         let bytes = obj.encode_envelope().unwrap();
         let decoded: SignedObject<DeviceList> = SignedObject::decode_envelope(&bytes).unwrap();
         decoded.verify(&root.verifying_key()).unwrap();
         assert_eq!(decoded.payload.devices.len(), 1);
+        assert!(decoded.payload.retired_devices.is_empty());
+
+        // 引退済み端末を含めたラウンドトリップと検証鍵判定。
+        let old_dk = DeviceKeys::generate(500);
+        let old_pk = old_dk.public_keys();
+        let mut with_retired = list.clone();
+        with_retired.retired_devices.push(RetiredDevice {
+            device_id: old_pk.device_id(),
+            verify_key: old_pk.verify.to_bytes(),
+            max_sequence_exclusive: 3,
+            retired_at: 1200,
+        });
+        let signed2 = SignedObject::sign(with_retired, &root).unwrap();
+        let decoded2: SignedObject<DeviceList> =
+            SignedObject::decode_envelope(&signed2.encode_envelope().unwrap()).unwrap();
+        decoded2.verify(&root.verifying_key()).unwrap();
+        assert_eq!(decoded2.payload.retired_devices.len(), 1);
+        assert!(decoded2.payload.post_verify_key(&old_pk.device_id(), 2, 1500).is_ok());
+        assert!(decoded2.payload.post_verify_key(&old_pk.device_id(), 3, 1500).is_err());
+        assert!(decoded2.payload.device_valid(&old_pk.device_id(), 1500).is_err());
+
+        // 現役端末と引退済み端末の重複はデコードで拒否する。
+        let mut dup = list;
+        dup.retired_devices.push(RetiredDevice {
+            device_id: dup.devices[0].device_id,
+            verify_key: dup.devices[0].verify_key.clone(),
+            max_sequence_exclusive: 1,
+            retired_at: 1200,
+        });
+        let signed_dup = SignedObject::sign(dup, &root).unwrap();
+        assert!(SignedObject::<DeviceList>::decode_envelope(&signed_dup.encode_envelope().unwrap()).is_err());
     }
 
     #[test]

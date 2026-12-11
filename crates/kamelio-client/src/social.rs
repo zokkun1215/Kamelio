@@ -541,6 +541,18 @@ impl Client {
         now: u64,
         ttl_secs: u64,
     ) -> kamelio_core::objects::DeviceList {
+        self.device_list_with_retired(others, &[], version, now, ttl_secs)
+    }
+
+    /// 現役端末と引退済み端末(過去投稿検証用)を含む端末リストを組み立てる。
+    pub fn device_list_with_retired(
+        &self,
+        others: &[kamelio_core::objects::DeviceListEntry],
+        retired: &[kamelio_core::objects::RetiredDevice],
+        version: u64,
+        now: u64,
+        ttl_secs: u64,
+    ) -> kamelio_core::objects::DeviceList {
         let mut list = self.account().initial_device_list(now, ttl_secs);
         list.version = version;
         let own = self.account().device().device_id();
@@ -560,6 +572,25 @@ impl Client {
                 continue;
             }
             list.devices.push(e.clone());
+        }
+        for r in retired {
+            if list.retired_devices.len() >= kamelio_core::objects::MAX_RETIRED_DEVICES {
+                break;
+            }
+            if r.max_sequence_exclusive == 0
+                || r.device_id == own
+                || list.devices.iter().any(|d| d.device_id == r.device_id)
+                || list.retired_devices.iter().any(|x| x.device_id == r.device_id)
+            {
+                continue;
+            }
+            let Ok(vk) = kamelio_core::hybrid::HybridVerifyingKey::from_bytes(&r.verify_key) else {
+                continue;
+            };
+            if kamelio_core::keys::device_id_of(&vk) != r.device_id {
+                continue;
+            }
+            list.retired_devices.push(r.clone());
         }
         list
     }

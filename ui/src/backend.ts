@@ -645,6 +645,7 @@ export async function publishPost(content: string, attachments: string[] = [], o
 export interface ModTargetInfo {
   kind: "account" | "post";
   id: string;
+  name: string;
 }
 
 export interface OwnModListInfo {
@@ -659,6 +660,20 @@ export interface ModListSubscriptionInfo {
   name: string;
   seq: number;
   target_count: number;
+  targets: ModTargetInfo[];
+}
+
+export interface ModerationPolicyInfo {
+  account_threshold: number;
+  sensitive_mode: "fold" | "show" | "hide" | string;
+}
+
+export interface OwnModFlagInfo {
+  target_kind: "account" | "post" | string;
+  target_hex: string;
+  target_name: string;
+  category: number;
+  created_at: number;
 }
 
 export async function getOwnModList(): Promise<OwnModListInfo> {
@@ -689,9 +704,34 @@ export async function listModListSubscriptions(): Promise<ModListSubscriptionInf
   return [];
 }
 
-/** 公開投稿にフラグを付ける。フラグ自体は公開の発言になる。 */
+/** 自分の ModList と購読中の ModList を今すぐ同期する。 */
+export async function syncModListsNow(): Promise<boolean> {
+  if (inTauri()) return invoke<boolean>("sync_mod_lists_now");
+  return false;
+}
+
+export async function getModerationPolicy(): Promise<ModerationPolicyInfo> {
+  if (inTauri()) return invoke<ModerationPolicyInfo>("get_moderation_policy");
+  return { account_threshold: 2, sensitive_mode: "fold" };
+}
+
+export async function setModerationPolicy(accountThreshold: number, sensitiveMode: "fold" | "show" | "hide"): Promise<void> {
+  if (inTauri()) await invoke("set_moderation_policy", { accountThreshold, sensitiveMode });
+}
+
+/** 公開投稿やアカウントにフラグを付ける。フラグ自体は公開の発言になる。 */
 export async function publishModFlag(targetKind: "account" | "post", targetHex: string, category: number, comment: string): Promise<void> {
   if (inTauri()) await invoke("publish_mod_flag_cmd", { targetKind, targetHex, category, comment });
+}
+
+/** 自分が付けたフラグを取り消す(撤回フラグを公開する)。 */
+export async function retractModFlag(targetKind: "account" | "post", targetHex: string): Promise<void> {
+  if (inTauri()) await invoke("retract_mod_flag", { targetKind, targetHex });
+}
+
+export async function listOwnModFlags(): Promise<OwnModFlagInfo[]> {
+  if (inTauri()) return invoke<OwnModFlagInfo[]>("list_own_mod_flags");
+  return [];
 }
 
 /** 自分の投稿を削除する(フォロワーの手元・ノードからも消える)。 */

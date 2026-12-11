@@ -10,7 +10,7 @@ use kamelio_core::keys::AccountId;
 use kamelio_core::objects::{
     check_version, DeviceList, ModFlag, ModList, ModTarget, ModTargetKind, SignedObject,
     SignedPayload, MOD_CATEGORY_HARASSMENT, MOD_CATEGORY_ILLEGAL, MOD_CATEGORY_OTHER,
-    MOD_CATEGORY_SENSITIVE, MOD_CATEGORY_SPAM, MOD_FLAG_MAX_COMMENT_CHARS,
+    MOD_CATEGORY_RETRACT, MOD_CATEGORY_SENSITIVE, MOD_CATEGORY_SPAM, MOD_FLAG_MAX_COMMENT_CHARS,
     MOD_LIST_MAX_TARGETS_PER_VERSION,
 };
 use kamelio_crypto::hash::sha256;
@@ -235,12 +235,40 @@ pub struct AuthoredModFlag {
     pub flag: ModFlag,
 }
 
+/// センシティブ(category 3)のみのフラグが付いた投稿の表示方針。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SensitiveMode {
+    Fold,
+    Show,
+    Hide,
+}
+
+/// 利用者ごとのローカル表示ポリシー。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModerationPolicy {
+    pub post_flag_threshold: usize,
+    pub account_flag_threshold: usize,
+    pub sensitive_mode: SensitiveMode,
+}
+
+impl Default for ModerationPolicy {
+    fn default() -> Self {
+        Self {
+            post_flag_threshold: POST_FLAG_FOLD_THRESHOLD,
+            account_flag_threshold: ACCOUNT_FLAG_FOLD_THRESHOLD,
+            sensitive_mode: SensitiveMode::Fold,
+        }
+    }
+}
+
 /// 投稿 1 件の表示判定。入力のフラグは呼び出し側が信頼集合(直接フォロー)で
 /// 絞り、署名検証を済ませたものだけを渡すこと。
 ///
 /// 優先度: 自分のブロック → 購読 ModList → cw → 投稿フラグ →
 /// アカウントフラグ → 素通し。category 5 と未知 category/kind は集計しない。
 /// 件数はフラグの個数ではなく署名者アカウントの人数で数える。
+/// 同じ (署名者, 対象) に `MOD_CATEGORY_RETRACT` がある場合、その撤回時刻以下の
+/// フラグは無効(取り消し済み)として集計から除外する。
 pub fn apply_moderation(
     post_id: &[u8; 32],
     author: &AccountId,
@@ -248,6 +276,27 @@ pub fn apply_moderation(
     subscribed_lists: &[ModerationTargets],
     cw: Option<&str>,
     trusted_flags: &[AuthoredModFlag],
+) -> ModerationDecision {
+    apply_moderation_with_policy(
+        post_id,
+        author,
+        own_blocks,
+        subscribed_lists,
+        cw,
+        trusted_flags,
+        &ModerationPolicy::default(),
+    )
+}
+
+/// 利用者ポリシー(`ModerationPolicy`)付きで投稿 1 件の表示を判定する。
+pub fn apply_moderation_with_policy(
+    post_id: &[u8; 32],
+    author: &AccountId,
+    own_blocks: &ModerationTargets,
+    subscribed_lists: &[ModerationTargets],
+    cw: Option<&str>,
+    trusted_flags: &[AuthoredModFlag],
+    policy: &ModerationPolicy,
 ) -> ModerationDecision {
     if own_blocks.contains_account(author) || own_blocks.contains_post(post_id) {
         return ModerationDecision::Hidden;
@@ -264,6 +313,27 @@ pub fn apply_moderation(
         }
     }
 
+    // (署名者, 対象種別, 対象 ID) ごとの最新の撤回時刻を求める。
+    // 同じ秒にフラグと撤回が並んだ場合は撤回を優先(created_at <= retract_at を除外)。
+    let mut retracted_at: std::collections::HashMap<(AccountId, u8, [u8; 32]), u64> =
+        std::collections::HashMap::new();
+    for authored in trusted_flags {
+        let flag = &authored.flag;
+        if flag.category != MOD_CATEGORY_RETRACT {
+            continue;
+        }
+        let kind_tag = match flag.target_kind {
+            ModTargetKind::Post if flag.target == *post_id => 1u8,
+            ModTargetKind::Account if flag.target == *author => 2u8,
+            _ => continue,
+        };
+        let key = (authored.author, kind_tag, flag.target);
+        let entry = retracted_at.entry(key).or_insert(0);
+        if flag.created_at > *entry {
+            *entry = flag.created_at;
+        }
+    }
+
     let mut post_severe_authors = BTreeSet::new();
     let mut post_severe_categories = BTreeSet::new();
     let mut post_sensitive_authors = BTreeSet::new();
@@ -271,30 +341,35 @@ pub fn apply_moderation(
     let mut account_severe_categories = BTreeSet::new();
     for authored in trusted_flags {
         let flag = &authored.flag;
-        if severe_category(flag.category) {
-            match flag.target_kind {
-                ModTargetKind::Post if flag.target == *post_id => {
-                    post_severe_authors.insert(authored.author);
-                    post_severe_categories.insert(flag.category);
-                }
-                ModTargetKind::Account if flag.target == *author => {
-                    account_severe_authors.insert(authored.author);
-                    account_severe_categories.insert(flag.category);
-                }
-                _ => {}
+        let kind_tag = match flag.target_kind {
+            ModTargetKind::Post if flag.target == *post_id => 1u8,
+            ModTargetKind::Account if flag.target == *author => 2u8,
+            _ => continue,
+        };
+        if let Some(&cut) = retracted_at.get(&(authored.author, kind_tag, flag.target)) {
+            if flag.created_at <= cut {
+                continue;
             }
-        } else if flag.category == MOD_CATEGORY_SENSITIVE
-            && flag.target_kind == ModTargetKind::Post
-            && flag.target == *post_id
-        {
+        }
+        if severe_category(flag.category) {
+            if kind_tag == 1 {
+                post_severe_authors.insert(authored.author);
+                post_severe_categories.insert(flag.category);
+            } else {
+                account_severe_authors.insert(authored.author);
+                account_severe_categories.insert(flag.category);
+            }
+        } else if flag.category == MOD_CATEGORY_SENSITIVE && kind_tag == 1 {
             post_sensitive_authors.insert(authored.author);
         }
     }
     let post_severe = post_severe_authors.len();
     let post_sensitive = post_sensitive_authors.len();
     let account_severe = account_severe_authors.len();
+    let post_th = policy.post_flag_threshold.max(1);
+    let account_th = policy.account_flag_threshold.max(1);
 
-    if post_severe >= POST_FLAG_FOLD_THRESHOLD {
+    if post_severe >= post_th {
         return ModerationDecision::Fold(ModerationFold::PostFlags {
             count: post_severe,
             categories: post_severe_categories.into_iter().collect(),
@@ -302,13 +377,19 @@ pub fn apply_moderation(
         });
     }
     if post_sensitive > 0 {
-        return ModerationDecision::Fold(ModerationFold::PostFlags {
-            count: post_sensitive,
-            categories: vec![MOD_CATEGORY_SENSITIVE],
-            sensitive_only: true,
-        });
+        match policy.sensitive_mode {
+            SensitiveMode::Hide => return ModerationDecision::Hidden,
+            SensitiveMode::Fold => {
+                return ModerationDecision::Fold(ModerationFold::PostFlags {
+                    count: post_sensitive,
+                    categories: vec![MOD_CATEGORY_SENSITIVE],
+                    sensitive_only: true,
+                });
+            }
+            SensitiveMode::Show => {}
+        }
     }
-    if account_severe >= ACCOUNT_FLAG_FOLD_THRESHOLD {
+    if account_severe >= account_th {
         return ModerationDecision::Fold(ModerationFold::AccountFlags {
             count: account_severe,
             categories: account_severe_categories.into_iter().collect(),
@@ -330,6 +411,16 @@ impl Client {
 
     pub(crate) fn restore_own_mod_list(&mut self, list: ModList) {
         self.own_mod_list = list;
+    }
+
+    /// ノードから取得した自分の最新 ModList(ルート鍵署名検証済み)を取り込む(複数端末同期用)。
+    /// 手元の seq より新しい場合だけ採用し、true を返す。
+    pub fn adopt_own_mod_list(&mut self, list: ModList) -> bool {
+        if list.seq <= self.own_mod_list.seq {
+            return false;
+        }
+        self.own_mod_list = list;
+        true
     }
 
     fn sign_and_commit_own_mod_list(&mut self, next: ModList) -> ClientResult<Vec<u8>> {
@@ -442,7 +533,7 @@ impl Client {
                 "unknown mod target kind",
             ));
         }
-        if !(MOD_CATEGORY_SPAM..=MOD_CATEGORY_OTHER).contains(&category) {
+        if !(MOD_CATEGORY_RETRACT..=MOD_CATEGORY_OTHER).contains(&category) {
             return Err(ClientError::InvalidModerationInput("unknown mod category"));
         }
         if comment.chars().count() > MOD_FLAG_MAX_COMMENT_CHARS {
@@ -1496,5 +1587,126 @@ mod tests {
         let stream = client.into_stream();
         assert!(!stream.written.is_empty());
         assert_eq!(stream.read.position(), 4);
+    }
+
+    #[test]
+    fn retraction_cancels_prior_flag_and_policy_controls_thresholds_and_sensitive() {
+        let post_id = [1u8; 32];
+        let author = [2u8; 32];
+        let f1 = [3u8; 32];
+        let empty = ModerationTargets::default();
+
+        // フラグ → 同時刻の撤回で取り消される。
+        let flags = vec![
+            AuthoredModFlag {
+                author: f1,
+                flag: ModFlag {
+                    target_kind: ModTargetKind::Post,
+                    target: post_id,
+                    category: MOD_CATEGORY_SPAM,
+                    created_at: 1000,
+                    comment: String::new(),
+                },
+            },
+            AuthoredModFlag {
+                author: f1,
+                flag: ModFlag {
+                    target_kind: ModTargetKind::Post,
+                    target: post_id,
+                    category: MOD_CATEGORY_RETRACT,
+                    created_at: 1000,
+                    comment: String::new(),
+                },
+            },
+        ];
+        assert_eq!(
+            apply_moderation(&post_id, &author, &empty, &[], None, &flags),
+            ModerationDecision::Show
+        );
+
+        // 撤回後に再度フラグを付ければ再び有効になる。
+        let mut reflagged = flags;
+        reflagged.push(AuthoredModFlag {
+            author: f1,
+            flag: ModFlag {
+                target_kind: ModTargetKind::Post,
+                target: post_id,
+                category: MOD_CATEGORY_SENSITIVE,
+                created_at: 1001,
+                comment: String::new(),
+            },
+        });
+        assert_eq!(
+            apply_moderation_with_policy(
+                &post_id,
+                &author,
+                &empty,
+                &[],
+                None,
+                &reflagged,
+                &ModerationPolicy {
+                    sensitive_mode: SensitiveMode::Show,
+                    ..ModerationPolicy::default()
+                },
+            ),
+            ModerationDecision::Show
+        );
+        assert_eq!(
+            apply_moderation_with_policy(
+                &post_id,
+                &author,
+                &empty,
+                &[],
+                None,
+                &reflagged,
+                &ModerationPolicy {
+                    sensitive_mode: SensitiveMode::Hide,
+                    ..ModerationPolicy::default()
+                },
+            ),
+            ModerationDecision::Hidden
+        );
+
+        // アカウントフラグのしきい値がポリシーに従う。
+        let acc_flags = vec![AuthoredModFlag {
+            author: f1,
+            flag: ModFlag {
+                target_kind: ModTargetKind::Account,
+                target: author,
+                category: MOD_CATEGORY_HARASSMENT,
+                created_at: 1000,
+                comment: String::new(),
+            },
+        }];
+        assert_eq!(
+            apply_moderation_with_policy(
+                &post_id,
+                &author,
+                &empty,
+                &[],
+                None,
+                &acc_flags,
+                &ModerationPolicy {
+                    account_flag_threshold: 2,
+                    ..ModerationPolicy::default()
+                },
+            ),
+            ModerationDecision::Show
+        );
+        assert!(matches!(
+            apply_moderation_with_policy(
+                &post_id,
+                &author,
+                &empty,
+                &[],
+                None,
+                &acc_flags,
+                &ModerationPolicy {
+                    account_flag_threshold: 1,
+                    ..ModerationPolicy::default()
+                },
+            ),
+            ModerationDecision::Fold(ModerationFold::AccountFlags { count: 1, .. })
+        ));
     }
 }

@@ -1166,6 +1166,20 @@ fn publish_post_with_impl(
     poll: Option<kamelio_core::objects::Poll>,
 ) -> Result<Option<Published>, String> {
     let own = own_node_addrs(state);
+    // リンク直後の新端末など、この端末自身がまだ一度も端末リストを公開できていない場合は
+    // 投稿の前に公開を試みる(公開できていないと他の利用者からこの端末の投稿が検証できない)。
+    let need_id_publish = {
+        let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
+        expect_gen.is_none_or(|g| g == gen)
+            && state
+                .app_data
+                .lock()
+                .map(|d| d.own_dl_published == 0 && !d.profile_name.is_empty() && !d.device_revoked)
+                .unwrap_or(false)
+    };
+    if need_id_publish {
+        let _ = publish_identity_core(state, None);
+    }
     let now = now();
     let (post_bytes, cached, account, device, seq, gen, nodes, targets, flying) = {
         let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
@@ -2307,15 +2321,22 @@ fn fetch_single_post_with_conns(
     if now() >= list.expires_at {
         return None;
     }
-    let entry = list.devices.iter().find(|d| d.device_id == k.device)?;
-    let vk = HybridVerifyingKey::from_bytes(&entry.verify_key).ok()?;
+    let (vk_bytes, max_seq) = if let Some(entry) = list.devices.iter().find(|d| d.device_id == k.device) {
+        (&entry.verify_key, None)
+    } else if let Some(r) = list.retired_devices.iter().find(|r| r.device_id == k.device) {
+        (&r.verify_key, Some(r.max_sequence_exclusive))
+    } else {
+        return None;
+    };
+    let vk = HybridVerifyingKey::from_bytes(vk_bytes).ok()?;
     let (author, device, post_id) = (k.author, k.device, k.post_id);
     let check = |b: &[u8]| -> Option<SignedObject<PublicPost>> {
         let obj = SignedObject::<PublicPost>::decode_envelope(b).ok()?;
         obj.verify(&vk).ok()?;
         (obj.payload.author_id == author
             && obj.payload.device_id == device
-            && obj.payload.post_id == post_id)
+            && obj.payload.post_id == post_id
+            && max_seq.is_none_or(|m| obj.payload.device_sequence < m))
             .then_some(obj)
     };
     // 表記どおりの位置を先に試し、無ければ前後の位置も試す。同じ投稿は
@@ -2626,11 +2647,27 @@ pub(crate) fn fetch_user_core(state: &AppState, account: String) -> Result<UserV
         }
         if let Some(list) = device_vk(state, &mut conns, &acc).filter(|l| now() < l.expires_at) {
             found = true;
-            for dev in list.devices.iter().take(MAX_DEVICES_PER_AUTHOR) {
-                let Ok(vk) = HybridVerifyingKey::from_bytes(&dev.verify_key) else {
+            let mut targets: Vec<([u8; 16], &[u8], Option<u64>)> = list
+                .devices
+                .iter()
+                .take(MAX_DEVICES_PER_AUTHOR)
+                .map(|d| (d.device_id, d.verify_key.as_slice(), None))
+                .collect();
+            for r in list
+                .retired_devices
+                .iter()
+                .take(kamelio_core::objects::MAX_RETIRED_DEVICES)
+            {
+                if r.max_sequence_exclusive > 0
+                    && !targets.iter().any(|(id, _, _)| *id == r.device_id)
+                {
+                    targets.push((r.device_id, r.verify_key.as_slice(), Some(r.max_sequence_exclusive)));
+                }
+            }
+            for (device_id, vk_bytes, max_seq) in targets {
+                let Ok(vk) = HybridVerifyingKey::from_bytes(vk_bytes) else {
                     continue;
                 };
-                let device_id = dev.device_id;
                 let prefix = [&acc[..], &device_id[..]].concat();
                 let Some(seqs) = conns.list_seqs(&prefix, 0, 4) else {
                     continue;
@@ -2638,7 +2675,9 @@ pub(crate) fn fetch_user_core(state: &AppState, account: String) -> Result<UserV
                 let check = |b: &[u8]| -> Option<SignedObject<PublicPost>> {
                     let obj = SignedObject::<PublicPost>::decode_envelope(b).ok()?;
                     obj.verify(&vk).ok()?;
-                    (obj.payload.author_id == acc && obj.payload.device_id == device_id)
+                    (obj.payload.author_id == acc
+                        && obj.payload.device_id == device_id
+                        && max_seq.is_none_or(|m| obj.payload.device_sequence < m))
                         .then_some(obj)
                 };
                 let mut got = 0usize;
@@ -4767,19 +4806,25 @@ fn recent_page_core(
         let Some(list) = list.as_ref().filter(|l| t_now < l.expires_at) else {
             continue;
         };
-        let Some(entry) = list.devices.iter().find(|d| d.device_id == device) else {
+        let (vk_bytes, max_seq) = if let Some(entry) = list.devices.iter().find(|d| d.device_id == device) {
+            (&entry.verify_key, None)
+        } else if let Some(r) = list.retired_devices.iter().find(|r| r.device_id == device) {
+            (&r.verify_key, Some(r.max_sequence_exclusive))
+        } else {
             continue;
         };
-        let Ok(vk) = HybridVerifyingKey::from_bytes(&entry.verify_key) else {
+        let Ok(vk) = HybridVerifyingKey::from_bytes(vk_bytes) else {
             continue;
         };
         // 投稿者自身が掲載を選んだものだけを表示する(ノードが他の投稿を混ぜても出さない)。
+        // 引退済み端末は解除前の許可連番未満のみ表示する。
         let check = |b: &[u8]| -> Option<SignedObject<PublicPost>> {
             let obj = SignedObject::<PublicPost>::decode_envelope(b).ok()?;
             obj.verify(&vk).ok()?;
             (obj.payload.author_id == author
                 && obj.payload.device_id == device
-                && obj.payload.visibility == kamelio_delivery::recent::LISTED_VISIBILITY)
+                && obj.payload.visibility == kamelio_delivery::recent::LISTED_VISIBILITY
+                && max_seq.is_none_or(|m| obj.payload.device_sequence < m))
                 .then_some(obj)
         };
         // まとめ取りした候補を順に検証する。全部検証に落ちた(どこかのノードに

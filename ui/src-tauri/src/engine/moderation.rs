@@ -6,10 +6,12 @@
 
 use super::*;
 use kamelio_client::moderation::{
-    apply_moderation, apply_mod_list_versions, AuthoredModFlag, ModerationDecision,
-    ModerationFold, ModerationTargets,
+    apply_mod_list_versions, apply_moderation_with_policy, AuthoredModFlag, ModerationDecision,
+    ModerationFold, ModerationPolicy, ModerationTargets, SensitiveMode,
 };
-use kamelio_core::objects::{ModFlag, ModTarget, ModTargetKind, MOD_FLAG_MAX_COMMENT_CHARS};
+use kamelio_core::objects::{
+    ModFlag, ModTarget, ModTargetKind, MOD_CATEGORY_RETRACT, MOD_FLAG_MAX_COMMENT_CHARS,
+};
 use serde::Serialize;
 
 /// UI に返す折りたたみ判定。
@@ -29,6 +31,8 @@ pub struct ModerationInfo {
 pub struct ModTargetInfo {
     pub kind: String,
     pub id: String,
+    /// アカウント対象の場合の表示名(連絡先・キャッシュから解決。不明・投稿対象なら空)。
+    pub name: String,
 }
 
 /// 自分の ModList の表示用状態。
@@ -47,6 +51,24 @@ pub struct ModListSubscriptionInfo {
     pub name: String,
     pub seq: u64,
     pub target_count: usize,
+    pub targets: Vec<ModTargetInfo>,
+}
+
+/// ローカルの表示ポリシー設定。
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct ModerationPolicyInfo {
+    pub account_threshold: u8,
+    pub sensitive_mode: String,
+}
+
+/// 自分が発行した有効なフラグ 1 件。
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct OwnModFlagInfo {
+    pub target_kind: String,
+    pub target_hex: String,
+    pub target_name: String,
+    pub category: u64,
+    pub created_at: u64,
 }
 
 fn target_from_input(kind: &str, id_hex: &str) -> Result<ModTarget, String> {
@@ -59,13 +81,25 @@ fn target_from_input(kind: &str, id_hex: &str) -> Result<ModTarget, String> {
     }
 }
 
-fn target_info(t: &ModTarget) -> Option<ModTargetInfo> {
+fn target_info_resolved(d: &AppData, self_hex: &str, t: &ModTarget) -> Option<ModTargetInfo> {
     if !t.is_known() {
         return None;
     }
+    let id = hex_encode(&t.id);
+    let name = if t.kind == ModTargetKind::Account {
+        let n = social::identity_of(d, &id, self_hex).0;
+        if n.starts_with(&id[..8]) {
+            String::new()
+        } else {
+            n
+        }
+    } else {
+        String::new()
+    };
     Some(ModTargetInfo {
         kind: t.kind.as_str().to_string(),
-        id: hex_encode(&t.id),
+        id,
+        name,
     })
 }
 
@@ -124,7 +158,8 @@ fn stored_as_flag(f: &StoredModFlag) -> Option<ModFlag> {
     })
 }
 
-/// 信頼集合(直接フォロー)に絞った、検証済みフラグ。
+/// 信頼集合(直接フォロー)に絞った、検証済みフラグ(撤回を含む)。
+/// 著者ごとの重複排除・撤回(MOD_CATEGORY_RETRACT)判定は `apply_moderation_with_policy` が行う。
 fn trusted_flags(d: &AppData) -> Vec<AuthoredModFlag> {
     let trusted: std::collections::HashSet<&str> = d
         .contacts
@@ -132,37 +167,28 @@ fn trusted_flags(d: &AppData) -> Vec<AuthoredModFlag> {
         .filter(|c| c.follow)
         .map(|c| c.account_hex.as_str())
         .collect();
-    // 閾値は「フラグ object の数」ではなく信頼集合内の異なる著者の数で
-    // 見る。同じ著者が同じ対象に複数のフラグを出しても 1 人分に抑え、
-    // 表示は重大な category を優先する(不変 object なので取り下げられない)。
-    let rank = |category: u64| match category {
-        1 | 2 | 4 => 2,
-        3 => 1,
-        _ => 0,
-    };
-    let mut best: std::collections::HashMap<(String, String, String), (u64, AuthoredModFlag)> =
-        std::collections::HashMap::new();
-    for stored in d
-        .mod_flags
+    d.mod_flags
         .iter()
         .filter(|f| trusted.contains(f.author_hex.as_str()))
-    {
-        let Some(flag) = stored_as_flag(stored) else { continue };
-        let Some(author) = hex_to_account(&stored.author_hex) else { continue };
-        let key = (
-            stored.author_hex.clone(),
-            stored.target_kind.clone(),
-            stored.target_hex.clone(),
-        );
-        let r = rank(flag.category);
-        match best.get(&key) {
-            Some((cur, _)) if *cur >= r => {}
-            _ => {
-                best.insert(key, (r, AuthoredModFlag { author, flag }));
-            }
-        }
+        .filter_map(|stored| {
+            let flag = stored_as_flag(stored)?;
+            let author = hex_to_account(&stored.author_hex)?;
+            Some(AuthoredModFlag { author, flag })
+        })
+        .collect()
+}
+
+fn policy_of(d: &AppData) -> ModerationPolicy {
+    let sensitive_mode = match d.mod_sensitive_mode.as_str() {
+        "show" => SensitiveMode::Show,
+        "hide" => SensitiveMode::Hide,
+        _ => SensitiveMode::Fold,
+    };
+    ModerationPolicy {
+        post_flag_threshold: kamelio_client::moderation::POST_FLAG_FOLD_THRESHOLD,
+        account_flag_threshold: (d.mod_flag_threshold.clamp(1, 10)) as usize,
+        sensitive_mode,
     }
-    best.into_values().map(|(_, flag)| flag).collect()
 }
 
 /// 投稿 1 件の表示判定。判定はキャッシュではなく表示時に再計算する。
@@ -176,7 +202,16 @@ pub(crate) fn decision_for_post(d: &AppData, p: &CachedPost) -> ModerationDecisi
     let blocks = own_block_targets(d);
     let lists = subscribed_targets(d);
     let flags = trusted_flags(d);
-    apply_moderation(&post_id, &author, &blocks, &lists, p.cw.as_deref(), &flags)
+    let policy = policy_of(d);
+    apply_moderation_with_policy(
+        &post_id,
+        &author,
+        &blocks,
+        &lists,
+        p.cw.as_deref(),
+        &flags,
+        &policy,
+    )
 }
 
 fn moderation_info(decision: ModerationDecision) -> Option<ModerationInfo> {
@@ -232,27 +267,83 @@ pub(crate) fn visible_post_info(
 /// 自分の ModList の現状態。
 #[tauri::command(async)]
 pub fn get_own_mod_list(state: tauri::State<AppState>) -> Result<OwnModListInfo, String> {
-    let list = with_client(&state, |c| Ok(c.own_mod_list().clone()))?;
+    let (list, self_hex) = with_client(&state, |c| {
+        Ok((c.own_mod_list().clone(), hex_encode(&c.account().account_id())))
+    })?;
     let targets = ModerationTargets::from_mod_list(&list);
+    let d = state.app_data.lock().map_err(|_| "lock poisoned")?;
     let mut items: Vec<ModTargetInfo> = targets
         .accounts
         .iter()
-        .filter_map(|id| target_info(&ModTarget::account(*id)))
+        .filter_map(|id| target_info_resolved(&d, &self_hex, &ModTarget::account(*id)))
         .chain(
             targets
                 .posts
                 .iter()
-                .filter_map(|id| target_info(&ModTarget::post(*id))),
+                .filter_map(|id| target_info_resolved(&d, &self_hex, &ModTarget::post(*id))),
         )
         .collect();
     items.sort_by(|a, b| a.kind.cmp(&b.kind).then_with(|| a.id.cmp(&b.id)));
-    let d = state.app_data.lock().map_err(|_| "lock poisoned")?;
     Ok(OwnModListInfo {
         seq: list.seq,
         targets: items,
         published_seq: d.mod_list_published_seq,
         pending_publish: d.mod_list_pending_publish,
     })
+}
+
+/// ノード上の自分の最新 ModList(ルート鍵署名検証済み)を取得し、手元より新しければ取り込む(複数端末同期)。
+pub(crate) fn sync_own_mod_list(state: &AppState) -> Result<bool, String> {
+    let own = own_node_addrs(state);
+    let (gen, nodes, account, root_vk, local_seq) = {
+        let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
+        let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
+        let d = state.app_data.lock().map_err(|_| "lock poisoned")?;
+        let (account, root_vk, local_seq) = with_same_client(state, gen, |c| {
+            Ok((
+                c.account().account_id(),
+                c.account().root().verifying_key(),
+                c.own_mod_list().seq,
+            ))
+        })?;
+        (gen, effective_nodes(&d, &own), account, root_vk, local_seq)
+    };
+    if nodes.is_empty() {
+        return Ok(false);
+    }
+    let mut best: Option<kamelio_core::objects::ModList> = None;
+    for addr in &nodes {
+        if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
+            return Err(social::ACCOUNT_SWITCHED.into());
+        }
+        let Ok(mut conn) = connect_node(state, addr) else { continue };
+        let Ok(Some((list, _hash))) =
+            Client::fetch_mod_list_with_root_raw(&mut conn, &account, &root_vk)
+        else {
+            continue;
+        };
+        if list.seq > local_seq && best.as_ref().is_none_or(|b| list.seq > b.seq) {
+            best = Some(list);
+        }
+    }
+    let Some(newer) = best else {
+        return Ok(false);
+    };
+    let _publishing = state.publish_lock.lock().map_err(|_| "lock poisoned")?;
+    let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
+    if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
+        return Err(social::ACCOUNT_SWITCHED.into());
+    }
+    let seq = newer.seq;
+    let adopted = with_same_client(state, gen, |c| Ok(c.adopt_own_mod_list(newer)))?;
+    if adopted {
+        with_app_data(state, |d| {
+            d.mod_list_published_seq = d.mod_list_published_seq.max(seq);
+            d.mod_list_pending_publish = false;
+        })?;
+        crate::persist_vault_locked(state)?;
+    }
+    Ok(adopted)
 }
 
 /// 公開用に確定した自分の ModList を各ノードへ置く。最初の put の前に世代を再確認する。
@@ -373,6 +464,8 @@ pub fn mod_list_add_target(
     state: tauri::State<AppState>,
 ) -> Result<bool, String> {
     let target = target_from_input(&kind, &id_hex)?;
+    // 他端末が先に自分の ModList を更新している場合に備え、編集前に最新を取り込む。
+    let _ = sync_own_mod_list(&state);
     update_own_mod_list(&state, vec![target], Vec::new(), Some(&app))
 }
 
@@ -384,6 +477,7 @@ pub fn mod_list_remove_target(
     state: tauri::State<AppState>,
 ) -> Result<bool, String> {
     let target = target_from_input(&kind, &id_hex)?;
+    let _ = sync_own_mod_list(&state);
     update_own_mod_list(&state, Vec::new(), vec![target], Some(&app))
 }
 
@@ -450,11 +544,38 @@ fn publish_flag_impl_with_hook(
         let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
         let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
         let nodes = send_gate_locked(state, &own)?;
-        let (object, account) = with_same_client(state, gen, |c| {
+        let (object, account, device_hex) = with_same_client(state, gen, |c| {
             let object = c
                 .publish_mod_flag(&target, category, comment, now)
                 .map_err(|_| "invalid mod flag".to_string())?;
-            Ok((object, c.account().account_id()))
+            Ok((
+                object,
+                c.account().account_id(),
+                hex_encode(&c.account().device().device_id()),
+            ))
+        })?;
+        let flag_key = hex_encode(&[&account[..], &kamelio_crypto::hash::sha256(&object)[..]].concat());
+        let target_kind_s = target.kind.as_str().to_string();
+        let target_hex_s = hex_encode(&target.id);
+        let author_hex_s = hex_encode(&account);
+        with_app_data(state, |d| {
+            d.own_mod_flags
+                .retain(|f| !(f.target_kind == target_kind_s && f.target_hex == target_hex_s));
+            if category != MOD_CATEGORY_RETRACT {
+                d.own_mod_flags.push(StoredModFlag {
+                    key: flag_key,
+                    author_hex: author_hex_s,
+                    device_hex,
+                    target_kind: target_kind_s,
+                    target_hex: target_hex_s,
+                    category,
+                    created_at: now,
+                });
+                if d.own_mod_flags.len() > 256 {
+                    let drop = d.own_mod_flags.len() - 256;
+                    d.own_mod_flags.drain(..drop);
+                }
+            }
         })?;
         // 不変オブジェクトで連鎖状態は進まないが、公開操作の順序は §15.7 に合わせる。
         crate::persist_vault_locked(state)?;
@@ -493,6 +614,98 @@ pub fn publish_mod_flag_cmd(
 ) -> Result<(), String> {
     let target = target_from_input(&target_kind, &target_hex)?;
     publish_flag_impl(&state, target, category, comment.trim())
+}
+
+/// 自分が付けたフラグを取り消す(MOD_CATEGORY_RETRACT を発行し、手元の一覧からも外す)。
+#[tauri::command(async)]
+pub fn retract_mod_flag(
+    target_kind: String,
+    target_hex: String,
+    state: tauri::State<AppState>,
+) -> Result<(), String> {
+    let target = target_from_input(&target_kind, &target_hex)?;
+    publish_flag_impl(&state, target, MOD_CATEGORY_RETRACT, "")
+}
+
+/// 自分が付けた有効なフラグの一覧(新しい順)。
+#[tauri::command(async)]
+pub fn list_own_mod_flags(state: tauri::State<AppState>) -> Vec<OwnModFlagInfo> {
+    let Ok(self_hex) = with_client(&state, |c| Ok(hex_encode(&c.account().account_id()))) else {
+        return Vec::new();
+    };
+    let Ok(d) = state.app_data.lock() else { return Vec::new() };
+    let mut out: Vec<OwnModFlagInfo> = d
+        .own_mod_flags
+        .iter()
+        .map(|f| {
+            let target_name = if f.target_kind == "account" {
+                let n = social::identity_of(&d, &f.target_hex, &self_hex).0;
+                if n.starts_with(&f.target_hex[..8.min(f.target_hex.len())]) {
+                    String::new()
+                } else {
+                    n
+                }
+            } else {
+                String::new()
+            };
+            OwnModFlagInfo {
+                target_kind: f.target_kind.clone(),
+                target_hex: f.target_hex.clone(),
+                target_name,
+                category: f.category,
+                created_at: f.created_at,
+            }
+        })
+        .collect();
+    out.sort_by_key(|x| std::cmp::Reverse(x.created_at));
+    out
+}
+
+/// ローカルの表示ポリシーを取得する。
+#[tauri::command(async)]
+pub fn get_moderation_policy(state: tauri::State<AppState>) -> ModerationPolicyInfo {
+    state
+        .app_data
+        .lock()
+        .map(|d| ModerationPolicyInfo {
+            account_threshold: d.mod_flag_threshold.clamp(1, 10),
+            sensitive_mode: d.mod_sensitive_mode.clone(),
+        })
+        .unwrap_or(ModerationPolicyInfo {
+            account_threshold: kamelio_client::moderation::ACCOUNT_FLAG_FOLD_THRESHOLD as u8,
+            sensitive_mode: "fold".into(),
+        })
+}
+
+/// ローカルの表示ポリシーを保存する。
+#[tauri::command(async)]
+pub fn set_moderation_policy(
+    account_threshold: u8,
+    sensitive_mode: String,
+    state: tauri::State<AppState>,
+) -> Result<(), String> {
+    let th = account_threshold.clamp(1, 10);
+    let mode = match sensitive_mode.trim() {
+        "show" => "show".to_string(),
+        "hide" => "hide".to_string(),
+        "fold" => "fold".to_string(),
+        _ => return Err("表示方針の指定が正しくありません".into()),
+    };
+    let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
+    with_app_data(&state, |d| {
+        d.mod_flag_threshold = th;
+        d.mod_sensitive_mode = mode;
+    })?;
+    crate::persist_vault_locked(&state)
+}
+
+/// 自分の ModList と購読中の ModList を今すぐ同期する。
+#[tauri::command(async)]
+pub fn sync_mod_lists_now(state: tauri::State<AppState>) -> Result<bool, String> {
+    let own_changed = sync_own_mod_list(&state).unwrap_or(false);
+    let sub_changed = sync_subscribed_mod_lists(&state)?;
+    apply_embedded_node_deny(&state);
+    Ok(own_changed || sub_changed)
 }
 
 #[cfg(all(test, not(kamelio_web)))]
@@ -654,11 +867,37 @@ pub fn list_mod_list_subscriptions(state: tauri::State<AppState>) -> Vec<ModList
         .iter()
         .map(|a| {
             let l = d.mod_list_states.iter().find(|x| &x.account_hex == a);
+            let targets = l
+                .map(|x| {
+                    x.targets
+                        .iter()
+                        .take(64)
+                        .map(|(k, id)| {
+                            let name = if k == "account" {
+                                let n = social::identity_of(&d, id, &self_hex).0;
+                                if n.starts_with(&id[..8.min(id.len())]) {
+                                    String::new()
+                                } else {
+                                    n
+                                }
+                            } else {
+                                String::new()
+                            };
+                            ModTargetInfo {
+                                kind: k.clone(),
+                                id: id.clone(),
+                                name,
+                            }
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
             ModListSubscriptionInfo {
                 account: a.clone(),
                 name: social::identity_of(&d, a, &self_hex).0,
                 seq: l.map(|x| x.seq).unwrap_or(0),
                 target_count: l.map(|x| x.targets.len()).unwrap_or(0),
+                targets,
             }
         })
         .collect()

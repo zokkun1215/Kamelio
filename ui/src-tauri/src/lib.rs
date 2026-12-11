@@ -317,6 +317,11 @@ pub fn run() {
             engine::moderation::unsubscribe_mod_list,
             engine::moderation::list_mod_list_subscriptions,
             engine::moderation::publish_mod_flag_cmd,
+            engine::moderation::retract_mod_flag,
+            engine::moderation::list_own_mod_flags,
+            engine::moderation::get_moderation_policy,
+            engine::moderation::set_moderation_policy,
+            engine::moderation::sync_mod_lists_now,
             engine::hosting::set_node_hosting,
             engine::hosting::get_node_hosting,
         ])

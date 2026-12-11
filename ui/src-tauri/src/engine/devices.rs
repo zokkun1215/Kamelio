@@ -20,7 +20,7 @@
 use super::*;
 use kamelio_core::keys::DeviceKeys;
 use kamelio_core::link::{LinkAcceptor, LinkChannel, LinkJoiner, LinkTransfer, QrPayload};
-use kamelio_core::objects::{DeviceList, DeviceListEntry, Profile};
+use kamelio_core::objects::{DeviceList, DeviceListEntry, Profile, RetiredDevice};
 use zeroize::Zeroizing;
 
 // ---------------------------------------------------------------------------
@@ -112,6 +112,38 @@ pub(crate) fn merge_devices(
             own_of_with_label(e, added, label)
         })
         .collect();
+    // 引退済み端末(過去投稿検証用)もノードの最新リストと統合する。
+    // 現役端末と重複するもの・投稿上限 0 のものは除外し、新しい順に上限まで残す。
+    let mut retired: Vec<RetiredDevice> = Vec::new();
+    let mut push_retired = |r: &RetiredDevice| {
+        if r.max_sequence_exclusive == 0
+            || &r.device_id == own_id
+            || out.iter().any(|e| e.device_id == r.device_id)
+        {
+            return;
+        }
+        if let Some(existing) = retired.iter_mut().find(|x| x.device_id == r.device_id) {
+            if r.max_sequence_exclusive > existing.max_sequence_exclusive {
+                existing.max_sequence_exclusive = r.max_sequence_exclusive;
+            }
+            if r.retired_at > existing.retired_at {
+                existing.retired_at = r.retired_at;
+            }
+        } else {
+            retired.push(r.clone());
+        }
+    };
+    if let Some(l) = fetched {
+        for r in &l.retired_devices {
+            push_retired(r);
+        }
+    }
+    for r in &d.retired_devices {
+        push_retired(r);
+    }
+    retired.sort_by_key(|r| std::cmp::Reverse(r.retired_at));
+    retired.truncate(kamelio_core::objects::MAX_RETIRED_DEVICES);
+    d.retired_devices = retired;
     Ok(out)
 }
 
@@ -227,15 +259,102 @@ pub fn revoke_device(device: String, state: tauri::State<AppState>) -> Result<()
 
 pub(crate) fn revoke_device_core(state: &AppState, device: String) -> Result<(), String> {
     let hex = device.trim().to_ascii_lowercase();
-    let own = with_client(state, |c| {
-        Ok(hex_encode(&c.account().device().device_id()))
+    let (self_account, own) = with_client(state, |c| {
+        Ok((
+            c.account().account_id(),
+            hex_encode(&c.account().device().device_id()),
+        ))
     })?;
+    let self_hex = hex_encode(&self_account);
     if hex == own {
         return Err("この端末自身は解除できません".into());
     }
+    // 解除前に、対象端末がノード上に残している最新の検証済み投稿連番をベストエフォートで確認する
+    // (この端末がオフラインだった間に別端末から投稿された分も過去投稿として残せるように)。
+    let (target_vk_bytes, nodes) = {
+        let own_addrs = own_node_addrs(state);
+        let d = state.app_data.lock().map_err(|_| "lock poisoned")?;
+        let vk = d
+            .own_devices
+            .iter()
+            .find(|o| o.device_hex == hex)
+            .and_then(|o| hex_decode(&o.vk_hex));
+        (vk, effective_nodes(&d, &own_addrs))
+    };
+    let remote_max_seq_ex = if let (Some(vk_bytes), Some(dev_id)) = (
+        target_vk_bytes.as_deref(),
+        hex_decode(&hex).and_then(|b| <[u8; 16]>::try_from(b.as_slice()).ok()),
+    ) {
+        if let Ok(vk) = HybridVerifyingKey::from_bytes(vk_bytes) {
+            let mut conns = NodeConns::new(state, &nodes);
+            let prefix = [&self_account[..], &dev_id[..]].concat();
+            let check = |b: &[u8]| -> Option<kamelio_core::objects::SignedObject<kamelio_core::objects::PublicPost>> {
+                let obj = kamelio_core::objects::SignedObject::<kamelio_core::objects::PublicPost>::decode_envelope(b).ok()?;
+                obj.verify(&vk).ok()?;
+                (obj.payload.author_id == self_account && obj.payload.device_id == dev_id)
+                    .then_some(obj)
+            };
+            let mut max_ex = 0u64;
+            if let Some(seqs) = conns.list_seqs(&prefix, 0, 4) {
+                for &k in seqs.iter().rev().take(8) {
+                    let key = kamelio_client::social::post_key(&self_account, &dev_id, k);
+                    if let Ok(Some(obj)) = conns.fetch_post(&key, &check) {
+                        if key_matches(k, &obj.payload) {
+                            max_ex = max_ex.max(obj.payload.device_sequence.saturating_add(1));
+                            break;
+                        }
+                    }
+                }
+            }
+            max_ex
+        } else {
+            0
+        }
+    } else {
+        0
+    };
     {
         let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
+        let t_now = now();
         with_app_data(state, |d| {
+            let removed_vk = d
+                .own_devices
+                .iter()
+                .find(|o| o.device_hex == hex)
+                .and_then(|o| hex_decode(&o.vk_hex));
+            // 解除前の過去投稿を残すため、ローカル履歴・カーソル・ノード確認から最終許可連番を確定する。
+            let mut max_seq_ex = remote_max_seq_ex;
+            for p in &d.timeline {
+                if p.author_hex == self_hex && p.device_hex == hex {
+                    max_seq_ex = max_seq_ex.max(p.device_sequence.saturating_add(1));
+                }
+            }
+            for c in &d.feed_cursors {
+                if c.author_hex == self_hex && c.device_hex == hex && !c.unanchored {
+                    max_seq_ex = max_seq_ex.max(c.next_seq);
+                }
+            }
+            if max_seq_ex > 0 {
+                if let (Some(vk_bytes), Some(dev_id)) = (
+                    removed_vk,
+                    hex_decode(&hex).and_then(|b| <[u8; 16]>::try_from(b.as_slice()).ok()),
+                ) {
+                    if HybridVerifyingKey::from_bytes(&vk_bytes)
+                        .is_ok_and(|vk| kamelio_core::keys::device_id_of(&vk) == dev_id)
+                    {
+                        d.retired_devices.retain(|r| r.device_id != dev_id);
+                        d.retired_devices.push(RetiredDevice {
+                            device_id: dev_id,
+                            verify_key: vk_bytes,
+                            max_sequence_exclusive: max_seq_ex,
+                            retired_at: t_now,
+                        });
+                        d.retired_devices.sort_by_key(|r| std::cmp::Reverse(r.retired_at));
+                        d.retired_devices
+                            .truncate(kamelio_core::objects::MAX_RETIRED_DEVICES);
+                    }
+                }
+            }
             d.own_devices.retain(|o| o.device_hex != hex);
             // 未配送のリンク転送も取り消す。解除した端末へ秘密を届けない。
             d.pending_link_transfers.retain(|p| p.device_hex != hex);
@@ -250,7 +369,7 @@ pub(crate) fn revoke_device_core(state: &AppState, device: String) -> Result<(),
                     actor_hex: String::new(),
                     post_key: String::new(),
                     text: hex.clone(),
-                    at: now(),
+                    at: t_now,
                 },
             );
         })?;
@@ -921,7 +1040,9 @@ fn transfer_app_data(d: &AppData, this_device: OwnDevice) -> Zeroizing<Vec<u8>> 
     t.profile_lookup_done = true;
     t.blocked = d.blocked.clone();
     t.blocked_vks = d.blocked_vks.clone();
-    t.device_list_version = d.device_list_version;
+    // 既存端末と新端末がリンク直後に同時公開しても同じ版で別内容を署名(equivocation)
+    // しないよう、新端末側には +2 進めた版を渡す。
+    t.device_list_version = d.device_list_version.saturating_add(2);
     t.list_publicly = d.list_publicly;
     t.public_hide_replies = d.public_hide_replies;
     t.dm_open = d.dm_open;
@@ -938,6 +1059,9 @@ fn transfer_app_data(d: &AppData, this_device: OwnDevice) -> Zeroizing<Vec<u8>> 
     t.sender_map = d.sender_map.clone();
     t.mod_list_subscriptions = d.mod_list_subscriptions.clone();
     t.mod_list_states = d.mod_list_states.clone();
+    t.own_mod_flags = d.own_mod_flags.clone();
+    t.mod_flag_threshold = d.mod_flag_threshold;
+    t.mod_sensitive_mode = d.mod_sensitive_mode.clone();
     // 自分の ModList 本体(Client.own_mod_list)は転送しないため、公開済み版や
     // 未公開フラグは引き継がない(空の ModList でノード上を上書きする事故を防ぐ)。
     t.my_like_ops = d.my_like_ops.clone();
@@ -951,6 +1075,7 @@ fn transfer_app_data(d: &AppData, this_device: OwnDevice) -> Zeroizing<Vec<u8>> 
     t.bookmarks = d.bookmarks.clone();
     t.own_attachments = d.own_attachments.clone();
     t.revoked_devices = d.revoked_devices.clone();
+    t.retired_devices = d.retired_devices.clone();
     t.own_devices = d.own_devices.clone();
     t.own_devices.retain(|o| o.device_hex != this_device.device_hex);
     t.own_devices.truncate(kamelio_client::social::MAX_LINKED_DEVICES.saturating_sub(2));
@@ -981,6 +1106,8 @@ fn transfer_app_data(d: &AppData, this_device: OwnDevice) -> Zeroizing<Vec<u8>> 
             t.bookmarks.clear();
         } else if !t.own_attachments.is_empty() {
             t.own_attachments.clear();
+        } else if !t.own_mod_flags.is_empty() {
+            t.own_mod_flags.clear();
         } else if !t.lists.is_empty() {
             t.lists.clear();
         } else {
@@ -1381,6 +1508,7 @@ mod tests {
             expires_at: created_at + 1000,
             next_root_commitment: [0u8; 32],
             devices,
+            retired_devices: Vec::new(),
         }
     }
 

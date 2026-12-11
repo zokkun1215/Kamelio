@@ -166,18 +166,14 @@ impl FeedVerifier {
                 if obj.payload.author_id != list.account {
                     return PostVerdict::Invalid("author mismatch");
                 }
-                if list.device_valid(&obj.payload.device_id, now).is_err() {
+                let Ok(expected_vk) =
+                    list.post_verify_key(&obj.payload.device_id, obj.payload.device_sequence, now)
+                else {
                     return PostVerdict::Invalid("device revoked or unknown");
-                }
-                if kamelio_core::keys::device_id_of(device_key) != obj.payload.device_id {
-                    return PostVerdict::Invalid("device key mismatch");
-                }
-                let vk_bytes = device_key.to_bytes();
-                let key_in_list = list
-                    .devices
-                    .iter()
-                    .any(|d| d.device_id == obj.payload.device_id && d.verify_key == vk_bytes);
-                if !key_in_list {
+                };
+                if kamelio_core::keys::device_id_of(device_key) != obj.payload.device_id
+                    || device_key.to_bytes() != expected_vk
+                {
                     return PostVerdict::Invalid("device key mismatch");
                 }
             }
@@ -298,6 +294,7 @@ mod tests {
                 pq_encapsulation: pk.pq_encapsulation.clone(),
                 added_epoch: 1000,
             }],
+            retired_devices: Vec::new(),
         };
         (dk, list, FeedPublisher::new(pk.device_id()))
     }
@@ -387,6 +384,33 @@ mod tests {
         let obj = sign_post(&dk, &mut pubber, "post", 1000);
         assert_eq!(
             verifier.verify(&obj, &dk.verifying_key(), 2000),
+            PostVerdict::Invalid("device revoked or unknown")
+        );
+    }
+
+    #[test]
+    fn retired_device_allows_past_posts_and_rejects_new_ones() {
+        let (dk, list, mut pubber) = setup_author();
+        let pk = dk.public_keys();
+        let p0 = sign_post(&dk, &mut pubber, "before revoke 0", 1000);
+        let p1 = sign_post(&dk, &mut pubber, "before revoke 1", 1001);
+        let p2 = sign_post(&dk, &mut pubber, "after revoke 2", 1002);
+        let retired_list = DeviceList {
+            devices: vec![],
+            retired_devices: vec![kamelio_core::objects::RetiredDevice {
+                device_id: pk.device_id(),
+                verify_key: pk.verify.to_bytes(),
+                max_sequence_exclusive: 2,
+                retired_at: 1500,
+            }],
+            ..list
+        };
+        let mut verifier = FeedVerifier::new();
+        verifier.update_device_list(retired_list);
+        assert_eq!(verifier.verify(&p0, &dk.verifying_key(), 2000), PostVerdict::Valid);
+        assert_eq!(verifier.verify(&p1, &dk.verifying_key(), 2000), PostVerdict::Valid);
+        assert_eq!(
+            verifier.verify(&p2, &dk.verifying_key(), 2000),
             PostVerdict::Invalid("device revoked or unknown")
         );
     }

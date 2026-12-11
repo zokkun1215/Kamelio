@@ -3573,3 +3573,121 @@ fn logout_account_verifies_password_and_removes_active_vault() {
         "locked"
     );
 }
+
+#[test]
+fn e2e_linked_device_post_visible_to_others_and_survives_revoke() {
+    let node = start_node();
+    let a = device("a", &node);
+    let b = device("b", &node);
+    let j = device("j", &node);
+    let a_hex = create_account(&a, &node, "Alice");
+    let _b_hex = create_account(&b, &node, "Bob");
+    add_contact_core(&b.state, &a_hex).unwrap();
+
+    // A にスマホ端末 J をリンク(リンク直後の手動 publish は呼ばずに、J がそのまま投稿する)。
+    let code = devices::link_join_start_core(&j.state).unwrap();
+    devices::link_accept_start_core(&a.state, code).unwrap();
+    for _ in 0..20 {
+        let js = devices::link_join_poll_core(&j.state).unwrap();
+        let as_ = devices::link_accept_poll_core(&a.state).unwrap();
+        if js.phase == "verify" && as_.phase == "verify" {
+            break;
+        }
+    }
+    devices::link_accept_confirm_core(&a.state).unwrap();
+    for _ in 0..20 {
+        if devices::link_join_poll_core(&j.state).unwrap().phase == "ready" {
+            break;
+        }
+    }
+    devices::link_join_finish_core(&j.state, PASSWORD.into()).unwrap();
+
+    // J がそのまま投稿しても、投稿前に端末リストが自動公開され、他ユーザー B のタイムラインに届く。
+    let j_post = social::publish_post_core(&j.state, "スマホからの投稿", vec![]).unwrap();
+    let tl_before = fetch_timeline_core(&b.state).unwrap();
+    assert!(
+        tl_before.iter().any(|p| p.body == "スマホからの投稿"),
+        "linked device post should be visible to follower B"
+    );
+
+    // A が端末 J のリンクを解除する。
+    devices::revoke_device_core(&a.state, j_post.device_hex.clone()).unwrap();
+
+    // 解除後も、解除前の過去投稿は B のタイムラインとユーザーページに残る。
+    let tl_after = fetch_timeline_core(&b.state).unwrap();
+    assert!(
+        tl_after.iter().any(|p| p.body == "スマホからの投稿"),
+        "past post from retired device must remain visible after revoke"
+    );
+    let user_view = social::fetch_user_core(&b.state, a_hex).unwrap();
+    assert!(
+        user_view.posts.iter().any(|p| p.body == "スマホからの投稿"),
+        "past post from retired device must remain visible on profile page"
+    );
+
+    // 解除後に J が追加投稿しても、max_sequence_exclusive 以上なので B には表示されない。
+    let _forged_after = social::publish_post_core(&j.state, "解除後の投稿", vec![]).unwrap();
+    let tl_final = fetch_timeline_core(&b.state).unwrap();
+    assert!(
+        !tl_final.iter().any(|p| p.body == "解除後の投稿"),
+        "post made after revoke must be rejected"
+    );
+}
+
+#[test]
+fn e2e_mod_flag_retraction_policy_and_own_mod_list_sync() {
+    let node = start_node();
+    let a = device("mod-a", &node);
+    let b = device("mod-b", &node);
+    let c = device("mod-c", &node);
+    let j = device("mod-j", &node);
+    let a_hex = create_account(&a, &node, "Alice");
+    let _b_hex = create_account(&b, &node, "Bob");
+    let c_hex = create_account(&c, &node, "Carol");
+
+    // B は A と C をフォロー。
+    add_contact_core(&b.state, &a_hex).unwrap();
+    add_contact_core(&b.state, &c_hex).unwrap();
+    // A に端末 J をリンク。
+    link_device_account(&a, &j);
+
+    // A が自分の ModList に C を追加して公開 → 別端末 J が sync_own_mod_list で取り込める。
+    let c_id = hex_to_account(&c_hex).unwrap();
+    moderation::mod_list_update_core(
+        &a.state,
+        vec![kamelio_core::objects::ModTarget::account(c_id)],
+        Vec::new(),
+    )
+    .unwrap();
+    assert!(moderation::sync_own_mod_list(&j.state).unwrap());
+    let j_targets = with_client(&j.state, |cl| Ok(cl.own_mod_list_targets())).unwrap();
+    assert!(j_targets.contains_account(&c_id));
+
+    // C が投稿し、A がフラグを付ける → B のタイムラインで折りたたまれる。
+    let c_post = social::publish_post_core(&c.state, "テスト投稿", vec![]).unwrap();
+    let post_id = hex_to_32(&c_post.id).unwrap();
+    moderation::publish_mod_flag_core(
+        &a.state,
+        kamelio_core::objects::ModTarget::post(post_id),
+        kamelio_core::objects::MOD_CATEGORY_SPAM,
+        "spam",
+    )
+    .unwrap();
+    assert_eq!(a.state.app_data.lock().unwrap().own_mod_flags.len(), 1);
+    let tl1 = fetch_timeline_core(&b.state).unwrap();
+    let p1 = tl1.iter().find(|p| p.id == c_post.id).expect("post visible");
+    assert!(p1.moderation.is_some());
+
+    // A がフラグを取り消す(MOD_CATEGORY_RETRACT) → 手元の一覧から消え、B の折りたたみも外れる。
+    moderation::publish_mod_flag_core(
+        &a.state,
+        kamelio_core::objects::ModTarget::post(post_id),
+        kamelio_core::objects::MOD_CATEGORY_RETRACT,
+        "",
+    )
+    .unwrap();
+    assert!(a.state.app_data.lock().unwrap().own_mod_flags.is_empty());
+    let tl2 = fetch_timeline_core(&b.state).unwrap();
+    let p2 = tl2.iter().find(|p| p.id == c_post.id).expect("post visible");
+    assert!(p2.moderation.is_none(), "retracted flag should clear fold");
+}

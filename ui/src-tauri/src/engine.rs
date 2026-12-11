@@ -623,6 +623,8 @@ pub struct AppData {
     pub pending_link_transfers: Vec<PendingLinkTransfer>,
     /// 解除した自分の端末(端末リストを組み直すときに戻さない)。
     pub revoked_devices: Vec<String>,
+    /// 解除済み(引退済み)端末の過去投稿検証用情報。DeviceList に載せて公開する。
+    pub retired_devices: Vec<kamelio_core::objects::RetiredDevice>,
     /// この端末が最後に公開に成功した端末リストの版(0 = 未公開)。
     pub own_dl_published: u64,
     /// この端末が別の端末から解除された(以後は公開・送信しない)。
@@ -686,6 +688,12 @@ pub struct AppData {
     /// 配布・通知が済んでいない自分の投稿(extras::PendingPost)。
     pub pending_posts: Vec<extras::PendingPost>,
     pub mod_flags: Vec<StoredModFlag>,
+    /// 自分が発行した有効な ModFlag(取り消し・一覧表示用。上限 256)。
+    pub own_mod_flags: Vec<StoredModFlag>,
+    /// アカウント対象フラグで折りたたむしきい値(1〜10、既定 2)。
+    pub mod_flag_threshold: u8,
+    /// センシティブ(category 3)のみの投稿の表示方針("fold" / "show" / "hide")。
+    pub mod_sensitive_mode: String,
     pub mod_list_subscriptions: Vec<String>,
     pub mod_list_states: Vec<StoredModListState>,
     pub mod_list_published_seq: u64,
@@ -791,6 +799,7 @@ impl AppData {
             this_device_label: String::new(),
             pending_link_transfers: Vec::new(),
             revoked_devices: Vec::new(),
+            retired_devices: Vec::new(),
             own_dl_published: 0,
             device_revoked: false,
             list_publicly: true,
@@ -821,6 +830,9 @@ impl AppData {
             pending_claims: Vec::new(),
             pending_posts: Vec::new(),
             mod_flags: Vec::new(),
+            own_mod_flags: Vec::new(),
+            mod_flag_threshold: kamelio_client::moderation::ACCOUNT_FLAG_FOLD_THRESHOLD as u8,
+            mod_sensitive_mode: "fold".into(),
             mod_list_subscriptions: Vec::new(),
             mod_list_states: Vec::new(),
             mod_list_published_seq: 0,
@@ -1844,6 +1856,22 @@ pub fn app_data_to_cbor(d: &AppData) -> zeroize::Zeroizing<Vec<u8>> {
             ),
         ),
         ("rdev", texts(&d.revoked_devices)),
+        (
+            "rtdev",
+            Value::Array(
+                d.retired_devices
+                    .iter()
+                    .map(|r| {
+                        Value::map(vec![
+                            ("d", Value::bytes(r.device_id.to_vec())),
+                            ("vk", Value::bytes(r.verify_key.clone())),
+                            ("ms", Value::Uint(r.max_sequence_exclusive)),
+                            ("at", Value::Uint(r.retired_at)),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
         ("odp", Value::Uint(d.own_dl_published)),
         ("drv", Value::Uint(d.device_revoked as u64)),
         ("lpub", Value::Uint(d.list_publicly as u64)),
@@ -1921,6 +1949,27 @@ pub fn app_data_to_cbor(d: &AppData) -> zeroize::Zeroizing<Vec<u8>> {
         ("mlps", Value::Uint(d.mod_list_published_seq)),
         ("mlpn", Value::Uint(d.mod_list_pending_publish as u64)),
         ("mlr", Value::Uint(d.last_mod_list_refresh)),
+        (
+            "omfl",
+            Value::Array(
+                d.own_mod_flags
+                    .iter()
+                    .map(|f| {
+                        Value::map(vec![
+                            ("k", Value::text(f.key.clone())),
+                            ("a", Value::text(f.author_hex.clone())),
+                            ("d", Value::text(f.device_hex.clone())),
+                            ("tk", Value::text(f.target_kind.clone())),
+                            ("t", Value::text(f.target_hex.clone())),
+                            ("c", Value::Uint(f.category)),
+                            ("at", Value::Uint(f.created_at)),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+        ("mfth", Value::Uint(d.mod_flag_threshold as u64)),
+        ("msmd", Value::text(d.mod_sensitive_mode.clone())),
     ]);
     let root = zeroize::Zeroizing::new(Value::map(fields));
     kamelio_cbor::encode_secret(&root)
@@ -2327,6 +2376,38 @@ pub fn app_data_from_cbor(bytes: &[u8]) -> AppData {
     }
     out.revoked_devices = ad_texts(&v, "rdev");
     out.revoked_devices.truncate(64);
+    if let Some(Value::Array(items)) = v.get("rtdev") {
+        for r in items
+            .iter()
+            .take(kamelio_core::objects::MAX_RETIRED_DEVICES)
+        {
+            let (Some(id_b), Some(vk_b), Some(ms)) = (
+                r.get_bytes("d"),
+                r.get_bytes("vk"),
+                r.get_uint("ms"),
+            ) else {
+                continue;
+            };
+            let Ok(device_id) = <[u8; 16]>::try_from(id_b) else {
+                continue;
+            };
+            let Ok(vk) = kamelio_core::hybrid::HybridVerifyingKey::from_bytes(vk_b) else {
+                continue;
+            };
+            if ms == 0
+                || kamelio_core::keys::device_id_of(&vk) != device_id
+                || out.retired_devices.iter().any(|x| x.device_id == device_id)
+            {
+                continue;
+            }
+            out.retired_devices.push(kamelio_core::objects::RetiredDevice {
+                device_id,
+                verify_key: vk_b.to_vec(),
+                max_sequence_exclusive: ms,
+                retired_at: r.get_uint("at").unwrap_or(0),
+            });
+        }
+    }
     out.own_dl_published = v.get_uint("odp").unwrap_or(0);
     out.device_revoked = v.get_uint("drv").unwrap_or(0) != 0;
     out.list_publicly = v.get_uint("lpub").unwrap_or(1) != 0;
@@ -2486,6 +2567,38 @@ pub fn app_data_from_cbor(bytes: &[u8]) -> AppData {
     out.mod_list_published_seq = v.get_uint("mlps").unwrap_or(0);
     out.mod_list_pending_publish = v.get_uint("mlpn").unwrap_or(0) != 0;
     out.last_mod_list_refresh = v.get_uint("mlr").unwrap_or(0);
+    if let Some(Value::Array(items)) = v.get("omfl") {
+        for f in items.iter().take(256) {
+            let (Some(key), Some(author), Some(device), Some(kind), Some(target)) = (
+                f.get_text("k"),
+                f.get_text("a").and_then(hex_to_account),
+                f.get_text("d"),
+                f.get_text("tk"),
+                f.get_text("t").and_then(hex_to_32),
+            ) else { continue };
+            if key.len() != 128 || !key.bytes().all(|c| c.is_ascii_hexdigit()) { continue; }
+            if device.len() != 32 || !device.bytes().all(|c| c.is_ascii_hexdigit()) { continue; }
+            if !matches!(kind, "account" | "post") { continue; }
+            out.own_mod_flags.push(StoredModFlag {
+                key: key.to_string(),
+                author_hex: hex_encode(&author),
+                device_hex: device.to_string(),
+                target_kind: kind.to_string(),
+                target_hex: hex_encode(&target),
+                category: f.get_uint("c").unwrap_or(0),
+                created_at: f.get_uint("at").unwrap_or(0),
+            });
+        }
+    }
+    out.mod_flag_threshold = v
+        .get_uint("mfth")
+        .map(|n| n.clamp(1, 10) as u8)
+        .unwrap_or(kamelio_client::moderation::ACCOUNT_FLAG_FOLD_THRESHOLD as u8);
+    out.mod_sensitive_mode = match v.get_text("msmd") {
+        Some("show") => "show".into(),
+        Some("hide") => "hide".into(),
+        _ => "fold".into(),
+    };
     extras::decode(&v, &mut out);
     if let Some(Value::Array(items)) = v.get("messages") {
         for m in items {
@@ -2831,7 +2944,9 @@ pub(crate) fn cached_device_list(
                 return None;
             }
             if let Some(req) = require_device {
-                if !list.devices.iter().any(|d| d.device_id == *req) {
+                if !list.devices.iter().any(|d| d.device_id == *req)
+                    && !list.retired_devices.iter().any(|r| r.device_id == *req)
+                {
                     return None;
                 }
             }
@@ -3315,7 +3430,7 @@ pub(crate) fn publish_identity_with(
     //    後から確定した方がより大きな版を持つので、ネットワーク送信の順序が前後
     //    しても、最後に確定した内容がノードに残る(手動の変更を自動が上書きしない)。
     //    差し替えと同じ persist_lock の下で、世代を確かめてから行う。
-    let (profile_version, dl_version, bundle_epoch, display_name, bio, avatar, others) = {
+    let (profile_version, dl_version, bundle_epoch, display_name, bio, avatar, others, retired) = {
         let _publishing = state.publish_lock.lock().map_err(|_| "lock poisoned")?;
         let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
         if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
@@ -3354,7 +3469,7 @@ pub(crate) fn publish_identity_with(
                 .map_err(|_| "profile version overflow".to_string())
         })?;
         let seen_version = seen_list.as_ref().map_or(0, |l| l.version);
-        let (dl_version, bundle_epoch) = with_app_data(state, |d| {
+        let (dl_version, bundle_epoch, retired) = with_app_data(state, |d| {
             d.device_list_version = d.device_list_version.max(seen_version).saturating_add(1);
             d.bundle_epoch = d.bundle_epoch.saturating_add(1);
             // 自動再公開で同じ内容を出し直せるよう、公開する内容も保存しておく。
@@ -3365,7 +3480,7 @@ pub(crate) fn publish_identity_with(
                 media::remember_own_attachments(d, std::slice::from_ref(&avatar));
             }
             d.needs_manual_publish = false;
-            (d.device_list_version, d.bundle_epoch)
+            (d.device_list_version, d.bundle_epoch, d.retired_devices.clone())
         })?;
         crate::persist_vault_locked(state)?;
         // アカウント切り替え一覧に出す表示名を Vault と同時に(persist_lock 下で)同期する。
@@ -3378,6 +3493,7 @@ pub(crate) fn publish_identity_with(
             bio,
             avatar,
             others,
+            retired,
         )
     };
 
@@ -3402,7 +3518,13 @@ pub(crate) fn publish_identity_with(
         use kamelio_core::objects::{Profile, SignedObject};
         let aid = c.account().account_id();
         let root_vk_bytes = c.account().root().verifying_key().to_bytes();
-        let dl = c.device_list_with(&others, dl_version, now, DEVICE_LIST_TTL_SECS);
+        let dl = c.device_list_with_retired(
+            &others,
+            &retired,
+            dl_version,
+            now,
+            DEVICE_LIST_TTL_SECS,
+        );
         let dl_obj = SignedObject::sign(dl, c.account().root().signing_key())
             .and_then(|s| s.encode_envelope())
             .map_err(|_| "device list publish failed".to_string())?;
@@ -3472,7 +3594,9 @@ pub(crate) fn publish_identity_with(
             }
             let r = (|| -> Result<(), String> {
                 let mut conn = connect_node(state, &reg.addr)?;
-                let _ = conn.register(&reg.mbox, &reg.read, &reg.ack, &reg.delete);
+                // 端末リスト・プロフィール等の公開をメールボックス登録(PoW あり)より先に行う。
+                // スマホ等での PoW が長引いたり失敗しても、新しい端末の DeviceList が
+                // 確実にノードへ届き、他ユーザーから投稿が見えるようにする。
                 conn.put_object(
                     objkind::ROOT_KEY,
                     &id.aid,
@@ -3505,6 +3629,7 @@ pub(crate) fn publish_identity_with(
                     id.expires,
                 )
                 .map_err(|_| "bundle publish failed".to_string())?;
+                let _ = conn.register(&reg.mbox, &reg.read, &reg.ack, &reg.delete);
                 Ok(())
             })();
             match r {
@@ -7260,22 +7385,29 @@ pub(crate) fn fetch_timeline_core(state: &AppState) -> Result<Vec<PostInfo>, Str
             let mut new_posts: Vec<CachedPost> = Vec::new();
             for r in results.iter() {
                 // 端末リストを取れた著者は、リストから外れた端末(・期限切れのリスト)の
-                // 投稿を手元のキャッシュからも消す(削除された端末の投稿を見せ続けない)。
-                if let Some(valid) = &r.valid_devices {
+                // 投稿を手元のキャッシュからも消す。ただし引退済み端末の許可連番未満の
+                // 過去投稿は残す。ModFlag は現役端末のみを有効とする。
+                if let Some(post_valid) = &r.post_valid_devices {
                     let before = d.timeline.len() + d.feed_cursors.len();
-                    d.timeline
-                        .retain(|p| p.author_hex != r.author_hex || valid.contains(&p.device_hex));
+                    d.timeline.retain(|p| {
+                        p.author_hex != r.author_hex
+                            || post_valid.get(&p.device_hex).is_some_and(|max_ex| {
+                                max_ex.is_none_or(|m| p.device_sequence < m)
+                            })
+                    });
                     // 外れた端末の同期位置も捨てる(再び加わったら最初から同期し直す)。
                     d.feed_cursors
-                        .retain(|c| c.author_hex != r.author_hex || valid.contains(&c.device_hex));
+                        .retain(|c| c.author_hex != r.author_hex || post_valid.contains_key(&c.device_hex));
+                    changed |= d.timeline.len() + d.feed_cursors.len() != before;
+                }
+                if let Some(valid) = &r.valid_devices {
                     // 端末が外れると、その端末が過去に出した ModFlag も集計しない。
                     // 不変オブジェクト自体はノードに残るが、信頼する端末リストに
                     // 載らない署名は新しいものと同じく無効として扱う。
                     let flags_before = d.mod_flags.len();
                     d.mod_flags
                         .retain(|f| f.author_hex != r.author_hex || valid.contains(&f.device_hex));
-                    changed |= d.timeline.len() + d.feed_cursors.len() != before
-                        || d.mod_flags.len() != flags_before;
+                    changed |= d.mod_flags.len() != flags_before;
                 }
                 // 連絡先の端末リストを同期で確かめた最新のものに更新する。
                 // 更新しないと、相手の新しい端末からの通知がいつまでも未信頼の
@@ -7510,9 +7642,11 @@ pub(crate) struct AuthorSync {
     author_hex: String,
     cursors: Vec<FeedCursor>,
     posts: Vec<CachedPost>,
-    /// 端末リストを取得できたときの、有効な端末(16 進)。期限切れなら空。
+    /// 端末リストを取得できたときの、有効な現役端末(16 進)。期限切れなら空。
     /// 取得できなかったら None(手元のキャッシュはそのまま)。
     valid_devices: Option<Vec<String>>,
+    /// 公開投稿の表示を許す端末(現役は None、引退済みは Some(max_sequence_exclusive))。
+    post_valid_devices: Option<std::collections::HashMap<String, Option<u64>>>,
     /// プロフィール(表示名・自己紹介・アバター参照)。取りに行かなかったら None。
     profile: Option<(String, String, String)>,
     /// 期限内の端末リストの項目(自分のアカウントなら、リンク済みの別端末を知るのに使う)。

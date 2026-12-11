@@ -128,6 +128,7 @@ impl Account {
                 pq_encapsulation: pk.pq_encapsulation,
                 added_epoch: now,
             }],
+            retired_devices: Vec::new(),
         }
     }
 
