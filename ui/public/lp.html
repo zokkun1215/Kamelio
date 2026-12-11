@@ -263,7 +263,7 @@
 
       /* Hero */
       .hero {
-        padding: 72px 0 88px;
+        padding: 88px 0 96px;
         border-bottom: 1px solid var(--border);
         background-image: radial-gradient(
           rgba(17, 17, 17, 0.045) 1px,
@@ -273,11 +273,8 @@
         background-position: -1px -1px;
       }
 
-      .hero-grid {
-        display: grid;
-        grid-template-columns: minmax(0, 1.05fr) minmax(0, 0.95fr);
-        gap: 52px;
-        align-items: center;
+      .hero-inner {
+        max-width: 720px;
       }
 
       .hero-index {
@@ -310,10 +307,10 @@
 
       .hero-lead {
         margin: 0 0 28px;
-        font-size: 15px;
+        font-size: 15.5px;
         line-height: 1.85;
         color: var(--text);
-        max-width: 500px;
+        max-width: 600px;
       }
 
       .hero-actions {
@@ -331,179 +328,7 @@
         color: var(--muted);
         padding-top: 18px;
         border-top: 1px solid var(--border);
-        max-width: 500px;
-      }
-
-      /* Faux-OS Window Chrome showing the actual dark kamelio app */
-      .window {
-        background: var(--surface);
-        border: 1px solid var(--border-strong);
-        border-radius: 10px;
-        overflow: hidden;
-        box-shadow: 0 2px 12px rgba(0, 0, 0, 0.04);
-      }
-
-      .window-chrome {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        height: 36px;
-        padding: 0 12px;
-        background: var(--surface);
-        border-bottom: 1px solid var(--border);
-      }
-
-      .window-dots {
-        display: flex;
-        gap: 6px;
-      }
-
-      .window-dots span {
-        width: 9px;
-        height: 9px;
-        border-radius: 50%;
-        background: #dfded9;
-      }
-
-      .window-url {
-        font-family: var(--font-mono);
-        font-size: 11px;
-        color: var(--muted);
-        background: var(--surface-muted);
-        padding: 2px 12px;
-        border-radius: 4px;
-        border: 1px solid var(--border);
-      }
-
-      .window-spacer {
-        width: 39px;
-      }
-
-      /* Authentic kamelio app screen inside the window */
-      .app-screen {
-        background: #0a0b0d;
-        color: #e7e9ea;
-        font-family: var(--font-sans);
-      }
-
-      .app-head {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        padding: 12px 16px;
-        border-bottom: 1px solid #22252a;
-        font-size: 13px;
-        font-weight: 700;
-      }
-
-      .app-head-sub {
-        font-family: var(--font-mono);
-        font-size: 11px;
-        font-weight: 400;
-        color: #8b949e;
-      }
-
-      .app-post {
-        padding: 14px 16px;
-        border-bottom: 1px solid #22252a;
-        display: grid;
-        grid-template-columns: 32px minmax(0, 1fr);
-        gap: 12px;
-      }
-
-      .app-av {
-        width: 32px;
-        height: 32px;
-        border-radius: 50%;
-        background: #1d2025;
-        border: 1px solid #2f3336;
-        color: #cfd3d7;
-        font-family: var(--font-mono);
-        font-size: 12px;
-        font-weight: 600;
-        display: flex;
-        align-items: center;
-        justify-content: center;
-      }
-
-      .app-meta {
-        display: flex;
-        align-items: baseline;
-        gap: 8px;
-        margin-bottom: 3px;
-      }
-
-      .app-name {
-        font-size: 13px;
-        font-weight: 700;
-        color: #f0f2f4;
-      }
-
-      .app-key {
-        font-family: var(--font-mono);
-        font-size: 11px;
-        color: #71767b;
-      }
-
-      .app-text {
-        margin: 0 0 8px;
-        font-size: 13px;
-        line-height: 1.55;
-        color: #d6d9dc;
-      }
-
-      .app-counts {
-        display: flex;
-        gap: 18px;
-        font-family: var(--font-mono);
-        font-size: 11px;
-        color: #71767b;
-      }
-
-      .app-dm {
-        padding: 14px 16px 16px;
-        background: #101216;
-      }
-
-      .app-dm-label {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        font-size: 11px;
-        color: #8b949e;
-        margin-bottom: 10px;
-      }
-
-      .app-dm-label code {
-        font-family: var(--font-mono);
-        color: #9bb8cf;
-      }
-
-      .dm-stack {
-        display: flex;
-        flex-direction: column;
-        gap: 7px;
-      }
-
-      .dm-msg {
-        max-width: 86%;
-        padding: 8px 12px;
-        border-radius: 8px;
-        font-size: 12.5px;
-        line-height: 1.5;
-      }
-
-      .dm-in {
-        align-self: flex-start;
-        background: #1a1d22;
-        border: 1px solid #2b2f36;
-        color: #e2e5e8;
-      }
-
-      .dm-out {
-        align-self: flex-end;
-        background: #e7e9ea;
-        color: #0f1419;
+        max-width: 600px;
       }
 
       /* Editorial Chapters */
@@ -960,11 +785,6 @@
 
       /* Responsive */
       @media (max-width: 920px) {
-        .hero-grid {
-          grid-template-columns: 1fr;
-          gap: 40px;
-        }
-
         .chapter-head,
         .faq-wrap {
           grid-template-columns: 1fr;
@@ -1061,8 +881,8 @@
     <main id="main">
       <!-- Hero -->
       <section class="hero">
-        <div class="container hero-grid">
-          <div>
+        <div class="container">
+          <div class="hero-inner">
             <div class="hero-index">KAMELIO / DECENTRALIZED P2P SNS</div>
             <h1>
               サーバーに預けない SNS。<br />
@@ -1084,74 +904,6 @@
               <span>広告・追跡なし</span>
               <span>·</span>
               <span>Rust 製オープンソース</span>
-            </div>
-          </div>
-
-          <div class="window" aria-label="kamelio の画面イメージ">
-            <div class="window-chrome" aria-hidden="true">
-              <div class="window-dots">
-                <span></span>
-                <span></span>
-                <span></span>
-              </div>
-              <div class="window-url">kamelio.top</div>
-              <div class="window-spacer"></div>
-            </div>
-
-            <div class="app-screen">
-              <div class="app-head">
-                <span>タイムライン</span>
-                <span class="app-head-sub">PQ-E2EE · P2P</span>
-              </div>
-
-              <article class="app-post">
-                <div class="app-av" aria-hidden="true">A</div>
-                <div>
-                  <div class="app-meta">
-                    <span class="app-name">あおい</span>
-                    <span class="app-key">7f3a…9c12 · 2分前</span>
-                  </div>
-                  <p class="app-text">
-                    メールアドレスなしで鍵だけ作って始めた。投稿にも端末の署名が付くので、中継ノードが勝手に書き換えられないのが良い。
-                  </p>
-                  <div class="app-counts">
-                    <span>返信 3</span>
-                    <span>リポスト 12</span>
-                    <span>いいね 48</span>
-                  </div>
-                </div>
-              </article>
-
-              <article class="app-post">
-                <div class="app-av" aria-hidden="true">K</div>
-                <div>
-                  <div class="app-meta">
-                    <span class="app-name">けんた</span>
-                    <span class="app-key">c48e…21b0 · 8分前</span>
-                  </div>
-                  <p class="app-text">
-                    Windows 版の設定で「このアプリをノードにする」を入れたら、ポート開放なしでそのまま Tor ノードとして動き出した。
-                  </p>
-                  <div class="app-counts">
-                    <span>返信 1</span>
-                    <span>リポスト 7</span>
-                    <span>いいね 29</span>
-                  </div>
-                </div>
-              </article>
-
-              <div class="app-dm">
-                <div class="app-dm-label">
-                  <span>エンドツーエンド暗号化 DM</span>
-                  <code>Camellia-256 / ML-KEM-1024</code>
-                </div>
-                <div class="dm-stack">
-                  <div class="dm-msg dm-in">中継ノードの管理者にも中身は見えないの？</div>
-                  <div class="dm-msg dm-out">
-                    見えない。暗号文だけを預かって渡す仕組みなので、復号できるのはお互いの端末だけ。
-                  </div>
-                </div>
-              </div>
             </div>
           </div>
         </div>
