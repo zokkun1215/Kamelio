@@ -112,6 +112,11 @@ export function friendlyError(e: unknown, fallback = "問題が発生しまし�
     "link expired": "リンクの有効期限が切れました。最初からやり直してください",
     "link transfer deposit failed":
       "新しい端末の登録は保存しましたが、転送データを預けられませんでした。自動で再送します",
+    "register failed": "ノードへの一時登録に失敗しました。通信状況を確認してもう一度お試しください",
+    "deposit failed": "ノードへの送信に失敗しました。通信状況を確認してもう一度お試しください",
+    "challenge failed": "ノードへの接続確認に失敗しました。しばらく待ってからもう一度お試しください",
+    "fetch failed": "ノードからの受信に失敗しました。しばらく待ってからもう一度お試しください",
+    "node unreachable": "ノードに接続できませんでした。通信状況を確認してもう一度お試しください",
   };
   if (map[raw]) return map[raw];
   // ネットワーク系のエラーはノードのアドレスなどが前に付くことがあるので、部分一致で探す。

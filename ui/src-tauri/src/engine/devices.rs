@@ -557,6 +557,9 @@ fn link_nodes(state: &AppState) -> Vec<String> {
             out.push(n);
         }
     }
+    // ブラウザ版は .onion に接続できないため、クリアネットのノードを先に試す
+    // (Tor 専用モード時は connect_node がクリアネットを拒否し自動で .onion へ進む)。
+    out.sort_by_key(|a| a.to_ascii_lowercase().contains(".onion:"));
     out
 }
 
@@ -858,6 +861,12 @@ pub fn link_accept_start(code: String, state: tauri::State<AppState>) -> Result<
 
 pub(crate) fn link_accept_start_core(state: &AppState, code: String) -> Result<(), String> {
     let (node, k) = parse_link_code(&code).ok_or("bad link code")?;
+    if cfg!(kamelio_web) && node.to_ascii_lowercase().contains(".onion:") {
+        return Err(
+            "このリンクコードは Tor(.onion)アドレスのためブラウザ版では接続できません。新しい端末で Tor 専用モードをオフにしてコードを再発行するか、デスクトップ版どうしでリンクしてください"
+                .into(),
+        );
+    }
     // コードのノードが手元のネットワークを指すなら、自分で設定したノードに限る
     // (知らない人のコードで手元のネットワークへ接続させない)。
     if !kamelio_delivery::routable_discovered_addr(&node) && !link_nodes(state).contains(&node) {
