@@ -1259,7 +1259,7 @@ fn publish_post_with_impl(
         let target_hex: Vec<String> = targets.iter().map(|a| hex_encode(a)).collect();
         with_app_data(state, |d| {
             d.timeline.insert(0, cached.clone());
-            d.timeline.truncate(MAX_TIMELINE_CACHE);
+            trim_timeline(&mut d.timeline, &cached.author_hex);
             media::remember_own_attachments(d, &atts_of(&refs));
             // 配布と通知が済むまで、投稿そのものを待ち行列に残す(どこにも置けないまま
             // 終わると、手元にしか無い投稿は二度と配られず、通知も出ない)。

@@ -959,11 +959,73 @@ const MAX_FEED_CURSORS: usize =
 /// タイムラインで同期する 1 人あたりの端末数の上限。
 const MAX_DEVICES_PER_AUTHOR: usize = 8;
 /// 手元に保持する投稿の上限(Vault の容量を圧迫しないよう、新しいものから)。
-const MAX_TIMELINE_CACHE: usize = 400;
+const MAX_TIMELINE_CACHE: usize = 800;
+/// 自分の通常投稿・返信のためにタイムライン内で優先保護する最低枠。
+/// 他アカウントの投稿・いいね・リポストが流れても自分の古い返信が押し出されないようにする。
+const MAX_OWN_TIMELINE_RESERVE: usize = 250;
 /// 相手を探すときだけ使うノードの保持上限。
 const MAX_LOOKUP_NODES: usize = 16;
 /// 手元に保持する投稿本文の合計の上限(バイト)。
-const MAX_TIMELINE_BYTES: usize = 1024 * 1024;
+const MAX_TIMELINE_BYTES: usize = 2 * 1024 * 1024;
+
+/// タイムラインを新しい順に並べ、自分の投稿・返信を優先保護しながら上限内に収める。
+pub(crate) fn trim_timeline(timeline: &mut Vec<CachedPost>, self_hex: &str) {
+    let is_own_post = |p: &CachedPost| -> bool {
+        if p.author_hex != self_hex {
+            return false;
+        }
+        let pure_reaction = p.body.is_empty()
+            && p.refs.iter().any(|r| {
+                r.starts_with("lk:")
+                    || r.starts_with("ul:")
+                    || r.starts_with("rp:")
+                    || r.starts_with("ur:")
+                    || r.starts_with("dl:")
+                    || r.starts_with("vt:")
+            });
+        !pure_reaction
+    };
+    timeline.sort_by_key(|p| std::cmp::Reverse(p.at));
+    if timeline.len() > MAX_TIMELINE_CACHE {
+        let mut keep = vec![false; timeline.len()];
+        let mut kept = 0usize;
+        let mut own_kept = 0usize;
+        for (i, p) in timeline.iter().enumerate() {
+            if own_kept < MAX_OWN_TIMELINE_RESERVE && is_own_post(p) {
+                keep[i] = true;
+                own_kept += 1;
+                kept += 1;
+            }
+        }
+        for (i, flag) in keep.iter_mut().enumerate() {
+            if kept >= MAX_TIMELINE_CACHE {
+                break;
+            }
+            if !*flag {
+                *flag = true;
+                kept += 1;
+            }
+            let _ = i;
+        }
+        let mut idx = 0usize;
+        timeline.retain(|_| {
+            let ok = keep[idx];
+            idx += 1;
+            ok
+        });
+    }
+    // Vault の容量(16 MiB)を圧迫しないよう、本文の合計でも上限を設ける。
+    let mut total = 0usize;
+    let mut cut = timeline.len();
+    for (i, p) in timeline.iter().enumerate() {
+        total += p.body.len() + p.refs.iter().map(|r| r.len()).sum::<usize>();
+        if total > MAX_TIMELINE_BYTES {
+            cut = i;
+            break;
+        }
+    }
+    timeline.truncate(cut);
+}
 /// ブロックの保持上限。
 const MAX_BLOCKED: usize = 1000;
 /// 保存する表示名・自己紹介の上限(文字数)。
@@ -7399,8 +7461,12 @@ pub(crate) fn fetch_timeline_core(state: &AppState) -> Result<Vec<PostInfo>, Str
                 // 過去投稿は残す。ModFlag は現役端末のみを有効とする。
                 if let Some(post_valid) = &r.post_valid_devices {
                     let before = d.timeline.len() + d.feed_cursors.len();
+                    let keep_own_device = !d.device_revoked;
                     d.timeline.retain(|p| {
                         p.author_hex != r.author_hex
+                            || (keep_own_device
+                                && p.author_hex == self_hex
+                                && p.device_hex == own_dev_hex)
                             || post_valid.get(&p.device_hex).is_some_and(|max_ex| {
                                 max_ex.is_none_or(|m| p.device_sequence < m)
                             })
@@ -7554,19 +7620,7 @@ pub(crate) fn fetch_timeline_core(state: &AppState) -> Result<Vec<PostInfo>, Str
                     .filter(|h| !d.blocked.contains(h))
                     .collect();
                 d.timeline.retain(|p| keep.contains(&p.author_hex));
-                d.timeline.sort_by_key(|p| std::cmp::Reverse(p.at));
-                d.timeline.truncate(MAX_TIMELINE_CACHE);
-                // Vault の容量(16 MiB)を圧迫しないよう、本文の合計でも上限を設ける。
-                let mut total = 0usize;
-                let mut cut = d.timeline.len();
-                for (i, p) in d.timeline.iter().enumerate() {
-                    total += p.body.len() + p.refs.iter().map(|r| r.len()).sum::<usize>();
-                    if total > MAX_TIMELINE_BYTES {
-                        cut = i;
-                        break;
-                    }
-                }
-                d.timeline.truncate(cut);
+                trim_timeline(&mut d.timeline, &self_hex);
                 // フォローを外した著者のフラグは信頼集合から外れるので保持しない。
                 // アカウントごと・全体の両方で有界化し、新しいものを残す。
                 let trusted: std::collections::HashSet<String> = d
@@ -9183,5 +9237,54 @@ mod tests {
         let before = app_data_to_cbor(&d).len();
         enforce_cbor_budget(&mut d);
         assert_eq!(app_data_to_cbor(&d).len(), before);
+    }
+
+    #[test]
+    fn trim_timeline_preserves_own_replies_under_flood() {
+        let self_hex = "a".repeat(64);
+        let peer_hex = "b".repeat(64);
+        let mut tl = Vec::new();
+        // 自分の古い返信を 10 件入れる。
+        for i in 0..10u64 {
+            tl.push(CachedPost {
+                id: format!("own-reply-{i}"),
+                author_hex: self_hex.clone(),
+                device_hex: "1".repeat(32),
+                body: format!("my reply {i}"),
+                at: 100 + i,
+                created_at: 100 + i,
+                key_seq: i,
+                device_sequence: i,
+                refs: vec![format!("re:{peer_hex}.{}.0.target", "2".repeat(32))],
+                cw: None,
+                poll: None,
+                poll_known: true,
+            });
+        }
+        // 他アカウントの新しい投稿を上限超え(MAX_TIMELINE_CACHE + 200 件)流し込む。
+        for i in 0..(MAX_TIMELINE_CACHE as u64 + 200) {
+            tl.push(CachedPost {
+                id: format!("peer-post-{i}"),
+                author_hex: peer_hex.clone(),
+                device_hex: "2".repeat(32),
+                body: format!("peer {i}"),
+                at: 10_000 + i,
+                created_at: 10_000 + i,
+                key_seq: i,
+                device_sequence: i,
+                refs: Vec::new(),
+                cw: None,
+                poll: None,
+                poll_known: true,
+            });
+        }
+        trim_timeline(&mut tl, &self_hex);
+        assert_eq!(tl.len(), MAX_TIMELINE_CACHE);
+        for i in 0..10u64 {
+            assert!(
+                tl.iter().any(|p| p.id == format!("own-reply-{i}")),
+                "own reply {i} should be preserved"
+            );
+        }
     }
 }

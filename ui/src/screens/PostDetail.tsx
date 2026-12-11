@@ -74,7 +74,6 @@ export function PostDetailScreen() {
       })
       .catch((e) => {
         logFailure("getReplies")(e);
-        if (alive()) setReplies([]);
       });
     return () => {
       reqRef.current += 1;
