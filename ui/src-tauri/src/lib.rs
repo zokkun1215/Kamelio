@@ -202,6 +202,7 @@ pub fn run() {
             restore_account,
             unlock,
             lock_app,
+            logout_account,
             abandon_onboarding,
             export_recovery_phrase,
             reveal_recovery_phrase,

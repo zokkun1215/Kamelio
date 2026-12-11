@@ -923,6 +923,10 @@ fn lock_app(state: tauri::State<AppState>) {
 /// ロックの本体(自動ロックのタイマからも呼ぶ)。
 pub(crate) fn lock_app_core(state: &AppState) {
     let _guard = state.persist_lock.lock();
+    clear_unlocked_state_locked(state);
+}
+
+fn clear_unlocked_state_locked(state: &AppState) {
     bump_session(state);
     clear_session_caches(state);
     if let Ok(mut c) = state.client.lock() {
@@ -943,4 +947,58 @@ pub(crate) fn lock_app_core(state: &AppState) {
     if let Ok(mut d) = state.app_data.lock() {
         *d = engine::AppData::new();
     }
+}
+
+/// ログアウト: パスワードを確かめたうえで、現在アクティブなアカウントの Vault を
+/// この端末から削除し、メモリ上の秘密もすべて破棄する。
+/// 戻り値は「この端末に他のアカウントが残っているか」(true ならロック画面、false なら初期画面へ)。
+#[tauri::command(async)]
+fn logout_account(password: String, state: tauri::State<AppState>) -> Result<bool, String> {
+    logout_account_core(&state, password)
+}
+
+pub(crate) fn logout_account_core(state: &AppState, password: String) -> Result<bool, String> {
+    let password = Zeroizing::new(password);
+    ensure_single_instance(state)?;
+    let _guard = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
+    {
+        let stored = state.password.lock().map_err(|_| "lock poisoned")?;
+        let stored = stored.as_ref().ok_or("locked")?;
+        let (a, b) = (stored.as_bytes(), password.as_bytes());
+        let mut diff = (a.len() != b.len()) as u8;
+        for (x, y) in a.iter().zip(b.iter()) {
+            diff |= x ^ y;
+        }
+        if diff != 0 {
+            return Err("wrong password".into());
+        }
+    }
+    let path = active_vault_path(state);
+    match platform::remove(&path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err("reset failed".into()),
+    }
+    clear_unlocked_state_locked(state);
+    let entries = read_registry(&state.vault_dir);
+    let remaining: Vec<AccountEntry> = if let Some(file) = path.file_name().and_then(|f| f.to_str()) {
+        entries.into_iter().filter(|e| e.file != file).collect()
+    } else {
+        entries
+    };
+    write_registry(&state.vault_dir, &remaining);
+    let next_file = remaining
+        .first()
+        .map(|e| e.file.clone())
+        .unwrap_or_else(|| "kamelio-vault.bin".to_string());
+    if remaining.is_empty() {
+        let _ = platform::remove(&state.vault_dir.join("active-account"));
+    } else {
+        write_active_file(&state.vault_dir, &next_file);
+    }
+    if let Ok(mut vp) = state.vault_path.lock() {
+        *vp = state.vault_dir.join(next_file);
+    }
+    platform::remove_stale_temp_files(&state.vault_dir, std::time::Duration::ZERO);
+    Ok(!remaining.is_empty())
 }

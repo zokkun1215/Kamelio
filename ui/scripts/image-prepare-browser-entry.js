@@ -239,7 +239,7 @@ async function hugeGifMediaCase() {
     error = e;
   }
   assert(error, "GIF with a 65535x65535 logical screen was accepted through prepareMedia");
-  assert(String(error.message).includes("GIF の画面サイズが大きすぎます"), `unexpected error: ${error.message}`);
+  assert(String(error.message).includes("GIF の画像サイズが大きすぎます"), `unexpected error: ${error.message}`);
   return { name: "huge-gif-media-rejected", width: 65535, height: 65535 };
 }
 
@@ -257,7 +257,7 @@ async function hugeGifWrongMimeCase() {
     error = e;
   }
   assert(error, "GIF bytes with a non-GIF MIME type bypassed the logical-screen limit");
-  assert(String(error.message).includes("GIF の画面サイズが大きすぎます"), `unexpected error: ${error.message}`);
+  assert(String(error.message).includes("GIF の画像サイズが大きすぎます"), `unexpected error: ${error.message}`);
   return { name: "huge-gif-wrong-mime-rejected", width: 65535, height: 65535 };
 }
 

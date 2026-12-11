@@ -502,7 +502,7 @@ export async function prepareMedia(file: File): Promise<string> {
     throw new Error("動画は添付できません。画像を選んでください");
   }
   // 上限は内容の sniff に従う。ファイル拡張子や MIME を偽っても、実体が GIF なら
-  // デコード時の画面サイズ上限を回避できないようにする。
+  // デコード時の画像サイズ上限を回避できないようにする。
   const meta = await readMetadata(file);
   if (meta?.format === "gif" && (meta.width > MAX_GIF_DIM || meta.height > MAX_GIF_DIM)) {
     throw new Error(GIF_OVERSIZE_ERROR);

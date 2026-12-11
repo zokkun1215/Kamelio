@@ -4180,14 +4180,13 @@ fn push_post_notif(d: &mut AppData, kind: &str, p: &CachedPost, n: Notif) {
     if d.notifications.iter().any(|x| x.id == n.id) {
         return;
     }
-    // 0.1.x 以前の旧形式 id ("{kind}:{post_id}") で既に同じ著者からの通知があれば、
-    // id だけ新形式へ移行して再通知・未読化を防ぐ(actor_hex 一致を要求するので他人の
-    // 通知を潰せない)。
+    // 0.1.x 以前の旧形式 id ("{kind}:{post_id}") で既に同じ投稿・同じ著者からの通知があれば、
+    // id だけ新形式へ移行して再通知・未読化を防ぐ(post_key と actor_hex の両一致を要求する)。
     let legacy_id = format!("{kind}:{}", p.id);
     if let Some(existing) = d
         .notifications
         .iter_mut()
-        .find(|x| x.id == legacy_id && x.actor_hex == p.author_hex)
+        .find(|x| x.id == legacy_id && x.actor_hex == p.author_hex && x.post_key == n.post_key)
     {
         existing.id = n.id;
         return;
@@ -5182,6 +5181,20 @@ mod tests {
         let eve_reply = post("r1", &eve, "別の返信", 2000, vec![format!("re:{target}")]);
         notify_from_posts(&mut d, &me, &[eve_reply]);
         assert_eq!(d.notifications.len(), 2);
+
+        // 同一著者の別端末(post_key が異なる)が未移行の旧形式 id と同じ post_id で返信しても衝突しない。
+        d.notifications.push(Notif {
+            id: "reply:r2".into(),
+            kind: "reply".into(),
+            actor_hex: alice.clone(),
+            post_key: format!("{alice}.{}.1.r2", "aa".repeat(16)),
+            text: "旧端末の返信".into(),
+            at: 1500,
+        });
+        let mut alice_other_dev = post("r2", &alice, "別端末の返信", 2500, vec![format!("re:{target}")]);
+        alice_other_dev.device_hex = "bb".repeat(16);
+        notify_from_posts(&mut d, &me, &[alice_other_dev]);
+        assert_eq!(d.notifications.len(), 4);
     }
 
     #[test]

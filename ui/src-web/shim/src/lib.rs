@@ -98,12 +98,12 @@ extern "C" {
 }
 
 pub trait Emitter {
-    fn emit<S: serde::Serialize>(&self, event: &str, payload: S) -> Result<(), ()>;
+    fn emit<S: serde::Serialize>(&self, event: &str, payload: S) -> Result<(), serde_json::Error>;
 }
 
 impl Emitter for AppHandle {
-    fn emit<S: serde::Serialize>(&self, event: &str, payload: S) -> Result<(), ()> {
-        let json = serde_json::to_string(&payload).map_err(|_| ())?;
+    fn emit<S: serde::Serialize>(&self, event: &str, payload: S) -> Result<(), serde_json::Error> {
+        let json = serde_json::to_string(&payload)?;
         host_emit(event, &json);
         Ok(())
     }

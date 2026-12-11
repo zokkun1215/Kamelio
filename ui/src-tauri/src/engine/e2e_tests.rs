@@ -3542,3 +3542,34 @@ fn e2e_device_link_labels_and_rename() {
     assert_eq!(a.state.app_data.lock().unwrap().own_devices[0].label, "サブノート");
     assert!(devices::rename_device_core(&a.state, "00".repeat(16), "x".into()).is_err());
 }
+
+#[test]
+fn logout_account_verifies_password_and_removes_active_vault() {
+    let node = start_node();
+    let d = device("logout-test", &node);
+    let _hex = create_account(&d, &node, "Alice");
+    let vault_path = d.state.vault_path.lock().unwrap().clone();
+    assert!(vault_path.exists());
+
+    // パスワードが違うと拒否され、セッションと Vault は維持される。
+    assert_eq!(
+        crate::logout_account_core(&d.state, "wrong-password".into()).unwrap_err(),
+        "wrong password"
+    );
+    assert!(vault_path.exists());
+    assert!(d.state.client.lock().unwrap().is_some());
+
+    // 正しいパスワードでログアウトすると Vault が削除され、メモリ上の秘密も消え、残アカウントなし(false)を返す。
+    let has_remaining = crate::logout_account_core(&d.state, PASSWORD.into()).unwrap();
+    assert!(!has_remaining);
+    assert!(!vault_path.exists());
+    assert!(d.state.client.lock().unwrap().is_none());
+    assert!(d.state.password.lock().unwrap().is_none());
+    assert!(d.state.entropy.lock().unwrap().is_none());
+
+    // ロック済み状態では "locked" を返す。
+    assert_eq!(
+        crate::logout_account_core(&d.state, PASSWORD.into()).unwrap_err(),
+        "locked"
+    );
+}

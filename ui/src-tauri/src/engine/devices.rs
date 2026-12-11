@@ -184,7 +184,7 @@ pub fn list_devices(state: tauri::State<AppState>) -> Result<DevicesView, String
 }
 
 /// この端末またはリンク済み端末の表示名を変更する(手元の Vault のみ。ネットワークには送らない)。
-#[tauri::command]
+#[tauri::command(async)]
 pub fn rename_device(
     device: String,
     label: String,
@@ -200,10 +200,10 @@ pub(crate) fn rename_device_core(
 ) -> Result<(), String> {
     let hex = device.trim().to_ascii_lowercase();
     let clean = sanitize_device_label(&label);
+    let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
     let own = with_client(state, |c| {
         Ok(hex_encode(&c.account().device().device_id()))
     })?;
-    let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
     with_app_data(state, |d| {
         if hex == own {
             d.this_device_label = clean;
@@ -656,7 +656,12 @@ pub(crate) fn link_join_finish_core(state: &AppState, password: String) -> Resul
         let a_vk =
             HybridVerifyingKey::from_bytes(js.acceptor_vk.as_deref().ok_or("link not ready")?)
                 .map_err(|_| "bad link".to_string())?;
-        let v = kamelio_cbor::decode(transfer).map_err(|_| "bad link".to_string())?;
+        let v = kamelio_cbor::decode_secret_with_limits(
+            transfer,
+            kamelio_core::vault::MAX_PAYLOAD_LEN,
+            64,
+        )
+        .map_err(|_| "bad link".to_string())?;
         if v.get_uint("v") != Some(1) {
             return Err("bad link".into());
         }
@@ -933,8 +938,8 @@ fn transfer_app_data(d: &AppData, this_device: OwnDevice) -> Zeroizing<Vec<u8>> 
     t.sender_map = d.sender_map.clone();
     t.mod_list_subscriptions = d.mod_list_subscriptions.clone();
     t.mod_list_states = d.mod_list_states.clone();
-    t.mod_list_published_seq = d.mod_list_published_seq;
-    t.mod_list_pending_publish = d.mod_list_pending_publish;
+    // 自分の ModList 本体(Client.own_mod_list)は転送しないため、公開済み版や
+    // 未公開フラグは引き継がない(空の ModList でノード上を上書きする事故を防ぐ)。
     t.my_like_ops = d.my_like_ops.clone();
     t.my_repost_ops = d.my_repost_ops.clone();
     // 投票の操作と削除の記録も転送する。無いと新しい端末では取消し済みの
@@ -947,7 +952,9 @@ fn transfer_app_data(d: &AppData, this_device: OwnDevice) -> Zeroizing<Vec<u8>> 
     t.own_attachments = d.own_attachments.clone();
     t.revoked_devices = d.revoked_devices.clone();
     t.own_devices = d.own_devices.clone();
-    t.own_devices.push(this_device);
+    t.own_devices.retain(|o| o.device_hex != this_device.device_hex);
+    t.own_devices.truncate(kamelio_client::social::MAX_LINKED_DEVICES.saturating_sub(2));
+    t.own_devices.insert(0, this_device);
     t.messages = d.messages.clone();
     // 上限に収まるまで落とす。ネットワークから学び直せる情報(削除記録・購読モデレーション状態・
     // フォロワー)を先に落とし、利用者の設定・連絡先・DM 履歴・ブックマークを守る。
@@ -972,6 +979,10 @@ fn transfer_app_data(d: &AppData, this_device: OwnDevice) -> Zeroizing<Vec<u8>> 
             t.messages.drain(..drop);
         } else if !t.bookmarks.is_empty() {
             t.bookmarks.clear();
+        } else if !t.own_attachments.is_empty() {
+            t.own_attachments.clear();
+        } else if !t.lists.is_empty() {
+            t.lists.clear();
         } else {
             t.my_like_ops.clear();
             t.my_repost_ops.clear();
@@ -1020,6 +1031,9 @@ pub(crate) fn link_accept_confirm_core_with(
     let (node, k, gen) = {
         let g = state.link_accept.lock().map_err(|_| "lock poisoned")?;
         let a = g.as_ref().ok_or("no link in progress")?;
+        if now().saturating_sub(a.started) > LINK_TTL_SECS {
+            return Err("link expired".into());
+        }
         if a.code.is_none() {
             return Err("link not ready".into());
         }
@@ -1036,11 +1050,12 @@ pub(crate) fn link_accept_confirm_core_with(
         .as_ref()
         .map(|e| Zeroizing::new(**e))
         .ok_or("locked")?;
-    let (blob, new_entry) = {
+    let (blob, new_entry, peer_label) = {
         let mut g = state.link_accept.lock().map_err(|_| "lock poisoned")?;
         let a = g.as_mut().ok_or("no link in progress")?;
+        let label = a.peer_label.clone();
         if let Some(t) = &a.transfer_blob {
-            t.clone()
+            (t.0.clone(), t.1.clone(), label)
         } else {
             let qr = a.qr.clone().ok_or("link not ready")?;
             let (transfer, this_device) = with_client(state, |c| {
@@ -1096,12 +1111,8 @@ pub(crate) fn link_accept_confirm_core_with(
             };
             let t = (rdv_seal(&k, "a2j", 1, &sealed)?, new_entry);
             a.transfer_blob = Some(t.clone());
-            t
+            (t.0, t.1, label)
         }
-    };
-    let peer_label = {
-        let g = state.link_accept.lock().map_err(|_| "lock poisoned")?;
-        g.as_ref().map(|a| a.peer_label.clone()).unwrap_or_default()
     };
     let mj = rdv_master(&k, "j")?;
     let device_hex = hex_encode(&new_entry.device_id);
@@ -1116,6 +1127,10 @@ pub(crate) fn link_accept_confirm_core_with(
         with_app_data(state, |d| {
             if d.device_revoked {
                 return Err("device revoked".to_string());
+            }
+            let already = d.own_devices.iter().any(|o| o.device_hex == device_hex);
+            if !already && d.own_devices.len() + 1 >= kamelio_client::social::MAX_LINKED_DEVICES {
+                return Err("リンクできる端末の上限(5 台)に達しています".to_string());
             }
             d.revoked_devices.retain(|r| *r != device_hex);
             d.own_devices.retain(|o| o.device_hex != device_hex);
@@ -1430,6 +1445,17 @@ mod tests {
     #[test]
     fn sanitize_device_label_strips_control_and_caps_length() {
         assert_eq!(sanitize_device_label("  自宅PC\n\t\x07  "), "自宅PC");
+        // BiDi 制御・行区切り・BOM も除外される。
+        assert_eq!(
+            sanitize_device_label("abc\u{202E}def\u{2028}ghi\u{FEFF}"),
+            "abcdefghi"
+        );
+        // 切り詰め末尾の空白も残らない。
+        let padded = format!("{}   extra", "a".repeat(MAX_DEVICE_LABEL_CHARS - 2));
+        assert_eq!(
+            sanitize_device_label(&padded),
+            "a".repeat(MAX_DEVICE_LABEL_CHARS - 2)
+        );
         let long = "あ".repeat(60);
         let clean = sanitize_device_label(&long);
         assert_eq!(clean.chars().count(), MAX_DEVICE_LABEL_CHARS);
@@ -1483,9 +1509,19 @@ mod tests {
             }],
         }];
         d.mod_list_subscriptions = vec!["ef".repeat(32)];
+        d.mod_list_published_seq = 7;
+        d.mod_list_pending_publish = true;
         d.this_device_label = "メインPC".into();
-
+        // 既存の own_devices が上限付近でも this_device が先頭に重複なく残ること。
         let this_dev = entry(9);
+        d.own_devices = vec![
+            own_of(&entry(10), 100),
+            own_of(&entry(11), 101),
+            own_of(&entry(12), 102),
+            own_of(&entry(13), 103),
+            own_of(&this_dev, 104),
+        ];
+
         let bytes = transfer_app_data(&d, own_of_with_label(&this_dev, 500, d.this_device_label.clone()));
         let decoded = app_data_from_cbor(&bytes);
 
@@ -1506,7 +1542,14 @@ mod tests {
         assert_eq!(decoded.lists.len(), 1);
         assert_eq!(decoded.lists[0].name, "ニュース");
         assert_eq!(decoded.mod_list_subscriptions, vec!["ef".repeat(32)]);
-        assert_eq!(decoded.own_devices.len(), 1);
+        // 自分の ModList 公開状態は引き継がない(空 ModList での上書き防止)。
+        assert_eq!(decoded.mod_list_published_seq, 0);
+        assert!(!decoded.mod_list_pending_publish);
+        assert_eq!(
+            decoded.own_devices.len(),
+            kamelio_client::social::MAX_LINKED_DEVICES - 1
+        );
+        assert_eq!(decoded.own_devices[0].device_hex, hex_encode(&this_dev.device_id));
         assert_eq!(decoded.own_devices[0].label, "メインPC");
     }
 }

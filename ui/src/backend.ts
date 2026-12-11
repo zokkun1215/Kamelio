@@ -136,6 +136,14 @@ export async function switchAccount(file: string, password: string): Promise<voi
   if (inTauri()) await invoke("switch_account", { file, password });
 }
 
+/// 現在のアカウントからログアウトし、この端末の Vault を削除する。
+/// 他アカウントが残っていれば true、残っていなければ false を返す。
+export async function logoutAccount(password: string): Promise<boolean> {
+  if (inTauri()) return invoke<boolean>("logout_account", { password });
+  if (password.length < 8) throw "wrong password";
+  return false;
+}
+
 // ---------------------------------------------------------------------------
 // 自分のプロフィール
 // ---------------------------------------------------------------------------

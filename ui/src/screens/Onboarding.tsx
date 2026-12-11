@@ -136,6 +136,8 @@ export function OnboardingScreen() {
   const [linkMatched, setLinkMatched] = React.useState(false);
   const [linkCopied, setLinkCopied] = React.useState(false);
   const [nowSec, setNowSec] = React.useState(() => Math.floor(Date.now() / 1000));
+  const linkReqIdRef = React.useRef(0);
+  const copyTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
   const [verifyInput, setVerifyInput] = React.useState<Record<number, string>>({});
   const [error, setError] = React.useState("");
   const [busy, setBusy] = React.useState(false);
@@ -184,6 +186,12 @@ export function OnboardingScreen() {
       setExportState("idle");
       setExportError("");
       // ホスト側に残っている作成途中のアカウント・リンクの手続きも破棄する。
+      linkReqIdRef.current += 1;
+      setBusy(false);
+      if (copyTimerRef.current) {
+        clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
       void abandonOnboarding().catch(logFailure("abandonOnboarding"));
       void linkJoinCancel().catch(logFailure("linkJoinCancel"));
       setLinkCode("");
@@ -194,8 +202,19 @@ export function OnboardingScreen() {
     setStep(s);
   };
 
+  React.useEffect(() => {
+    return () => {
+      linkReqIdRef.current += 1;
+      if (copyTimerRef.current) {
+        clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, []);
+
   // リンク画面を開く(端末名を確認してからコードを発行する)。
   const openLinkStep = () => {
+    linkReqIdRef.current += 1;
     setMode("link");
     setError("");
     setLinkCode("");
@@ -207,6 +226,8 @@ export function OnboardingScreen() {
 
   // リンクの手続きを始め、既存の端末に入力してもらうコードを得る。
   const beginLink = async () => {
+    if (busy) return;
+    const reqId = ++linkReqIdRef.current;
     setBusy(true);
     setError("");
     try {
@@ -216,33 +237,63 @@ export function OnboardingScreen() {
       const startedNow = Math.floor(Date.now() / 1000);
       setNowSec(startedNow);
       const issued = await linkJoinStart(linkLabel.trim() || undefined);
+      if (reqId !== linkReqIdRef.current) {
+        void linkJoinCancel().catch(logFailure("linkJoinCancel"));
+        return;
+      }
       setLinkCode(issued);
       setLinkStatus({ phase: "waiting", code: [], expires_at: startedNow + 1800, peer_label: "" });
       setStep("link");
     } catch (e) {
-      setError(friendlyError(e));
+      if (reqId === linkReqIdRef.current) {
+        setError(friendlyError(e));
+      }
     } finally {
-      setBusy(false);
+      if (reqId === linkReqIdRef.current) {
+        setBusy(false);
+      }
     }
   };
 
-  // 有効期限カウントダウン表示のため 1 秒ごとに現在時刻を更新する。
+  // 有効期限カウントダウン表示のため 1 秒ごとに現在時刻を更新し、期限到達時は expired へ遷移する。
   React.useEffect(() => {
     if (step !== "link" || !linkCode || !linkStatus?.expires_at) return;
-    if (linkStatus.phase === "expired" || linkStatus.phase === "done") return;
-    const t = setInterval(() => setNowSec(Math.floor(Date.now() / 1000)), 1000);
+    if (linkStatus.phase === "expired" || linkStatus.phase === "done" || linkStatus.phase === "ready") return;
+    const t = setInterval(() => {
+      const cur = Math.floor(Date.now() / 1000);
+      setNowSec(cur);
+      if (cur >= linkStatus.expires_at) {
+        setLinkStatus((prev) =>
+          prev && (prev.phase === "waiting" || prev.phase === "verify")
+            ? { ...prev, phase: "expired", expires_at: 0 }
+            : prev,
+        );
+      }
+    }, 1000);
     return () => clearInterval(t);
   }, [step, linkCode, linkStatus?.expires_at, linkStatus?.phase]);
 
-  // 既存の端末からの応答を数秒ごとに確かめる。
+  // 既存の端末からの応答を数秒ごとに確かめる(多重実行を防ぎ、成功時は一時エラーを消す)。
   React.useEffect(() => {
     if (step !== "link" || !linkCode) return;
     if (linkStatus?.phase === "ready" || linkStatus?.phase === "expired") return;
     let alive = true;
+    let inFlight = false;
     const t = setInterval(() => {
+      if (inFlight) return;
+      inFlight = true;
       linkJoinPoll()
-        .then((st) => alive && setLinkStatus(st))
-        .catch((e) => alive && setError(friendlyError(e)));
+        .then((st) => {
+          if (!alive) return;
+          setError("");
+          setLinkStatus(st);
+        })
+        .catch((e) => {
+          if (alive) setError(friendlyError(e));
+        })
+        .finally(() => {
+          inFlight = false;
+        });
     }, 3000);
     return () => {
       alive = false;
@@ -255,7 +306,11 @@ export function OnboardingScreen() {
       await navigator.clipboard.writeText(linkCode);
       setError("");
       setLinkCopied(true);
-      setTimeout(() => setLinkCopied(false), 2500);
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => {
+        copyTimerRef.current = null;
+        setLinkCopied(false);
+      }, 2500);
     } catch {
       setError("コピーできませんでした。表示されたコードを手で入力してください");
     }
@@ -367,6 +422,7 @@ export function OnboardingScreen() {
               <Button
                 variant="secondary"
                 style={{ height: 44 }}
+                disabled={busy}
                 onClick={() => {
                   setMode("restore");
                   go("restore");
@@ -607,6 +663,9 @@ export function OnboardingScreen() {
                     placeholder="例: 自宅 PC / スマホ / ブラウザ"
                     value={linkLabel}
                     onChange={(e) => setLinkLabel(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && (e.nativeEvent.isComposing || e.keyCode === 229)) e.preventDefault();
+                    }}
                     autoFocus
                   />
                   <div style={{ color: "var(--text-secondary)", fontSize: 12, marginTop: 4 }}>

@@ -135,6 +135,24 @@ function penaltyScore(grid: number[][]): number {
       }
     }
   }
+  // Rule 3: finder-like 1:1:3:1:1 patterns (10111010000 or 00001011101)
+  const isFinderLike = (a: number[]) =>
+    (a[0] === 1 && a[1] === 0 && a[2] === 1 && a[3] === 1 && a[4] === 1 && a[5] === 0 && a[6] === 1 && a[7] === 0 && a[8] === 0 && a[9] === 0 && a[10] === 0) ||
+    (a[0] === 0 && a[1] === 0 && a[2] === 0 && a[3] === 0 && a[4] === 1 && a[5] === 0 && a[6] === 1 && a[7] === 1 && a[8] === 1 && a[9] === 0 && a[10] === 1);
+  for (let r = 0; r < n; r++) {
+    for (let c = 0; c <= n - 11; c++) {
+      if (isFinderLike(grid[r].slice(c, c + 11))) score += 40;
+    }
+  }
+  for (let c = 0; c < n; c++) {
+    for (let r = 0; r <= n - 11; r++) {
+      const col = [
+        grid[r][c], grid[r + 1][c], grid[r + 2][c], grid[r + 3][c], grid[r + 4][c],
+        grid[r + 5][c], grid[r + 6][c], grid[r + 7][c], grid[r + 8][c], grid[r + 9][c], grid[r + 10][c],
+      ];
+      if (isFinderLike(col)) score += 40;
+    }
+  }
   // Rule 4: balance
   let dark = 0;
   for (let r = 0; r < n; r++) {
@@ -246,10 +264,14 @@ export function encodeQrMatrix(text: string): boolean[][] | null {
     setFunc(i, 6, i % 2 === 0);
   }
 
-  // アライメントパターン
+  // アライメントパターン(ファインダー領域と重なる 3 隅のみ除外。タイミングパターン上の (6, mid)/(mid, 6) は配置する)
   for (const ar of spec.align) {
     for (const ac of spec.align) {
-      if (isFunc[ar][ac]) continue;
+      const inFinder =
+        (ar < 9 && ac < 9) ||
+        (ar < 9 && ac >= n - 8) ||
+        (ar >= n - 8 && ac < 9);
+      if (inFinder) continue;
       for (let dr = -2; dr <= 2; dr++) {
         for (let dc = -2; dc <= 2; dc++) {
           const dark = Math.abs(dr) === 2 || Math.abs(dc) === 2 || (dr === 0 && dc === 0);
@@ -337,7 +359,7 @@ export function QrCodeSvg({ value, size = 196, label = "QR コード" }: { value
   const matrix = React.useMemo(() => (value ? encodeQrMatrix(value) : null), [value]);
   if (!matrix) return null;
   const n = matrix.length;
-  const quiet = 3;
+  const quiet = 4;
   const total = n + quiet * 2;
   const rects: string[] = [];
   for (let r = 0; r < n; r++) {
@@ -432,10 +454,30 @@ export function QrCameraScanner({
       onErrorRef.current("この環境ではカメラからの QR 読み取りに対応していません");
       return;
     }
+    let detector: BarcodeDetectorLike;
+    try {
+      detector = new Ctor({ formats: ["qr_code"] });
+    } catch {
+      onErrorRef.current("この環境ではカメラからの QR 読み取りに対応していません");
+      return;
+    }
     let alive = true;
+    let detecting = false;
     let stream: MediaStream | null = null;
     let timer: ReturnType<typeof setInterval> | null = null;
-    const detector = new Ctor({ formats: ["qr_code"] });
+    const stopAll = () => {
+      if (timer) {
+        clearInterval(timer);
+        timer = null;
+      }
+      if (stream) {
+        stream.getTracks().forEach((t) => t.stop());
+        stream = null;
+      }
+      if (videoRef.current) {
+        videoRef.current.srcObject = null;
+      }
+    };
 
     navigator.mediaDevices
       .getUserMedia({ video: { facingMode: "environment" }, audio: false })
@@ -452,7 +494,8 @@ export function QrCameraScanner({
         }
         timer = setInterval(() => {
           const el = videoRef.current;
-          if (!alive || !el || el.readyState < 2) return;
+          if (!alive || detecting || !el || el.readyState < 2) return;
+          detecting = true;
           detector
             .detect(el)
             .then((codes) => {
@@ -460,10 +503,14 @@ export function QrCameraScanner({
               const hit = codes.find((c) => c.rawValue && c.rawValue.trim());
               if (hit?.rawValue) {
                 alive = false;
+                stopAll();
                 onDetectedRef.current(hit.rawValue.trim());
               }
             })
-            .catch(() => {});
+            .catch(() => {})
+            .finally(() => {
+              detecting = false;
+            });
         }, 350);
       })
       .catch(() => {
@@ -474,8 +521,7 @@ export function QrCameraScanner({
 
     return () => {
       alive = false;
-      if (timer) clearInterval(timer);
-      if (stream) stream.getTracks().forEach((t) => t.stop());
+      stopAll();
     };
   }, []);
 

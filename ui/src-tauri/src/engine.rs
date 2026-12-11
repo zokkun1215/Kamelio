@@ -132,12 +132,25 @@ pub struct Bookmark {
 /// 端末ラベルの最大文字数(UI 表示と Vault 肥大化防止)。
 pub(crate) const MAX_DEVICE_LABEL_CHARS: usize = 40;
 
-/// 端末ラベルを正規化する(制御文字の除去・前後空白除去・文字数/バイト数上限)。
+/// 端末ラベルから除外すべき書式制御文字(BiDi 制御・行/段落区切り・BOM 等)。
+fn is_disallowed_label_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061C}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
+}
+
+/// 端末ラベルを正規化する(制御文字・BiDi 書式文字の除去、前後空白除去、文字数/バイト数上限)。
 pub(crate) fn sanitize_device_label(raw: &str) -> String {
-    let cleaned: String = raw
-        .chars()
-        .filter(|c| !c.is_control())
-        .collect::<String>();
+    let cleaned: String = raw.chars().filter(|c| !is_disallowed_label_char(*c)).collect();
     let trimmed = cleaned.trim();
     let mut out = String::new();
     for c in trimmed.chars().take(MAX_DEVICE_LABEL_CHARS) {
@@ -146,7 +159,7 @@ pub(crate) fn sanitize_device_label(raw: &str) -> String {
         }
         out.push(c);
     }
-    out
+    out.trim_end().to_string()
 }
 
 /// 同じアカウントにリンクした自分の別端末(§18)。端末リストの組み立てに使う。

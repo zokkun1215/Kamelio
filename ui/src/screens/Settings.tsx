@@ -43,6 +43,7 @@ import { getMutes, muteAccount, setMutedWords,
   listDevices,
   renameDevice,
   lockApp,
+  logoutAccount,
   publishIdentity,
   revealRecoveryPhrase,
   revokeDevice,
@@ -194,7 +195,7 @@ function ModerationSettings() {
       setBusy(false);
     }
   };
-  const inputStyle: React.CSSProperties = { width: "100%", boxSizing: "border-box", padding: "9px 10px", borderRadius: 8, border: "1px solid var(--border)", background: "none", color: "var(--text-primary)", outline: "none", fontSize: 14 };
+  const inputStyle: React.CSSProperties = { width: "100%", boxSizing: "border-box", padding: "9px 10px", borderRadius: 8, border: "1px solid var(--border)", background: "none", color: "var(--text-primary)", fontSize: 14 };
   return (
     <Section icon="shield" title="モデレーション">
       <p style={muted}>
@@ -263,6 +264,7 @@ function ModerationSettings() {
 
 export function SettingsScreen() {
   const setUnlocked = useUiStore((s) => s.setUnlocked);
+  const setOnboarded = useUiStore((s) => s.setOnboarded);
   const resetSession = useUiStore((s) => s.resetSession);
   const showToast = useUiStore((s) => s.showToast);
 
@@ -275,6 +277,9 @@ export function SettingsScreen() {
   const [switchTarget, setSwitchTarget] = React.useState<string | null>(null);
   const [switchPassword, setSwitchPassword] = React.useState("");
   const [switchBusy, setSwitchBusy] = React.useState(false);
+  const [logoutOpen, setLogoutOpen] = React.useState(false);
+  const [logoutPassword, setLogoutPassword] = React.useState("");
+  const [logoutBusy, setLogoutBusy] = React.useState(false);
   const [nodeInput, setNodeInput] = React.useState("");
   const [nodeBusy, setNodeBusy] = React.useState(false);
   const [publishBusy, setPublishBusy] = React.useState(false);
@@ -592,6 +597,30 @@ export function SettingsScreen() {
     if (result === "failed") showToast("更新を確認できませんでした。後でもう一度お試しください");
   };
 
+  const doLogout = async () => {
+    if (!logoutPassword || logoutBusy) return;
+    setLogoutBusy(true);
+    try {
+      const hasRemaining = await logoutAccount(logoutPassword);
+      setLogoutPassword("");
+      setLogoutOpen(false);
+      clearMediaCache();
+      clearPostCache();
+      resetSession();
+      bumpSessionEpoch();
+      navigate("/", { replace: true });
+      setUnlocked(false);
+      if (!hasRemaining) {
+        setOnboarded(false);
+      }
+    } catch (e) {
+      showToast(friendlyError(e, "ログアウトできませんでした。パスワードを確認してください"));
+      setLogoutPassword("");
+    } finally {
+      setLogoutBusy(false);
+    }
+  };
+
   const lockNow = async () => {
     try {
       await lockApp();
@@ -632,20 +661,87 @@ export function SettingsScreen() {
                   {a.account ? `${a.account.slice(0, 12)}…` : "(パスワード確認前)"}
                 </span>
               </span>
-              {!a.active && (
+              {a.active ? (
+                <button
+                  type="button"
+                  aria-label="このアカウントからログアウト"
+                  disabled={logoutBusy || switchBusy}
+                  onClick={() => {
+                    setSwitchTarget(null);
+                    setSwitchPassword("");
+                    setLogoutOpen((o) => !o);
+                    setLogoutPassword("");
+                  }}
+                  style={{ background: "none", border: "none", color: "var(--red)", cursor: logoutBusy || switchBusy ? "default" : "pointer", fontSize: 13, flexShrink: 0, opacity: logoutBusy || switchBusy ? 0.5 : 1 }}
+                >
+                  ログアウト
+                </button>
+              ) : (
                 <button
                   type="button"
                   aria-label="このアカウントに切り替え"
+                  disabled={logoutBusy || switchBusy}
                   onClick={() => {
+                    setLogoutOpen(false);
+                    setLogoutPassword("");
                     setSwitchTarget(switchTarget === a.file ? null : a.file);
                     setSwitchPassword("");
                   }}
-                  style={{ background: "none", border: "none", color: "var(--blue)", cursor: "pointer", fontSize: 13, flexShrink: 0 }}
+                  style={{ background: "none", border: "none", color: "var(--blue)", cursor: logoutBusy || switchBusy ? "default" : "pointer", fontSize: 13, flexShrink: 0, opacity: logoutBusy || switchBusy ? 0.5 : 1 }}
                 >
                   切り替え
                 </button>
               )}
             </div>
+            {a.active && logoutOpen && (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void doLogout();
+                }}
+                style={{ marginTop: 10 }}
+              >
+                <p style={{ ...muted, fontSize: 12, marginBottom: 8 }}>
+                  この端末からこのアカウントのデータ(鍵・メッセージ履歴など)を削除してログアウトします。
+                  再度使うにはリカバリーフレーズ、または他のリンク済み端末が必要です。
+                </p>
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                  <input
+                    className="text-input"
+                    type="password"
+                    aria-label="現在のパスワード"
+                    placeholder="現在のパスワード"
+                    autoComplete="current-password"
+                    value={logoutPassword}
+                    onChange={(e) => setLogoutPassword(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && (e.nativeEvent.isComposing || e.keyCode === 229)) e.preventDefault();
+                    }}
+                    style={{ flex: 1, minWidth: 160 }}
+                  />
+                  <Button
+                    type="submit"
+                    variant="secondary"
+                    disabled={logoutBusy || !logoutPassword}
+                    style={{ color: "var(--red)", flexShrink: 0 }}
+                  >
+                    {logoutBusy ? "処理中…" : "ログアウトする"}
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    disabled={logoutBusy}
+                    onClick={() => {
+                      setLogoutOpen(false);
+                      setLogoutPassword("");
+                    }}
+                    style={{ flexShrink: 0 }}
+                  >
+                    やめる
+                  </Button>
+                </div>
+              </form>
+            )}
             {switchTarget === a.file && (
               <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
                 <input
@@ -1088,24 +1184,29 @@ export function SettingsScreen() {
         }}
       >
         <span>オープンソース (AGPL-3.0)</span>
-        <button
-          type="button"
-          onClick={() =>
-            void openExternalUrl("https://github.com/zokkun1215/Kamelio").catch(logFailure("openExternalUrl"))
-          }
+        <a
+          href="https://github.com/zokkun1215/Kamelio"
+          target="_blank"
+          rel="noopener noreferrer"
+          onClick={(e) => {
+            if (runtime() !== "web") {
+              e.preventDefault();
+              void openExternalUrl("https://github.com/zokkun1215/Kamelio").catch((err) => {
+                logFailure("openExternalUrl")(err);
+                showToast("リンクを開けませんでした");
+              });
+            }
+          }}
           style={{
-            background: "none",
-            border: "none",
-            padding: 0,
+            padding: "6px 0",
             color: "var(--blue)",
             fontSize: 13,
             fontWeight: 700,
-            cursor: "pointer",
             textDecoration: "underline",
           }}
         >
           GitHub (zokkun1215/Kamelio)
-        </button>
+        </a>
       </div>
     </div>
   );
@@ -1326,6 +1427,7 @@ function DevicesSection() {
   const [status, setStatus] = React.useState<LinkStatus | null>(null);
   const [busy, setBusy] = React.useState(false);
   const [nowSec, setNowSec] = React.useState(() => Math.floor(Date.now() / 1000));
+  const linkReqIdRef = React.useRef(0);
   const qrFileInputRef = React.useRef<HTMLInputElement | null>(null);
   const canScanQr = React.useMemo(() => supportsQrScan(), []);
 
@@ -1334,25 +1436,49 @@ function DevicesSection() {
   }, []);
   React.useEffect(reload, [reload]);
 
-  // 有効期限カウントダウン表示のため 1 秒ごとに更新。
+  // 画面を閉じたら進行中のリンク手続きを片付ける。
+  React.useEffect(() => {
+    return () => {
+      linkReqIdRef.current += 1;
+      void linkAcceptCancel().catch(logFailure("linkAcceptCancel"));
+    };
+  }, []);
+
+  // 有効期限カウントダウン表示のため 1 秒ごとに更新し、期限到達時は expired へ遷移する。
   React.useEffect(() => {
     if (!status?.expires_at || status.phase === "expired" || status.phase === "done") return;
-    const t = setInterval(() => setNowSec(Math.floor(Date.now() / 1000)), 1000);
+    const t = setInterval(() => {
+      const cur = Math.floor(Date.now() / 1000);
+      setNowSec(cur);
+      if (cur >= status.expires_at) {
+        setStatus((prev) =>
+          prev && (prev.phase === "waiting" || prev.phase === "verify")
+            ? { ...prev, phase: "expired", expires_at: 0 }
+            : prev,
+        );
+      }
+    }, 1000);
     return () => clearInterval(t);
   }, [status?.expires_at, status?.phase]);
 
-  // リンクの進行を数秒ごとに確かめる(新しい端末の情報が届くとコードが出る)。
+  // リンクの進行を数秒ごとに確かめる(新しい端末の情報が届くとコードが出る)。多重実行を防ぐ。
   const linkPhase = status?.phase;
   React.useEffect(() => {
     if (linkPhase !== "waiting") return;
     let alive = true;
+    let inFlight = false;
     const t = setInterval(() => {
+      if (inFlight) return;
+      inFlight = true;
       linkAcceptPoll()
         .then((s) => {
           if (alive) setStatus(s);
         })
         .catch((e) => {
           if (alive) showToast(friendlyError(e));
+        })
+        .finally(() => {
+          inFlight = false;
         });
     }, 3000);
     return () => {
@@ -1362,21 +1488,36 @@ function DevicesSection() {
   }, [linkPhase, showToast]);
 
   const startWithCode = async (raw: string) => {
+    if (busy) return;
     const trimmed = raw.trim();
     if (!trimmed.startsWith("kamelio://link?")) {
       showToast("リンクコードは kamelio://link? で始まる文字列です");
       return;
     }
+    const reqId = ++linkReqIdRef.current;
     setBusy(true);
     setScanning(false);
     try {
       await linkAcceptStart(trimmed);
+      if (reqId !== linkReqIdRef.current) {
+        void linkAcceptCancel().catch(logFailure("linkAcceptCancel"));
+        return;
+      }
       setNowSec(Math.floor(Date.now() / 1000));
-      setStatus(await linkAcceptPoll());
+      const polled = await linkAcceptPoll();
+      if (reqId !== linkReqIdRef.current) {
+        void linkAcceptCancel().catch(logFailure("linkAcceptCancel"));
+        return;
+      }
+      setStatus(polled);
     } catch (e) {
-      showToast(friendlyError(e));
+      if (reqId === linkReqIdRef.current) {
+        showToast(friendlyError(e));
+      }
     } finally {
-      setBusy(false);
+      if (reqId === linkReqIdRef.current) {
+        setBusy(false);
+      }
     }
   };
 
@@ -1420,6 +1561,7 @@ function DevicesSection() {
   };
 
   const confirm = async () => {
+    if (busy) return;
     setBusy(true);
     try {
       await linkAcceptConfirm();
@@ -1435,7 +1577,9 @@ function DevicesSection() {
   };
 
   const cancel = (notify = true) => {
+    linkReqIdRef.current += 1;
     if (notify) void linkAcceptCancel().catch(logFailure("linkAcceptCancel"));
+    setBusy(false);
     setLinking(false);
     setScanning(false);
     setStatus(null);
@@ -1443,13 +1587,16 @@ function DevicesSection() {
   };
 
   const retryLink = () => {
+    linkReqIdRef.current += 1;
     void linkAcceptCancel().catch(logFailure("linkAcceptCancel"));
+    setBusy(false);
     setScanning(false);
     setStatus(null);
     setCode("");
   };
 
   const saveLabel = async (device: string) => {
+    if (busy) return;
     setBusy(true);
     try {
       await renameDevice(device, labelDraft);
@@ -1465,6 +1612,7 @@ function DevicesSection() {
   };
 
   const revoke = async (device: string) => {
+    if (busy) return;
     setBusy(true);
     try {
       await revokeDevice(device);
@@ -1484,7 +1632,8 @@ function DevicesSection() {
     return `${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}`;
   }, [status?.expires_at, nowSec]);
 
-  const activeStep: 1 | 2 | 3 = !status ? 1 : status.phase === "waiting" ? 2 : 3;
+  const activeStep: 1 | 2 | 3 =
+    !status || status.phase === "expired" ? 1 : status.phase === "waiting" ? 2 : 3;
 
   return (
     <Section icon="devices" title="リンク済みの端末">
@@ -1522,11 +1671,13 @@ function DevicesSection() {
                 {!isEditing && (
                   <button
                     type="button"
+                    disabled={busy}
                     onClick={() => {
+                      setConfirmRevoke(null);
                       setEditingDevice(d.device);
                       setLabelDraft(d.label);
                     }}
-                    style={{ background: "none", border: "none", color: "var(--blue)", fontSize: 13, cursor: "pointer" }}
+                    style={{ background: "none", border: "none", color: "var(--blue)", fontSize: 13, cursor: busy ? "default" : "pointer", opacity: busy ? 0.5 : 1 }}
                   >
                     名前変更
                   </button>
@@ -1535,7 +1686,7 @@ function DevicesSection() {
                   <span style={{ color: "var(--green)", fontSize: 13, fontWeight: 700 }}>使用中</span>
                 ) : confirmRevoke === d.device ? (
                   <span style={{ display: "flex", gap: 8, fontSize: 13 }}>
-                    <button type="button" onClick={() => setConfirmRevoke(null)} style={{ background: "none", border: "none", color: "var(--text-secondary)", cursor: "pointer" }}>
+                    <button type="button" disabled={busy} onClick={() => setConfirmRevoke(null)} style={{ background: "none", border: "none", color: "var(--text-secondary)", cursor: "pointer" }}>
                       やめる
                     </button>
                     <button type="button" disabled={busy} onClick={() => void revoke(d.device)} style={{ background: "none", border: "none", color: "var(--red)", fontWeight: 700, cursor: "pointer" }}>
@@ -1543,7 +1694,16 @@ function DevicesSection() {
                     </button>
                   </span>
                 ) : (
-                  <button type="button" onClick={() => setConfirmRevoke(d.device)} style={{ background: "none", border: "none", color: "var(--red)", fontSize: 13, cursor: "pointer" }}>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => {
+                      setEditingDevice(null);
+                      setLabelDraft("");
+                      setConfirmRevoke(d.device);
+                    }}
+                    style={{ background: "none", border: "none", color: "var(--red)", fontSize: 13, cursor: busy ? "default" : "pointer", opacity: busy ? 0.5 : 1 }}
+                  >
                     解除
                   </button>
                 )}
@@ -1564,6 +1724,9 @@ function DevicesSection() {
                   maxLength={40}
                   value={labelDraft}
                   onChange={(e) => setLabelDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && (e.nativeEvent.isComposing || e.keyCode === 229)) e.preventDefault();
+                  }}
                   autoFocus
                   style={{ flex: 1, minWidth: 0, fontSize: 13, padding: "6px 10px" }}
                 />
@@ -1645,15 +1808,15 @@ function DevicesSection() {
                 </Button>
               </div>
               <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 8 }}>
-                <Button variant="secondary" style={{ height: 32, fontSize: 12 }} onClick={() => void pasteCode()}>
+                <Button variant="secondary" disabled={busy} style={{ height: 32, fontSize: 12 }} onClick={() => void pasteCode()}>
                   貼り付け
                 </Button>
                 {canScanQr && (
                   <>
-                    <Button variant="secondary" style={{ height: 32, fontSize: 12 }} onClick={() => setScanning((s) => !s)}>
+                    <Button variant="secondary" disabled={busy} style={{ height: 32, fontSize: 12 }} onClick={() => setScanning((s) => !s)}>
                       {scanning ? "カメラを閉じる" : "カメラで QR 読み取り"}
                     </Button>
-                    <Button variant="secondary" style={{ height: 32, fontSize: 12 }} onClick={() => qrFileInputRef.current?.click()}>
+                    <Button variant="secondary" disabled={busy} style={{ height: 32, fontSize: 12 }} onClick={() => qrFileInputRef.current?.click()}>
                       画像から QR 読み取り
                     </Button>
                     <input
