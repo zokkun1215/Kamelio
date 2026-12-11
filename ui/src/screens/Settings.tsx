@@ -3,6 +3,7 @@ import { ScreenHeader } from "../components/ScreenHeader";
 import { Icon, type IconName } from "../components/Icon";
 import { Button } from "../components/Button";
 import { Toggle } from "../components/Toggle";
+import { QrCameraScanner, decodeQrFromImageFile, supportsQrScan } from "../components/QrCode";
 import { useUiStore } from "../store";
 import { useNavigate } from "react-router-dom";
 import { getMutes, muteAccount, setMutedWords,
@@ -40,6 +41,7 @@ import { getMutes, muteAccount, setMutedWords,
   listBlocked,
   listContacts,
   listDevices,
+  renameDevice,
   lockApp,
   publishIdentity,
   revealRecoveryPhrase,
@@ -1310,21 +1312,34 @@ function VerificationSection() {
   );
 }
 
-/** 複数端末(§18): 端末の一覧・解除・新しい端末のリンク。 */
+/** 複数端末(§18): 端末の一覧・名前編集・解除・新しい端末のリンク。 */
 function DevicesSection() {
   const showToast = useUiStore((s) => s.showToast);
   const refreshMe = useUiStore((s) => s.refreshMe);
   const [view, setView] = React.useState<DevicesView | null>(null);
   const [confirmRevoke, setConfirmRevoke] = React.useState<string | null>(null);
+  const [editingDevice, setEditingDevice] = React.useState<string | null>(null);
+  const [labelDraft, setLabelDraft] = React.useState("");
   const [linking, setLinking] = React.useState(false);
+  const [scanning, setScanning] = React.useState(false);
   const [code, setCode] = React.useState("");
   const [status, setStatus] = React.useState<LinkStatus | null>(null);
   const [busy, setBusy] = React.useState(false);
+  const [nowSec, setNowSec] = React.useState(() => Math.floor(Date.now() / 1000));
+  const qrFileInputRef = React.useRef<HTMLInputElement | null>(null);
+  const canScanQr = React.useMemo(() => supportsQrScan(), []);
 
   const reload = React.useCallback(() => {
     listDevices().then(setView).catch(logFailure("listDevices"));
   }, []);
   React.useEffect(reload, [reload]);
+
+  // 有効期限カウントダウン表示のため 1 秒ごとに更新。
+  React.useEffect(() => {
+    if (!status?.expires_at || status.phase === "expired" || status.phase === "done") return;
+    const t = setInterval(() => setNowSec(Math.floor(Date.now() / 1000)), 1000);
+    return () => clearInterval(t);
+  }, [status?.expires_at, status?.phase]);
 
   // リンクの進行を数秒ごとに確かめる(新しい端末の情報が届くとコードが出る)。
   const linkPhase = status?.phase;
@@ -1346,15 +1361,61 @@ function DevicesSection() {
     };
   }, [linkPhase, showToast]);
 
-  const start = async () => {
+  const startWithCode = async (raw: string) => {
+    const trimmed = raw.trim();
+    if (!trimmed.startsWith("kamelio://link?")) {
+      showToast("リンクコードは kamelio://link? で始まる文字列です");
+      return;
+    }
     setBusy(true);
+    setScanning(false);
     try {
-      await linkAcceptStart(code.trim());
+      await linkAcceptStart(trimmed);
+      setNowSec(Math.floor(Date.now() / 1000));
       setStatus(await linkAcceptPoll());
     } catch (e) {
       showToast(friendlyError(e));
     } finally {
       setBusy(false);
+    }
+  };
+
+  const pasteCode = async () => {
+    try {
+      const text = (await navigator.clipboard.readText()).trim();
+      if (!text) {
+        showToast("クリップボードが空です");
+        return;
+      }
+      setCode(text);
+      if (text.startsWith("kamelio://link?")) {
+        showToast("リンクコードを貼り付けました");
+      } else {
+        showToast("貼り付けましたが、kamelio://link? で始まるコードではありません");
+      }
+    } catch {
+      showToast("クリップボードを読み取れませんでした。入力欄に直接貼り付けてください");
+    }
+  };
+
+  const handleQrImage = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    try {
+      const decoded = await decodeQrFromImageFile(file);
+      if (!decoded) {
+        showToast("画像から QR コードを読み取れませんでした");
+        return;
+      }
+      setCode(decoded);
+      if (decoded.startsWith("kamelio://link?")) {
+        await startWithCode(decoded);
+      } else {
+        showToast("リンク用の QR コードではありません");
+      }
+    } catch {
+      showToast("画像を読み込めませんでした");
     }
   };
 
@@ -1376,8 +1437,31 @@ function DevicesSection() {
   const cancel = (notify = true) => {
     if (notify) void linkAcceptCancel().catch(logFailure("linkAcceptCancel"));
     setLinking(false);
+    setScanning(false);
     setStatus(null);
     setCode("");
+  };
+
+  const retryLink = () => {
+    void linkAcceptCancel().catch(logFailure("linkAcceptCancel"));
+    setScanning(false);
+    setStatus(null);
+    setCode("");
+  };
+
+  const saveLabel = async (device: string) => {
+    setBusy(true);
+    try {
+      await renameDevice(device, labelDraft);
+      setEditingDevice(null);
+      setLabelDraft("");
+      reload();
+      showToast("端末名を保存しました");
+    } catch (e) {
+      showToast(friendlyError(e));
+    } finally {
+      setBusy(false);
+    }
   };
 
   const revoke = async (device: string) => {
@@ -1394,6 +1478,14 @@ function DevicesSection() {
     }
   };
 
+  const remainingText = React.useMemo(() => {
+    if (!status?.expires_at) return null;
+    const left = Math.max(0, status.expires_at - nowSec);
+    return `${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}`;
+  }, [status?.expires_at, nowSec]);
+
+  const activeStep: 1 | 2 | 3 = !status ? 1 : status.phase === "waiting" ? 2 : 3;
+
   return (
     <Section icon="devices" title="リンク済みの端末">
       <p style={muted}>
@@ -1405,36 +1497,95 @@ function DevicesSection() {
           この端末は、同じアカウントの別の端末から解除されました。投稿・送信・公開はできません。
         </p>
       )}
-      {(view?.devices ?? []).map((d) => (
-        <div key={d.device} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, backgroundColor: "var(--surface)", borderRadius: 12, padding: "8px 12px", marginBottom: 8 }}>
-          <div style={{ minWidth: 0 }}>
-            <div style={{ fontWeight: 700, fontSize: 15 }}>
-              {d.this ? "この端末" : "リンク済みの端末"}
-              {d.pending_transfer ? <span style={{ color: "var(--text-secondary)", fontSize: 12, fontWeight: 400 }}> · 転送の再送待ち</span> : null}
+      {(view?.devices ?? []).map((d) => {
+        const displayName = d.label || (d.this ? "この端末" : "リンク済みの端末");
+        const isEditing = editingDevice === d.device;
+        return (
+          <div key={d.device} style={{ backgroundColor: "var(--surface)", borderRadius: 12, padding: "8px 12px", marginBottom: 8 }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+              <div style={{ minWidth: 0 }}>
+                <div style={{ fontWeight: 700, fontSize: 15, display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                  <span>{displayName}</span>
+                  {d.this && d.label && (
+                    <span style={{ color: "var(--green)", fontSize: 12, fontWeight: 600 }}>この端末</span>
+                  )}
+                  {d.pending_transfer ? (
+                    <span style={{ color: "var(--text-secondary)", fontSize: 12, fontWeight: 400 }}>· 転送の再送待ち</span>
+                  ) : null}
+                </div>
+                <div style={{ color: "var(--text-secondary)", fontSize: 12, fontFamily: "ui-monospace, Consolas, monospace" }}>
+                  {d.device.slice(0, 16)}
+                  {d.added > 0 ? ` · ${shortDate(d.added)}から` : ""}
+                </div>
+              </div>
+              <div style={{ display: "flex", alignItems: "center", gap: 10, flexShrink: 0 }}>
+                {!isEditing && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditingDevice(d.device);
+                      setLabelDraft(d.label);
+                    }}
+                    style={{ background: "none", border: "none", color: "var(--blue)", fontSize: 13, cursor: "pointer" }}
+                  >
+                    名前変更
+                  </button>
+                )}
+                {d.this ? (
+                  <span style={{ color: "var(--green)", fontSize: 13, fontWeight: 700 }}>使用中</span>
+                ) : confirmRevoke === d.device ? (
+                  <span style={{ display: "flex", gap: 8, fontSize: 13 }}>
+                    <button type="button" onClick={() => setConfirmRevoke(null)} style={{ background: "none", border: "none", color: "var(--text-secondary)", cursor: "pointer" }}>
+                      やめる
+                    </button>
+                    <button type="button" disabled={busy} onClick={() => void revoke(d.device)} style={{ background: "none", border: "none", color: "var(--red)", fontWeight: 700, cursor: "pointer" }}>
+                      解除する
+                    </button>
+                  </span>
+                ) : (
+                  <button type="button" onClick={() => setConfirmRevoke(d.device)} style={{ background: "none", border: "none", color: "var(--red)", fontSize: 13, cursor: "pointer" }}>
+                    解除
+                  </button>
+                )}
+              </div>
             </div>
-            <div style={{ color: "var(--text-secondary)", fontSize: 12, fontFamily: "ui-monospace, Consolas, monospace" }}>
-              {d.device.slice(0, 16)}
-              {d.added > 0 ? ` · ${shortDate(d.added)}から` : ""}
-            </div>
+            {isEditing && (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void saveLabel(d.device);
+                }}
+                style={{ display: "flex", gap: 8, marginTop: 8 }}
+              >
+                <input
+                  className="text-input"
+                  aria-label="端末名"
+                  placeholder="例: 自宅 PC / ブラウザ"
+                  maxLength={40}
+                  value={labelDraft}
+                  onChange={(e) => setLabelDraft(e.target.value)}
+                  autoFocus
+                  style={{ flex: 1, minWidth: 0, fontSize: 13, padding: "6px 10px" }}
+                />
+                <Button variant="secondary" type="submit" disabled={busy} style={{ height: 32, fontSize: 13 }}>
+                  保存
+                </Button>
+                <Button
+                  variant="secondary"
+                  type="button"
+                  onClick={() => {
+                    setEditingDevice(null);
+                    setLabelDraft("");
+                  }}
+                  style={{ height: 32, fontSize: 13 }}
+                >
+                  中止
+                </Button>
+              </form>
+            )}
           </div>
-          {d.this ? (
-            <span style={{ color: "var(--green)", fontSize: 13, fontWeight: 700 }}>使用中</span>
-          ) : confirmRevoke === d.device ? (
-            <span style={{ display: "flex", gap: 8, fontSize: 13 }}>
-              <button type="button" onClick={() => setConfirmRevoke(null)} style={{ background: "none", border: "none", color: "var(--text-secondary)", cursor: "pointer" }}>
-                やめる
-              </button>
-              <button type="button" disabled={busy} onClick={() => void revoke(d.device)} style={{ background: "none", border: "none", color: "var(--red)", fontWeight: 700, cursor: "pointer" }}>
-                解除する
-              </button>
-            </span>
-          ) : (
-            <button type="button" onClick={() => setConfirmRevoke(d.device)} style={{ background: "none", border: "none", color: "var(--red)", fontSize: 13, cursor: "pointer" }}>
-              解除
-            </button>
-          )}
-        </div>
-      ))}
+        );
+      })}
       {confirmRevoke && (
         <p style={{ ...muted, fontSize: 12 }}>
           解除した端末は端末リストから外れ、新しいメッセージは届かなくなります。ただし、リンクした端末はルート鍵を
@@ -1447,10 +1598,38 @@ function DevicesSection() {
         </Button>
       ) : (
         <div style={{ backgroundColor: "var(--surface)", borderRadius: 12, padding: 12 }}>
+          <div style={{ display: "flex", gap: 6, marginBottom: 10 }}>
+            {([
+              [1, "1. コード入力"],
+              [2, "2. 接続待ち"],
+              [3, "3. 検証コード照合"],
+            ] as const).map(([n, text]) => {
+              const done = activeStep > n;
+              const current = activeStep === n;
+              return (
+                <div
+                  key={n}
+                  style={{
+                    flex: 1,
+                    fontSize: 11,
+                    fontWeight: current ? 700 : 500,
+                    textAlign: "center",
+                    padding: "4px 2px",
+                    borderRadius: 6,
+                    backgroundColor: current ? "var(--blue)" : "var(--black)",
+                    color: current ? "#fff" : done ? "var(--green)" : "var(--text-secondary)",
+                  }}
+                >
+                  {done ? "✓ " : ""}
+                  {text}
+                </div>
+              );
+            })}
+          </div>
           {!status && (
             <>
               <p style={{ ...muted, marginBottom: 8 }}>
-                新しい端末で kamelio を開き、「既存の端末とリンク」を選ぶとリンクコードが表示されます。そのコードをここに入力してください。
+                新しい端末で kamelio を開き、「既存の端末とリンク」から表示された QR コードを読み取るか、リンクコードを入力してください。
               </p>
               <div style={{ display: "flex", gap: 8 }}>
                 <input
@@ -1461,15 +1640,69 @@ function DevicesSection() {
                   onChange={(e) => setCode(e.target.value)}
                   style={{ flex: 1, minWidth: 0, fontSize: 13, fontFamily: "ui-monospace, Consolas, monospace", padding: 8 }}
                 />
-                <Button variant="secondary" disabled={busy || !code.trim().startsWith("kamelio://link?")} onClick={() => void start()}>
+                <Button variant="secondary" disabled={busy || !code.trim().startsWith("kamelio://link?")} onClick={() => void startWithCode(code)}>
                   {busy ? "接続中…" : "次へ"}
                 </Button>
               </div>
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 8 }}>
+                <Button variant="secondary" style={{ height: 32, fontSize: 12 }} onClick={() => void pasteCode()}>
+                  貼り付け
+                </Button>
+                {canScanQr && (
+                  <>
+                    <Button variant="secondary" style={{ height: 32, fontSize: 12 }} onClick={() => setScanning((s) => !s)}>
+                      {scanning ? "カメラを閉じる" : "カメラで QR 読み取り"}
+                    </Button>
+                    <Button variant="secondary" style={{ height: 32, fontSize: 12 }} onClick={() => qrFileInputRef.current?.click()}>
+                      画像から QR 読み取り
+                    </Button>
+                    <input
+                      ref={qrFileInputRef}
+                      type="file"
+                      accept="image/*"
+                      style={{ display: "none" }}
+                      onChange={(e) => void handleQrImage(e)}
+                    />
+                  </>
+                )}
+              </div>
+              {scanning && (
+                <QrCameraScanner
+                  onDetected={(val) => {
+                    setScanning(false);
+                    setCode(val);
+                    if (val.startsWith("kamelio://link?")) {
+                      void startWithCode(val);
+                    } else {
+                      showToast("リンク用の QR コードではありません");
+                    }
+                  }}
+                  onError={(msg) => {
+                    setScanning(false);
+                    showToast(msg);
+                  }}
+                  onClose={() => setScanning(false)}
+                />
+              )}
             </>
           )}
-          {status?.phase === "waiting" && <p style={muted}>新しい端末からの応答を待っています…(新しい端末の画面を開いたままにしてください)</p>}
+          {status?.phase === "waiting" && (
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+              <p style={{ ...muted, margin: 0 }}>新しい端末からの応答を待っています…(新しい端末の画面を開いたままにしてください)</p>
+              {remainingText && (
+                <span style={{ color: "var(--text-secondary)", fontSize: 12, fontFamily: "ui-monospace, Consolas, monospace" }}>
+                  残り {remainingText}
+                </span>
+              )}
+            </div>
+          )}
           {status?.phase === "verify" && (
             <>
+              {status.peer_label && (
+                <div style={{ fontSize: 13, fontWeight: 700, marginBottom: 8, color: "var(--blue)" }}>
+                  リンク先の端末: 「{status.peer_label}」
+                </div>
+              )}
               <p style={{ ...muted, marginBottom: 8 }}>
                 新しい端末に表示されている検証コードと、下のコードが 12 組すべて一致することを確かめてください。
                 一致しない場合は、第三者が割り込んでいます。リンクせずに中止してください。
@@ -1480,8 +1713,9 @@ function DevicesSection() {
                 ))}
               </div>
               <p style={{ ...muted, fontSize: 12 }}>
-                一致を確かめてリンクすると、新しい端末にアカウントの鍵(リカバリーフレーズと同じもの)・連絡先・最近のメッセージが
-                暗号化されて送られます。
+                一致を確かめてリンクすると、新しい端末にアカウントの鍵(リカバリーフレーズと同じもの)・連絡先・設定・
+                ミュート・リスト・最近のメッセージが暗号化されて送られます。
+                {remainingText ? ` (残り ${remainingText})` : ""}
               </p>
               <div style={{ display: "flex", gap: 8 }}>
                 <Button disabled={busy} onClick={() => void confirm()}>
@@ -1490,7 +1724,14 @@ function DevicesSection() {
               </div>
             </>
           )}
-          {status?.phase === "expired" && <p style={{ ...muted, color: "var(--red)" }}>時間切れになりました。最初からやり直してください。</p>}
+          {status?.phase === "expired" && (
+            <div>
+              <p style={{ ...muted, color: "var(--red)", marginBottom: 8 }}>時間切れになりました。最初からやり直してください。</p>
+              <Button variant="secondary" style={{ height: 32, fontSize: 13, marginRight: 8 }} onClick={retryLink}>
+                もう一度やり直す
+              </Button>
+            </div>
+          )}
           <Button variant="secondary" style={{ marginTop: 8, height: 32, fontSize: 13 }} onClick={() => cancel()}>
             中止
           </Button>

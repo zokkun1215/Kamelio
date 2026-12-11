@@ -129,6 +129,26 @@ pub struct Bookmark {
     pub poll_known: bool,
 }
 
+/// 端末ラベルの最大文字数(UI 表示と Vault 肥大化防止)。
+pub(crate) const MAX_DEVICE_LABEL_CHARS: usize = 40;
+
+/// 端末ラベルを正規化する(制御文字の除去・前後空白除去・文字数/バイト数上限)。
+pub(crate) fn sanitize_device_label(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>();
+    let trimmed = cleaned.trim();
+    let mut out = String::new();
+    for c in trimmed.chars().take(MAX_DEVICE_LABEL_CHARS) {
+        if out.len() + c.len_utf8() > 160 {
+            break;
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// 同じアカウントにリンクした自分の別端末(§18)。端末リストの組み立てに使う。
 #[derive(Clone)]
 pub struct OwnDevice {
@@ -137,6 +157,8 @@ pub struct OwnDevice {
     pub ikx_hex: String,
     pub pq_hex: String,
     pub added: u64,
+    /// 利用者が付けた端末名(空なら未設定)。手元管理用。
+    pub label: String,
 }
 
 /// グループの返信参照(本文に埋め込むスナップショット)。
@@ -471,6 +493,7 @@ fn parse_group_plaintext(bytes: &[u8]) -> GroupPlaintext {
 /// 容量は利用者の操作でしか増えないが、上限を設けてスナップショットが
 /// Vault 上限(16 MiB)を超えないようにする。
 /// 連絡先でない DM の送信者として、端末リストで確かめたアカウント。
+#[derive(Clone)]
 pub struct SenderResolution {
     /// 仮の印("unknown:" + 端末鍵の短縮)。確かめる前に届いたメッセージの移し替えに使う。
     pub tag: String,
@@ -581,6 +604,8 @@ pub struct AppData {
     pub last_attachment_refresh: u64,
     /// リンク済みの自分の別端末。
     pub own_devices: Vec<OwnDevice>,
+    /// この端末自身の表示名(空なら未設定)。
+    pub this_device_label: String,
     /// 端末として登録済みだが転送の預け入れが終わっていないリンク。
     pub pending_link_transfers: Vec<PendingLinkTransfer>,
     /// 解除した自分の端末(端末リストを組み直すときに戻さない)。
@@ -750,6 +775,7 @@ impl AppData {
             own_attachments: Vec::new(),
             last_attachment_refresh: 0,
             own_devices: Vec::new(),
+            this_device_label: String::new(),
             pending_link_transfers: Vec::new(),
             revoked_devices: Vec::new(),
             own_dl_published: 0,
@@ -1770,17 +1796,22 @@ pub fn app_data_to_cbor(d: &AppData) -> zeroize::Zeroizing<Vec<u8>> {
                 d.own_devices
                     .iter()
                     .map(|o| {
-                        Value::map(vec![
+                        let mut m = vec![
                             ("d", Value::text(o.device_hex.clone())),
                             ("vk", Value::text(o.vk_hex.clone())),
                             ("ikx", Value::text(o.ikx_hex.clone())),
                             ("pq", Value::text(o.pq_hex.clone())),
                             ("at", Value::Uint(o.added)),
-                        ])
+                        ];
+                        if !o.label.is_empty() {
+                            m.push(("lb", Value::text(o.label.clone())));
+                        }
+                        Value::map(m)
                     })
                     .collect(),
             ),
         ),
+        ("tdlb", Value::text(d.this_device_label.clone())),
         (
             "plt",
             Value::Array(
@@ -2251,9 +2282,11 @@ pub fn app_data_from_cbor(bytes: &[u8]) -> AppData {
                 ikx_hex: ikx.to_string(),
                 pq_hex: pq.to_string(),
                 added: o.get_uint("at").unwrap_or(0),
+                label: sanitize_device_label(o.get_text("lb").unwrap_or("")),
             });
         }
     }
+    out.this_device_label = sanitize_device_label(v.get_text("tdlb").unwrap_or(""));
     if let Some(Value::Array(items)) = v.get("plt") {
         for p in items.iter().take(4) {
             let (Some(node), Some(master), Some(blob), Some(dev)) = (

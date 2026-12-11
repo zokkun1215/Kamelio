@@ -104,6 +104,11 @@ export function friendlyError(e: unknown, fallback = "問題が発生しまし�
     "lock poisoned": "内部エラーが発生しました。アプリを再起動してください",
     "account switched": "アカウントが切り替わったため中断しました",
     "device revoked": "この端末はアカウントから外されています。公開や送信はできません",
+    "bad link code": "リンクコードの形式が正しくありません。先頭の kamelio://link? からすべてコピーしたか確認してください",
+    "no link in progress": "リンクの手続きが見つかりません。最初からやり直してください",
+    "link not ready": "相手端末の確認がまだ完了していません。しばらく待ってからもう一度お試しください",
+    "bad link": "リンクデータの検証に失敗しました。安全のため最初からやり直してください",
+    "link failed": "リンクの暗号化手続きに失敗しました。最初からやり直してください",
     "link transfer deposit failed":
       "新しい端末の登録は保存しましたが、転送データを預けられませんでした。自動で再送します",
   };

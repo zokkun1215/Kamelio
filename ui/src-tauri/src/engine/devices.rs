@@ -39,12 +39,17 @@ pub(crate) fn entry_of(o: &OwnDevice) -> Option<DeviceListEntry> {
 }
 
 pub(crate) fn own_of(e: &DeviceListEntry, added: u64) -> OwnDevice {
+    own_of_with_label(e, added, String::new())
+}
+
+pub(crate) fn own_of_with_label(e: &DeviceListEntry, added: u64, label: String) -> OwnDevice {
     OwnDevice {
         device_hex: hex_encode(&e.device_id),
         vk_hex: hex_encode(&e.verify_key),
         ikx_hex: hex_encode(&e.ikx_public),
         pq_hex: hex_encode(&e.pq_encapsulation),
         added,
+        label: sanitize_device_label(&label),
     }
 }
 
@@ -101,12 +106,10 @@ pub(crate) fn merge_devices(
         .iter()
         .map(|e| {
             let h = hex_encode(&e.device_id);
-            let added = previous
-                .iter()
-                .find(|o| o.device_hex == h)
-                .map(|o| o.added)
-                .unwrap_or(e.added_epoch);
-            own_of(e, added)
+            let prev = previous.iter().find(|o| o.device_hex == h);
+            let added = prev.map(|o| o.added).unwrap_or(e.added_epoch);
+            let label = prev.map(|o| o.label.clone()).unwrap_or_default();
+            own_of_with_label(e, added, label)
         })
         .collect();
     Ok(out)
@@ -136,6 +139,8 @@ pub struct DeviceInfo {
     pub device: String,
     pub this: bool,
     pub added: u64,
+    /// 利用者が付けた端末名(空なら未設定)。
+    pub label: String,
     /// 端末は登録済みだが、リンク転送の預け入れが未完了。
     pub pending_transfer: bool,
 }
@@ -159,12 +164,14 @@ pub fn list_devices(state: tauri::State<AppState>) -> Result<DevicesView, String
         device: own,
         this: true,
         added: created,
+        label: d.this_device_label.clone(),
         pending_transfer: false,
     }];
     devices.extend(d.own_devices.iter().map(|o| DeviceInfo {
         device: o.device_hex.clone(),
         this: false,
         added: o.added,
+        label: o.label.clone(),
         pending_transfer: d
             .pending_link_transfers
             .iter()
@@ -174,6 +181,42 @@ pub fn list_devices(state: tauri::State<AppState>) -> Result<DevicesView, String
         devices,
         revoked: d.device_revoked,
     })
+}
+
+/// この端末またはリンク済み端末の表示名を変更する(手元の Vault のみ。ネットワークには送らない)。
+#[tauri::command]
+pub fn rename_device(
+    device: String,
+    label: String,
+    state: tauri::State<AppState>,
+) -> Result<(), String> {
+    rename_device_core(&state, device, label)
+}
+
+pub(crate) fn rename_device_core(
+    state: &AppState,
+    device: String,
+    label: String,
+) -> Result<(), String> {
+    let hex = device.trim().to_ascii_lowercase();
+    let clean = sanitize_device_label(&label);
+    let own = with_client(state, |c| {
+        Ok(hex_encode(&c.account().device().device_id()))
+    })?;
+    let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
+    with_app_data(state, |d| {
+        if hex == own {
+            d.this_device_label = clean;
+            Ok(())
+        } else if let Some(o) = d.own_devices.iter_mut().find(|o| o.device_hex == hex) {
+            o.label = clean;
+            Ok(())
+        } else {
+            Err("端末が見つかりません".to_string())
+        }
+    })
+    .and_then(|r| r)?;
+    crate::persist_vault_locked(state)
 }
 
 /// 自分の別端末を解除する(端末リストから外して出し直す)。
@@ -360,6 +403,7 @@ pub struct JoinState {
     device: Option<DeviceKeys>,
     joiner: Option<LinkJoiner>,
     qr_bytes: Vec<u8>,
+    label: String,
     info_blob: Option<Vec<u8>>,
     info_sent_at: u64,
     channel: Option<LinkChannel>,
@@ -376,6 +420,10 @@ pub struct LinkStatus {
     /// "done"(完了)/ "expired"。
     pub phase: String,
     pub code: Vec<String>,
+    /// 手続きの有効期限(Unix 時刻秒。完了・期限切れ時は 0)。
+    pub expires_at: u64,
+    /// 新しい端末が申告した端末名(既存端末の照合画面に表示。空なら未設定)。
+    pub peer_label: String,
 }
 
 fn link_nodes(state: &AppState) -> Vec<String> {
@@ -395,11 +443,22 @@ fn link_nodes(state: &AppState) -> Vec<String> {
 
 /// 新しい端末でリンクを始める。既存の端末に入力してもらうリンクコードを返す。
 #[tauri::command(async)]
-pub fn link_join_start(state: tauri::State<AppState>) -> Result<String, String> {
-    link_join_start_core(&state)
+pub fn link_join_start(
+    label: Option<String>,
+    state: tauri::State<AppState>,
+) -> Result<String, String> {
+    link_join_start_core_with_label(&state, label)
 }
 
+#[allow(dead_code)]
 pub(crate) fn link_join_start_core(state: &AppState) -> Result<String, String> {
+    link_join_start_core_with_label(state, None)
+}
+
+pub(crate) fn link_join_start_core_with_label(
+    state: &AppState,
+    label: Option<String>,
+) -> Result<String, String> {
     crate::ensure_single_instance(state)?;
     let k: Zeroizing<[u8; 16]> = Zeroizing::new(kamelio_crypto::rng::random_bytes());
     let mj = rdv_master(&k, "j")?;
@@ -429,6 +488,7 @@ pub(crate) fn link_join_start_core(state: &AppState) -> Result<String, String> {
         device: Some(device),
         joiner: Some(joiner),
         qr_bytes,
+        label: sanitize_device_label(label.as_deref().unwrap_or("")),
         info_blob: None,
         info_sent_at: 0,
         channel: None,
@@ -455,6 +515,8 @@ pub(crate) fn link_join_poll_core(state: &AppState) -> Result<LinkStatus, String
             return Ok(LinkStatus {
                 phase: "expired".into(),
                 code: Vec::new(),
+                expires_at: 0,
+                peer_label: String::new(),
             });
         }
         (j.node.clone(), Zeroizing::new(*j.k))
@@ -494,7 +556,7 @@ pub(crate) fn link_join_poll_core(state: &AppState) -> Result<LinkStatus, String
             let Some(device) = j.device.as_ref() else {
                 continue;
             };
-            let info = kamelio_cbor::encode(&kamelio_cbor::Value::map(vec![
+            let mut info_fields = vec![
                 ("v", kamelio_cbor::Value::Uint(1)),
                 ("qr", kamelio_cbor::Value::bytes(j.qr_bytes.clone())),
                 (
@@ -507,8 +569,12 @@ pub(crate) fn link_join_poll_core(state: &AppState) -> Result<LinkStatus, String
                     "pq",
                     kamelio_cbor::Value::bytes(device.public_keys().pq_encapsulation),
                 ),
-            ]))
-            .map_err(|_| "encode failed".to_string())?;
+            ];
+            if !j.label.is_empty() {
+                info_fields.push(("label", kamelio_cbor::Value::text(j.label.clone())));
+            }
+            let info = kamelio_cbor::encode(&kamelio_cbor::Value::map(info_fields))
+                .map_err(|_| "encode failed".to_string())?;
             j.info_blob = Some(rdv_seal(&k, "j2a", 0, &info)?);
             j.channel = Some(channel);
             j.account = Some(acc);
@@ -544,6 +610,8 @@ pub(crate) fn link_join_poll_core(state: &AppState) -> Result<LinkStatus, String
     Ok(LinkStatus {
         phase: phase.into(),
         code,
+        expires_at: j.started.saturating_add(LINK_TTL_SECS),
+        peer_label: String::new(),
     })
 }
 
@@ -619,7 +687,8 @@ pub(crate) fn link_join_finish_core(state: &AppState, password: String) -> Resul
         {
             return Err("bad link".into());
         }
-        let app = app_data_from_cbor(v.get_bytes("app").unwrap_or(&[]));
+        let mut app = app_data_from_cbor(v.get_bytes("app").unwrap_or(&[]));
+        app.this_device_label = js.label.clone();
         Ok((kamelio_client::Client::new(account, PREKEY_STOCK, PREKEY_STOCK), entropy, app))
     })();
     let (client, entropy, app_data) = result?;
@@ -649,6 +718,7 @@ pub struct AcceptState {
     /// 暗号化することになる)と、新しい端末の項目。
     transfer_blob: Option<(Vec<u8>, DeviceListEntry)>,
     qr: Option<QrPayload>,
+    peer_label: String,
     ikx: [u8; 32],
     pq: Vec<u8>,
     gen: u64,
@@ -718,6 +788,7 @@ pub(crate) fn link_accept_start_core(state: &AppState, code: String) -> Result<(
         code: None,
         transfer_blob: None,
         qr: None,
+        peer_label: String::new(),
         ikx: [0u8; 32],
         pq: Vec::new(),
         gen,
@@ -741,12 +812,16 @@ pub(crate) fn link_accept_poll_core(state: &AppState) -> Result<LinkStatus, Stri
             return Ok(LinkStatus {
                 phase: "done".into(),
                 code: Vec::new(),
+                expires_at: 0,
+                peer_label: a.peer_label.clone(),
             });
         }
         if now().saturating_sub(a.started) > LINK_TTL_SECS {
             return Ok(LinkStatus {
                 phase: "expired".into(),
                 code: Vec::new(),
+                expires_at: 0,
+                peer_label: String::new(),
             });
         }
         (a.node.clone(), Zeroizing::new(*a.k), a.code.is_none())
@@ -791,6 +866,7 @@ pub(crate) fn link_accept_poll_core(state: &AppState) -> Result<LinkStatus, Stri
             a.channel = Some(channel);
             a.code = Some(code);
             a.qr = Some(qr);
+            a.peer_label = sanitize_device_label(v.get_text("label").unwrap_or(""));
             a.ikx = ikx;
             a.pq = pq.to_vec();
             break;
@@ -810,15 +886,20 @@ pub(crate) fn link_accept_poll_core(state: &AppState) -> Result<LinkStatus, Stri
         Some(c) => LinkStatus {
             phase: "verify".into(),
             code: code_groups(c),
+            expires_at: a.started.saturating_add(LINK_TTL_SECS),
+            peer_label: a.peer_label.clone(),
         },
         None => LinkStatus {
             phase: "waiting".into(),
             code: Vec::new(),
+            expires_at: a.started.saturating_add(LINK_TTL_SECS),
+            peer_label: String::new(),
         },
     })
 }
 
-/// 転送するアプリデータ(連絡先・ノード・プロフィール・ブロック・最近の DM など)。
+/// 転送するアプリデータ(連絡先・ノード・プロフィール・設定・ミュート・リスト・ブロック・最近の DM など)。
+/// ラチェット状態は含めない(§18.6)。
 fn transfer_app_data(d: &AppData, this_device: OwnDevice) -> Zeroizing<Vec<u8>> {
     let mut t = AppData::new();
     t.nodes = d.nodes.clone();
@@ -829,10 +910,31 @@ fn transfer_app_data(d: &AppData, this_device: OwnDevice) -> Zeroizing<Vec<u8>> 
     t.profile_name = d.profile_name.clone();
     t.profile_bio = d.profile_bio.clone();
     t.profile_avatar = d.profile_avatar.clone();
+    t.pinned_post = d.pinned_post.clone();
+    t.profile_header = d.profile_header.clone();
+    t.profile_ext_version = d.profile_ext_version;
     t.profile_lookup_done = true;
     t.blocked = d.blocked.clone();
     t.blocked_vks = d.blocked_vks.clone();
     t.device_list_version = d.device_list_version;
+    t.list_publicly = d.list_publicly;
+    t.public_hide_replies = d.public_hide_replies;
+    t.dm_open = d.dm_open;
+    t.read_receipts = d.read_receipts;
+    t.notify_os = d.notify_os;
+    t.notify_body = d.notify_body;
+    t.lock_mins = d.lock_mins;
+    t.lock_on_close = d.lock_on_close;
+    t.notif_seen_at = d.notif_seen_at;
+    t.muted_words = d.muted_words.clone();
+    t.muted_accounts = d.muted_accounts.clone();
+    t.lists = d.lists.clone();
+    t.followers = d.followers.clone();
+    t.sender_map = d.sender_map.clone();
+    t.mod_list_subscriptions = d.mod_list_subscriptions.clone();
+    t.mod_list_states = d.mod_list_states.clone();
+    t.mod_list_published_seq = d.mod_list_published_seq;
+    t.mod_list_pending_publish = d.mod_list_pending_publish;
     t.my_like_ops = d.my_like_ops.clone();
     t.my_repost_ops = d.my_repost_ops.clone();
     // 投票の操作と削除の記録も転送する。無いと新しい端末では取消し済みの
@@ -847,8 +949,8 @@ fn transfer_app_data(d: &AppData, this_device: OwnDevice) -> Zeroizing<Vec<u8>> 
     t.own_devices = d.own_devices.clone();
     t.own_devices.push(this_device);
     t.messages = d.messages.clone();
-    // 上限に収まるまで落とす。削除の記録(inbound_deleted)はネットワークから
-    // 学び直せるので最初に落とし、利用者のデータ(DM の履歴・ブックマーク)を守る。
+    // 上限に収まるまで落とす。ネットワークから学び直せる情報(削除記録・購読モデレーション状態・
+    // フォロワー)を先に落とし、利用者の設定・連絡先・DM 履歴・ブックマークを守る。
     loop {
         let bytes = app_data_to_cbor(&t);
         if bytes.len() <= MAX_TRANSFER_APP_BYTES {
@@ -860,6 +962,11 @@ fn transfer_app_data(d: &AppData, this_device: OwnDevice) -> Zeroizing<Vec<u8>> 
         } else if !t.inbound_deleted.is_empty() {
             let drop = (t.inbound_deleted.len() / 4).max(1);
             t.inbound_deleted.drain(..drop);
+        } else if !t.mod_list_states.is_empty() {
+            t.mod_list_states.clear();
+        } else if !t.followers.is_empty() {
+            let drop = (t.followers.len() / 4).max(1);
+            t.followers.drain(..drop);
         } else if !t.messages.is_empty() {
             let drop = (t.messages.len() / 4).max(1);
             t.messages.drain(..drop);
@@ -870,6 +977,7 @@ fn transfer_app_data(d: &AppData, this_device: OwnDevice) -> Zeroizing<Vec<u8>> 
             t.my_repost_ops.clear();
             t.my_vote_ops.clear();
             t.deleted_posts.clear();
+            t.sender_map.clear();
             let bytes = app_data_to_cbor(&t);
             return if bytes.len() <= MAX_TRANSFER_APP_BYTES {
                 bytes
@@ -958,7 +1066,10 @@ pub(crate) fn link_accept_confirm_core_with(
             })?;
             let app_bytes = {
                 let d = state.app_data.lock().map_err(|_| "lock poisoned")?;
-                transfer_app_data(&d, own_of(&this_device, this_device.added_epoch))
+                transfer_app_data(
+                    &d,
+                    own_of_with_label(&this_device, this_device.added_epoch, d.this_device_label.clone()),
+                )
             };
             let payload = Zeroizing::new(
                 kamelio_cbor::encode_secret(&Zeroizing::new(kamelio_cbor::Value::map(vec![
@@ -988,6 +1099,10 @@ pub(crate) fn link_accept_confirm_core_with(
             t
         }
     };
+    let peer_label = {
+        let g = state.link_accept.lock().map_err(|_| "lock poisoned")?;
+        g.as_ref().map(|a| a.peer_label.clone()).unwrap_or_default()
+    };
     let mj = rdv_master(&k, "j")?;
     let device_hex = hex_encode(&new_entry.device_id);
     // 先に新しい端末の登録と「登録済み・転送未配送」の状態を Vault に永続化する。
@@ -1004,7 +1119,7 @@ pub(crate) fn link_accept_confirm_core_with(
             }
             d.revoked_devices.retain(|r| *r != device_hex);
             d.own_devices.retain(|o| o.device_hex != device_hex);
-            d.own_devices.push(own_of(&new_entry, now));
+            d.own_devices.push(own_of_with_label(&new_entry, now, peer_label.clone()));
             d.pending_link_transfers
                 .retain(|p| p.device_hex != device_hex);
             d.pending_link_transfers.push(crate::engine::PendingLinkTransfer {
@@ -1310,5 +1425,88 @@ mod tests {
         assert_eq!(node, "8.8.4.4:9393");
         assert_eq!(*kk, [0xab; 16]);
         assert!(parse_link_code("kamelio://link?n=8.8.4.4:9393&k=00").is_none());
+    }
+
+    #[test]
+    fn sanitize_device_label_strips_control_and_caps_length() {
+        assert_eq!(sanitize_device_label("  自宅PC\n\t\x07  "), "自宅PC");
+        let long = "あ".repeat(60);
+        let clean = sanitize_device_label(&long);
+        assert_eq!(clean.chars().count(), MAX_DEVICE_LABEL_CHARS);
+        assert!(clean.len() <= 160);
+    }
+
+    #[test]
+    fn merge_devices_preserves_existing_labels() {
+        let me = entry(1);
+        let other = entry(2);
+        let mut d = AppData::new();
+        d.own_devices = vec![own_of_with_label(&other, 100, "仕事用PC".into())];
+        let l = list(2, 200, vec![me.clone(), other.clone()]);
+        let out = merge_devices(&mut d, &me.device_id, Some(&l)).unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(d.own_devices.len(), 1);
+        assert_eq!(d.own_devices[0].label, "仕事用PC");
+    }
+
+    #[test]
+    fn transfer_app_data_carries_settings_mutes_lists_and_labels() {
+        let mut d = AppData::new();
+        let valid_pin = format!("{}.{}.1.{}", "aa".repeat(32), "bb".repeat(16), "cc".repeat(32));
+        let valid_header = format!(
+            "km1|image/png|1|1|{}|{}|{}",
+            "11".repeat(32),
+            "22".repeat(32),
+            "33".repeat(32)
+        );
+        d.profile_name = "Alice".into();
+        d.pinned_post = valid_pin.clone();
+        d.profile_header = valid_header.clone();
+        d.profile_ext_version = 4;
+        d.list_publicly = false;
+        d.public_hide_replies = true;
+        d.dm_open = false;
+        d.read_receipts = false;
+        d.notify_os = false;
+        d.notify_body = false;
+        d.lock_mins = 30;
+        d.lock_on_close = true;
+        d.notif_seen_at = 1_700_000_000;
+        d.muted_words = vec!["ネタバレ".into()];
+        d.muted_accounts = vec!["ab".repeat(32)];
+        d.lists = vec![extras::UserList {
+            id: "l1".into(),
+            name: "ニュース".into(),
+            members: vec![extras::ListMember {
+                account_hex: "cd".repeat(32),
+                name: "Carol".into(),
+            }],
+        }];
+        d.mod_list_subscriptions = vec!["ef".repeat(32)];
+        d.this_device_label = "メインPC".into();
+
+        let this_dev = entry(9);
+        let bytes = transfer_app_data(&d, own_of_with_label(&this_dev, 500, d.this_device_label.clone()));
+        let decoded = app_data_from_cbor(&bytes);
+
+        assert_eq!(decoded.pinned_post, valid_pin);
+        assert_eq!(decoded.profile_header, valid_header);
+        assert_eq!(decoded.profile_ext_version, 4);
+        assert!(!decoded.list_publicly);
+        assert!(decoded.public_hide_replies);
+        assert!(!decoded.dm_open);
+        assert!(!decoded.read_receipts);
+        assert!(!decoded.notify_os);
+        assert!(!decoded.notify_body);
+        assert_eq!(decoded.lock_mins, 30);
+        assert!(decoded.lock_on_close);
+        assert_eq!(decoded.notif_seen_at, 1_700_000_000);
+        assert_eq!(decoded.muted_words, vec!["ネタバレ"]);
+        assert_eq!(decoded.muted_accounts, vec!["ab".repeat(32)]);
+        assert_eq!(decoded.lists.len(), 1);
+        assert_eq!(decoded.lists[0].name, "ニュース");
+        assert_eq!(decoded.mod_list_subscriptions, vec!["ef".repeat(32)]);
+        assert_eq!(decoded.own_devices.len(), 1);
+        assert_eq!(decoded.own_devices[0].label, "メインPC");
     }
 }

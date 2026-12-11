@@ -1268,13 +1268,20 @@ export async function declineGroupInvite(groupHex: string): Promise<void> {
 // ---------------------------------------------------------------------------
 
 export interface DevicesView {
-  devices: { device: string; this: boolean; added: number; pending_transfer?: boolean }[];
+  devices: { device: string; this: boolean; added: number; label: string; pending_transfer?: boolean }[];
   revoked: boolean;
 }
 
 export async function listDevices(): Promise<DevicesView> {
   if (inTauri()) return invoke<DevicesView>("list_devices");
-  return { devices: [{ device: "a1b2c3d4e5f60718293a4b5c6d7e8f90", this: true, added: mock.now() - 86400 * 30 }], revoked: false };
+  return {
+    devices: [{ device: "a1b2c3d4e5f60718293a4b5c6d7e8f90", this: true, added: mock.now() - 86400 * 30, label: "この端末" }],
+    revoked: false,
+  };
+}
+
+export async function renameDevice(device: string, label: string): Promise<void> {
+  if (inTauri()) await invoke("rename_device", { device, label });
 }
 
 export async function revokeDevice(device: string): Promise<void> {
@@ -1284,11 +1291,13 @@ export async function revokeDevice(device: string): Promise<void> {
 export interface LinkStatus {
   phase: "waiting" | "verify" | "ready" | "done" | "expired";
   code: string[];
+  expires_at: number;
+  peer_label: string;
 }
 
 /// 新しい端末: リンクを始め、既存の端末に入力してもらうリンクコードを得る。
-export async function linkJoinStart(): Promise<string> {
-  if (inTauri()) return invoke<string>("link_join_start");
+export async function linkJoinStart(label?: string): Promise<string> {
+  if (inTauri()) return invoke<string>("link_join_start", { label: label?.trim() || null });
   mock.link.join = 0;
   return "kamelio://link?n=168.138.222.165:9393&k=0123456789abcdef0123456789abcdef";
 }
@@ -1297,7 +1306,7 @@ export async function linkJoinPoll(): Promise<LinkStatus> {
   if (inTauri()) return invoke<LinkStatus>("link_join_poll");
   mock.link.join += 1;
   const phase = mock.link.join < 2 ? "waiting" : mock.link.join < 4 ? "verify" : "ready";
-  return { phase, code: phase === "waiting" ? [] : mock.linkCode };
+  return { phase, code: phase === "waiting" ? [] : mock.linkCode, expires_at: mock.now() + 1800, peer_label: "" };
 }
 
 export async function linkJoinFinish(password: string): Promise<void> {
@@ -1320,7 +1329,9 @@ export async function linkAcceptStart(code: string): Promise<void> {
 export async function linkAcceptPoll(): Promise<LinkStatus> {
   if (inTauri()) return invoke<LinkStatus>("link_accept_poll");
   mock.link.accept += 1;
-  return mock.link.accept < 2 ? { phase: "waiting", code: [] } : { phase: "verify", code: mock.linkCode };
+  return mock.link.accept < 2
+    ? { phase: "waiting", code: [], expires_at: mock.now() + 1800, peer_label: "" }
+    : { phase: "verify", code: mock.linkCode, expires_at: mock.now() + 1800, peer_label: "サブ端末" };
 }
 
 export async function linkAcceptConfirm(): Promise<void> {

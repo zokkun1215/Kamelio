@@ -3490,3 +3490,55 @@ fn embedded_node_deny_reconcile_runs_once_even_without_diff() {
         Some(b"restored".to_vec())
     );
 }
+
+#[test]
+fn e2e_device_link_labels_and_rename() {
+    let node = start_node();
+    let a = device("a", &node);
+    let j = device("j", &node);
+    let _a_hex = create_account(&a, &node, "Alice");
+    let a_dev_hex = with_client(&a.state, |c| Ok(hex_encode(&c.account().device().device_id()))).unwrap();
+
+    // 既存端末に名前を付ける。
+    devices::rename_device_core(&a.state, a_dev_hex.clone(), "デスクトップ".into()).unwrap();
+    assert_eq!(a.state.app_data.lock().unwrap().this_device_label, "デスクトップ");
+
+    // 新端末が名前付きでリンクを開始し、既存端末の verify 画面に peer_label と expires_at が届く。
+    let code = devices::link_join_start_core_with_label(&j.state, Some("ノートPC".into())).unwrap();
+    devices::link_accept_start_core(&a.state, code).unwrap();
+    let mut saw_label = String::new();
+    let mut saw_exp = 0u64;
+    for _ in 0..20 {
+        let js = devices::link_join_poll_core(&j.state).unwrap();
+        let as_ = devices::link_accept_poll_core(&a.state).unwrap();
+        if js.phase == "verify" && as_.phase == "verify" {
+            saw_label = as_.peer_label;
+            saw_exp = as_.expires_at;
+            assert!(js.expires_at > 0);
+            break;
+        }
+    }
+    assert_eq!(saw_label, "ノートPC");
+    assert!(saw_exp > 0);
+
+    devices::link_accept_confirm_core(&a.state).unwrap();
+    for _ in 0..20 {
+        if devices::link_join_poll_core(&j.state).unwrap().phase == "ready" {
+            break;
+        }
+    }
+    devices::link_join_finish_core(&j.state, PASSWORD.into()).unwrap();
+
+    // 双方が互いの名前と自分の名前を保持している。
+    assert_eq!(j.state.app_data.lock().unwrap().this_device_label, "ノートPC");
+    assert_eq!(j.state.app_data.lock().unwrap().own_devices.len(), 1);
+    assert_eq!(j.state.app_data.lock().unwrap().own_devices[0].label, "デスクトップ");
+    assert_eq!(a.state.app_data.lock().unwrap().own_devices.len(), 1);
+    assert_eq!(a.state.app_data.lock().unwrap().own_devices[0].label, "ノートPC");
+
+    // リンク済み端末の名前を変更でき、未知の端末 ID はエラーになる。
+    let j_dev_hex = a.state.app_data.lock().unwrap().own_devices[0].device_hex.clone();
+    devices::rename_device_core(&a.state, j_dev_hex, "サブノート".into()).unwrap();
+    assert_eq!(a.state.app_data.lock().unwrap().own_devices[0].label, "サブノート");
+    assert!(devices::rename_device_core(&a.state, "00".repeat(16), "x".into()).is_err());
+}

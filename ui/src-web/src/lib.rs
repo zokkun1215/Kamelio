@@ -109,6 +109,7 @@ fn handler() -> tauri::Handler {
             engine::groups::accept_group_invite,
             engine::groups::decline_group_invite,
             engine::devices::list_devices,
+            engine::devices::rename_device,
             engine::devices::revoke_device,
             engine::devices::link_join_start,
             engine::devices::link_join_poll,

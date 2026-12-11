@@ -24,6 +24,56 @@ import { friendlyError, logFailure } from "../format";
 import { clearMediaCache } from "../components/Media";
 import { clearPostCache } from "../components/PostCard";
 import { DesktopDownloadLink } from "../components/DesktopDownload";
+import { QrCodeSvg } from "../components/QrCode";
+
+function defaultDeviceLabel(): string {
+  const r = runtime();
+  if (r === "web") return "ブラウザ";
+  if (r === "android") return "Android";
+  return "デスクトップ";
+}
+
+function formatRemaining(expiresAt: number, nowSec: number): string | null {
+  if (!expiresAt) return null;
+  const left = Math.max(0, expiresAt - nowSec);
+  const m = Math.floor(left / 60);
+  const s = left % 60;
+  return `${m}:${String(s).padStart(2, "0")}`;
+}
+
+function LinkStepBar({ active }: { active: 1 | 2 | 3 }) {
+  const items: [1 | 2 | 3, string][] = [
+    [1, "1. コード共有"],
+    [2, "2. 検証コード照合"],
+    [3, "3. 転送・完了"],
+  ];
+  return (
+    <div style={{ display: "flex", gap: 6, marginBottom: 16 }}>
+      {items.map(([n, text]) => {
+        const done = active > n;
+        const current = active === n;
+        return (
+          <div
+            key={n}
+            style={{
+              flex: 1,
+              fontSize: 12,
+              fontWeight: current ? 700 : 500,
+              textAlign: "center",
+              padding: "6px 4px",
+              borderRadius: 8,
+              backgroundColor: current ? "var(--blue)" : "var(--surface)",
+              color: current ? "#fff" : done ? "var(--green)" : "var(--text-secondary)",
+            }}
+          >
+            {done ? "✓ " : ""}
+            {text}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
 
 // オンボーディング(§13.6/§24): アカウント作成 → リカバリーフレーズ → 確認 → パスワード
 type Step = "welcome" | "phrase" | "verify" | "password" | "restore" | "link";
@@ -80,9 +130,12 @@ export function OnboardingScreen() {
   const [restoreInput, setRestoreInput] = React.useState("");
   const [mode, setMode] = React.useState<"create" | "restore" | "link">("create");
   // 端末リンク(既存の端末から鍵とデータを受け取る)。
+  const [linkLabel, setLinkLabel] = React.useState(defaultDeviceLabel);
   const [linkCode, setLinkCode] = React.useState("");
   const [linkStatus, setLinkStatus] = React.useState<LinkStatus | null>(null);
   const [linkMatched, setLinkMatched] = React.useState(false);
+  const [linkCopied, setLinkCopied] = React.useState(false);
+  const [nowSec, setNowSec] = React.useState(() => Math.floor(Date.now() / 1000));
   const [verifyInput, setVerifyInput] = React.useState<Record<number, string>>({});
   const [error, setError] = React.useState("");
   const [busy, setBusy] = React.useState(false);
@@ -136,8 +189,20 @@ export function OnboardingScreen() {
       setLinkCode("");
       setLinkStatus(null);
       setLinkMatched(false);
+      setLinkCopied(false);
     }
     setStep(s);
+  };
+
+  // リンク画面を開く(端末名を確認してからコードを発行する)。
+  const openLinkStep = () => {
+    setMode("link");
+    setError("");
+    setLinkCode("");
+    setLinkStatus(null);
+    setLinkMatched(false);
+    setLinkCopied(false);
+    setStep("link");
   };
 
   // リンクの手続きを始め、既存の端末に入力してもらうコードを得る。
@@ -147,8 +212,12 @@ export function OnboardingScreen() {
     try {
       setMode("link");
       setLinkMatched(false);
-      setLinkStatus({ phase: "waiting", code: [] });
-      setLinkCode(await linkJoinStart());
+      setLinkCopied(false);
+      const startedNow = Math.floor(Date.now() / 1000);
+      setNowSec(startedNow);
+      const issued = await linkJoinStart(linkLabel.trim() || undefined);
+      setLinkCode(issued);
+      setLinkStatus({ phase: "waiting", code: [], expires_at: startedNow + 1800, peer_label: "" });
       setStep("link");
     } catch (e) {
       setError(friendlyError(e));
@@ -156,6 +225,14 @@ export function OnboardingScreen() {
       setBusy(false);
     }
   };
+
+  // 有効期限カウントダウン表示のため 1 秒ごとに現在時刻を更新する。
+  React.useEffect(() => {
+    if (step !== "link" || !linkCode || !linkStatus?.expires_at) return;
+    if (linkStatus.phase === "expired" || linkStatus.phase === "done") return;
+    const t = setInterval(() => setNowSec(Math.floor(Date.now() / 1000)), 1000);
+    return () => clearInterval(t);
+  }, [step, linkCode, linkStatus?.expires_at, linkStatus?.phase]);
 
   // 既存の端末からの応答を数秒ごとに確かめる。
   React.useEffect(() => {
@@ -177,6 +254,8 @@ export function OnboardingScreen() {
     try {
       await navigator.clipboard.writeText(linkCode);
       setError("");
+      setLinkCopied(true);
+      setTimeout(() => setLinkCopied(false), 2500);
     } catch {
       setError("コピーできませんでした。表示されたコードを手で入力してください");
     }
@@ -295,7 +374,7 @@ export function OnboardingScreen() {
               >
                 リカバリーフレーズで復元
               </Button>
-              <Button variant="secondary" style={{ height: 44 }} disabled={busy} onClick={() => void beginLink()}>
+              <Button variant="secondary" style={{ height: 44 }} disabled={busy} onClick={openLinkStep}>
                 既存の端末とリンク
               </Button>
               {addingAccount && (
@@ -499,20 +578,70 @@ export function OnboardingScreen() {
           <div>
             <BackButton onClick={() => go("welcome")} />
             <h2 style={heading}>既存の端末とリンク</h2>
-            {linkStatus?.phase === "waiting" && (
+            <LinkStepBar
+              active={
+                linkStatus?.phase === "ready"
+                  ? 3
+                  : linkStatus?.phase === "verify"
+                    ? 2
+                    : 1
+              }
+            />
+            {!linkCode && (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void beginLink();
+                }}
+              >
+                <p style={lead}>
+                  すでに kamelio を使っている端末から、アカウントの鍵や設定・連絡先・最近のメッセージを安全に引き継ぎます。
+                </p>
+                <label style={{ display: "block", marginBottom: 16 }}>
+                  <div style={{ color: "var(--text-secondary)", fontSize: 13, marginBottom: 4 }}>
+                    この端末の名前(任意・最大 40 文字)
+                  </div>
+                  <input
+                    className="text-input"
+                    maxLength={40}
+                    placeholder="例: 自宅 PC / スマホ / ブラウザ"
+                    value={linkLabel}
+                    onChange={(e) => setLinkLabel(e.target.value)}
+                    autoFocus
+                  />
+                  <div style={{ color: "var(--text-secondary)", fontSize: 12, marginTop: 4 }}>
+                    既存の端末の「リンク済みの端末」一覧で区別しやすくするための名前です。あとから変更できます。
+                  </div>
+                </label>
+                <Button variant="large" type="submit" disabled={busy}>
+                  {busy ? "リンクコードを準備しています…" : "リンクコードを発行"}
+                </Button>
+              </form>
+            )}
+            {linkCode && linkStatus?.phase === "waiting" && (
               <>
                 <p style={lead}>
-                  すでに kamelio を使っている端末で「設定 → リンク済みの端末 → 新しい端末をリンク」を開き、
-                  次のリンクコードを入力してください。この画面は開いたままにしてください。
+                  既存の端末で「設定 → リンク済みの端末 → 新しい端末をリンク」を開き、
+                  下の QR コードを読み取るか、リンクコードを入力してください。この画面は開いたままにしてください。
                 </p>
-                <div style={{ backgroundColor: "var(--surface)", borderRadius: "var(--radius-card)", padding: 16, fontFamily: "ui-monospace, Consolas, monospace", fontSize: 14, overflowWrap: "anywhere", userSelect: "all" }}>
-                  {linkCode || "準備しています…"}
+                <div style={{ display: "flex", justifyContent: "center", marginBottom: 12 }}>
+                  <QrCodeSvg value={linkCode} size={184} label="端末リンクの QR コード" />
                 </div>
-                <div style={{ display: "flex", alignItems: "center", gap: 12, margin: "12px 0" }}>
-                  <Button variant="secondary" disabled={!linkCode} onClick={() => void copyLinkCode()}>
-                    コードをコピー
-                  </Button>
-                  <span style={{ color: "var(--text-secondary)", fontSize: 13 }}>既存の端末からの応答を待っています…</span>
+                <div style={{ backgroundColor: "var(--surface)", borderRadius: "var(--radius-card)", padding: 12, fontFamily: "ui-monospace, Consolas, monospace", fontSize: 13, overflowWrap: "anywhere", userSelect: "all" }}>
+                  {linkCode}
+                </div>
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8, margin: "12px 0" }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                    <Button variant="secondary" disabled={!linkCode} onClick={() => void copyLinkCode()}>
+                      {linkCopied ? "コピーしました" : "コードをコピー"}
+                    </Button>
+                    <span style={{ color: "var(--text-secondary)", fontSize: 13 }}>応答を待っています…</span>
+                  </div>
+                  {formatRemaining(linkStatus.expires_at, nowSec) && (
+                    <span style={{ color: "var(--text-secondary)", fontSize: 12, fontFamily: "ui-monospace, Consolas, monospace" }}>
+                      残り {formatRemaining(linkStatus.expires_at, nowSec)}
+                    </span>
+                  )}
                 </div>
                 <p style={{ ...lead, fontSize: 13 }}>
                   このコードはリンクの手続きにだけ使い、30 分で無効になります。他人に見られても、次の画面の検証コードを
@@ -526,24 +655,34 @@ export function OnboardingScreen() {
                   既存の端末に表示された検証コードと、下のコードが 12 組すべて一致することを確かめてください。
                   一致しない場合は、第三者が割り込んでいます。この画面を閉じて中止してください。
                 </p>
-                <div style={{ display: "grid", gridTemplateColumns: "repeat(4, minmax(0, 1fr))", gap: "8px 12px", fontFamily: "ui-monospace, Consolas, monospace", fontSize: 19, fontWeight: 700, textAlign: "center", backgroundColor: "var(--surface)", borderRadius: "var(--radius-card)", padding: 16, marginBottom: 16 }}>
+                <div style={{ display: "grid", gridTemplateColumns: "repeat(4, minmax(0, 1fr))", gap: "8px 12px", fontFamily: "ui-monospace, Consolas, monospace", fontSize: 19, fontWeight: 700, textAlign: "center", backgroundColor: "var(--surface)", borderRadius: "var(--radius-card)", padding: 16, marginBottom: 12 }}>
                   {linkStatus.code.map((g, i) => (
                     <span key={i}>{g}</span>
                   ))}
                 </div>
+                {linkStatus.phase === "ready" && (
+                  <p style={{ color: "var(--green)", fontSize: 13, margin: "0 0 12px" }}>
+                    既存の端末から暗号化データを受け取りました。検証コードの一致を確かめて次へ進んでください。
+                  </p>
+                )}
                 <label style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 15, marginBottom: 16, cursor: "pointer" }}>
                   <input type="checkbox" checked={linkMatched} onChange={(e) => setLinkMatched(e.target.checked)} style={{ accentColor: "var(--blue)", width: 18, height: 18 }} />
                   12 組すべて一致しました
                 </label>
                 <Button variant="large" disabled={!linkMatched || linkStatus.phase !== "ready"} onClick={() => go("password")}>
-                  {linkStatus.phase === "ready" ? "次へ" : "既存の端末で「リンクする」を押してください…"}
+                  {linkStatus.phase === "ready" ? "次へ(パスワード設定)" : "既存の端末で「リンクする」を押してください…"}
                 </Button>
               </>
             )}
             {linkStatus?.phase === "expired" && (
-              <p role="alert" style={{ ...lead, color: "var(--red)" }}>
-                時間切れになりました。戻ってもう一度やり直してください。
-              </p>
+              <div>
+                <p role="alert" style={{ ...lead, color: "var(--red)" }}>
+                  リンクコードの有効期限が切れました。もう一度コードを発行してください。
+                </p>
+                <Button variant="secondary" disabled={busy} onClick={() => void beginLink()}>
+                  {busy ? "準備しています…" : "もう一度リンクコードを発行"}
+                </Button>
+              </div>
             )}
             {error && (
               <div role="alert" style={{ color: "var(--red)", fontSize: 13, marginTop: 8 }}>
