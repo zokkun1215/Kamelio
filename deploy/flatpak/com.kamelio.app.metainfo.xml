@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>com.kamelio.app</id>
+  <name>kamelio</name>
+  <summary>Decentralized P2P E2EE Social Network</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>AGPL-3.0-only</project_license>
+  <description>
+    <p>
+      kamelio is a decentralized peer-to-peer social network with post-quantum hybrid
+      end-to-end encryption (Camellia-256/GCM, X25519 + ML-KEM-1024, Ed25519 + ML-DSA-65)
+      and built-in Tor (Arti) support.
+    </p>
+  </description>
+  <launchable type="desktop-id">com.kamelio.app.desktop</launchable>
+  <url type="homepage">https://kamelio.top/</url>
+  <url type="vcs-browser">https://github.com/zokkun1215/Kamelio</url>
+  <content_rating type="oars-1.1" />
+</component>

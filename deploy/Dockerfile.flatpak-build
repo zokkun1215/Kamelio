@@ -1,0 +1,15 @@
+# kamelio Flatpak (x86_64) ビルド用イメージ
+# 事前に kamelio-linux-build をビルドしておくこと。
+#   docker build -f deploy/Dockerfile.flatpak-build -t kamelio-flatpak-build .
+FROM kamelio-linux-build
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    appstream \
+    desktop-file-utils \
+    elfutils \
+    flatpak \
+    flatpak-builder \
+    ostree \
+    && rm -rf /var/lib/apt/lists/*
