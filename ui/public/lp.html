@@ -3,18 +3,18 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>kamelio — 誰のサーバーにも預けない、ポスト量子 E2EE 分散型 SNS</title>
+    <title>kamelio — サーバーに預けない分散型 P2P SNS</title>
     <meta
       name="description"
-      content="メールアドレスも電話番号も不要。中央サーバーに頼らず、ポスト量子エンドツーエンド暗号化と P2P ネットワークで守られる新しい分散型 SNS。ブラウザで今すぐ無料で始められます。"
+      content="運営者のサーバーに投稿やアカウントを預けず、利用者どうしが直接つながる分散型 P2P SNS。DM とグループチャットはポスト量子ハイブリッド暗号でエンドツーエンド暗号化されます。"
     />
-    <meta name="theme-color" content="#000000" />
+    <meta name="theme-color" content="#FBFBFA" />
     <meta property="og:type" content="website" />
     <meta property="og:url" content="https://kamelio.top/lp.html" />
-    <meta property="og:title" content="kamelio — Privacy is yours. 分散型 P2P E2EE SNS" />
+    <meta property="og:title" content="kamelio — Privacy is yours." />
     <meta
       property="og:description"
-      content="中央運営なし・アカウント凍結なし・広告トラッキングなし。ポスト量子暗号で守られた分散型 SNS を、ブラウザから 10 秒で。"
+      content="メールアドレスも電話番号も不要。ポスト量子エンドツーエンド暗号化を備えた分散型 P2P SNS。ブラウザからそのまま始められます。"
     />
     <meta property="og:image" content="https://kamelio.top/og-image.png" />
     <meta property="og:image:width" content="1200" />
@@ -24,21 +24,36 @@
     <link rel="icon" type="image/png" href="./favicon.png" />
     <style>
       :root {
-        --bg: #000000;
-        --surface: #16181c;
-        --surface-2: #1c1f24;
-        --border: #2f3336;
-        --border-soft: rgba(255, 255, 255, 0.08);
-        --text: #e7e9ea;
-        --muted: #8b949e;
-        --subtle: #71767b;
-        --accent: #1d9bf0;
-        --accent-hover: #1a8cd8;
-        --green: #00ba7c;
-        --camellia: #e53955;
-        --radius: 16px;
-        --radius-sm: 12px;
-        --max-w: 1120px;
+        --bg: #fbfbfa;
+        --surface: #ffffff;
+        --surface-muted: #f4f3ef;
+        --border: #e6e5e0;
+        --border-strong: #d3d1ca;
+        --ink: #111111;
+        --text: #2f3437;
+        --muted: #6b6a66;
+        --subtle: #8c8a84;
+
+        /* Scarce muted pastel accents */
+        --camellia-bg: #fdebeb;
+        --camellia-ink: #9f2f2d;
+        --sage-bg: #edf3ec;
+        --sage-ink: #2f5d34;
+        --slate-bg: #e9f2f8;
+        --slate-ink: #1f5c85;
+        --sand-bg: #fbf3db;
+        --sand-ink: #8a5d00;
+
+        --font-sans: -apple-system, BlinkMacSystemFont, "Hiragino Sans",
+          "Hiragino Kaku Gothic ProN", "Yu Gothic UI", "Helvetica Neue", Arial, sans-serif;
+        --font-serif: "Hiragino Mincho ProN", "Yu Mincho", "YuMincho",
+          "BIZ UDPMincho", Georgia, "Times New Roman", serif;
+        --font-mono: "SF Mono", "JetBrains Mono", ui-monospace, SFMono-Regular,
+          Menlo, Consolas, monospace;
+
+        --max-w: 1060px;
+        --radius: 10px;
+        --radius-btn: 6px;
       }
 
       *,
@@ -51,8 +66,7 @@
         scroll-behavior: smooth;
         background: var(--bg);
         color: var(--text);
-        font-family: -apple-system, BlinkMacSystemFont, "Hiragino Kaku Gothic ProN",
-          "Hiragino Sans", "Segoe UI", "Yu Gothic UI", Roboto, Helvetica, Arial, sans-serif;
+        font-family: var(--font-sans);
         -webkit-font-smoothing: antialiased;
         text-rendering: optimizeLegibility;
       }
@@ -60,13 +74,10 @@
       body {
         margin: 0;
         padding: 0;
-        background:
-          radial-gradient(900px 500px at 80% -10%, rgba(29, 155, 240, 0.14), transparent 65%),
-          radial-gradient(700px 420px at 10% 0%, rgba(229, 57, 85, 0.1), transparent 60%),
-          var(--bg);
+        background: var(--bg);
         color: var(--text);
-        line-height: 1.65;
-        font-size: 16px;
+        font-size: 15px;
+        line-height: 1.75;
       }
 
       a {
@@ -74,29 +85,53 @@
         text-decoration: none;
       }
 
+      a:focus-visible,
+      button:focus-visible,
+      summary:focus-visible {
+        outline: 2px solid var(--ink);
+        outline-offset: 2px;
+      }
+
+      .skip-link {
+        position: absolute;
+        left: 16px;
+        top: -48px;
+        background: var(--ink);
+        color: #ffffff;
+        padding: 10px 14px;
+        border-radius: var(--radius-btn);
+        font-size: 13px;
+        font-weight: 600;
+        z-index: 100;
+      }
+
+      .skip-link:focus {
+        top: 12px;
+      }
+
       .container {
         width: 100%;
         max-width: var(--max-w);
         margin: 0 auto;
-        padding: 0 20px;
+        padding: 0 24px;
       }
 
       /* Header */
       .header {
         position: sticky;
         top: 0;
-        z-index: 50;
-        background: rgba(0, 0, 0, 0.78);
-        backdrop-filter: blur(14px);
-        -webkit-backdrop-filter: blur(14px);
-        border-bottom: 1px solid var(--border-soft);
+        z-index: 40;
+        background: rgba(251, 251, 250, 0.88);
+        backdrop-filter: blur(10px);
+        -webkit-backdrop-filter: blur(10px);
+        border-bottom: 1px solid var(--border);
       }
 
       .header-inner {
         display: flex;
         align-items: center;
         justify-content: space-between;
-        height: 64px;
+        height: 60px;
         gap: 16px;
       }
 
@@ -104,15 +139,16 @@
         display: inline-flex;
         align-items: center;
         gap: 10px;
-        font-weight: 800;
-        font-size: 20px;
+        font-weight: 700;
+        font-size: 17px;
         letter-spacing: -0.02em;
+        color: var(--ink);
       }
 
       .brand img {
-        width: 30px;
-        height: 30px;
-        border-radius: 7px;
+        width: 24px;
+        height: 24px;
+        border-radius: 5px;
         display: block;
       }
 
@@ -120,441 +156,609 @@
         display: flex;
         align-items: center;
         gap: 24px;
-        font-size: 14px;
+        font-size: 13px;
         color: var(--muted);
       }
 
-      .nav a:hover {
-        color: var(--text);
+      .nav a {
+        padding: 6px 0;
+        transition: color 0.15s ease;
       }
 
-      /* Buttons */
+      .nav a:hover {
+        color: var(--ink);
+      }
+
+      /* Buttons: crisp rectangular, no pill, no heavy shadow */
       .btn {
         display: inline-flex;
         align-items: center;
         justify-content: center;
         gap: 8px;
-        font-weight: 700;
-        font-size: 15px;
+        min-height: 44px;
+        padding: 0 20px;
+        border-radius: var(--radius-btn);
+        font-size: 14px;
+        font-weight: 600;
         line-height: 1;
-        padding: 14px 24px;
-        border-radius: 9999px;
         border: 1px solid transparent;
-        cursor: pointer;
-        transition: background-color 0.16s ease, border-color 0.16s ease, transform 0.12s ease;
+        transition: background-color 0.15s ease, border-color 0.15s ease, transform 0.12s ease;
         white-space: nowrap;
       }
 
       .btn:active {
-        transform: translateY(1px);
+        transform: scale(0.98);
       }
 
       .btn-sm {
+        min-height: 36px;
+        padding: 0 14px;
         font-size: 13px;
-        padding: 10px 18px;
       }
 
       .btn-primary {
-        background: var(--accent);
+        background: var(--ink);
         color: #ffffff;
       }
 
       .btn-primary:hover {
-        background: var(--accent-hover);
+        background: #2b2b2b;
       }
 
       .btn-secondary {
-        background: transparent;
-        color: var(--text);
-        border-color: var(--border);
+        background: var(--surface);
+        color: var(--ink);
+        border-color: var(--border-strong);
       }
 
       .btn-secondary:hover {
-        background: rgba(255, 255, 255, 0.06);
-        border-color: #4b5258;
+        background: var(--surface-muted);
+        border-color: #b8b5ac;
       }
 
-      .btn-white {
-        background: #ffffff;
-        color: #0f1419;
+      /* Tags */
+      .tag {
+        display: inline-flex;
+        align-items: center;
+        padding: 3px 9px;
+        border-radius: 9999px;
+        font-family: var(--font-mono);
+        font-size: 11px;
+        font-weight: 500;
+        letter-spacing: 0.04em;
+        text-transform: uppercase;
       }
 
-      .btn-white:hover {
-        background: #e7e9ea;
+      .tag-camellia {
+        background: var(--camellia-bg);
+        color: var(--camellia-ink);
+      }
+
+      .tag-sage {
+        background: var(--sage-bg);
+        color: var(--sage-ink);
+      }
+
+      .tag-slate {
+        background: var(--slate-bg);
+        color: var(--slate-ink);
+      }
+
+      .tag-sand {
+        background: var(--sand-bg);
+        color: var(--sand-ink);
+      }
+
+      kbd {
+        display: inline-block;
+        padding: 1px 6px;
+        font-family: var(--font-mono);
+        font-size: 12px;
+        line-height: 1.5;
+        color: var(--ink);
+        background: var(--surface-muted);
+        border: 1px solid var(--border-strong);
+        border-radius: 4px;
       }
 
       /* Hero */
       .hero {
-        padding: 72px 0 64px;
+        padding: 72px 0 88px;
+        border-bottom: 1px solid var(--border);
+        background-image: radial-gradient(
+          rgba(17, 17, 17, 0.045) 1px,
+          transparent 1px
+        );
+        background-size: 28px 28px;
+        background-position: -1px -1px;
       }
 
       .hero-grid {
         display: grid;
-        grid-template-columns: minmax(0, 1.12fr) minmax(0, 0.88fr);
-        gap: 48px;
+        grid-template-columns: minmax(0, 1.05fr) minmax(0, 0.95fr);
+        gap: 52px;
         align-items: center;
       }
 
-      .eyebrow {
-        display: inline-flex;
+      .hero-index {
+        font-family: var(--font-mono);
+        font-size: 12px;
+        letter-spacing: 0.08em;
+        color: var(--muted);
+        margin-bottom: 18px;
+        display: flex;
         align-items: center;
-        gap: 8px;
-        font-size: 13px;
-        font-weight: 600;
-        color: #8fd3ff;
-        background: rgba(29, 155, 240, 0.12);
-        border: 1px solid rgba(29, 155, 240, 0.28);
-        padding: 6px 14px;
-        border-radius: 9999px;
-        margin-bottom: 20px;
+        gap: 10px;
       }
 
-      .eyebrow-dot {
-        width: 7px;
-        height: 7px;
-        border-radius: 50%;
-        background: var(--green);
-        box-shadow: 0 0 8px var(--green);
+      .hero-index::before {
+        content: "";
+        width: 18px;
+        height: 1px;
+        background: var(--camellia-ink);
       }
 
       h1 {
-        margin: 0 0 20px;
-        font-size: clamp(32px, 4.8vw, 52px);
-        line-height: 1.18;
-        font-weight: 800;
-        letter-spacing: -0.03em;
-      }
-
-      .headline-accent {
-        background: linear-gradient(95deg, #ffffff 10%, #8fd3ff 65%, #5eead4 100%);
-        -webkit-background-clip: text;
-        background-clip: text;
-        color: transparent;
+        margin: 0 0 22px;
+        font-family: var(--font-serif);
+        font-size: clamp(32px, 4.4vw, 48px);
+        line-height: 1.24;
+        font-weight: 700;
+        letter-spacing: -0.025em;
+        color: var(--ink);
       }
 
       .hero-lead {
         margin: 0 0 28px;
-        font-size: 17px;
-        color: #b8c0c8;
-        max-width: 560px;
+        font-size: 15px;
+        line-height: 1.85;
+        color: var(--text);
+        max-width: 500px;
       }
 
-      .hero-cta {
+      .hero-actions {
         display: flex;
         flex-wrap: wrap;
-        gap: 12px;
+        gap: 10px;
         margin-bottom: 24px;
       }
 
-      .trust-list {
+      .hero-meta {
         display: flex;
         flex-wrap: wrap;
-        gap: 10px 20px;
-        list-style: none;
-        padding: 0;
-        margin: 0;
-        font-size: 13px;
+        gap: 6px 14px;
+        font-size: 12px;
         color: var(--muted);
+        padding-top: 18px;
+        border-top: 1px solid var(--border);
+        max-width: 500px;
       }
 
-      .trust-list li {
-        display: inline-flex;
+      /* Faux-OS Window Chrome showing the actual dark kamelio app */
+      .window {
+        background: var(--surface);
+        border: 1px solid var(--border-strong);
+        border-radius: 10px;
+        overflow: hidden;
+        box-shadow: 0 2px 12px rgba(0, 0, 0, 0.04);
+      }
+
+      .window-chrome {
+        display: flex;
         align-items: center;
+        justify-content: space-between;
+        height: 36px;
+        padding: 0 12px;
+        background: var(--surface);
+        border-bottom: 1px solid var(--border);
+      }
+
+      .window-dots {
+        display: flex;
         gap: 6px;
       }
 
-      .check {
-        color: var(--green);
-        font-weight: 800;
+      .window-dots span {
+        width: 9px;
+        height: 9px;
+        border-radius: 50%;
+        background: #dfded9;
       }
 
-      /* Mockup Card */
-      .mockup-wrap {
-        position: relative;
-      }
-
-      .mockup {
-        background: #0b0d10;
+      .window-url {
+        font-family: var(--font-mono);
+        font-size: 11px;
+        color: var(--muted);
+        background: var(--surface-muted);
+        padding: 2px 12px;
+        border-radius: 4px;
         border: 1px solid var(--border);
-        border-radius: 20px;
-        overflow: hidden;
-        box-shadow: 0 24px 64px rgba(0, 0, 0, 0.72), 0 0 0 1px rgba(255, 255, 255, 0.03) inset;
       }
 
-      .mockup-bar {
+      .window-spacer {
+        width: 39px;
+      }
+
+      /* Authentic kamelio app screen inside the window */
+      .app-screen {
+        background: #0a0b0d;
+        color: #e7e9ea;
+        font-family: var(--font-sans);
+      }
+
+      .app-head {
         display: flex;
         align-items: center;
         justify-content: space-between;
         padding: 12px 16px;
-        border-bottom: 1px solid var(--border);
-        background: #111418;
+        border-bottom: 1px solid #22252a;
         font-size: 13px;
         font-weight: 700;
       }
 
-      .mockup-bar-left {
-        display: inline-flex;
-        align-items: center;
-        gap: 8px;
-      }
-
-      .mockup-badge {
+      .app-head-sub {
+        font-family: var(--font-mono);
         font-size: 11px;
-        font-weight: 700;
-        color: #6ee7b7;
-        background: rgba(0, 186, 124, 0.14);
-        border: 1px solid rgba(0, 186, 124, 0.32);
-        padding: 3px 9px;
-        border-radius: 9999px;
+        font-weight: 400;
+        color: #8b949e;
       }
 
-      .mock-post {
-        padding: 16px;
-        border-bottom: 1px solid var(--border);
-        display: flex;
+      .app-post {
+        padding: 14px 16px;
+        border-bottom: 1px solid #22252a;
+        display: grid;
+        grid-template-columns: 32px minmax(0, 1fr);
         gap: 12px;
       }
 
-      .mock-avatar {
-        width: 38px;
-        height: 38px;
+      .app-av {
+        width: 32px;
+        height: 32px;
         border-radius: 50%;
-        flex-shrink: 0;
+        background: #1d2025;
+        border: 1px solid #2f3336;
+        color: #cfd3d7;
+        font-family: var(--font-mono);
+        font-size: 12px;
+        font-weight: 600;
         display: flex;
         align-items: center;
         justify-content: center;
-        font-weight: 800;
-        font-size: 15px;
-        color: #ffffff;
       }
 
-      .av-1 {
-        background: linear-gradient(135deg, #1d9bf0, #0d6efd);
-      }
-
-      .av-2 {
-        background: linear-gradient(135deg, #e53955, #f97316);
-      }
-
-      .mock-meta {
+      .app-meta {
         display: flex;
         align-items: baseline;
         gap: 8px;
-        margin-bottom: 4px;
-        flex-wrap: wrap;
+        margin-bottom: 3px;
       }
 
-      .mock-name {
+      .app-name {
+        font-size: 13px;
         font-weight: 700;
-        font-size: 14px;
+        color: #f0f2f4;
       }
 
-      .mock-id {
-        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-        font-size: 12px;
-        color: var(--subtle);
+      .app-key {
+        font-family: var(--font-mono);
+        font-size: 11px;
+        color: #71767b;
       }
 
-      .mock-body {
-        margin: 0 0 10px;
-        font-size: 14px;
-        color: #dce0e3;
+      .app-text {
+        margin: 0 0 8px;
+        font-size: 13px;
         line-height: 1.55;
+        color: #d6d9dc;
       }
 
-      .mock-actions {
+      .app-counts {
         display: flex;
-        gap: 20px;
-        font-size: 12px;
-        color: var(--subtle);
+        gap: 18px;
+        font-family: var(--font-mono);
+        font-size: 11px;
+        color: #71767b;
       }
 
-      .mock-dm {
+      .app-dm {
         padding: 14px 16px 16px;
-        background: linear-gradient(180deg, rgba(29, 155, 240, 0.06), rgba(0, 186, 124, 0.04));
+        background: #101216;
       }
 
-      .mock-dm-head {
+      .app-dm-label {
         display: flex;
         align-items: center;
         justify-content: space-between;
-        font-size: 12px;
-        color: var(--muted);
+        font-size: 11px;
+        color: #8b949e;
         margin-bottom: 10px;
       }
 
-      .mock-dm-head code {
-        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-        font-size: 11px;
-        color: #8fd3ff;
+      .app-dm-label code {
+        font-family: var(--font-mono);
+        color: #9bb8cf;
       }
 
-      .bubble-row {
+      .dm-stack {
         display: flex;
         flex-direction: column;
-        gap: 8px;
+        gap: 7px;
       }
 
-      .bubble {
-        max-width: 84%;
-        padding: 9px 13px;
-        border-radius: 14px;
-        font-size: 13px;
-        line-height: 1.45;
+      .dm-msg {
+        max-width: 86%;
+        padding: 8px 12px;
+        border-radius: 8px;
+        font-size: 12.5px;
+        line-height: 1.5;
       }
 
-      .bubble-in {
+      .dm-in {
         align-self: flex-start;
-        background: var(--surface-2);
-        border: 1px solid var(--border);
-        border-bottom-left-radius: 4px;
+        background: #1a1d22;
+        border: 1px solid #2b2f36;
+        color: #e2e5e8;
       }
 
-      .bubble-out {
+      .dm-out {
         align-self: flex-end;
-        background: var(--accent);
-        color: #ffffff;
-        border-bottom-right-radius: 4px;
+        background: #e7e9ea;
+        color: #0f1419;
       }
 
-      /* Sections */
-      section {
-        padding: 64px 0;
+      /* Editorial Chapters */
+      .chapter {
+        padding: 88px 0;
+        border-bottom: 1px solid var(--border);
       }
 
-      .section-border {
-        border-top: 1px solid var(--border-soft);
+      .chapter-head {
+        display: grid;
+        grid-template-columns: 180px minmax(0, 1fr);
+        gap: 32px;
+        align-items: baseline;
+        margin-bottom: 44px;
       }
 
-      .section-head {
-        max-width: 680px;
-        margin-bottom: 36px;
+      .chapter-num {
+        font-family: var(--font-mono);
+        font-size: 12px;
+        color: var(--muted);
+        letter-spacing: 0.06em;
       }
 
-      .section-kicker {
-        font-size: 13px;
+      .chapter h2 {
+        margin: 0 0 10px;
+        font-family: var(--font-serif);
+        font-size: clamp(24px, 3vw, 32px);
+        line-height: 1.3;
         font-weight: 700;
-        color: var(--accent);
-        text-transform: uppercase;
-        letter-spacing: 0.08em;
-        margin-bottom: 8px;
-      }
-
-      h2 {
-        margin: 0 0 12px;
-        font-size: clamp(24px, 3.2vw, 34px);
-        line-height: 1.25;
-        font-weight: 800;
         letter-spacing: -0.02em;
+        color: var(--ink);
       }
 
-      .section-desc {
+      .chapter-lead {
         margin: 0;
         color: var(--muted);
-        font-size: 15px;
+        max-width: 600px;
+        font-size: 14.5px;
       }
 
-      /* Grid Cards */
-      .grid-3 {
+      /* Asymmetric Bento Grid (7/5 + 5/7) */
+      .bento {
         display: grid;
-        grid-template-columns: repeat(3, minmax(0, 1fr));
-        gap: 18px;
+        grid-template-columns: repeat(12, minmax(0, 1fr));
+        gap: 16px;
       }
 
-      .card {
+      .bento-card {
         background: var(--surface);
         border: 1px solid var(--border);
         border-radius: var(--radius);
-        padding: 24px;
+        padding: 28px 30px;
+        display: flex;
+        flex-direction: column;
+        justify-content: space-between;
+        gap: 20px;
+        transition: box-shadow 0.2s ease, border-color 0.2s ease;
       }
 
-      .card-icon {
-        width: 40px;
-        height: 40px;
-        border-radius: 10px;
-        display: inline-flex;
-        align-items: center;
-        justify-content: center;
-        background: rgba(29, 155, 240, 0.12);
-        color: var(--accent);
-        margin-bottom: 14px;
+      .bento-card:hover {
+        border-color: var(--border-strong);
+        box-shadow: 0 2px 8px rgba(0, 0, 0, 0.04);
       }
 
-      .card-icon.green {
-        background: rgba(0, 186, 124, 0.12);
-        color: var(--green);
+      .span-7 {
+        grid-column: span 7;
       }
 
-      .card-icon.red {
-        background: rgba(229, 57, 85, 0.14);
-        color: #ff6b81;
+      .span-5 {
+        grid-column: span 5;
       }
 
-      .card h3 {
-        margin: 0 0 8px;
-        font-size: 17px;
+      .bento-card h3 {
+        margin: 12px 0 8px;
+        font-size: 18px;
         font-weight: 700;
-        line-height: 1.35;
+        line-height: 1.4;
+        letter-spacing: -0.01em;
+        color: var(--ink);
       }
 
-      .card p {
+      .bento-card p {
         margin: 0;
         font-size: 14px;
         color: var(--muted);
-        line-height: 1.65;
+        line-height: 1.75;
       }
 
-      /* Pain Points */
-      .pain-card {
-        background: linear-gradient(180deg, rgba(229, 57, 85, 0.06), var(--surface) 45%);
+      /* Inline Diagram inside Bento */
+      .diagram-box {
+        background: var(--surface-muted);
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        padding: 16px;
       }
 
-      .pain-arrow {
-        margin-top: 14px;
-        padding-top: 12px;
+      .diagram-box svg {
+        width: 100%;
+        height: auto;
+        display: block;
+      }
+
+      /* Crypto stack list inside Bento */
+      .mini-spec {
         border-top: 1px solid var(--border);
-        font-size: 13px;
-        color: #d5f5e8;
-      }
-
-      .pain-arrow strong {
-        color: var(--green);
-      }
-
-      /* Steps */
-      .steps {
+        padding-top: 14px;
         display: grid;
-        grid-template-columns: repeat(3, minmax(0, 1fr));
-        gap: 18px;
+        gap: 8px;
+        font-family: var(--font-mono);
+        font-size: 12px;
       }
 
-      .step-num {
-        display: inline-flex;
+      .mini-spec-row {
+        display: flex;
+        justify-content: space-between;
+        gap: 12px;
+      }
+
+      .mini-spec-row span:first-child {
+        color: var(--muted);
+      }
+
+      .mini-spec-row span:last-child {
+        color: var(--ink);
+        font-weight: 600;
+        text-align: right;
+      }
+
+      /* Realistic Tor toggle micro-UI */
+      .toggle-demo {
+        background: var(--surface-muted);
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        padding: 14px 16px;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+      }
+
+      .toggle-row {
+        display: flex;
         align-items: center;
-        justify-content: center;
-        width: 32px;
-        height: 32px;
+        justify-content: space-between;
+        gap: 12px;
+        font-size: 13px;
+        font-weight: 600;
+        color: var(--ink);
+      }
+
+      .switch {
+        width: 36px;
+        height: 20px;
         border-radius: 9999px;
-        background: var(--accent);
-        color: #ffffff;
-        font-weight: 800;
+        background: var(--ink);
+        position: relative;
+        flex-shrink: 0;
+      }
+
+      .switch::after {
+        content: "";
+        position: absolute;
+        top: 3px;
+        right: 3px;
+        width: 14px;
+        height: 14px;
+        border-radius: 50%;
+        background: #ffffff;
+      }
+
+      .onion-addr {
+        font-family: var(--font-mono);
+        font-size: 11.5px;
+        color: var(--muted);
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 5px;
+        padding: 6px 10px;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      /* Feature pills inside multi-device card */
+      .cap-list {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+      }
+
+      .cap-chip {
+        font-size: 12px;
+        color: var(--text);
+        background: var(--surface-muted);
+        border: 1px solid var(--border);
+        border-radius: 5px;
+        padding: 4px 10px;
+      }
+
+      /* Editorial Step Rows (no boxes) */
+      .step-list {
+        border-top: 1px solid var(--border);
+      }
+
+      .step-row {
+        display: grid;
+        grid-template-columns: 180px minmax(0, 260px) minmax(0, 1fr);
+        gap: 32px;
+        padding: 26px 0;
+        border-bottom: 1px solid var(--border);
+        align-items: baseline;
+      }
+
+      .step-idx {
+        font-family: var(--font-mono);
+        font-size: 12px;
+        color: var(--subtle);
+      }
+
+      .step-title {
+        margin: 0;
+        font-size: 16px;
+        font-weight: 700;
+        color: var(--ink);
+      }
+
+      .step-body {
+        margin: 0;
         font-size: 14px;
-        margin-bottom: 14px;
+        color: var(--muted);
+        line-height: 1.75;
+      }
+
+      .inline-link {
+        color: var(--ink);
+        border-bottom: 1px solid var(--border-strong);
+        transition: border-color 0.15s ease;
+      }
+
+      .inline-link:hover {
+        border-color: var(--ink);
       }
 
       /* Comparison Table */
       .table-wrap {
         overflow-x: auto;
+        background: var(--surface);
         border: 1px solid var(--border);
         border-radius: var(--radius);
-        background: var(--surface);
       }
 
       table {
         width: 100%;
         border-collapse: collapse;
-        min-width: 620px;
-        font-size: 14px;
+        min-width: 640px;
+        font-size: 13.5px;
       }
 
       th,
@@ -562,93 +766,104 @@
         padding: 15px 18px;
         text-align: left;
         border-bottom: 1px solid var(--border);
+        vertical-align: top;
       }
 
-      tr:last-child td {
+      tbody tr:last-child td {
         border-bottom: none;
       }
 
       thead th {
-        background: #111418;
-        font-weight: 700;
+        font-size: 12px;
+        font-weight: 600;
         color: var(--muted);
-        font-size: 13px;
+        background: var(--surface-muted);
       }
 
       thead th.col-kamelio {
-        color: #ffffff;
-        background: rgba(29, 155, 240, 0.14);
+        color: var(--ink);
+        background: #efeee9;
+      }
+
+      tbody td:first-child {
+        font-weight: 600;
+        color: var(--ink);
+      }
+
+      tbody td {
+        color: var(--muted);
       }
 
       tbody td.col-kamelio {
-        background: rgba(29, 155, 240, 0.06);
-        color: #ffffff;
+        background: #faf9f6;
+        color: var(--ink);
         font-weight: 600;
       }
 
-      .tag-ok {
-        color: var(--green);
-        font-weight: 700;
-      }
-
-      .tag-mid {
-        color: #f5c542;
-      }
-
-      .tag-no {
-        color: var(--subtle);
-      }
-
-      /* Spec Grid */
-      .spec-grid {
+      /* Technical Datasheet */
+      .datasheet {
         display: grid;
-        grid-template-columns: repeat(3, minmax(0, 1fr));
-        gap: 14px;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        border-top: 1px solid var(--border);
       }
 
-      .spec-item {
-        background: #0d1014;
-        border: 1px solid var(--border);
-        border-radius: var(--radius-sm);
-        padding: 16px 18px;
+      .spec-row {
+        display: flex;
+        justify-content: space-between;
+        align-items: baseline;
+        gap: 16px;
+        padding: 16px 0;
+        border-bottom: 1px solid var(--border);
       }
 
-      .spec-label {
-        font-size: 12px;
-        color: var(--subtle);
-        margin-bottom: 4px;
+      .spec-row:nth-child(odd) {
+        padding-right: 32px;
       }
 
-      .spec-val {
-        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-        font-size: 14px;
-        font-weight: 700;
-        color: #c9e8ff;
+      .spec-row:nth-child(even) {
+        padding-left: 32px;
+        border-left: 1px solid var(--border);
       }
 
-      /* FAQ */
+      .spec-k {
+        font-size: 13px;
+        color: var(--muted);
+      }
+
+      .spec-v {
+        font-family: var(--font-mono);
+        font-size: 13px;
+        font-weight: 600;
+        color: var(--ink);
+        text-align: right;
+      }
+
+      /* Borderless Editorial FAQ */
+      .faq-wrap {
+        display: grid;
+        grid-template-columns: 180px minmax(0, 1fr);
+        gap: 32px;
+      }
+
       .faq-list {
-        display: grid;
-        gap: 12px;
-        max-width: 820px;
+        border-top: 1px solid var(--border);
       }
 
       details.faq {
-        background: var(--surface);
-        border: 1px solid var(--border);
-        border-radius: var(--radius-sm);
-        padding: 18px 20px;
+        border-bottom: 1px solid var(--border);
       }
 
       details.faq summary {
         list-style: none;
         cursor: pointer;
-        font-weight: 700;
+        padding: 20px 0;
         font-size: 15px;
+        font-weight: 600;
+        color: var(--ink);
         display: flex;
         align-items: center;
         justify-content: space-between;
-        gap: 12px;
+        gap: 16px;
       }
 
       details.faq summary::-webkit-details-marker {
@@ -657,57 +872,71 @@
 
       details.faq summary::after {
         content: "+";
-        font-size: 20px;
-        line-height: 1;
-        color: var(--accent);
+        font-family: var(--font-mono);
+        font-size: 18px;
+        font-weight: 400;
+        color: var(--muted);
         flex-shrink: 0;
       }
 
       details.faq[open] summary::after {
         content: "−";
+        color: var(--ink);
       }
 
       details.faq p {
-        margin: 12px 0 0;
+        margin: 0 0 22px;
         font-size: 14px;
         color: var(--muted);
-        line-height: 1.7;
+        line-height: 1.8;
+        max-width: 680px;
       }
 
-      /* Closing CTA */
-      .cta-box {
-        background:
-          radial-gradient(600px 260px at 50% 0%, rgba(29, 155, 240, 0.22), transparent 70%),
-          var(--surface);
-        border: 1px solid var(--border);
-        border-radius: 24px;
-        padding: 48px 28px;
-        text-align: center;
+      /* Closing Band */
+      .closing {
+        padding: 96px 0;
+        background: var(--surface);
+        border-bottom: 1px solid var(--border);
       }
 
-      .cta-box h2 {
-        margin-bottom: 10px;
+      .closing-inner {
+        max-width: 640px;
       }
 
-      .cta-box p {
-        margin: 0 auto 28px;
-        max-width: 540px;
-        color: #b8c0c8;
+      .closing-kicker {
+        font-family: var(--font-mono);
+        font-size: 12px;
+        color: var(--camellia-ink);
+        letter-spacing: 0.08em;
+        margin-bottom: 12px;
+      }
+
+      .closing h2 {
+        margin: 0 0 14px;
+        font-family: var(--font-serif);
+        font-size: clamp(26px, 3.6vw, 38px);
+        line-height: 1.28;
+        font-weight: 700;
+        letter-spacing: -0.02em;
+        color: var(--ink);
+      }
+
+      .closing p {
+        margin: 0 0 28px;
         font-size: 15px;
+        color: var(--muted);
       }
 
-      .cta-actions {
+      .closing-actions {
         display: flex;
-        justify-content: center;
         flex-wrap: wrap;
-        gap: 12px;
+        gap: 10px;
       }
 
       /* Footer */
       .footer {
-        border-top: 1px solid var(--border-soft);
-        padding: 32px 0 44px;
-        font-size: 13px;
+        padding: 28px 0 40px;
+        font-size: 12.5px;
         color: var(--subtle);
       }
 
@@ -726,20 +955,41 @@
       }
 
       .footer-links a:hover {
-        color: var(--text);
+        color: var(--ink);
       }
 
       /* Responsive */
       @media (max-width: 920px) {
         .hero-grid {
           grid-template-columns: 1fr;
-          gap: 36px;
+          gap: 40px;
         }
 
-        .grid-3,
-        .steps,
-        .spec-grid {
-          grid-template-columns: repeat(2, minmax(0, 1fr));
+        .chapter-head,
+        .faq-wrap {
+          grid-template-columns: 1fr;
+          gap: 12px;
+        }
+
+        .span-7,
+        .span-5 {
+          grid-column: span 12;
+        }
+
+        .step-row {
+          grid-template-columns: 1fr;
+          gap: 8px;
+        }
+
+        .datasheet {
+          grid-template-columns: 1fr;
+        }
+
+        .spec-row:nth-child(odd),
+        .spec-row:nth-child(even) {
+          padding-left: 0;
+          padding-right: 0;
+          border-left: none;
         }
 
         .nav {
@@ -748,103 +998,123 @@
       }
 
       @media (max-width: 600px) {
+        .container {
+          padding: 0 18px;
+        }
+
         .hero {
-          padding: 44px 0 40px;
+          padding: 44px 0 56px;
         }
 
-        section {
-          padding: 44px 0;
+        .chapter {
+          padding: 56px 0;
         }
 
-        .grid-3,
-        .steps,
-        .spec-grid {
-          grid-template-columns: 1fr;
+        .closing {
+          padding: 64px 0;
         }
 
-        .hero-cta .btn,
-        .cta-actions .btn {
+        .bento-card {
+          padding: 22px 20px;
+        }
+
+        .hero-actions .btn,
+        .closing-actions .btn {
           width: 100%;
         }
+      }
 
-        .cta-box {
-          padding: 36px 20px;
+      @media (prefers-reduced-motion: reduce) {
+        html {
+          scroll-behavior: auto;
+        }
+
+        *,
+        *::before,
+        *::after {
+          transition: none !important;
+          animation: none !important;
         }
       }
     </style>
   </head>
   <body>
+    <a class="skip-link" href="#main">本文へスキップ</a>
+
     <header class="header">
       <div class="container header-inner">
-        <a class="brand" href="./lp.html" aria-label="kamelio トップ">
-          <img src="./favicon.png" alt="" width="30" height="30" />
+        <a class="brand" href="./lp.html" aria-label="kamelio">
+          <img src="./favicon.png" alt="" width="24" height="24" />
           <span>kamelio</span>
         </a>
         <nav class="nav" aria-label="ページ内ナビゲーション">
-          <a href="#features">特徴</a>
-          <a href="#steps">始め方</a>
+          <a href="#architecture">仕組み</a>
+          <a href="#quickstart">始め方</a>
           <a href="#compare">比較</a>
-          <a href="#tech">技術仕様</a>
+          <a href="#spec">仕様</a>
           <a href="#faq">FAQ</a>
         </nav>
-        <a class="btn btn-primary btn-sm" href="./">ブラウザで始める</a>
+        <a class="btn btn-primary btn-sm" href="./">ブラウザで開く</a>
       </div>
     </header>
 
-    <main>
+    <main id="main">
       <!-- Hero -->
       <section class="hero">
         <div class="container hero-grid">
           <div>
-            <div class="eyebrow">
-              <span class="eyebrow-dot" aria-hidden="true"></span>
-              分散型 P2P SNS · ポスト量子 E2EE · オープンソース
-            </div>
+            <div class="hero-index">KAMELIO / DECENTRALIZED P2P SNS</div>
             <h1>
-              誰のサーバーにも預けない。<br />
-              <span class="headline-accent">あなたの言葉は、あなたの鍵で守る。</span>
+              サーバーに預けない SNS。<br />
+              鍵を持つ人だけが、話せる。
             </h1>
             <p class="hero-lead">
-              中央運営も、広告トラッキングも、理不尽なアカウント凍結もない。
-              kamelio はポスト量子暗号と P2P ネットワークで動く次世代 SNS です。
-              ブラウザを開いて 10 秒で始められます。
+              運営者のサーバーに投稿やアカウントを預けるのではなく、利用者どうしが直接つながる分散型 SNS です。
+              DM とグループチャットはポスト量子暗号を含むエンドツーエンド暗号化で、中継するノードにも内容は読めません。
             </p>
-            <div class="hero-cta">
-              <a class="btn btn-primary" href="./">ブラウザですぐ始める（無料）</a>
+            <div class="hero-actions">
+              <a class="btn btn-primary" href="./">ブラウザで始める</a>
               <a class="btn btn-secondary" href="https://kamelio.top/updates/">
                 Windows 版をダウンロード
               </a>
             </div>
-            <ul class="trust-list">
-              <li><span class="check" aria-hidden="true">✓</span>メールアドレス不要</li>
-              <li><span class="check" aria-hidden="true">✓</span>電話番号不要</li>
-              <li><span class="check" aria-hidden="true">✓</span>広告・追跡ゼロ</li>
-              <li><span class="check" aria-hidden="true">✓</span>Rust 製オープンソース</li>
-            </ul>
+            <div class="hero-meta">
+              <span>メール・電話番号不要</span>
+              <span>·</span>
+              <span>広告・追跡なし</span>
+              <span>·</span>
+              <span>Rust 製オープンソース</span>
+            </div>
           </div>
 
-          <div class="mockup-wrap" aria-label="kamelio の画面イメージ">
-            <div class="mockup">
-              <div class="mockup-bar">
-                <div class="mockup-bar-left">
-                  <img src="./favicon.png" alt="" width="18" height="18" style="border-radius: 4px" />
-                  <span>タイムライン</span>
-                </div>
-                <span class="mockup-badge">PQ-E2EE 有効</span>
+          <div class="window" aria-label="kamelio の画面イメージ">
+            <div class="window-chrome" aria-hidden="true">
+              <div class="window-dots">
+                <span></span>
+                <span></span>
+                <span></span>
+              </div>
+              <div class="window-url">kamelio.top</div>
+              <div class="window-spacer"></div>
+            </div>
+
+            <div class="app-screen">
+              <div class="app-head">
+                <span>タイムライン</span>
+                <span class="app-head-sub">PQ-E2EE · P2P</span>
               </div>
 
-              <article class="mock-post">
-                <div class="mock-avatar av-1" aria-hidden="true">A</div>
+              <article class="app-post">
+                <div class="app-av" aria-hidden="true">A</div>
                 <div>
-                  <div class="mock-meta">
-                    <span class="mock-name">あおい</span>
-                    <span class="mock-id">7f3a…9c12 · 2分前</span>
+                  <div class="app-meta">
+                    <span class="app-name">あおい</span>
+                    <span class="app-key">7f3a…9c12 · 2分前</span>
                   </div>
-                  <p class="mock-body">
-                    アカウント作成にメアドも電話番号も要らなかった。
-                    投稿も鍵で署名されてるから、運営サーバーが消えてもデータが残るのが安心。
+                  <p class="app-text">
+                    メールアドレスなしで鍵だけ作って始めた。投稿にも端末の署名が付くので、中継ノードが勝手に書き換えられないのが良い。
                   </p>
-                  <div class="mock-actions">
+                  <div class="app-counts">
                     <span>返信 3</span>
                     <span>リポスト 12</span>
                     <span>いいね 48</span>
@@ -852,18 +1122,17 @@
                 </div>
               </article>
 
-              <article class="mock-post">
-                <div class="mock-avatar av-2" aria-hidden="true">K</div>
+              <article class="app-post">
+                <div class="app-av" aria-hidden="true">K</div>
                 <div>
-                  <div class="mock-meta">
-                    <span class="mock-name">けんた</span>
-                    <span class="mock-id">c48e…21b0 · 8分前</span>
+                  <div class="app-meta">
+                    <span class="app-name">けんた</span>
+                    <span class="app-key">c48e…21b0 · 8分前</span>
                   </div>
-                  <p class="mock-body">
-                    設定のトグル 1 つでアプリがそのまま Tor ノードになるのすごい。
-                    ポート開放なしで IP も出ないのありがたい。
+                  <p class="app-text">
+                    Windows 版の設定で「このアプリをノードにする」を入れたら、ポート開放なしでそのまま Tor ノードとして動き出した。
                   </p>
-                  <div class="mock-actions">
+                  <div class="app-counts">
                     <span>返信 1</span>
                     <span>リポスト 7</span>
                     <span>いいね 29</span>
@@ -871,15 +1140,15 @@
                 </div>
               </article>
 
-              <div class="mock-dm">
-                <div class="mock-dm-head">
+              <div class="app-dm">
+                <div class="app-dm-label">
                   <span>エンドツーエンド暗号化 DM</span>
-                  <code>Camellia-256 · ML-KEM-1024</code>
+                  <code>Camellia-256 / ML-KEM-1024</code>
                 </div>
-                <div class="bubble-row">
-                  <div class="bubble bubble-in">中継ノードにも中身は見えないんだよね？</div>
-                  <div class="bubble bubble-out">
-                    そう。端末の鍵だけで復号されるから、誰にも読まれないよ。
+                <div class="dm-stack">
+                  <div class="dm-msg dm-in">中継ノードの管理者にも中身は見えないの？</div>
+                  <div class="dm-msg dm-out">
+                    見えない。暗号文だけを預かって渡す仕組みなので、復号できるのはお互いの端末だけ。
                   </div>
                 </div>
               </div>
@@ -888,239 +1157,225 @@
         </div>
       </section>
 
-      <!-- Pain Points -->
-      <section class="section-border">
+      <!-- 01 Architecture -->
+      <section id="architecture" class="chapter">
         <div class="container">
-          <div class="section-head">
-            <div class="section-kicker">Why kamelio</div>
-            <h2>いまの SNS に、こんなモヤモヤはありませんか？</h2>
-            <p class="section-desc">
-              アカウントも人間関係も、すべて 1 社のサーバーに握られている構造そのものを変えました。
-            </p>
+          <div class="chapter-head">
+            <div class="chapter-num">01 / ARCHITECTURE</div>
+            <div>
+              <h2>信用しない前提で、SNS を組み立て直す</h2>
+              <p class="chapter-lead">
+                アカウントも発言も 1 社のサーバーに預けない。暗号検証と P2P 配送を土台に、普段使いできる機能まで一通り揃えました。
+              </p>
+            </div>
           </div>
 
-          <div class="grid-3">
-            <div class="card pain-card">
-              <h3>ある日突然、アカウント凍結</h3>
-              <p>
-                誤判定や方針変更ひとつで、積み上げた投稿もフォロワーも連絡手段もすべて失われるリスク。
-              </p>
-              <div class="pain-arrow">
-                <strong>kamelio なら:</strong> アカウントはあなたの暗号鍵そのもの。誰も剥奪できません。
+          <div class="bento">
+            <!-- Card 1 (wide) -->
+            <div class="bento-card span-7">
+              <div>
+                <span class="tag tag-slate">Zero-Trust Relay</span>
+                <h3>ノードは暗号文を運ぶだけの配管</h3>
+                <p>
+                  投稿・プロフィール・端末リストはすべて本人の鍵で署名され、改ざんや巻き戻しの差し替えは受け取る側の検証で弾かれます。
+                  ノード同士はアドレスを交換し合うため、1 台が止まってもネットワークは続きます。
+                </p>
+              </div>
+              <div class="diagram-box" aria-hidden="true">
+                <svg viewBox="0 0 560 92" fill="none" xmlns="http://www.w3.org/2000/svg">
+                  <rect x="6" y="16" width="132" height="60" rx="6" fill="#FFFFFF" stroke="#D3D1CA" />
+                  <text x="72" y="42" text-anchor="middle" fill="#111111" font-size="12" font-weight="600">あなたの端末</text>
+                  <text x="72" y="60" text-anchor="middle" fill="#6B6A66" font-size="10">署名・暗号化</text>
+
+                  <line x1="138" y1="46" x2="196" y2="46" stroke="#8C8A84" stroke-width="1.25" stroke-dasharray="3 3" />
+                  <path d="M192 42L198 46L192 50" stroke="#8C8A84" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" />
+
+                  <rect x="202" y="12" width="156" height="68" rx="6" fill="#E9F2F8" stroke="#BDD6E7" />
+                  <text x="280" y="40" text-anchor="middle" fill="#1F5C85" font-size="12" font-weight="600">P2P メールボックス網</text>
+                  <text x="280" y="58" text-anchor="middle" fill="#467391" font-size="10">暗号文のみ保管・中継</text>
+
+                  <line x1="358" y1="46" x2="416" y2="46" stroke="#8C8A84" stroke-width="1.25" stroke-dasharray="3 3" />
+                  <path d="M412 42L418 46L412 50" stroke="#8C8A84" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" />
+
+                  <rect x="422" y="16" width="132" height="60" rx="6" fill="#FFFFFF" stroke="#D3D1CA" />
+                  <text x="488" y="42" text-anchor="middle" fill="#111111" font-size="12" font-weight="600">相手の端末</text>
+                  <text x="488" y="60" text-anchor="middle" fill="#6B6A66" font-size="10">署名検証・復号</text>
+                </svg>
               </div>
             </div>
 
-            <div class="card pain-card">
-              <h3>DM や行動履歴の監視・学習</h3>
-              <p>
-                運営サーバーに平文で残るメッセージ、広告最適化のための追跡、AI 学習への無断利用。
-              </p>
-              <div class="pain-arrow">
-                <strong>kamelio なら:</strong> DM・グループはポスト量子 E2EE。中継ノードにも一切読めません。
+            <!-- Card 2 (narrow) -->
+            <div class="bento-card span-5">
+              <div>
+                <span class="tag tag-sage">Post-Quantum E2EE</span>
+                <h3>将来の解読にも備えるハイブリッド暗号</h3>
+                <p>
+                  従来の楕円曲線暗号とポスト量子暗号を併用し、どちらか一方が破られても機密と署名が保たれる設計です。
+                </p>
+              </div>
+              <div class="mini-spec">
+                <div class="mini-spec-row">
+                  <span>AEAD</span>
+                  <span>Camellia-256 / GCM</span>
+                </div>
+                <div class="mini-spec-row">
+                  <span>Key Exchange</span>
+                  <span>X25519 + ML-KEM-1024</span>
+                </div>
+                <div class="mini-spec-row">
+                  <span>Signature</span>
+                  <span>Ed25519 + ML-DSA-65</span>
+                </div>
+                <div class="mini-spec-row">
+                  <span>Ratchet</span>
+                  <span>KIKA v2 + Double Ratchet</span>
+                </div>
               </div>
             </div>
 
-            <div class="card pain-card">
-              <h3>電話番号やメールの強制登録</h3>
-              <p>
-                ちょっと発言したいだけなのに、個人情報の紐づけや SMS 認証を求められる息苦しさ。
-              </p>
-              <div class="pain-arrow">
-                <strong>kamelio なら:</strong> 個人情報ゼロ。手元で鍵を生成するだけで、10 秒で始められます。
+            <!-- Card 3 (narrow) -->
+            <div class="bento-card span-5">
+              <div>
+                <span class="tag tag-camellia">Built-in Tor</span>
+                <h3>設定トグル 1 つで、自宅 PC が Tor ノードに</h3>
+                <p>
+                  常時稼働の VPS がなくてもノード運用に参加できます。デスクトップ版は Tor (Arti) を内蔵しており、ポート開放なし・IP 非公開のまま公開されます。
+                </p>
+              </div>
+              <div class="toggle-demo" aria-hidden="true">
+                <div class="toggle-row">
+                  <span>このアプリをノードにする</span>
+                  <span class="switch"></span>
+                </div>
+                <div class="onion-addr">htglwukw33liftvy…bu2hrad.onion:9393</div>
+              </div>
+            </div>
+
+            <!-- Card 4 (wide) -->
+            <div class="bento-card span-7">
+              <div>
+                <span class="tag tag-sand">Daily Driver</span>
+                <h3>複数端末の QR リンクと、普段使いの SNS 機能</h3>
+                <p>
+                  ブラウザ版（WebAssembly）と Windows 版に対応し、QR コードで手元のスマホや PC を安全にリンクできます。
+                  タイムライン・返信・引用・投票・画像添付・グループチャット・モデレーションリスト購読まで揃っています。
+                </p>
+              </div>
+              <div class="cap-list">
+                <span class="cap-chip">タイムライン</span>
+                <span class="cap-chip">返信・引用・リポスト</span>
+                <span class="cap-chip">画像添付</span>
+                <span class="cap-chip">投票</span>
+                <span class="cap-chip">E2EE グループ</span>
+                <span class="cap-chip">QR 端末リンク</span>
+                <span class="cap-chip">モデレーションリスト</span>
+                <span class="cap-chip">ミュート・ブロック</span>
               </div>
             </div>
           </div>
         </div>
       </section>
 
-      <!-- Core Features -->
-      <section id="features" class="section-border">
+      <!-- 02 Quickstart -->
+      <section id="quickstart" class="chapter">
         <div class="container">
-          <div class="section-head">
-            <div class="section-kicker">Features</div>
-            <h2>プライバシーと使いやすさを、妥協なく両立</h2>
-            <p class="section-desc">
-              本格的な暗号設計を裏側に隠しながら、普段の SNS と変わらない快適な操作感に仕上げました。
-            </p>
+          <div class="chapter-head">
+            <div class="chapter-num">02 / QUICK START</div>
+            <div>
+              <h2>ブラウザを開いて、そのまま始める</h2>
+              <p class="chapter-lead">
+                アプリのインストールやメール確認は不要です。公式ノードのアドレスはあらかじめ組み込まれています。
+              </p>
+            </div>
           </div>
 
-          <div class="grid-3">
-            <div class="card">
-              <div class="card-icon" aria-hidden="true">
-                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                  <circle cx="12" cy="5" r="3" />
-                  <circle cx="5" cy="19" r="3" />
-                  <circle cx="19" cy="19" r="3" />
-                  <path d="M10.4 7.5 6.6 16.5M13.6 7.5l3.8 9M8 19h8" />
-                </svg>
-              </div>
-              <h3>中央サーバー不要の P2P 網</h3>
-              <p>
-                ノードは暗号文の受け渡しと保管だけを行う「信用不要の配管」。投稿やプロフィールはすべて署名検証され、改ざんや巻き戻しを弾きます。
+          <div class="step-list">
+            <div class="step-row">
+              <div class="step-idx">STEP 01</div>
+              <h3 class="step-title">ブラウザ版を開く</h3>
+              <p class="step-body">
+                <a class="inline-link" href="./">kamelio.top</a> を開くと、Rust で書かれた暗号エンジンが WebAssembly として手元のブラウザ内で直接起動します。
               </p>
             </div>
 
-            <div class="card">
-              <div class="card-icon green" aria-hidden="true">
-                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                  <rect x="3" y="11" width="18" height="11" rx="2" />
-                  <path d="M7 11V7a5 5 0 0 1 10 0v4" />
-                </svg>
-              </div>
-              <h3>ポスト量子ハイブリッド E2EE</h3>
-              <p>
-                Camellia-256/GCM、X25519 + ML-KEM-1024、Ed25519 + ML-DSA-65 と Double Ratchet を採用。いま傍受されて将来の量子計算機で解読される脅威にも備えます。
+            <div class="step-row">
+              <div class="step-idx">STEP 02</div>
+              <h3 class="step-title">鍵とリカバリーフレーズを作成</h3>
+              <p class="step-body">
+                表示名と Vault のパスワードを決めます。一度だけ表示されるリカバリーフレーズを安全な場所に控えれば、アカウントは完全にあなたのものです。
               </p>
             </div>
 
-            <div class="card">
-              <div class="card-icon red" aria-hidden="true">
-                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                  <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z" />
-                </svg>
-              </div>
-              <h3>トグル 1 つで Tor ノード参加</h3>
-              <p>
-                デスクトップ版は Tor (Arti) を内蔵。設定のスイッチ 1 つで、NAT 内・ポート開放なし・IP 非公開のままオニオンサービスノードとして網を支えられます。
-              </p>
-            </div>
-
-            <div class="card">
-              <div class="card-icon" aria-hidden="true">
-                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                  <rect x="2" y="3" width="14" height="11" rx="2" />
-                  <rect x="14" y="9" width="8" height="12" rx="2" />
-                </svg>
-              </div>
-              <h3>PC もスマホも QR で安全リンク</h3>
-              <p>
-                ブラウザ版（WebAssembly）と Windows 版に対応。QR コードを読み取るだけで手元の複数端末をリンクし、同じアカウントでシームレスに使えます。
-              </p>
-            </div>
-
-            <div class="card">
-              <div class="card-icon green" aria-hidden="true">
-                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                  <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
-                </svg>
-              </div>
-              <h3>SNS として普通に使いやすい</h3>
-              <p>
-                タイムライン、リプライ、リポスト、引用、いいね、画像添付、投票、グループチャット、ミュート・モデレーションリスト購読まで一通り揃っています。
-              </p>
-            </div>
-
-            <div class="card">
-              <div class="card-icon" aria-hidden="true">
-                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                  <polyline points="16 18 22 12 16 6" />
-                  <polyline points="8 6 2 12 8 18" />
-                </svg>
-              </div>
-              <h3>完全オープンソース・透明な設計</h3>
-              <p>
-                暗号基盤・配送プロトコル・アプリまで全ソースコードを Rust + TypeScript で公開。ブラックボックスのない検証可能な実装です。
+            <div class="step-row">
+              <div class="step-idx">STEP 03</div>
+              <h3 class="step-title">投稿や E2EE DM を始める</h3>
+              <p class="step-body">
+                公開タイムラインを見たり、招待リンクや QR コードを共有して友人と暗号化チャットを始められます。手元の別端末は <kbd>設定</kbd> → <kbd>端末</kbd> から追加できます。
               </p>
             </div>
           </div>
         </div>
       </section>
 
-      <!-- Steps -->
-      <section id="steps" class="section-border">
+      <!-- 03 Comparison -->
+      <section id="compare" class="chapter">
         <div class="container">
-          <div class="section-head">
-            <div class="section-kicker">Quick Start</div>
-            <h2>3 ステップ、10 秒で始められます</h2>
-            <p class="section-desc">
-              アプリのインストールも、メール確認も不要。今開いているブラウザからそのまま体験できます。
-            </p>
-          </div>
-
-          <div class="steps">
-            <div class="card">
-              <div class="step-num">1</div>
-              <h3>ブラウザ版を開く</h3>
-              <p>
-                <a href="./" style="color: var(--accent); text-decoration: underline">kamelio.top</a>
-                を開くと、暗号エンジン（WebAssembly）がブラウザ内でそのまま起動します。
+          <div class="chapter-head">
+            <div class="chapter-num">03 / COMPARISON</div>
+            <div>
+              <h2>既存の SNS との構造的な違い</h2>
+              <p class="chapter-lead">
+                「別の運営者のサーバーに移る」のではなく、サーバーへの信頼そのものを前提から外しています。
               </p>
             </div>
-            <div class="card">
-              <div class="step-num">2</div>
-              <h3>鍵を作成してフレーズを保存</h3>
-              <p>
-                表示名とパスワードを決めるだけ。表示されるリカバリーフレーズを控えれば、アカウントの所有権は完全にあなたのものです。
-              </p>
-            </div>
-            <div class="card">
-              <div class="step-num">3</div>
-              <h3>投稿・E2EE DM を開始</h3>
-              <p>
-                みんなの投稿をのぞいたり、招待リンクや QR コードを共有して友人と暗号化チャットをすぐに始められます。
-              </p>
-            </div>
-          </div>
-        </div>
-      </section>
-
-      <!-- Comparison -->
-      <section id="compare" class="section-border">
-        <div class="container">
-          <div class="section-head">
-            <div class="section-kicker">Comparison</div>
-            <h2>既存の SNS と何が違うのか</h2>
-            <p class="section-desc">
-              単なる「別サーバーの SNS」ではなく、サーバーを信用しないアーキテクチャです。
-            </p>
           </div>
 
           <div class="table-wrap">
             <table>
               <thead>
                 <tr>
-                  <th>比較項目</th>
-                  <th>従来の中央集権 SNS</th>
+                  <th>項目</th>
+                  <th>中央集権型 SNS</th>
                   <th>フェデレーション型 SNS</th>
                   <th class="col-kamelio">kamelio</th>
                 </tr>
               </thead>
               <tbody>
                 <tr>
-                  <td>アカウント所有権</td>
-                  <td><span class="tag-no">運営に帰属（凍結リスク）</span></td>
-                  <td><span class="tag-mid">所属サーバー管理者に依存</span></td>
-                  <td class="col-kamelio"><span class="tag-ok">本人の暗号鍵が所有</span></td>
+                  <td>アカウントの所有権</td>
+                  <td>運営に帰属（凍結・停止あり）</td>
+                  <td>所属サーバーの管理者に依存</td>
+                  <td class="col-kamelio">本人の暗号鍵が所有</td>
                 </tr>
                 <tr>
-                  <td>メアド・電話番号登録</td>
-                  <td><span class="tag-no">原則必須</span></td>
-                  <td><span class="tag-mid">サーバーにより必須</span></td>
-                  <td class="col-kamelio"><span class="tag-ok">一切不要</span></td>
+                  <td>個人情報の登録</td>
+                  <td>メール・電話番号が原則必須</td>
+                  <td>サーバーごとにメール必須</td>
+                  <td class="col-kamelio">不要</td>
                 </tr>
                 <tr>
-                  <td>DM / グループ暗号化</td>
-                  <td><span class="tag-no">原則平文・運営閲覧可</span></td>
-                  <td><span class="tag-no">多くが E2EE 非対応</span></td>
-                  <td class="col-kamelio"><span class="tag-ok">常時ポスト量子 E2EE</span></td>
+                  <td>DM / グループの暗号化</td>
+                  <td>原則平文（運営閲覧可）</td>
+                  <td>多くが E2EE 非対応</td>
+                  <td class="col-kamelio">常時ポスト量子ハイブリッド E2EE</td>
                 </tr>
                 <tr>
                   <td>サーバー停止への耐性</td>
-                  <td><span class="tag-no">運営終了で全消失</span></td>
-                  <td><span class="tag-mid">自サーバー停止で不通</span></td>
-                  <td class="col-kamelio"><span class="tag-ok">複数ノード冗長 + P2P 発見</span></td>
+                  <td>運営終了で全データ消失</td>
+                  <td>所属サーバー停止で不通</td>
+                  <td class="col-kamelio">複数ノード冗長 + P2P 発見</td>
                 </tr>
                 <tr>
-                  <td>IP 秘匿 / 匿名ノード運用</td>
-                  <td><span class="tag-no">非対応</span></td>
-                  <td><span class="tag-no">VPS とドメイン管理が必要</span></td>
-                  <td class="col-kamelio"><span class="tag-ok">アプリ内蔵 Tor で 1 タップ</span></td>
+                  <td>IP 非公開でのノード参加</td>
+                  <td>非対応</td>
+                  <td>VPS・ドメイン管理が必要</td>
+                  <td class="col-kamelio">アプリ内蔵 Tor で 1 タップ</td>
                 </tr>
                 <tr>
                   <td>広告・行動トラッキング</td>
-                  <td><span class="tag-no">あり</span></td>
-                  <td><span class="tag-ok">なし</span></td>
-                  <td class="col-kamelio"><span class="tag-ok">なし</span></td>
+                  <td>あり</td>
+                  <td>なし</td>
+                  <td class="col-kamelio">なし</td>
                 </tr>
               </tbody>
             </table>
@@ -1128,108 +1383,122 @@
         </div>
       </section>
 
-      <!-- Tech Specs -->
-      <section id="tech" class="section-border">
+      <!-- 04 Technical Datasheet -->
+      <section id="spec" class="chapter">
         <div class="container">
-          <div class="section-head">
-            <div class="section-kicker">Cryptography & Architecture</div>
-            <h2>妥協のない暗号・プロトコル設計</h2>
-            <p class="section-desc">
-              セキュリティ要件を仕様書（docs/spec）として明文化し、Rust でゼロから実装しています。
-            </p>
+          <div class="chapter-head">
+            <div class="chapter-num">04 / SPECIFICATION</div>
+            <div>
+              <h2>暗号・プロトコル仕様</h2>
+              <p class="chapter-lead">
+                設計の概要書とプロトコル仕様、実装コードはすべて GitHub で公開しています。
+              </p>
+            </div>
           </div>
 
-          <div class="spec-grid">
-            <div class="spec-item">
-              <div class="spec-label">共通鍵 AEAD</div>
-              <div class="spec-val">Camellia-256 / GCM</div>
+          <div class="datasheet">
+            <div class="spec-row">
+              <span class="spec-k">共通鍵暗号（AEAD）</span>
+              <span class="spec-v">Camellia-256 / GCM</span>
             </div>
-            <div class="spec-item">
-              <div class="spec-label">鍵交換（ハイブリッド PQ）</div>
-              <div class="spec-val">X25519 + ML-KEM-1024</div>
+            <div class="spec-row">
+              <span class="spec-k">鍵交換（ハイブリッド）</span>
+              <span class="spec-v">X25519 + ML-KEM-1024</span>
             </div>
-            <div class="spec-item">
-              <div class="spec-label">デジタル署名（AND モード）</div>
-              <div class="spec-val">Ed25519 + ML-DSA-65</div>
+            <div class="spec-row">
+              <span class="spec-k">署名（AND モード）</span>
+              <span class="spec-v">Ed25519 + ML-DSA-65</span>
             </div>
-            <div class="spec-item">
-              <div class="spec-label">前方秘匿性・回復性</div>
-              <div class="spec-val">KIKA v2 + Double Ratchet</div>
+            <div class="spec-row">
+              <span class="spec-k">セッションプロトコル</span>
+              <span class="spec-v">KIKA v2 + Double Ratchet</span>
             </div>
-            <div class="spec-item">
-              <div class="spec-label">匿名トランスポート</div>
-              <div class="spec-val">Built-in Tor (Arti) Onion</div>
+            <div class="spec-row">
+              <span class="spec-k">グループ暗号</span>
+              <span class="spec-v">Sender Keys + Camellia-256/GCM</span>
             </div>
-            <div class="spec-item">
-              <div class="spec-label">実装スタック</div>
-              <div class="spec-val">Rust · WASM · Tauri · React</div>
+            <div class="spec-row">
+              <span class="spec-k">匿名トランスポート</span>
+              <span class="spec-v">Arti (Tor Onion Service)</span>
+            </div>
+            <div class="spec-row">
+              <span class="spec-k">データ正規化</span>
+              <span class="spec-v">Deterministic CBOR</span>
+            </div>
+            <div class="spec-row">
+              <span class="spec-k">実装言語・ランタイム</span>
+              <span class="spec-v">Rust / WebAssembly / Tauri</span>
             </div>
           </div>
         </div>
       </section>
 
-      <!-- FAQ -->
-      <section id="faq" class="section-border">
+      <!-- 05 FAQ -->
+      <section id="faq" class="chapter">
         <div class="container">
-          <div class="section-head">
-            <div class="section-kicker">FAQ</div>
-            <h2>よくある質問</h2>
-          </div>
+          <div class="faq-wrap">
+            <div>
+              <div class="chapter-num" style="margin-bottom: 10px">05 / FAQ</div>
+              <h2 style="margin: 0; font-family: var(--font-serif); font-size: 24px; color: var(--ink)">
+                よくある質問
+              </h2>
+            </div>
 
-          <div class="faq-list">
-            <details class="faq" open>
-              <summary>本当に無料で、メールアドレスや電話番号なしで始められますか？</summary>
-              <p>
-                はい。完全無料で、メールアドレス・電話番号・SNS 連携などの個人情報は一切不要です。
-                ブラウザ版を開いて表示名とパスワードを設定するだけで、すぐにアカウントが作成されます。
-              </p>
-            </details>
+            <div class="faq-list">
+              <details class="faq" open>
+                <summary>本当に無料で、メールアドレスや電話番号なしで始められますか？</summary>
+                <p>
+                  はい。無料で、メールアドレス・電話番号・外部アカウント連携は一切不要です。
+                  ブラウザ版を開いて表示名とパスワードを決めるだけで鍵ペアが生成され、すぐに使い始められます。
+                </p>
+              </details>
 
-            <details class="faq">
-              <summary>ブラウザ版と Windows デスクトップ版の違いは何ですか？</summary>
-              <p>
-                タイムライン・投稿・ポスト量子 E2EE DM・グループ・端末リンクなどの機能はどちらも同じです。
-                Windows デスクトップ版では加えて、内蔵 Tor (Arti) による匿名通信や、トグル 1 つでアプリ自体をオニオンサービスノードとして公開する機能、自動アップデートに対応しています。
-              </p>
-            </details>
+              <details class="faq">
+                <summary>ブラウザ版と Windows デスクトップ版の違いは何ですか？</summary>
+                <p>
+                  タイムライン・投稿・ポスト量子 E2EE DM・グループチャット・QR 端末リンクといった基本機能は共通です。
+                  Windows デスクトップ版では加えて、内蔵 Tor (Arti) による通信、設定トグル 1 つでのオニオンノード公開、自動アップデートに対応しています。
+                </p>
+              </details>
 
-            <details class="faq">
-              <summary>自分でサーバーやノードを用意する必要はありますか？</summary>
-              <p>
-                いいえ。公式ノードのアドレスが最初から組み込まれているため、そのまま使い始められます。
-                後から自分でノードを追加したり、デスクトップアプリの設定からノードとして参加したりすることも可能です。
-              </p>
-            </details>
+              <details class="faq">
+                <summary>自分でサーバーやノードを用意する必要はありますか？</summary>
+                <p>
+                  いいえ。公式ノードのアドレスが最初から組み込まれているため、設定なしでそのまま送受信できます。
+                  後から任意のノードを追加したり、デスクトップアプリの設定からノードとして参加したりすることもできます。
+                </p>
+              </details>
 
-            <details class="faq">
-              <summary>パスワードやリカバリーフレーズを忘れた場合はどうなりますか？</summary>
-              <p>
-                kamelio にはアカウントを管理する中央運営が存在しないため、パスワード再設定メールのような仕組みはありません。
-                アカウント作成時に表示されるリカバリーフレーズを必ず安全な場所に控えてください。
-              </p>
-            </details>
+              <details class="faq">
+                <summary>パスワードやリカバリーフレーズを忘れた場合はどうなりますか？</summary>
+                <p>
+                  アカウントを管理する中央運営が存在しないため、パスワード再設定メールのような仕組みはありません。
+                  アカウント作成時に表示されるリカバリーフレーズを、必ず紙やパスワードマネージャーなど安全な場所に保管してください。
+                </p>
+              </details>
 
-            <details class="faq">
-              <summary>広告やアクセス解析・トラッキングは入っていますか？</summary>
-              <p>
-                一切入っていません。外部 CDN やトラッキングスクリプトも読み込まず、すべてオープンソースで公開しています。
-              </p>
-            </details>
+              <details class="faq">
+                <summary>広告やアクセス解析は入っていますか？</summary>
+                <p>
+                  入っていません。外部 CDN やトラッキングスクリプトも読み込んでおらず、暗号・配送・UI の全ソースコードを GitHub で公開しています。
+                </p>
+              </details>
+            </div>
           </div>
         </div>
       </section>
 
-      <!-- Final CTA -->
-      <section class="section-border">
+      <!-- Closing -->
+      <section class="closing">
         <div class="container">
-          <div class="cta-box">
-            <div class="section-kicker">Privacy is yours.</div>
+          <div class="closing-inner">
+            <div class="closing-kicker">PRIVACY IS YOURS.</div>
             <h2>あなたのアカウント。あなたのデータ。あなたの自由。</h2>
             <p>
-              登録不要・インストール不要。今すぐブラウザで kamelio を体験してみてください。
+              登録もインストールも不要です。ブラウザからそのまま kamelio を試せます。
             </p>
-            <div class="cta-actions">
-              <a class="btn btn-white" href="./">ブラウザで今すぐ始める</a>
+            <div class="closing-actions">
+              <a class="btn btn-primary" href="./">ブラウザで始める</a>
               <a class="btn btn-secondary" href="https://kamelio.top/updates/">
                 Windows 版をダウンロード
               </a>
@@ -1239,7 +1508,7 @@
                 target="_blank"
                 rel="noopener noreferrer"
               >
-                GitHub でコードを見る
+                GitHub を見る
               </a>
             </div>
           </div>
@@ -1249,12 +1518,12 @@
 
     <footer class="footer">
       <div class="container footer-inner">
-        <div class="brand" style="font-size: 16px">
-          <img src="./favicon.png" alt="" width="22" height="22" />
+        <div class="brand" style="font-size: 14px">
+          <img src="./favicon.png" alt="" width="20" height="20" />
           <span>kamelio</span>
         </div>
         <div class="footer-links">
-          <a href="./">ブラウザ版アプリ</a>
+          <a href="./">ブラウザ版</a>
           <a href="https://kamelio.top/updates/">Windows ダウンロード</a>
           <a
             href="https://github.com/zokkun1215/Kamelio"
