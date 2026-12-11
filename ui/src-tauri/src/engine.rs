@@ -635,6 +635,10 @@ pub struct AppData {
     pub public_hide_replies: bool,
     /// 連絡先でない相手からの DM を受け付けるか(既定でオン)。
     pub dm_open: bool,
+    /// フォロー中一覧をプロフィール拡張(PROFILE_EXT)で公開するか(既定でオフ・プライバシー保護)。
+    pub publish_following: bool,
+    /// フォロワー一覧をプロフィール拡張(PROFILE_EXT)で公開するか(既定でオフ・プライバシー保護)。
+    pub publish_followers: bool,
     /// 既読水位を送るか(既定でオン。オフでも受信水位の記録は行う)。
     pub read_receipts: bool,
     /// OS レベルの通知を出すか(既定でオン)。
@@ -805,6 +809,8 @@ impl AppData {
             list_publicly: true,
             public_hide_replies: false,
             dm_open: true,
+            publish_following: false,
+            publish_followers: false,
             read_receipts: true,
             notify_os: true,
             notify_body: true,
@@ -1877,6 +1883,8 @@ pub fn app_data_to_cbor(d: &AppData) -> zeroize::Zeroizing<Vec<u8>> {
         ("lpub", Value::Uint(d.list_publicly as u64)),
         ("phr", Value::Uint(d.public_hide_replies as u64)),
         ("dmopen", Value::Uint(d.dm_open as u64)),
+        ("pfg", Value::Uint(d.publish_following as u64)),
+        ("pfr", Value::Uint(d.publish_followers as u64)),
         ("rr", Value::Uint(d.read_receipts as u64)),
         ("nos", Value::Uint(d.notify_os as u64)),
         ("nbd", Value::Uint(d.notify_body as u64)),
@@ -2413,6 +2421,8 @@ pub fn app_data_from_cbor(bytes: &[u8]) -> AppData {
     out.list_publicly = v.get_uint("lpub").unwrap_or(1) != 0;
     out.public_hide_replies = v.get_uint("phr").unwrap_or(0) != 0;
     out.dm_open = v.get_uint("dmopen").unwrap_or(1) != 0;
+    out.publish_following = v.get_uint("pfg").unwrap_or(0) != 0;
+    out.publish_followers = v.get_uint("pfr").unwrap_or(0) != 0;
     out.read_receipts = v.get_uint("rr").unwrap_or(1) != 0;
     out.notify_os = v.get_uint("nos").unwrap_or(1) != 0;
     out.notify_body = v.get_uint("nbd").unwrap_or(1) != 0;

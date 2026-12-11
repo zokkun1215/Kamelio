@@ -2537,6 +2537,14 @@ pub fn get_replies(key: String, state: tauri::State<AppState>) -> Result<Vec<Pos
 }
 
 #[derive(Serialize)]
+pub struct FollowListEntry {
+    pub account: String,
+    pub name: String,
+    pub avatar: String,
+    pub following: bool,
+}
+
+#[derive(Serialize)]
 pub struct UserView {
     pub account: String,
     pub found: bool,
@@ -2555,6 +2563,10 @@ pub struct UserView {
     /// 相手が自分をフォローしている(フォローの通知を確かめたもの)。
     pub follows_you: bool,
     pub muted: bool,
+    /// 相手が公開設定オンで共有しているフォロー中一覧(`None` = 非公開)。
+    pub public_following: Option<Vec<FollowListEntry>>,
+    /// 相手が公開設定オンで共有しているフォロワー一覧(`None` = 非公開)。
+    pub public_followers: Option<Vec<FollowListEntry>>,
 }
 
 /// ユーザーページ: プロフィールと最近の投稿をノードから直接取る(連絡先でなくてもよい)。
@@ -2743,6 +2755,45 @@ pub(crate) fn fetch_user_core(state: &AppState, account: String) -> Result<UserV
     } else {
         name
     };
+    let resolve_follow_list = |ids: Option<&[AccountId]>| -> Option<Vec<FollowListEntry>> {
+        let ids = ids?;
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            if !seen.insert(*id) {
+                continue;
+            }
+            let h = hex_encode(id);
+            let c = d.contacts.iter().find(|c| c.account_hex == h);
+            let (entry_name, entry_avatar) = if h == self_hex {
+                (d.profile_name.clone(), d.profile_avatar.clone())
+            } else if let Some(c) = c {
+                (c.display_name.clone(), c.avatar.clone())
+            } else {
+                let (cn, ca) = extras::cached_identity(self_hex, &h).unwrap_or_default();
+                let n = if cn.is_empty() {
+                    extras::account_known_name(&d, &h).unwrap_or_default()
+                } else {
+                    cn
+                };
+                (n, ca)
+            };
+            let entry_name = if entry_name.is_empty() {
+                format!("{}…", &h[..8])
+            } else {
+                entry_name
+            };
+            out.push(FollowListEntry {
+                account: h,
+                name: entry_name,
+                avatar: entry_avatar,
+                following: c.is_some_and(|c| c.follow),
+            });
+        }
+        Some(out)
+    };
+    let public_following = resolve_follow_list(ext.as_ref().and_then(|e| e.following.as_deref()));
+    let public_followers = resolve_follow_list(ext.as_ref().and_then(|e| e.followers.as_deref()));
     Ok(UserView {
         account: hex.clone(),
         found: found || contact.is_some() || hex == self_hex,
@@ -2759,6 +2810,8 @@ pub(crate) fn fetch_user_core(state: &AppState, account: String) -> Result<UserV
         pinned,
         follows_you: d.followers.iter().any(|f| f.account_hex == hex),
         muted: d.muted_accounts.contains(&hex),
+        public_following,
+        public_followers,
     })
 }
 
@@ -2801,6 +2854,7 @@ pub(crate) fn follow_and_notify(
                 let _ = send_follow_notice(&state, gen, &acc);
             });
         }
+        extras::spawn_refresh_follows_if_published(state, Some(app));
     }
     Ok(())
 }
@@ -4155,6 +4209,7 @@ pub fn unfollow_account(
         // mutation が同じ世代で確定した場合だけ通知する。通知の送信側でも
         // 世代を照合するので、確定後の切り替えで余計なオンライン行動は出ない。
         notify_unfollow_in_background(&app, gen, &hex);
+        extras::spawn_refresh_follows_if_published(&state, Some(&app));
     }
     Ok(())
 }

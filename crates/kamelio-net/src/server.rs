@@ -1074,6 +1074,8 @@ mod tests {
                     created_at: now(),
                     header_ref: String::new(),
                     pinned: "x".into(),
+                    following: None,
+                    followers: None,
                 };
                 SignedObject::sign(p, signer)
                     .unwrap()

@@ -190,7 +190,7 @@ export function UserScreen() {
       setModBusy(false);
     }
   };
-  const [tab, setTab] = React.useState<"posts" | "replies">("posts");
+  const [tab, setTab] = React.useState<"posts" | "replies" | "following" | "followers">("posts");
   const reqRef = React.useRef(0);
 
   const load = React.useCallback(() => {
@@ -213,6 +213,7 @@ export function UserScreen() {
   // 別のアカウントへ移ったら前の相手の表示とモーダルを残さない(古い応答も捨てる)。
   React.useEffect(() => {
     setUser(null);
+    setTab("posts");
     setConfirmBlock(false);
     setListing(false);
     return load();
@@ -378,6 +379,28 @@ export function UserScreen() {
           </span>
         )}
         {user.bio && <div style={{ fontSize: 15, marginTop: 12, lineHeight: "20px", whiteSpace: "pre-wrap" }}>{user.bio}</div>}
+        {(user.public_following !== null || user.public_followers !== null) && (
+          <div style={{ display: "flex", gap: 16, marginTop: 10, fontSize: 14, flexWrap: "wrap" }}>
+            {user.public_following !== null && (
+              <button
+                type="button"
+                onClick={() => setTab("following")}
+                style={{ background: "none", border: "none", padding: 0, cursor: "pointer", color: "var(--text-secondary)", font: "inherit" }}
+              >
+                <strong style={{ color: "var(--text-primary)" }}>{user.public_following.length}</strong> フォロー中
+              </button>
+            )}
+            {user.public_followers !== null && (
+              <button
+                type="button"
+                onClick={() => setTab("followers")}
+                style={{ background: "none", border: "none", padding: 0, cursor: "pointer", color: "var(--text-secondary)", font: "inherit" }}
+              >
+                <strong style={{ color: "var(--text-primary)" }}>{user.public_followers.length}</strong> フォロワー
+              </button>
+            )}
+          </div>
+        )}
         {!user.found && (
           <p role="alert" style={{ color: "var(--text-secondary)", fontSize: 13, margin: "12px 0 0" }}>
             接続できるノードにこのアカウントの公開情報が見つかりません。相手がまだ公開していないか、
@@ -487,6 +510,8 @@ export function UserScreen() {
               [
                 ["posts", "投稿"],
                 ["replies", "返信"],
+                ...(user.public_following !== null ? ([["following", "フォロー中"]] as const) : []),
+                ...(user.public_followers !== null ? ([["followers", "フォロワー"]] as const) : []),
               ] as const
             ).map(([key, label]) => (
               <button
@@ -514,7 +539,56 @@ export function UserScreen() {
               </button>
             ))}
           </div>
-          {shownPosts.length === 0 ? (
+          {tab === "following" || tab === "followers" ? (
+            (() => {
+              const items = (tab === "following" ? user.public_following : user.public_followers) ?? [];
+              if (items.length === 0) {
+                return (
+                  <div className="empty-state">
+                    <strong>{tab === "following" ? "フォロー中のアカウントはありません" : "フォロワーはまだいません"}</strong>
+                  </div>
+                );
+              }
+              return (
+                <div>
+                  {items.map((item) => (
+                    <button
+                      key={item.account}
+                      type="button"
+                      className="row-hover"
+                      onClick={() => navigate(`/u/${item.account}`)}
+                      style={{
+                        width: "100%",
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 12,
+                        padding: "12px 16px",
+                        background: "none",
+                        border: "none",
+                        borderBottom: "1px solid var(--border)",
+                        textAlign: "left",
+                        cursor: "pointer",
+                        color: "var(--text-primary)",
+                      }}
+                    >
+                      <Avatar name={item.name} seed={item.account} avatarRef={item.avatar} size={40} />
+                      <div style={{ minWidth: 0, flex: 1 }}>
+                        <div className="truncate" style={{ fontWeight: 700, fontSize: 15 }}>
+                          {item.name}
+                        </div>
+                        <div style={{ color: "var(--text-secondary)", fontSize: 13 }}>@{shortId(item.account)}</div>
+                      </div>
+                      {item.following && (
+                        <span style={{ fontSize: 12, color: "var(--text-secondary)", padding: "2px 8px", borderRadius: 999, border: "1px solid var(--border)" }}>
+                          フォロー中
+                        </span>
+                      )}
+                    </button>
+                  ))}
+                </div>
+              );
+            })()
+          ) : shownPosts.length === 0 ? (
             <div className="empty-state">
               {tab === "posts" ? (
                 <>

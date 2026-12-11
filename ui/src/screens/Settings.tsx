@@ -10,6 +10,7 @@ import { getMutes, muteAccount, setMutedWords,
   exportRecoveryPhrase,
   getCommMode,
   getDmOpen,
+  getPublishFollows,
   getLockMins,
   getNotifyBody,
   getNotifyOs,
@@ -18,6 +19,7 @@ import { getMutes, muteAccount, setMutedWords,
   getTorStatus,
   getListPublicly,
   setDmOpen,
+  setPublishFollows,
   setLockMins,
   setNotifyBody,
   setNotifyOs,
@@ -469,6 +471,32 @@ export function SettingsScreen() {
     } catch (e) {
       setDmOpenState(!next);
       showToast(friendlyError(e));
+    }
+  };
+  // フォロー中・フォロワー一覧の公開(既定でオフ・プライバシー保護)。
+  const [publishFollows, setPublishFollowsState] = React.useState({ following: false, followers: false });
+  const [publishFollowsBusy, setPublishFollowsBusy] = React.useState(false);
+  React.useEffect(() => {
+    getPublishFollows().then(setPublishFollowsState).catch(logFailure("getPublishFollows"));
+  }, []);
+  const togglePublishFollows = async (patch: { following?: boolean; followers?: boolean }) => {
+    if (publishFollowsBusy) return;
+    const prev = publishFollows;
+    const next = { ...prev, ...patch };
+    setPublishFollowsState(next);
+    setPublishFollowsBusy(true);
+    try {
+      await setPublishFollows(next.following, next.followers);
+      if (patch.following !== undefined) {
+        showToast(patch.following ? "フォロー中一覧を公開しました" : "フォロー中一覧を非公開にしました");
+      } else if (patch.followers !== undefined) {
+        showToast(patch.followers ? "フォロワー一覧を公開しました" : "フォロワー一覧を非公開にしました");
+      }
+    } catch (e) {
+      setPublishFollowsState(prev);
+      showToast(friendlyError(e));
+    } finally {
+      setPublishFollowsBusy(false);
     }
   };
   // 既読水位の送信(既定でオン。受け取った水位の記録は続ける)。
@@ -1130,6 +1158,37 @@ export function SettingsScreen() {
             オンにすると、連絡先に入れていない人からの DM も会話の一覧に表示されます(送信者は端末リストで
             確かめた上で表示します)。オフにすると、これから届く見知らぬ相手からの DM は受け取りません。
             すでに届いている会話は残ります。
+          </p>
+        </div>
+        <div style={{ marginTop: 20, borderTop: "1px solid var(--border)", paddingTop: 16 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 8 }}>
+            <strong style={{ fontSize: 14 }}>フォロー中一覧を公開する</strong>
+            <Toggle
+              checked={publishFollows.following}
+              busy={publishFollowsBusy}
+              label="フォロー中一覧を公開するかの切り替え"
+              onChange={(next) => void togglePublishFollows({ following: next })}
+            />
+          </div>
+          <p style={muted}>
+            既定ではオフ(非公開)です。オンにすると、他の利用者があなたのプロフィール画面から
+            フォロー中のアカウント一覧(最大 512 件)を見られるようになります。プライバシーを重視する場合は
+            オフのままにしてください。
+          </p>
+        </div>
+        <div style={{ marginTop: 20, borderTop: "1px solid var(--border)", paddingTop: 16 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 8 }}>
+            <strong style={{ fontSize: 14 }}>フォロワー一覧を公開する</strong>
+            <Toggle
+              checked={publishFollows.followers}
+              busy={publishFollowsBusy}
+              label="フォロワー一覧を公開するかの切り替え"
+              onChange={(next) => void togglePublishFollows({ followers: next })}
+            />
+          </div>
+          <p style={muted}>
+            既定ではオフ(非公開)です。オンにすると、あなたが把握しているフォロワーの一覧(最大 512 件)を
+            プロフィール画面で公開します。オフにすると非公開に戻ります。
           </p>
         </div>
       </Section>

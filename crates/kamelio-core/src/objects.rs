@@ -1188,22 +1188,78 @@ pub struct ProfileExt {
     pub header_ref: String,
     /// 固定した投稿のキー(アプリの形式、空 = 無し)。
     pub pinned: String,
+    /// 公開するフォロー中アカウント一覧(`None` = 非公開、`Some([])` = 0 人で公開)。
+    pub following: Option<Vec<crate::keys::AccountId>>,
+    /// 公開するフォロワー一覧(`None` = 非公開、`Some([])` = 0 人で公開)。
+    pub followers: Option<Vec<crate::keys::AccountId>>,
 }
 
 /// 拡張の文字列欄の上限(相手由来なので有界にする)。
 const PROFILE_EXT_MAX_TEXT: usize = 1024;
+/// 公開するフォロー・フォロワー一覧の上限件数(512 × 32B = 16 KiB/一覧)。
+pub const PROFILE_EXT_MAX_FOLLOW_ENTRIES: usize = 512;
+
+fn decode_account_id_list(
+    v: &Value,
+    key: &str,
+) -> CoreResult<Option<Vec<crate::keys::AccountId>>> {
+    let err = || CoreError::MalformedObject("profile ext follow list");
+    let Some(val) = v.get(key) else {
+        return Ok(None);
+    };
+    let arr = val.as_array().ok_or_else(err)?;
+    if arr.len() > PROFILE_EXT_MAX_FOLLOW_ENTRIES {
+        return Err(err());
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let b = item.as_bytes().ok_or_else(err)?;
+        let id: crate::keys::AccountId = b.try_into().map_err(|_| err())?;
+        out.push(id);
+    }
+    Ok(Some(out))
+}
 
 impl SignedPayload for ProfileExt {
     const LABEL: &'static str = labels::LABEL_PROFILE_EXT;
 
     fn encode_body(&self) -> CoreResult<Value> {
-        Ok(Value::map(vec![
+        let mut entries = vec![
             ("account", Value::bytes(self.account.to_vec())),
             ("version", Value::Uint(self.version)),
             ("created_at", Value::Uint(self.created_at)),
             ("header", Value::text(self.header_ref.clone())),
             ("pinned", Value::text(self.pinned.clone())),
-        ]))
+        ];
+        if let Some(following) = &self.following {
+            if following.len() > PROFILE_EXT_MAX_FOLLOW_ENTRIES {
+                return Err(CoreError::MalformedObject("profile ext following limit"));
+            }
+            entries.push((
+                "following",
+                Value::Array(
+                    following
+                        .iter()
+                        .map(|id| Value::bytes(id.to_vec()))
+                        .collect(),
+                ),
+            ));
+        }
+        if let Some(followers) = &self.followers {
+            if followers.len() > PROFILE_EXT_MAX_FOLLOW_ENTRIES {
+                return Err(CoreError::MalformedObject("profile ext followers limit"));
+            }
+            entries.push((
+                "followers",
+                Value::Array(
+                    followers
+                        .iter()
+                        .map(|id| Value::bytes(id.to_vec()))
+                        .collect(),
+                ),
+            ));
+        }
+        Ok(Value::map(entries))
     }
 
     fn decode_body(v: &Value) -> CoreResult<Self> {
@@ -1223,6 +1279,8 @@ impl SignedPayload for ProfileExt {
             created_at: v.get_uint("created_at").ok_or_else(err)?,
             header_ref: text("header")?,
             pinned: text("pinned")?,
+            following: decode_account_id_list(v, "following")?,
+            followers: decode_account_id_list(v, "followers")?,
         })
     }
 
@@ -1959,5 +2017,48 @@ mod tests {
         let decoded: SignedObject<DeviceLink> = SignedObject::decode_envelope(&bytes).unwrap();
         decoded.verify(&root.verifying_key()).unwrap();
         assert_eq!(decoded.payload.new_device_id, pk.device_id());
+    }
+
+    #[test]
+    fn profile_ext_follow_lists_roundtrip_and_limits() {
+        let root = HybridSigningKey::generate();
+        let ext = ProfileExt {
+            account: [1u8; 32],
+            version: 2,
+            created_at: 2000,
+            header_ref: String::new(),
+            pinned: String::new(),
+            following: Some(vec![[2u8; 32], [3u8; 32]]),
+            followers: Some(Vec::new()),
+        };
+        let obj = SignedObject::sign(ext.clone(), &root).unwrap();
+        let bytes = obj.encode_envelope().unwrap();
+        let decoded: SignedObject<ProfileExt> = SignedObject::decode_envelope(&bytes).unwrap();
+        decoded.verify(&root.verifying_key()).unwrap();
+        assert_eq!(decoded.payload.following, Some(vec![[2u8; 32], [3u8; 32]]));
+        assert_eq!(decoded.payload.followers, Some(Vec::new()));
+
+        let private_ext = ProfileExt {
+            following: None,
+            followers: None,
+            ..ext
+        };
+        let p_obj = SignedObject::sign(private_ext, &root).unwrap();
+        let p_dec: SignedObject<ProfileExt> =
+            SignedObject::decode_envelope(&p_obj.encode_envelope().unwrap()).unwrap();
+        p_dec.verify(&root.verifying_key()).unwrap();
+        assert_eq!(p_dec.payload.following, None);
+        assert_eq!(p_dec.payload.followers, None);
+
+        let too_many = ProfileExt {
+            account: [1u8; 32],
+            version: 3,
+            created_at: 3000,
+            header_ref: String::new(),
+            pinned: String::new(),
+            following: Some(vec![[9u8; 32]; PROFILE_EXT_MAX_FOLLOW_ENTRIES + 1]),
+            followers: None,
+        };
+        assert!(<ProfileExt as SignedPayload>::encode_body(&too_many).is_err());
     }
 }

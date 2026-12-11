@@ -248,6 +248,8 @@ impl Client {
             created_at: now,
             header_ref: header_ref.to_string(),
             pinned: pinned.to_string(),
+            following: None,
+            followers: None,
         };
         let signed = SignedObject::sign(ext, self.account().root().signing_key()).map_err(ClientError::Core)?;
         let object = signed.encode_envelope().map_err(ClientError::Core)?;

@@ -1055,6 +1055,8 @@ fn transfer_app_data(d: &AppData, this_device: OwnDevice) -> Zeroizing<Vec<u8>> 
     t.list_publicly = d.list_publicly;
     t.public_hide_replies = d.public_hide_replies;
     t.dm_open = d.dm_open;
+    t.publish_following = d.publish_following;
+    t.publish_followers = d.publish_followers;
     t.read_receipts = d.read_receipts;
     t.notify_os = d.notify_os;
     t.notify_body = d.notify_body;
@@ -1629,6 +1631,8 @@ mod tests {
         d.list_publicly = false;
         d.public_hide_replies = true;
         d.dm_open = false;
+        d.publish_following = true;
+        d.publish_followers = true;
         d.read_receipts = false;
         d.notify_os = false;
         d.notify_body = false;
@@ -1668,6 +1672,8 @@ mod tests {
         assert!(!decoded.list_publicly);
         assert!(decoded.public_hide_replies);
         assert!(!decoded.dm_open);
+        assert!(decoded.publish_following);
+        assert!(decoded.publish_followers);
         assert!(!decoded.read_receipts);
         assert!(!decoded.notify_os);
         assert!(!decoded.notify_body);

@@ -3691,3 +3691,52 @@ fn e2e_mod_flag_retraction_policy_and_own_mod_list_sync() {
     let p2 = tl2.iter().find(|p| p.id == c_post.id).expect("post visible");
     assert!(p2.moderation.is_none(), "retracted flag should clear fold");
 }
+
+#[test]
+fn e2e_public_following_and_followers_opt_in_and_opt_out() {
+    let node = start_node();
+    let alice = device("pf-alice", &node);
+    let bob = device("pf-bob", &node);
+    let viewer = device("pf-viewer", &node);
+    let a_hex = create_account(&alice, &node, "Alice");
+    let b_hex = create_account(&bob, &node, "Bob");
+    let _v_hex = create_account(&viewer, &node, "Viewer");
+
+    // Alice が Bob をフォローし、Bob からのフォロワー記録も手元に持つ。
+    add_contact_core(&alice.state, &b_hex).unwrap();
+    {
+        let mut d = alice.state.app_data.lock().unwrap();
+        d.followers.push(extras::Follower {
+            account_hex: b_hex.clone(),
+            name: "Bob".into(),
+            at: now(),
+        });
+    }
+
+    // 既定(オフ): Viewer からはどちらも非公開(None)。
+    let u0 = social::fetch_user_core(&viewer.state, a_hex.clone()).unwrap();
+    assert!(u0.public_following.is_none());
+    assert!(u0.public_followers.is_none());
+
+    // フォロー中のみ公開(following=true, followers=false)。
+    extras::set_publish_follows_core(&alice.state, true, false, None).unwrap();
+    let u1 = social::fetch_user_core(&viewer.state, a_hex.clone()).unwrap();
+    let f1 = u1.public_following.as_ref().expect("following published");
+    assert_eq!(f1.len(), 1);
+    assert_eq!(f1[0].account, b_hex);
+    assert!(u1.public_followers.is_none());
+
+    // 両方公開(following=true, followers=true)。
+    extras::set_publish_follows_core(&alice.state, true, true, None).unwrap();
+    let u2 = social::fetch_user_core(&viewer.state, a_hex.clone()).unwrap();
+    assert_eq!(u2.public_following.as_ref().unwrap().len(), 1);
+    let fr2 = u2.public_followers.as_ref().expect("followers published");
+    assert_eq!(fr2.len(), 1);
+    assert_eq!(fr2[0].account, b_hex);
+
+    // 両方オフに戻すとノード上も非公開で上書きされる。
+    extras::set_publish_follows_core(&alice.state, false, false, None).unwrap();
+    let u3 = social::fetch_user_core(&viewer.state, a_hex.clone()).unwrap();
+    assert!(u3.public_following.is_none());
+    assert!(u3.public_followers.is_none());
+}

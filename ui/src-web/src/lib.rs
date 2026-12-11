@@ -75,6 +75,8 @@ fn handler() -> tauri::Handler {
             engine::extras::list_following,
             engine::extras::pin_post,
             engine::extras::set_profile_header,
+            engine::extras::get_publish_follows,
+            engine::extras::set_publish_follows,
             engine::extras::get_mutes,
             engine::extras::set_muted_words,
             engine::extras::mute_account,

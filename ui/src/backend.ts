@@ -538,6 +538,26 @@ export async function setPublicHideReplies(enabled: boolean): Promise<void> {
 }
 
 /** 連絡先でない相手からの DM を受け付けるか。 */
+export interface PublishFollowsInfo {
+  following: boolean;
+  followers: boolean;
+}
+
+let mockPublishFollows: PublishFollowsInfo = { following: false, followers: false };
+
+export async function getPublishFollows(): Promise<PublishFollowsInfo> {
+  if (inTauri()) return invoke<PublishFollowsInfo>("get_publish_follows");
+  return { ...mockPublishFollows };
+}
+
+export async function setPublishFollows(following: boolean, followers: boolean): Promise<void> {
+  if (inTauri()) {
+    await invoke("set_publish_follows", { following, followers });
+    return;
+  }
+  mockPublishFollows = { following, followers };
+}
+
 export async function getDmOpen(): Promise<boolean> {
   if (inTauri()) return invoke<boolean>("get_dm_open");
   return mockDmOpen;
@@ -949,6 +969,13 @@ export async function getReplies(key: string): Promise<PostInfo[]> {
 // ユーザーページ・検索・通知
 // ---------------------------------------------------------------------------
 
+export interface FollowListEntry {
+  account: string;
+  name: string;
+  avatar: string;
+  following: boolean;
+}
+
 export interface UserView {
   account: string;
   found: boolean;
@@ -966,6 +993,10 @@ export interface UserView {
   /** 相手が自分をフォローしている。 */
   follows_you: boolean;
   muted: boolean;
+  /** 相手が公開設定オンで共有しているフォロー中一覧(`null` = 非公開)。 */
+  public_following: FollowListEntry[] | null;
+  /** 相手が公開設定オンで共有しているフォロワー一覧(`null` = 非公開)。 */
+  public_followers: FollowListEntry[] | null;
 }
 
 export async function fetchUser(account: string): Promise<UserView> {
@@ -988,6 +1019,8 @@ export async function fetchUser(account: string): Promise<UserView> {
     pinned: self ? mock.me.pinned : "",
     follows_you: !!c,
     muted: false,
+    public_following: null,
+    public_followers: null,
   };
 }
 

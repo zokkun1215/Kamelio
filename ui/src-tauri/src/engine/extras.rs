@@ -1228,6 +1228,36 @@ pub(crate) enum ExtChange {
     /// 固定がこの投稿のままなら外す(削除した投稿。別の端末がその後に別の投稿を固定して
     /// いたら、そちらは残す)。
     Unpin(String),
+    /// フォロー・フォロワー一覧の公開設定を変更する。
+    PublishFollows {
+        following: bool,
+        followers: bool,
+    },
+    /// 公開設定がオンのときだけ最新のフォロー・フォロワー一覧で再公開する。
+    RefreshFollows,
+}
+
+fn collect_follow_ids<'a>(
+    self_hex: &str,
+    iter: impl Iterator<Item = &'a str>,
+) -> Vec<kamelio_core::keys::AccountId> {
+    let mut seen: HashSet<kamelio_core::keys::AccountId> = HashSet::new();
+    let mut out = Vec::new();
+    for hex in iter {
+        if hex == self_hex {
+            continue;
+        }
+        let Some(acc) = hex_to_account(hex) else {
+            continue;
+        };
+        if seen.insert(acc) {
+            out.push(acc);
+            if out.len() >= kamelio_core::objects::PROFILE_EXT_MAX_FOLLOW_ENTRIES {
+                break;
+            }
+        }
+    }
+    out
 }
 
 /// プロフィールの拡張を公開する。まず別の端末が出したより新しい版を取り込み、`update` が
@@ -1294,7 +1324,7 @@ pub(crate) fn publish_profile_ext_with(
         return Err("ノードから現在のプロフィールを取得できませんでした".into());
     }
     let now = now();
-    let (version, header, pinned) = {
+    let (version, header, pinned, pub_following, pub_followers) = {
         let _publishing = state.publish_lock.lock().map_err(|_| "lock poisoned")?;
         let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
         if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
@@ -1328,19 +1358,55 @@ pub(crate) fn publish_profile_ext_with(
                         unchanged = true;
                     }
                 }
-                None => {}
+                Some(ExtChange::PublishFollows {
+                    following,
+                    followers,
+                }) => {
+                    d.publish_following = *following;
+                    d.publish_followers = *followers;
+                }
+                Some(ExtChange::RefreshFollows) if !d.publish_following && !d.publish_followers => {
+                    unchanged = true;
+                }
+                Some(ExtChange::RefreshFollows) | None => {}
             }
             if !d.profile_header.is_empty() {
                 media::remember_own_attachments(d, std::slice::from_ref(&d.profile_header.clone()));
             }
             // まだ何も出していない(し、出すものも無い)なら公開しない。
             if unchanged
-                || (update.is_none() && seen.is_none() && d.profile_header.is_empty() && d.pinned_post.is_empty())
+                || (update.is_none()
+                    && seen.is_none()
+                    && d.profile_header.is_empty()
+                    && d.pinned_post.is_empty()
+                    && !d.publish_following
+                    && !d.publish_followers)
             {
                 return None;
             }
             d.profile_ext_version = now.max(d.profile_ext_version.max(seen_version).saturating_add(1));
-            Some((d.profile_ext_version, d.profile_header.clone(), d.pinned_post.clone()))
+            let following_ids = d.publish_following.then(|| {
+                collect_follow_ids(
+                    &self_hex,
+                    d.contacts
+                        .iter()
+                        .filter(|c| c.follow)
+                        .map(|c| c.account_hex.as_str()),
+                )
+            });
+            let followers_ids = d.publish_followers.then(|| {
+                collect_follow_ids(
+                    &self_hex,
+                    d.followers.iter().map(|f| f.account_hex.as_str()),
+                )
+            });
+            Some((
+                d.profile_ext_version,
+                d.profile_header.clone(),
+                d.pinned_post.clone(),
+                following_ids,
+                followers_ids,
+            ))
         })?;
         let Some(r) = r else { return Ok(()) };
         crate::persist_vault_locked(state)?;
@@ -1358,6 +1424,8 @@ pub(crate) fn publish_profile_ext_with(
             created_at: now,
             header_ref: header.clone(),
             pinned: pinned.clone(),
+            following: pub_following.clone(),
+            followers: pub_followers.clone(),
         };
         kamelio_core::objects::SignedObject::sign(ext, c.account().root().signing_key())
             .and_then(|s| s.encode_envelope())
@@ -1417,10 +1485,86 @@ pub(crate) fn publish_profile_ext_if_set(state: &AppState, app: Option<&tauri::A
     let set = state
         .app_data
         .lock()
-        .map(|d| !d.profile_header.is_empty() || !d.pinned_post.is_empty())
+        .map(|d| {
+            !d.profile_header.is_empty()
+                || !d.pinned_post.is_empty()
+                || d.publish_following
+                || d.publish_followers
+        })
         .unwrap_or(false);
     if set {
         let _ = publish_profile_ext_with(state, None, app, None);
+    }
+}
+
+#[derive(Serialize)]
+pub struct PublishFollowsInfo {
+    pub following: bool,
+    pub followers: bool,
+}
+
+#[tauri::command]
+pub fn get_publish_follows(state: tauri::State<AppState>) -> Result<PublishFollowsInfo, String> {
+    let d = state.app_data.lock().map_err(|_| "lock poisoned")?;
+    Ok(PublishFollowsInfo {
+        following: d.publish_following,
+        followers: d.publish_followers,
+    })
+}
+
+/// フォロー・フォロワー一覧の公開設定を切り替える(オンで公開、オフで非公開に戻して再公開)。
+#[tauri::command(async)]
+pub fn set_publish_follows(
+    following: bool,
+    followers: bool,
+    app: tauri::AppHandle,
+    state: tauri::State<AppState>,
+) -> Result<(), String> {
+    set_publish_follows_core(&state, following, followers, Some(&app))
+}
+
+pub(crate) fn set_publish_follows_core(
+    state: &AppState,
+    following: bool,
+    followers: bool,
+    app: Option<&tauri::AppHandle>,
+) -> Result<(), String> {
+    let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
+    publish_profile_ext_with(
+        state,
+        Some(ExtChange::PublishFollows {
+            following,
+            followers,
+        }),
+        app,
+        Some(gen),
+    )
+}
+
+/// フォロー・フォロワー公開設定がオンなら裏でプロフィール拡張を更新する。
+pub(crate) fn spawn_refresh_follows_if_published(
+    state: &AppState,
+    app: Option<&tauri::AppHandle>,
+) {
+    let (on, gen) = match state.app_data.lock() {
+        Ok(d) => (
+            d.publish_following || d.publish_followers,
+            state.session_gen.load(std::sync::atomic::Ordering::SeqCst),
+        ),
+        Err(_) => return,
+    };
+    if !on {
+        return;
+    }
+    if let Some(app) = app {
+        let app = app.clone();
+        crate::platform::spawn("kamelio-follows-ext", move || {
+            use tauri::Manager;
+            let st = app.state::<AppState>();
+            let _ = publish_profile_ext_with(&st, Some(ExtChange::RefreshFollows), Some(&app), Some(gen));
+        });
+    } else {
+        let _ = publish_profile_ext_with(state, Some(ExtChange::RefreshFollows), None, Some(gen));
     }
 }
 
