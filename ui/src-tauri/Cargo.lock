@@ -3279,7 +3279,7 @@ dependencies = [
 
 [[package]]
 name = "kamelio-app-host"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "kamelio-cbor",
  "kamelio-client",
