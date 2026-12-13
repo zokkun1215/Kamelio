@@ -691,6 +691,8 @@ export interface ModerationPolicyInfo {
   account_threshold: number;
   sensitive_mode: "fold" | "show" | "hide" | string;
   image_safety_enabled: boolean;
+  image_nsfw_enabled: boolean;
+  image_nsfl_enabled: boolean;
   pdq_enabled: boolean;
   pdq_threshold: number;
 }
@@ -709,6 +711,8 @@ let mockModPolicy: ModerationPolicyInfo = {
   account_threshold: 2,
   sensitive_mode: "fold",
   image_safety_enabled: true,
+  image_nsfw_enabled: true,
+  image_nsfl_enabled: true,
   pdq_enabled: true,
   pdq_threshold: 31,
 };
@@ -778,12 +782,16 @@ export async function setModerationPolicy(
   imageSafetyEnabled?: boolean,
   pdqEnabled?: boolean,
   pdqThreshold?: number,
+  imageNsfwEnabled?: boolean,
+  imageNsflEnabled?: boolean,
 ): Promise<void> {
   if (inTauri()) {
     await invoke("set_moderation_policy", {
       accountThreshold,
       sensitiveMode,
       imageSafetyEnabled: imageSafetyEnabled ?? null,
+      imageNsfwEnabled: imageNsfwEnabled ?? null,
+      imageNsflEnabled: imageNsflEnabled ?? null,
       pdqEnabled: pdqEnabled ?? null,
       pdqThreshold: pdqThreshold ?? null,
     });
@@ -793,6 +801,8 @@ export async function setModerationPolicy(
     account_threshold: Math.max(1, Math.min(10, accountThreshold)),
     sensitive_mode: sensitiveMode,
     image_safety_enabled: imageSafetyEnabled ?? mockModPolicy.image_safety_enabled,
+    image_nsfw_enabled: imageNsfwEnabled ?? mockModPolicy.image_nsfw_enabled,
+    image_nsfl_enabled: imageNsflEnabled ?? mockModPolicy.image_nsfl_enabled,
     pdq_enabled: pdqEnabled ?? mockModPolicy.pdq_enabled,
     pdq_threshold: pdqThreshold !== undefined ? Math.max(0, Math.min(64, pdqThreshold)) : mockModPolicy.pdq_threshold,
   };

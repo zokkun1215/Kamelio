@@ -5,9 +5,26 @@
 // 中継口として使う(HTTPS のページから http:// のノードを直接は呼べないため)。
 
 type Pending = { resolve: (v: unknown) => void; reject: (e: unknown) => void };
+type QueuedCall = { id: number; cmd: string; args: string; low: boolean };
+
+// 単一スレッドの WASM Worker は 1 コマンドずつ同期 XHR で処理するため、
+// 大量の画像取得や定期ポーリングがユーザーの操作(投稿・いいね・画面遷移)の
+// 先頭に詰まらないよう、client 側で優先度付きキューにして 1 件ずつ渡す。
+const LOW_PRIORITY_CMDS = new Set([
+  "get_media",
+  "reaction_counts",
+  "poll_messages",
+  "list_notifications",
+  "get_badges",
+  "sync_mod_lists_now",
+  "get_discovered_nodes",
+]);
 
 let worker: Worker | null = null;
 let seq = 0;
+let workerBusy = false;
+const highQueue: QueuedCall[] = [];
+const lowQueue: QueuedCall[] = [];
 const pending = new Map<number, Pending>();
 const eventListeners = new Map<string, Set<(payload: unknown) => void>>();
 let fatal: string | null = null;
@@ -53,9 +70,20 @@ async function gatewayConfig(): Promise<GatewayConfig> {
 
 function fail(reason: string) {
   fatal = reason;
+  workerBusy = false;
+  highQueue.length = 0;
+  lowQueue.length = 0;
   for (const p of pending.values()) p.reject(reason);
   pending.clear();
   markReady();
+}
+
+function pumpQueue() {
+  if (workerBusy || !worker || fatal) return;
+  const next = highQueue.shift() ?? lowQueue.shift();
+  if (!next) return;
+  workerBusy = true;
+  worker.postMessage({ type: "call", id: next.id, cmd: next.cmd, args: next.args });
 }
 
 function start() {
@@ -78,8 +106,10 @@ function start() {
     const p = pending.get(m?.id);
     if (!p) return;
     pending.delete(m.id);
+    workerBusy = false;
     if (m.ok) p.resolve(m.value);
     else p.reject(m.error);
+    pumpQueue();
   };
   worker.onerror = (e) => {
     fail(`エンジンを起動できませんでした: ${e.message || "unknown error"}`);
@@ -101,7 +131,15 @@ export async function webInvoke(cmd: string, args?: Record<string, unknown>): Pr
     seq += 1;
     const id = seq;
     pending.set(id, { resolve, reject });
-    worker?.postMessage({ type: "call", id, cmd, args: JSON.stringify(args ?? {}) });
+    const item: QueuedCall = {
+      id,
+      cmd,
+      args: JSON.stringify(args ?? {}),
+      low: LOW_PRIORITY_CMDS.has(cmd),
+    };
+    if (item.low) lowQueue.push(item);
+    else highQueue.push(item);
+    pumpQueue();
   });
 }
 

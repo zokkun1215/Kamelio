@@ -1,5 +1,5 @@
-// kamelio Web PWA Service Worker (app-shell cache only; never caches RPC/POST).
-const CACHE_NAME = "kamelio-pwa-v1";
+// kamelio Web PWA Service Worker (app-shell + immutable WASM/ONNX cache; never caches RPC/POST).
+const CACHE_NAME = "kamelio-pwa-v2";
 
 self.addEventListener("install", (event) => {
   event.waitUntil(self.skipWaiting());
@@ -21,11 +21,10 @@ self.addEventListener("fetch", (event) => {
   if (req.method !== "GET") return;
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
-  // Never intercept node RPC endpoints or huge binary model/wasm files.
+  // Never intercept node RPC endpoints or node metadata.
   if (
     url.pathname.startsWith("/rpc") ||
-    url.pathname.endsWith(".onnx") ||
-    url.pathname.endsWith(".wasm")
+    url.pathname.endsWith("/kamelio-node.json")
   ) {
     return;
   }
@@ -45,8 +44,12 @@ self.addEventListener("fetch", (event) => {
     );
     return;
   }
-  // Cache-first for versioned static assets.
-  if (url.pathname.includes("/assets/") || url.pathname.includes("/icons/")) {
+  // Cache-first for versioned static assets (including content-hashed .wasm and immutable AI models).
+  if (
+    url.pathname.includes("/assets/") ||
+    url.pathname.includes("/icons/") ||
+    url.pathname.includes("/models/")
+  ) {
     event.respondWith(
       caches.match(req).then(
         (hit) =>

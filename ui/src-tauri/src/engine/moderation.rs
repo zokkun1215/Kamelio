@@ -60,6 +60,8 @@ pub struct ModerationPolicyInfo {
     pub account_threshold: u8,
     pub sensitive_mode: String,
     pub image_safety_enabled: bool,
+    pub image_nsfw_enabled: bool,
+    pub image_nsfl_enabled: bool,
     pub pdq_enabled: bool,
     pub pdq_threshold: u8,
 }
@@ -717,6 +719,8 @@ pub fn get_moderation_policy(state: tauri::State<AppState>) -> ModerationPolicyI
             account_threshold: d.mod_flag_threshold.clamp(1, 10),
             sensitive_mode: d.mod_sensitive_mode.clone(),
             image_safety_enabled: d.mod_image_safety_enabled,
+            image_nsfw_enabled: d.mod_image_nsfw_enabled,
+            image_nsfl_enabled: d.mod_image_nsfl_enabled,
             pdq_enabled: d.mod_pdq_enabled,
             pdq_threshold: d.mod_pdq_threshold.min(64),
         })
@@ -724,17 +728,22 @@ pub fn get_moderation_policy(state: tauri::State<AppState>) -> ModerationPolicyI
             account_threshold: kamelio_client::moderation::ACCOUNT_FLAG_FOLD_THRESHOLD as u8,
             sensitive_mode: "fold".into(),
             image_safety_enabled: true,
+            image_nsfw_enabled: true,
+            image_nsfl_enabled: true,
             pdq_enabled: true,
             pdq_threshold: 31,
         })
 }
 
 /// ローカルの表示ポリシーを保存する。
+#[allow(clippy::too_many_arguments)]
 #[tauri::command(async)]
 pub fn set_moderation_policy(
     account_threshold: u8,
     sensitive_mode: String,
     image_safety_enabled: Option<bool>,
+    image_nsfw_enabled: Option<bool>,
+    image_nsfl_enabled: Option<bool>,
     pdq_enabled: Option<bool>,
     pdq_threshold: Option<u8>,
     state: tauri::State<AppState>,
@@ -752,6 +761,12 @@ pub fn set_moderation_policy(
         d.mod_sensitive_mode = mode;
         if let Some(v) = image_safety_enabled {
             d.mod_image_safety_enabled = v;
+        }
+        if let Some(v) = image_nsfw_enabled {
+            d.mod_image_nsfw_enabled = v;
+        }
+        if let Some(v) = image_nsfl_enabled {
+            d.mod_image_nsfl_enabled = v;
         }
         if let Some(v) = pdq_enabled {
             d.mod_pdq_enabled = v;

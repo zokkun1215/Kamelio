@@ -387,7 +387,7 @@ function EmbeddedPost({ postKey }: { postKey: string }) {
   );
 }
 
-export function PostCard({
+export const PostCard = React.memo(function PostCard({
   post,
   onChanged,
   pinned,
@@ -405,7 +405,7 @@ export function PostCard({
     return <RepostItem post={post} onChanged={onChanged} />;
   }
   return <PostBody post={post} onChanged={onChanged} pinned={pinned} threadLine={threadLine} />;
-}
+});
 
 type MenuItem = { label: string; icon: "trash" | "pin" | "mute" | "quote" | "repost" | "shield" | "close"; danger?: boolean; onClick: () => void };
 

@@ -711,6 +711,10 @@ pub struct AppData {
     pub mod_sensitive_mode: String,
     /// ローカル ONNX 画像自動モデレーションを有効にするか(既定 true)。
     pub mod_image_safety_enabled: bool,
+    /// ローカル AI 判定で性的な画像(NSFW)を隠すか(既定 true)。
+    pub mod_image_nsfw_enabled: bool,
+    /// ローカル AI 判定でグロテスク・衝撃的な画像(NSFL)を隠すか(既定 true)。
+    pub mod_image_nsfl_enabled: bool,
     /// PDQ 知覚ハッシュのブラックリスト照合を有効にするか(既定 true)。
     pub mod_pdq_enabled: bool,
     /// PDQ ハミング距離しきい値(0〜64、既定 31)。
@@ -862,6 +866,8 @@ impl AppData {
             mod_flag_threshold: kamelio_client::moderation::ACCOUNT_FLAG_FOLD_THRESHOLD as u8,
             mod_sensitive_mode: "fold".into(),
             mod_image_safety_enabled: true,
+            mod_image_nsfw_enabled: true,
+            mod_image_nsfl_enabled: true,
             mod_pdq_enabled: true,
             mod_pdq_threshold: 31,
             mod_list_subscriptions: Vec::new(),
@@ -2081,6 +2087,8 @@ pub fn app_data_to_cbor(d: &AppData) -> zeroize::Zeroizing<Vec<u8>> {
         ("mfth", Value::Uint(d.mod_flag_threshold as u64)),
         ("msmd", Value::text(d.mod_sensitive_mode.clone())),
         ("mise", Value::Uint(u64::from(d.mod_image_safety_enabled))),
+        ("minw", Value::Uint(u64::from(d.mod_image_nsfw_enabled))),
+        ("minl", Value::Uint(u64::from(d.mod_image_nsfl_enabled))),
         ("mpdq", Value::Uint(u64::from(d.mod_pdq_enabled))),
         ("mpdt", Value::Uint(d.mod_pdq_threshold as u64)),
     ]);
@@ -2723,6 +2731,8 @@ pub fn app_data_from_cbor(bytes: &[u8]) -> AppData {
         _ => "fold".into(),
     };
     out.mod_image_safety_enabled = v.get_uint("mise").map(|n| n != 0).unwrap_or(true);
+    out.mod_image_nsfw_enabled = v.get_uint("minw").map(|n| n != 0).unwrap_or(true);
+    out.mod_image_nsfl_enabled = v.get_uint("minl").map(|n| n != 0).unwrap_or(true);
     out.mod_pdq_enabled = v.get_uint("mpdq").map(|n| n != 0).unwrap_or(true);
     out.mod_pdq_threshold = v
         .get_uint("mpdt")

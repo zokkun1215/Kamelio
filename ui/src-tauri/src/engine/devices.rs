@@ -1191,6 +1191,8 @@ fn transfer_app_data(d: &AppData, this_device: OwnDevice) -> Zeroizing<Vec<u8>> 
     t.mod_flag_threshold = d.mod_flag_threshold;
     t.mod_sensitive_mode = d.mod_sensitive_mode.clone();
     t.mod_image_safety_enabled = d.mod_image_safety_enabled;
+    t.mod_image_nsfw_enabled = d.mod_image_nsfw_enabled;
+    t.mod_image_nsfl_enabled = d.mod_image_nsfl_enabled;
     t.mod_pdq_enabled = d.mod_pdq_enabled;
     t.mod_pdq_threshold = d.mod_pdq_threshold;
     t.mod_list_published_seq = d.mod_list_published_seq;

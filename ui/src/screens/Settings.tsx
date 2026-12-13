@@ -186,6 +186,8 @@ function ModerationSettings() {
     account_threshold: 2,
     sensitive_mode: "fold",
     image_safety_enabled: true,
+    image_nsfw_enabled: true,
+    image_nsfl_enabled: true,
     pdq_enabled: true,
     pdq_threshold: 31,
   });
@@ -252,6 +254,8 @@ function ModerationSettings() {
         next.image_safety_enabled,
         next.pdq_enabled,
         next.pdq_threshold,
+        next.image_nsfw_enabled,
+        next.image_nsfl_enabled,
       );
       invalidateAutoModerationCache();
       bumpFeed();
@@ -314,7 +318,7 @@ function ModerationSettings() {
           <span>
             AI による不適切画像の自動判定
             <span style={{ display: "block", fontSize: 12, color: "var(--text-secondary)" }}>
-              端末内の AI で成人向け・過激な画像を検出し、上の表示設定に従って扱います
+              端末内の AI で性的・グロテスクな画像を検出し、上の表示設定に従って扱います
             </span>
           </span>
           <Toggle
@@ -324,6 +328,38 @@ function ModerationSettings() {
             onChange={(next) => void savePolicy({ ...policy, image_safety_enabled: next })}
           />
         </div>
+        {policy.image_safety_enabled && (
+          <div style={{ display: "grid", gap: 8, paddingLeft: 14, borderLeft: "2px solid var(--border)" }}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, fontSize: 13.5 }}>
+              <span>
+                性的な画像（成人向け）を対象にする
+                <span style={{ display: "block", fontSize: 12, color: "var(--text-secondary)" }}>
+                  性的な表現を含むと判定された画像を隠します
+                </span>
+              </span>
+              <Toggle
+                checked={policy.image_nsfw_enabled}
+                disabled={policyBusy}
+                label="性的な画像を AI 判定の対象にする"
+                onChange={(next) => void savePolicy({ ...policy, image_nsfw_enabled: next })}
+              />
+            </div>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, fontSize: 13.5 }}>
+              <span>
+                グロテスク・衝撃的な画像を対象にする
+                <span style={{ display: "block", fontSize: 12, color: "var(--text-secondary)" }}>
+                  暴力・流血・グロテスクと判定された画像を隠します
+                </span>
+              </span>
+              <Toggle
+                checked={policy.image_nsfl_enabled}
+                disabled={policyBusy}
+                label="グロテスク・衝撃的な画像を AI 判定の対象にする"
+                onChange={(next) => void savePolicy({ ...policy, image_nsfl_enabled: next })}
+              />
+            </div>
+          </div>
+        )}
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, fontSize: 14 }}>
           <span>
             類似画像の自動遮断（画像指紋）

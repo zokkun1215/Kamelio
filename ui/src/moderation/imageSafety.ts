@@ -41,6 +41,7 @@ interface CachedPolicyState {
   fingerprint: string;
   policy: ModerationPolicyInfo;
   pdqBlacklist: Uint8Array[];
+  pdqBlacklistHex: string[];
 }
 
 /** 53bit の文字列ダイジェスト(cyrb53)。キャッシュキー用の安い指紋で、
@@ -103,24 +104,31 @@ async function getPolicyState(): Promise<CachedPolicyState> {
         account_threshold: 2,
         sensitive_mode: "fold",
         image_safety_enabled: true,
+        image_nsfw_enabled: true,
+        image_nsfl_enabled: true,
         pdq_enabled: true,
         pdq_threshold: 31,
       })),
       listBlockedPdqHashes().catch((): string[] => []),
     ]);
     const pdqBlacklist: Uint8Array[] = [];
+    const pdqBlacklistHex: string[] = [];
     for (const h of hashes) {
       const b = pdqHexToBytes(h);
-      if (b) pdqBlacklist.push(b);
+      if (b) {
+        pdqBlacklist.push(b);
+        pdqBlacklistHex.push(h);
+      }
     }
     const state: CachedPolicyState = {
       version: ver,
       fetchedAt: Date.now(),
       fingerprint: digest53(
-        `${policy.pdq_enabled}|${policy.image_safety_enabled}|${policy.pdq_threshold}|${policy.sensitive_mode}|${hashes.join(",")}`,
+        `${policy.pdq_enabled}|${policy.image_safety_enabled}|${policy.image_nsfw_enabled}|${policy.image_nsfl_enabled}|${policy.pdq_threshold}|${policy.sensitive_mode}|${hashes.join(",")}`,
       ),
       policy,
       pdqBlacklist,
+      pdqBlacklistHex,
     };
     if (ver === policyVersion) {
       cachedPolicy = state;
@@ -252,8 +260,75 @@ export interface SafetyScores {
   sfw: number;
 }
 
+let safetyWorker: Worker | null = null;
+let safetyWorkerBroken = false;
+let workerSeq = 0;
+const workerPending = new Map<number, { resolve: (v: unknown) => void; reject: (e: unknown) => void }>();
+
+function getSafetyWorker(): Worker | null {
+  if (safetyWorkerBroken || typeof Worker === "undefined") return null;
+  if (!safetyWorker) {
+    try {
+      const w = new Worker(new URL("./imageSafety.worker.ts", import.meta.url), { type: "module" });
+      w.onmessage = (e: MessageEvent) => {
+        const m = e.data;
+        const p = workerPending.get(m?.id);
+        if (!p) return;
+        workerPending.delete(m.id);
+        if (m.ok) p.resolve(m.value);
+        else p.reject(new Error(String(m.error || "worker error")));
+      };
+      w.onerror = () => {
+        safetyWorkerBroken = true;
+        safetyWorker = null;
+        for (const p of workerPending.values()) p.reject(new Error("safety worker failed"));
+        workerPending.clear();
+      };
+      safetyWorker = w;
+    } catch {
+      safetyWorkerBroken = true;
+      return null;
+    }
+  }
+  return safetyWorker;
+}
+
+function callSafetyWorker<T>(msg: Record<string, unknown>, transfer: Transferable[]): Promise<T> {
+  const w = getSafetyWorker();
+  if (!w) return Promise.reject(new Error("worker unavailable"));
+  const id = ++workerSeq;
+  return new Promise<T>((resolve, reject) => {
+    workerPending.set(id, {
+      resolve: resolve as (v: unknown) => void,
+      reject,
+    });
+    w.postMessage({ ...msg, id }, transfer);
+  });
+}
+
+function yieldToMain(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
 async function classifyImageElement(img: HTMLImageElement): Promise<SafetyScores> {
+  await yieldToMain();
   const inputData = imageToModelTensor(img);
+  const w = getSafetyWorker();
+  if (w) {
+    let result: SafetyScores = { nsfl: 0, nsfw: 0, sfw: 1 };
+    const run = inferQueue.then(async () => {
+      const modelUrl = resolveAssetUrl(
+        "models/image-safety-classifier-xs/image-safety-classifier-xs.onnx",
+      );
+      result = await callSafetyWorker<SafetyScores>(
+        { type: "classify", modelUrl, inputData },
+        [inputData.buffer],
+      );
+    });
+    inferQueue = run.catch(() => {});
+    await run;
+    return result;
+  }
   let result: SafetyScores = { nsfl: 0, nsfw: 0, sfw: 1 };
   const run = inferQueue.then(async () => {
     const { ort, session } = await getSession();
@@ -316,10 +391,15 @@ export async function screenPublicImage(
   // 個別に行うもので、判定系の故障で画像全体が見えなくなる方が害になる。
   const state = await getPolicyState().catch(() => null);
   if (!state) return { action: "allow" };
-  const { policy, pdqBlacklist } = state;
+  const { policy, pdqBlacklist, pdqBlacklistHex } = state;
 
   const runPdq = policy.pdq_enabled && pdqBlacklist.length > 0;
-  const runOnnx = policy.image_safety_enabled && policy.sensitive_mode !== "show";
+  const checkNsfl = policy.image_nsfl_enabled ?? true;
+  const checkNsfw = policy.image_nsfw_enabled ?? true;
+  const runOnnx =
+    policy.image_safety_enabled &&
+    policy.sensitive_mode !== "show" &&
+    (checkNsfl || checkNsfw);
   if (!runPdq && !runOnnx) {
     return { action: "allow" };
   }
@@ -341,6 +421,7 @@ export async function screenPublicImage(
     imageUrl,
     policy,
     pdqBlacklist,
+    pdqBlacklistHex,
     runPdq,
     runOnnx,
   ).finally(() => {
@@ -356,6 +437,7 @@ async function screenImageInner(
   imageUrl: string,
   policy: ModerationPolicyInfo,
   pdqBlacklist: Uint8Array[],
+  pdqBlacklistHex: string[],
   runPdq: boolean,
   runOnnx: boolean,
 ): Promise<ImageScreenVerdict> {
@@ -364,18 +446,42 @@ async function screenImageInner(
 
     // 1. PDQ 知覚ハッシュのブラックリスト照合(高速・明確な一致を優先)
     if (runPdq) {
-      const pdq = computePdqFromImageData(imageToPdqData(img));
-      if (pdq.quality >= PDQ_MIN_QUALITY) {
-        const hit = matchPdqBlacklist(pdq.hashHex, pdqBlacklist, policy.pdq_threshold);
-        if (hit.matched) {
-          const verdict: ImageScreenVerdict = {
-            action: policy.sensitive_mode === "hide" ? "hide" : "fold",
-            reason: "pdq",
-            distance: hit.distance,
-          };
-          putVerdictCache(cacheKey, stateVersion, verdict);
-          return verdict;
+      await yieldToMain();
+      const imgData = imageToPdqData(img);
+      let matched = false;
+      let distance = 256;
+      if (getSafetyWorker()) {
+        const rgba = new Uint8ClampedArray(imgData.data);
+        const res = await callSafetyWorker<{ matched: boolean; distance: number }>(
+          {
+            type: "pdq",
+            width: imgData.width,
+            height: imgData.height,
+            rgba,
+            blacklistHex: pdqBlacklistHex,
+            threshold: policy.pdq_threshold,
+            minQuality: PDQ_MIN_QUALITY,
+          },
+          [rgba.buffer],
+        );
+        matched = res.matched;
+        distance = res.distance;
+      } else {
+        const pdq = computePdqFromImageData(imgData);
+        if (pdq.quality >= PDQ_MIN_QUALITY) {
+          const hit = matchPdqBlacklist(pdq.hashHex, pdqBlacklist, policy.pdq_threshold);
+          matched = hit.matched;
+          distance = hit.distance;
         }
+      }
+      if (matched) {
+        const verdict: ImageScreenVerdict = {
+          action: policy.sensitive_mode === "hide" ? "hide" : "fold",
+          reason: "pdq",
+          distance,
+        };
+        putVerdictCache(cacheKey, stateVersion, verdict);
+        return verdict;
       }
     }
 
@@ -383,10 +489,12 @@ async function screenImageInner(
     // 統計的な推測なので NSFL/NSFW とも表示ポリシーに従う(show なら推論自体を省略)。
     if (runOnnx) {
       const scores = await classifyImageElement(img);
+      const checkNsfl = policy.image_nsfl_enabled ?? true;
+      const checkNsfw = policy.image_nsfw_enabled ?? true;
       const hit =
-        scores.nsfl >= NSFL_THRESHOLD
+        checkNsfl && scores.nsfl >= NSFL_THRESHOLD
           ? { reason: "nsfl" as const, score: scores.nsfl }
-          : scores.nsfw >= NSFW_THRESHOLD
+          : checkNsfw && scores.nsfw >= NSFW_THRESHOLD
             ? { reason: "nsfw" as const, score: scores.nsfw }
             : null;
       if (hit) {
@@ -415,7 +523,7 @@ export function verdictSummaryText(verdict: ImageScreenVerdict): string {
     return "遮断リストに登録された画像と一致しました";
   }
   if (verdict.reason === "nsfl") {
-    return "過激・衝撃的な画像の可能性があります";
+    return "グロテスク・衝撃的な画像の可能性があります";
   }
-  return "センシティブな画像の可能性があります";
+  return "性的な画像の可能性があります";
 }

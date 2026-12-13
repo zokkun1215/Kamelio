@@ -21,7 +21,7 @@ let activeFetches = 0;
 const fetchQueue: Array<{ run: () => void; cancel: () => void }> = [];
 
 function maxConcurrentMedia(): number {
-  return runtime() === "web" ? 2 : 4;
+  return runtime() === "web" ? 1 : 4;
 }
 
 function scheduleMedia<T>(fn: () => Promise<T>, gen: number): Promise<T> {

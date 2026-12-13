@@ -140,7 +140,8 @@ function crashed(err: unknown): boolean {
 
 let deferredTimer: ReturnType<typeof setTimeout> | undefined;
 function scheduleDeferred() {
-  if (deferredTimer !== undefined) return;
+  // 連続する UI コマンドの合間に重い裏同期が割り込まないよう、アイドル時間(800ms)を待つ。
+  if (deferredTimer !== undefined) clearTimeout(deferredTimer);
   deferredTimer = setTimeout(() => {
     deferredTimer = undefined;
     if (dead) return;
@@ -149,7 +150,7 @@ function scheduleDeferred() {
     } catch (err) {
       crashed(err);
     }
-  }, 50);
+  }, 800);
 }
 
 self.onmessage = async (e: MessageEvent) => {
@@ -184,6 +185,10 @@ self.onmessage = async (e: MessageEvent) => {
     return;
   }
   if (m?.type !== "call") return;
+  if (deferredTimer !== undefined) {
+    clearTimeout(deferredTimer);
+    deferredTimer = undefined;
+  }
   if (dead) {
     post({ id: m.id, ok: false, error: dead });
     return;
