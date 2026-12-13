@@ -1,6 +1,13 @@
 import React from "react";
 import { getMedia, runtime } from "../backend";
 import { reportQuiet } from "../format";
+import {
+  invalidateAutoModerationCache,
+  screenPublicImage,
+  subscribeAutoModerationInvalidation,
+  verdictSummaryText,
+  type ImageScreenVerdict,
+} from "../moderation/imageSafety";
 import { Icon } from "./Icon";
 
 // 暗号化添付(画像)の表示。参照からホストが取得・復号したデータ URL を
@@ -99,6 +106,11 @@ export function hasCachedMedia(ref?: string | null): boolean {
   return !!ref && cache.has(ref);
 }
 
+/** 復号済みメディア URL を取得(キャッシュ再利用)。 */
+export function loadMediaUrl(ref: string): Promise<string> {
+  return load(ref);
+}
+
 /** ロック時に復号済みの画像と進行中の取得を捨てる。 */
 export function clearMediaCache() {
   cacheGen += 1;
@@ -106,6 +118,62 @@ export function clearMediaCache() {
   inflight.clear();
   const pending = fetchQueue.splice(0);
   for (const job of pending) job.cancel();
+  invalidateAutoModerationCache();
+}
+
+/** 公開画像のローカル自動モデレーション(PDQ + ONNX)結果を返すフック。 */
+export function useScreenedImage(
+  refStr: string | null | undefined,
+  url: string | null | undefined,
+  moderate: boolean,
+): { checking: boolean; verdict: ImageScreenVerdict } {
+  const shouldCheck = moderate && !!refStr && !!url && !isVideo(url);
+  const [epoch, setEpoch] = React.useState(0);
+  const [state, setState] = React.useState<{
+    key: string;
+    checking: boolean;
+    verdict: ImageScreenVerdict;
+  }>(() => ({
+    key: "",
+    checking: shouldCheck,
+    verdict: { action: "allow" },
+  }));
+
+  React.useEffect(() => {
+    if (!moderate) return;
+    return subscribeAutoModerationInvalidation(() => setEpoch((n) => n + 1));
+  }, [moderate]);
+
+  React.useEffect(() => {
+    if (!shouldCheck || !refStr || !url) {
+      setState({ key: "", checking: false, verdict: { action: "allow" } });
+      return;
+    }
+    const key = `${refStr}|${epoch}`;
+    let alive = true;
+    setState({ key, checking: true, verdict: { action: "allow" } });
+    // 判定は fail-open(エラーでは表示側に倒す)。catch がないと checking のまま
+    // 画像が永久に出ない。
+    screenPublicImage(refStr, url)
+      .then((verdict) => {
+        if (alive) setState({ key, checking: false, verdict });
+      })
+      .catch(() => {
+        if (alive) setState({ key, checking: false, verdict: { action: "allow" } });
+      });
+    return () => {
+      alive = false;
+    };
+  }, [shouldCheck, refStr, url, epoch]);
+
+  if (!shouldCheck) {
+    return { checking: false, verdict: { action: "allow" } };
+  }
+  const currentKey = `${refStr}|${epoch}`;
+  if (state.key !== currentKey) {
+    return { checking: true, verdict: { action: "allow" } };
+  }
+  return { checking: state.checking, verdict: state.verdict };
 }
 
 export function useMedia(ref?: string | null): { url: string | null; failed: boolean } {
@@ -138,7 +206,7 @@ export function useMedia(ref?: string | null): { url: string | null; failed: boo
   return state;
 }
 
-function Lightbox({ url, onClose }: { url: string; onClose: () => void }) {
+function Lightbox({ url, alt, onClose }: { url: string; alt?: string; onClose: () => void }) {
   React.useEffect(() => {
     const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
     window.addEventListener("keydown", onKey);
@@ -156,8 +224,10 @@ function Lightbox({ url, onClose }: { url: string; onClose: () => void }) {
         zIndex: 700,
         backgroundColor: "rgba(0,0,0,0.9)",
         display: "flex",
+        flexDirection: "column",
         alignItems: "center",
         justifyContent: "center",
+        gap: 12,
         padding: 16,
       }}
     >
@@ -170,7 +240,25 @@ function Lightbox({ url, onClose }: { url: string; onClose: () => void }) {
         <Icon name="close" size={20} />
       </button>
       {/* 動画はタイルでその場で再生するので、拡大表示は画像だけ。 */}
-      <img src={url} alt="" style={{ maxWidth: "100%", maxHeight: "100%", objectFit: "contain" }} onClick={(e) => e.stopPropagation()} />
+      <img src={url} alt={alt || ""} style={{ maxWidth: "100%", maxHeight: alt ? "82vh" : "100%", objectFit: "contain" }} onClick={(e) => e.stopPropagation()} />
+      {alt && (
+        <div
+          onClick={(e) => e.stopPropagation()}
+          style={{
+            maxWidth: 640,
+            padding: "8px 14px",
+            borderRadius: 10,
+            backgroundColor: "rgba(22, 24, 28, 0.92)",
+            color: "#e7e9ea",
+            fontSize: 13,
+            lineHeight: 1.5,
+            wordBreak: "break-word",
+          }}
+        >
+          <strong style={{ marginRight: 6, fontSize: 11, opacity: 0.75 }}>ALT</strong>
+          {alt}
+        </div>
+      )}
     </div>
   );
 }
@@ -189,10 +277,22 @@ export function MediaPreview({ src, style }: { src: string; style?: React.CSSPro
   );
 }
 
-function MediaTile({ refStr, height }: { refStr: string; height: number }) {
+function MediaTile({ refStr, alt, height, moderate }: { refStr: string; alt?: string; height: number; moderate: boolean }) {
   const { ref, inView } = useInView(hasCachedMedia(refStr));
   const { url, failed } = useMedia(inView ? refStr : null);
+  const { checking, verdict } = useScreenedImage(refStr, url, moderate);
+  const [revealed, setRevealed] = React.useState(false);
   const [open, setOpen] = React.useState(false);
+  const [showAlt, setShowAlt] = React.useState(false);
+  const verdictKey =
+    verdict.action === "allow" ? "allow" : `${verdict.action}:${verdict.reason}`;
+
+  React.useEffect(() => {
+    setRevealed(false);
+    setOpen(false);
+    setShowAlt(false);
+  }, [refStr, verdictKey]);
+
   if (url && isVideo(url)) {
     // 動画はその場で再生する(拡大表示はしない)。
     return (
@@ -201,13 +301,55 @@ function MediaTile({ refStr, height }: { refStr: string; height: number }) {
       </div>
     );
   }
+
+  if (url && !checking && (verdict.action === "hide" || (verdict.action === "fold" && !revealed))) {
+    const label = verdictSummaryText(verdict);
+    return (
+      <div
+        ref={ref}
+        onClick={(e) => e.stopPropagation()}
+        style={{
+          width: "100%",
+          height,
+          background: "var(--surface)",
+          display: "flex",
+          flexDirection: "column",
+          alignItems: "center",
+          justifyContent: "center",
+          gap: 8,
+          padding: 12,
+          textAlign: "center",
+          color: "var(--text-secondary)",
+          fontSize: 12.5,
+        }}
+      >
+        <Icon name="shield" size={20} />
+        <div>{label}</div>
+        {verdict.action === "fold" && (
+          <button
+            type="button"
+            className="btn-outline"
+            style={{ fontSize: 12, padding: "4px 12px" }}
+            onClick={(e) => {
+              e.stopPropagation();
+              setRevealed(true);
+            }}
+          >
+            表示する
+          </button>
+        )}
+      </div>
+    );
+  }
+
+  const readyUrl = url && !checking ? url : null;
   return (
-    <>
+    <div style={{ position: "relative", width: "100%", height }}>
       <button
         ref={ref}
         type="button"
-        aria-label="画像を拡大"
-        disabled={!url}
+        aria-label={alt ? `画像を拡大 (${alt})` : "画像を拡大"}
+        disabled={!readyUrl}
         onClick={(e) => {
           e.stopPropagation();
           setOpen(true);
@@ -218,7 +360,7 @@ function MediaTile({ refStr, height }: { refStr: string; height: number }) {
           padding: 0,
           border: "none",
           background: "var(--surface)",
-          cursor: url ? "zoom-in" : "default",
+          cursor: readyUrl ? "zoom-in" : "default",
           display: "flex",
           alignItems: "center",
           justifyContent: "center",
@@ -227,23 +369,75 @@ function MediaTile({ refStr, height }: { refStr: string; height: number }) {
           overflow: "hidden",
         }}
       >
-        {url ? (
-          <img src={url} alt="" style={{ width: "100%", height: "100%", objectFit: "cover", display: "block" }} />
+        {readyUrl ? (
+          <img src={readyUrl} alt={alt || ""} style={{ width: "100%", height: "100%", objectFit: "cover", display: "block" }} />
         ) : failed ? (
           "画像を読み込めませんでした"
         ) : (
           <span className="skeleton" style={{ width: "100%", height: "100%", borderRadius: 0 }} />
         )}
       </button>
-      {open && url && <Lightbox url={url} onClose={() => setOpen(false)} />}
-    </>
+      {readyUrl && alt && (
+        <>
+          <button
+            type="button"
+            aria-label="画像の説明(ALT)を表示"
+            aria-expanded={showAlt}
+            onClick={(e) => {
+              e.stopPropagation();
+              setShowAlt((v) => !v);
+            }}
+            style={{
+              position: "absolute",
+              left: 8,
+              bottom: 8,
+              padding: "2px 6px",
+              borderRadius: 4,
+              border: "none",
+              background: "rgba(15, 20, 25, 0.8)",
+              color: "#fff",
+              fontSize: 11,
+              fontWeight: 700,
+              letterSpacing: "0.04em",
+              cursor: "pointer",
+            }}
+          >
+            ALT
+          </button>
+          {showAlt && (
+            <div
+              onClick={(e) => {
+                e.stopPropagation();
+                setShowAlt(false);
+              }}
+              style={{
+                position: "absolute",
+                inset: 0,
+                background: "rgba(15, 20, 25, 0.88)",
+                color: "#e7e9ea",
+                padding: 12,
+                fontSize: 13,
+                lineHeight: 1.45,
+                overflowY: "auto",
+                cursor: "pointer",
+              }}
+            >
+              <div style={{ fontSize: 11, fontWeight: 700, opacity: 0.75, marginBottom: 4 }}>画像の説明 (ALT)</div>
+              {alt}
+            </div>
+          )}
+        </>
+      )}
+      {open && readyUrl && <Lightbox url={readyUrl} alt={alt} onClose={() => setOpen(false)} />}
+    </div>
   );
 }
 
 /** プロフィールのヘッダー画像(無ければ単色)。 */
 export function ProfileBanner({ headerRef, src }: { headerRef?: string | null; src?: string | null }) {
   const { url } = useMedia(src ? null : headerRef || null);
-  const shown = src || url;
+  const { checking, verdict } = useScreenedImage(headerRef, url, !src && !!headerRef);
+  const shown = src || (!checking && verdict.action === "allow" ? url : null);
   return (
     <div style={{ height: 200, backgroundColor: "#1a2633", overflow: "hidden" }}>
       {shown && !isVideo(shown) && <img src={shown} alt="" style={{ width: "100%", height: "100%", objectFit: "cover", display: "block" }} />}
@@ -251,8 +445,19 @@ export function ProfileBanner({ headerRef, src }: { headerRef?: string | null; s
   );
 }
 
-/** 投稿・メッセージに添付された画像(1〜4 枚)。 */
-export function MediaGrid({ atts, maxHeight = 290 }: { atts: string[]; maxHeight?: number }) {
+/** 投稿・メッセージに添付された画像(1〜4 枚)。公開投稿ではローカル自動モデレーションを適用する。 */
+export function MediaGrid({
+  atts,
+  alts,
+  maxHeight = 290,
+  moderate = true,
+}: {
+  atts: string[];
+  alts?: string[];
+  maxHeight?: number;
+  /** 公開投稿の添付は true(既定)。E2EE DM では false を指定する。 */
+  moderate?: boolean;
+}) {
   if (atts.length === 0) return null;
   const n = Math.min(atts.length, 4);
   const cols = n === 1 ? 1 : 2;
@@ -272,7 +477,7 @@ export function MediaGrid({ atts, maxHeight = 290 }: { atts: string[]; maxHeight
     >
       {atts.slice(0, 4).map((a, i) => (
         <div key={`${a}-${i}`} style={{ gridColumn: n === 3 && i === 0 ? "span 2" : undefined }}>
-          <MediaTile refStr={a} height={h} />
+          <MediaTile refStr={a} alt={alts?.[i]} height={h} moderate={moderate} />
         </div>
       ))}
     </div>

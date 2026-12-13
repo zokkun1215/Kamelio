@@ -6,6 +6,7 @@ import { Button } from "../components/Button";
 import { Icon } from "../components/Icon";
 import { PostCard, usePost } from "../components/PostCard";
 import { ProfileBanner } from "../components/Media";
+import { invalidateAutoModerationCache } from "../moderation/imageSafety";
 import { shortId, useUiStore } from "../store";
 import { friendlyError } from "../format";
 import {
@@ -140,11 +141,14 @@ export function UserScreen() {
       if (modSubscribed) {
         await unsubscribeModList(user.account);
         setModSubscribed(false);
+        invalidateAutoModerationCache();
         showToast("ModList の購読を解除しました");
       } else {
         await subscribeModList(user.account);
         setModSubscribed(true);
-        void syncModListsNow().catch(() => {});
+        void syncModListsNow()
+          .then(() => invalidateAutoModerationCache())
+          .catch(() => {});
         showToast("このアカウントの ModList を購読しました");
       }
       bumpFeed();

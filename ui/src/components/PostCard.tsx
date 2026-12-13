@@ -2,11 +2,12 @@ import React from "react";
 import { useNavigate } from "react-router-dom";
 import { Avatar } from "./Avatar";
 import { Icon } from "./Icon";
-import { MediaGrid } from "./Media";
+import { isVideo, loadMediaUrl, MediaGrid } from "./Media";
+import { computePdqForImageUrl, invalidateAutoModerationCache, PDQ_MIN_QUALITY } from "../moderation/imageSafety";
 import { RichText } from "./RichText";
 import { useUiStore } from "../store";
 import { fallbackOnError, friendlyError, fullDateTime, reltime } from "../format";
-import { deletePost, getPost, modListAddTarget, muteAccount, pinPost, publishModFlag, reactPost, toggleBookmark, votePost, withdrawVote, type PostInfo } from "../backend";
+import { deletePost, getPost, modListAddTarget, modListAddTargets, muteAccount, muteThread, pinPost, publishModFlag, reactPost, toggleBookmark, votePost, withdrawVote, type PostInfo } from "../backend";
 
 // DESIGN.md §4 Post Card + Action Icons 準拠
 
@@ -379,7 +380,7 @@ function EmbeddedPost({ postKey }: { postKey: string }) {
             // (取消しが一部だけ失敗したときも次の表示で再同期される)。
             <PollView post={p} onChanged={() => forgetPost(p.key)} />
           )}
-          <MediaGrid atts={p.atts} maxHeight={200} />
+          <MediaGrid atts={p.atts} alts={p.alt_texts} maxHeight={200} />
         </>
       )}
     </div>
@@ -537,11 +538,11 @@ function PostBody({
   const [deleted, setDeleted] = React.useState(false);
   const isPinned = !!me?.pinned && me.pinned === state.key;
 
-  const run = async (f: () => Promise<void>, done: string) => {
+  const run = async (f: () => Promise<void>, done?: string) => {
     setMenu(null);
     try {
       await f();
-      showToast(done);
+      if (done) showToast(done);
       bumpFeed();
       onChanged?.();
     } catch (e) {
@@ -576,6 +577,11 @@ function PostBody({
           onClick: () => void run(() => muteAccount(state.author, true), "ミュートしました"),
         },
         {
+          label: "このスレッドをミュート",
+          icon: "mute",
+          onClick: () => void run(() => muteThread(state.reply_to || state.key, true), "このスレッドをミュートしました"),
+        },
+        {
           label: "この投稿を ModList に追加",
           icon: "shield",
           onClick: () => void run(async () => { await modListAddTarget("post", state.id); }, "投稿を自分の ModList に追加しました"),
@@ -585,6 +591,58 @@ function PostBody({
           icon: "shield",
           onClick: () => void run(async () => { await modListAddTarget("account", state.author); }, "アカウントを自分の ModList に追加しました"),
         },
+        ...(state.atts.length > 0
+          ? [
+              {
+                label: "添付画像の PDQ を ModList に追加",
+                icon: "shield" as const,
+                onClick: () =>
+                  void run(async () => {
+                    // 1 枚の失敗で他を巻き込まない。動画・読み込み失敗・
+                    // 近単色(ハッシュが不安定)・重複はスキップして数える。
+                    // ハッシュの計算は画像ごとに行い(1 枚の失敗で他を巻き込まない)、
+                    // 登録は 1 回の版更新にまとめる(版と配布が件数分増えないように)。
+                    const seen = new Set<string>();
+                    const hashes: ["pdq", string][] = [];
+                    let skipped = 0;
+                    for (const att of state.atts.slice(0, 4)) {
+                      try {
+                        const url = await loadMediaUrl(att);
+                        if (isVideo(url)) {
+                          skipped += 1;
+                          continue;
+                        }
+                        const { hashHex, quality } = await computePdqForImageUrl(url);
+                        if (quality < PDQ_MIN_QUALITY || seen.has(hashHex)) {
+                          skipped += 1;
+                          continue;
+                        }
+                        seen.add(hashHex);
+                        hashes.push(["pdq", hashHex]);
+                      } catch {
+                        skipped += 1;
+                      }
+                    }
+                    if (hashes.length === 0) {
+                      throw new Error(
+                        skipped > 0
+                          ? "対象の画像がありません(動画・単色に近い画像・読み込めない画像は登録できません)"
+                          : "対象の画像がありません",
+                      );
+                    }
+                    const changed = await modListAddTargets(hashes);
+                    invalidateAutoModerationCache();
+                    if (!changed) {
+                      showToast("画像の PDQ ハッシュはすでに ModList に登録済みです");
+                    } else if (skipped > 0) {
+                      showToast(`画像の PDQ ハッシュを ${hashes.length} 件追加しました(${skipped} 件除外)`);
+                    } else {
+                      showToast("画像の PDQ ハッシュを自分の ModList に追加しました");
+                    }
+                  }),
+              },
+            ]
+          : []),
       ];
   const confirmItems: MenuItem[] = [
     {
@@ -804,7 +862,7 @@ function PostBody({
           </div>
         )}
         {!folded && state.poll && <PollView post={state} onChanged={onChanged} />}
-        {!folded && <MediaGrid atts={state.atts} />}
+        {!folded && <MediaGrid atts={state.atts} alts={state.alt_texts} />}
         {!folded && quote && <EmbeddedPost postKey={quote} />}
         {!folded && <div style={{ display: "flex", justifyContent: "space-between", maxWidth: 425, marginTop: 8, marginLeft: -8 }}>
           <ActionButton icon="reply" count={state.reply_count} color="#1d9bf0" label="返信" onClick={() => openCompose(state)} />

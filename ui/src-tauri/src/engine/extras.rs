@@ -513,6 +513,34 @@ pub(crate) fn encode(d: &AppData) -> Vec<(&'static str, Value)> {
         ("pxv", Value::Uint(d.profile_ext_version)),
         ("mtw", texts(&d.muted_words)),
         ("mta", texts(&d.muted_accounts)),
+        ("mthr", texts(&d.muted_threads)),
+        (
+            "dmdis",
+            Value::Array(
+                d.dm_disappear_secs
+                    .iter()
+                    .map(|(k, ttl, set_at)| {
+                        Value::map(vec![
+                            ("a", Value::text(k.clone())),
+                            ("t", Value::Uint(*ttl)),
+                            ("s", Value::Uint(*set_at)),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+        (
+            "grdis",
+            Value::Array(
+                d.group_disappear_secs
+                    .iter()
+                    .filter(|(_, ttl)| *ttl > 0)
+                    .map(|(k, ttl)| {
+                        Value::map(vec![("g", Value::text(k.clone())), ("t", Value::Uint(*ttl))])
+                    })
+                    .collect(),
+            ),
+        ),
         (
             "lst",
             Value::Array(
@@ -605,6 +633,34 @@ pub(crate) fn decode(v: &Value, out: &mut AppData) {
     out.muted_accounts = ad_texts(v, "mta");
     out.muted_accounts.retain(|a| hex_to_account(a).is_some());
     out.muted_accounts.truncate(MAX_MUTED_ACCOUNTS);
+    out.muted_threads = ad_texts(v, "mthr");
+    out.muted_threads
+        .retain(|k| social::parse_post_key(k).is_some());
+    out.muted_threads.truncate(MAX_MUTED_THREADS);
+    if let Some(Value::Array(items)) = v.get("dmdis") {
+        for x in items.iter().take(MAX_DISAPPEAR_RULES) {
+            if let (Some(a), Some(ttl)) = (
+                x.get_text("a").filter(|a| hex_to_account(a).is_some()),
+                x.get_uint("t").and_then(allowed_disappear_ttl),
+            ) {
+                // 設定時刻の無い旧形式は 1(どの明示的な設定よりも古い)として移行する。
+                let set_at = x.get_uint("s").unwrap_or(1);
+                out.dm_disappear_secs.push((a.to_ascii_lowercase(), ttl, set_at));
+            }
+        }
+    }
+    if let Some(Value::Array(items)) = v.get("grdis") {
+        for x in items.iter().take(MAX_DISAPPEAR_RULES) {
+            if let (Some(g), Some(ttl)) = (
+                x.get_text("g").filter(|g| hex_to_32(g).is_some()),
+                x.get_uint("t").and_then(allowed_disappear_ttl),
+            ) {
+                if ttl > 0 {
+                    out.group_disappear_secs.push((g.to_ascii_lowercase(), ttl));
+                }
+            }
+        }
+    }
     if let Some(Value::Array(items)) = v.get("lst") {
         for l in items.iter().take(MAX_LISTS) {
             let (Some(id), Some(name)) = (l.get_text("id"), l.get_text("n")) else {
@@ -759,8 +815,388 @@ pub(crate) fn remember_identity(viewer_hex: &str, hex: &str, name: &str, avatar:
 // ミュート
 // ---------------------------------------------------------------------------
 
-/// ミュートしたアカウントの投稿か、ミュートした語句を含む投稿か(自分の投稿は除く)。
+const MAX_MUTED_THREADS: usize = 256;
+const MAX_DISAPPEAR_RULES: usize = 256;
+
+/// 消えるメッセージの許可値(秒): 0(オフ) / 24時間 / 7日 / 30日。
+pub(crate) fn allowed_disappear_ttl(secs: u64) -> Option<u64> {
+    match secs {
+        0 | 86_400 | 604_800 | 2_592_000 => Some(secs),
+        _ => None,
+    }
+}
+
+pub(crate) fn is_dm_expired(d: &AppData, peer_hex: &str, at: u64, now_ts: u64) -> bool {
+    let Some(ttl) = d
+        .dm_disappear_secs
+        .iter()
+        .find(|(p, ..)| p == peer_hex)
+        .map(|(_, t, _)| *t)
+        .filter(|&t| t > 0)
+    else {
+        return false;
+    };
+    now_ts.saturating_sub(at) >= ttl
+}
+
+pub(crate) fn is_group_msg_expired(d: &AppData, group_hex: &str, at: u64, now_ts: u64) -> bool {
+    let Some(ttl) = d
+        .group_disappear_secs
+        .iter()
+        .find(|(g, _)| g == group_hex)
+        .map(|(_, t)| *t)
+        .filter(|&t| t > 0)
+    else {
+        return false;
+    };
+    now_ts.saturating_sub(at) >= ttl
+}
+
+pub(crate) fn purge_expired_messages(d: &mut AppData, now_ts: u64) -> bool {
+    let before_dm = d.messages.len();
+    if !d.dm_disappear_secs.is_empty() {
+        let rules = d.dm_disappear_secs.clone();
+        d.messages.retain(|m| {
+            let ttl = rules
+                .iter()
+                .find(|(p, ..)| *p == m.peer_hex)
+                .map(|(_, t, _)| *t)
+                .unwrap_or(0);
+            ttl == 0 || now_ts.saturating_sub(m.at) < ttl
+        });
+    }
+    let before_gr = d.group_messages.len();
+    if !d.group_disappear_secs.is_empty() {
+        let rules = d.group_disappear_secs.clone();
+        d.group_messages.retain(|m| {
+            let ttl = rules
+                .iter()
+                .find(|(g, _)| *g == m.group_hex)
+                .map(|(_, t)| *t)
+                .unwrap_or(0);
+            ttl == 0 || now_ts.saturating_sub(m.at) < ttl
+        });
+    }
+    // 通知の抜粋(先頭 40 文字)も同じ期限で消す — 本文は消えたのに通知に残っていては
+    // 消去の保証が破れる。通知は発言ごとに受信時刻で更新されるので、期限は
+    // 最新発言の消える時刻と実質同じになる。OS に出済みの通知は対象外(取り消せない)。
+    let before_notif = d.notifications.len();
+    if !d.dm_disappear_secs.is_empty() || !d.group_disappear_secs.is_empty() {
+        let dm_rules = d.dm_disappear_secs.clone();
+        let gr_rules = d.group_disappear_secs.clone();
+        d.notifications.retain(|n| {
+            if n.kind == "dm" {
+                let peer = n.id.strip_prefix("dm:").unwrap_or("");
+                let ttl = dm_rules
+                    .iter()
+                    .find(|(p, ..)| *p == peer)
+                    .map(|(_, t, _)| *t)
+                    .unwrap_or(0);
+                return ttl == 0 || now_ts.saturating_sub(n.at) < ttl;
+            }
+            if n.kind == "group_message" {
+                let group = n.id.strip_prefix("gmsg:").unwrap_or("");
+                let ttl = gr_rules
+                    .iter()
+                    .find(|(g, _)| *g == group)
+                    .map(|(_, t)| *t)
+                    .unwrap_or(0);
+                return ttl == 0 || now_ts.saturating_sub(n.at) < ttl;
+            }
+            true
+        });
+    }
+    d.messages.len() != before_dm
+        || d.group_messages.len() != before_gr
+        || d.notifications.len() != before_notif
+}
+
+pub(crate) fn purge_expired_messages_and_persist(state: &AppState, gen: u64) {
+    let now_ts = now();
+    let Ok(_persist) = state.persist_lock.lock() else {
+        return;
+    };
+    if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
+        return;
+    }
+    let purged = with_app_data(state, |d| purge_expired_messages(d, now_ts)).unwrap_or(false);
+    if purged {
+        let _ = crate::persist_vault_locked(state);
+    }
+}
+
+#[tauri::command(async)]
+pub fn get_dm_disappear(peer: String, state: tauri::State<AppState>) -> u64 {
+    let hex = peer.trim().to_ascii_lowercase();
+    state
+        .app_data
+        .lock()
+        .ok()
+        .and_then(|d| {
+            d.dm_disappear_secs
+                .iter()
+                .find(|(p, ..)| *p == hex)
+                .map(|(_, t, _)| *t)
+        })
+        .unwrap_or(0)
+}
+
+#[tauri::command(async)]
+pub fn set_dm_disappear(
+    peer: String,
+    ttl_secs: u64,
+    app: tauri::AppHandle,
+    state: tauri::State<AppState>,
+) -> Result<(), String> {
+    let (hex, ttl, now_ts, gen) = set_dm_disappear_local(&state, &peer, ttl_secs)?;
+    // 制御メッセージの送信は相手の端末発見を伴うネットワーク往復なので裏に回す。
+    // 設定トグルの応答を Tor の接続待ちで遅らせない。失敗しても設定自体は
+    // 効く — 次の DM や既読通知に同じヒントが乗る。
+    crate::platform::spawn("kamelio-disappear-hint", move || {
+        use tauri::Manager;
+        let state = app.state::<AppState>();
+        send_disappear_hint_control(&state, gen, &hex, ttl, now_ts);
+    });
+    Ok(())
+}
+
+#[cfg(test)]
+// web クレートのテストでは e2e_tests を含まないので使われない(engine.rs と同じ扱い)。
+#[cfg_attr(kamelio_web, allow(dead_code))]
+pub(crate) fn set_dm_disappear_core(
+    state: &AppState,
+    peer: &str,
+    ttl_secs: u64,
+) -> Result<(), String> {
+    // テスト用の同期版: ローカル更新と制御メッセージ送信を続けて行う。
+    let (hex, ttl, now_ts, gen) = set_dm_disappear_local(state, peer, ttl_secs)?;
+    send_disappear_hint_control(state, gen, &hex, ttl, now_ts);
+    Ok(())
+}
+
+/// ローカルの設定更新だけを行い、(相手の 16 進, 秒, 設定時刻, 世代)を返す。
+fn set_dm_disappear_local(
+    state: &AppState,
+    peer: &str,
+    ttl_secs: u64,
+) -> Result<(String, u64, u64, u64), String> {
+    let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
+    let hex = peer.trim().to_ascii_lowercase();
+    hex_to_account(&hex).ok_or("invalid account id")?;
+    let ttl = allowed_disappear_ttl(ttl_secs).ok_or("invalid ttl")?;
+    let now_ts = now();
+    let mut set_at = now_ts;
+    update_for(state, gen, |d| {
+        // 設定時刻は必ず現在の項目より進める。端末の時計が逆行(VM のスナップショット
+        // 復元・NTP 補正)しても、明示した変更がタイムスタンプ比較で負けて相手に
+        // 伝わらない事態を防ぐ。進んだ分だけ一時的に未来へ張り付くが、相手側では
+        // 受信時刻で頭打ちされ、実時間が追いつけば解消する。
+        if let Some((.., cur_set_at)) = d.dm_disappear_secs.iter().find(|(p, ..)| *p == hex) {
+            set_at = now_ts.max(cur_set_at.saturating_add(1));
+        }
+        d.dm_disappear_secs.retain(|(p, ..)| *p != hex);
+        if d.dm_disappear_secs.len() >= MAX_DISAPPEAR_RULES {
+            d.dm_disappear_secs.remove(0);
+        }
+        // オフでも項目は残す — 消すと「オフ」が相手(と自分の他端末)に伝わらず、
+        // 相手側の古い設定が生き続ける。
+        d.dm_disappear_secs.push((hex.clone(), ttl, set_at));
+        purge_expired_messages(d, now_ts);
+    })?;
+    Ok((hex, ttl, set_at, gen))
+}
+
+/// 変更を相手にメタだけのメッセージで知らせる(本文のやり取りが無くても
+/// タイマーが収束する)。失敗しても設定自体は効く — 次の DM や既読通知に乗る。
+/// 世代は設定を書いた主体のものを引き受ける — 裏に回した送信がアカウントの
+/// 切り替えをまたぐと別の主体の操作として出るため、ずれていたら送らない
+/// (send_app_meta_impl が世代不一致で止める)。
+fn send_disappear_hint_control(state: &AppState, gen: u64, hex: &str, ttl: u64, set_at: u64) {
+    if let (Some(account), Ok(self_hex)) = (
+        hex_to_account(hex),
+        with_client(state, |c| Ok(hex_encode(&c.account().account_id()))),
+    ) {
+        // 自分の別端末へも写しを送る — 相手の活動(エコー)を待たずに
+        // 自分の端末間で収束させ、古いルールでの消去が残らないようにする。
+        let _ = social::send_app_meta_impl(
+            state,
+            gen,
+            &account,
+            social::AppMeta {
+                sacct: Some(self_hex),
+                disappear_ttl: Some(ttl),
+                disappear_set_at: Some(set_at),
+                ..Default::default()
+            },
+            Some(social::AppMeta {
+                sync_peer: Some(hex.to_string()),
+                disappear_ttl: Some(ttl),
+                disappear_set_at: Some(set_at),
+                ..Default::default()
+            }),
+            SendPolicy::Normal,
+            || {},
+        );
+    }
+}
+
+/// 送信する DM のメタ情報に載せるタイマーのヒント(秒, 設定時刻)。
+/// その会話に設定が無ければ無し(未設定のまま相手の設定だけを受け入れる)。
+pub(crate) fn disappear_hint_for(d: &AppData, peer_hex: &str) -> Option<(u64, u64)> {
+    let key = peer_hex.to_ascii_lowercase();
+    d.dm_disappear_secs
+        .iter()
+        .find(|(p, ..)| *p == key)
+        .map(|(_, t, s)| (*t, *s))
+}
+
+/// 届いた DM のメタ情報のヒントを採用するか判定して適用する。
+/// 競合は設定時刻の新しい方が勝つ。同時刻のタイは短い方に倒し(消える方向が
+/// フェイルセーフ。倒さないと両側が同じ秒に変えたとき永久に発散する)、
+/// 値も同じなら変えない(揺れを防ぐ)。
+/// 設定時刻は未来に固定されないよう受信時刻で頭打ちにする(遠未来で pinning されて
+/// 自分の変更が永久に効かなくなるのを防ぐ)。採用したときだけ true。
+pub(crate) fn adopt_dm_disappear_hint(
+    d: &mut AppData,
+    peer_hex: &str,
+    ttl: u64,
+    set_at: u64,
+    now_ts: u64,
+) -> bool {
+    let Some(ttl) = allowed_disappear_ttl(ttl) else {
+        return false;
+    };
+    // 格納は小文字に正規化 — ワイヤ由来の入力(sync_peer 等)が大文字だと
+    // 小文字で読む側と一致せず、重複項目や見えない設定の不整合になる。
+    let peer_hex = peer_hex.to_ascii_lowercase();
+    let set_at = set_at.min(now_ts);
+    let cur = d
+        .dm_disappear_secs
+        .iter()
+        .find(|(p, ..)| *p == peer_hex)
+        .map(|(_, t, s)| (*t, *s));
+    if let Some((cur_ttl, cur_set_at)) = cur {
+        if cur_set_at > set_at {
+            return false;
+        }
+        // 同時刻のタイは短い方(より消える方向=フェイルセーフ)に倒して収束させる。
+        // 倒さないと、両側が同じ秒に変えたとき互いに拒否して永久に発散する。
+        // オフ(0)は無限大として比較し、値が同じなら変えない(揺れを防ぐ)。
+        let eff = |t: u64| if t == 0 { u64::MAX } else { t };
+        if cur_set_at == set_at && eff(ttl) >= eff(cur_ttl) {
+            return false;
+        }
+    }
+    // 消える対象が増えるのは値が変わった(または新規の)採用で秒数が 1 以上のときだけ。
+    // 同じ値のまま設定時刻だけが進む再採用では新たに期限切れになるものは無く、
+    // ヒントを連打する相手への履歴スキャン連打をここで断つ(周期の消去は別途ある)。
+    let value_changed = cur.map(|(ct, _)| ct) != Some(ttl);
+    d.dm_disappear_secs.retain(|(p, ..)| *p != peer_hex);
+    if d.dm_disappear_secs.len() >= MAX_DISAPPEAR_RULES {
+        d.dm_disappear_secs.remove(0);
+    }
+    d.dm_disappear_secs.push((peer_hex, ttl, set_at));
+    if ttl > 0 && value_changed {
+        purge_expired_messages(d, now_ts);
+    }
+    true
+}
+
+#[tauri::command(async)]
+pub fn get_group_disappear(group_hex: String, state: tauri::State<AppState>) -> u64 {
+    let hex = group_hex.trim().to_ascii_lowercase();
+    state
+        .app_data
+        .lock()
+        .ok()
+        .and_then(|d| {
+            d.group_disappear_secs
+                .iter()
+                .find(|(g, _)| *g == hex)
+                .map(|(_, t)| *t)
+        })
+        .unwrap_or(0)
+}
+
+#[tauri::command(async)]
+pub fn set_group_disappear(
+    group_hex: String,
+    ttl_secs: u64,
+    state: tauri::State<AppState>,
+) -> Result<(), String> {
+    let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
+    let hex = group_hex.trim().to_ascii_lowercase();
+    hex_to_32(&hex).ok_or("invalid group id")?;
+    let ttl = allowed_disappear_ttl(ttl_secs).ok_or("invalid ttl")?;
+    let now_ts = now();
+    update_for(&state, gen, |d| {
+        d.group_disappear_secs.retain(|(g, _)| *g != hex);
+        if ttl > 0 {
+            if d.group_disappear_secs.len() >= MAX_DISAPPEAR_RULES {
+                d.group_disappear_secs.remove(0);
+            }
+            d.group_disappear_secs.push((hex.clone(), ttl));
+        }
+        purge_expired_messages(d, now_ts);
+    })
+}
+
+/// ミュートしたスレッドに属する投稿か。
+/// ミュートのキー集合に含まれるか。連番の違うミラー(同一性は同じ)にも効かせるため、
+/// 同一性キー("<author>.<device>.<post_id>")に正規化して比べる。
+pub(crate) fn muted_thread_contains(d: &AppData, key: &str) -> bool {
+    let id = social::identity_of_post_key(key);
+    d.muted_threads
+        .iter()
+        .any(|k| social::identity_of_post_key(k) == id)
+}
+
+/// 返信連鎖のホップ数の上限。循環した参照(作為的な投稿)で無限に遡らないため。
+const MAX_THREAD_MUTE_ANCESTOR_HOPS: usize = 16;
+
+/// スレッドミュートの判定。投稿そのものだけでなく返信連鎖の祖先にミュート対象が
+/// いればミュートする — ミュートはスレッド全体に効くのが利用者の期待で、直接の親
+/// だけだと孫返信以降がタイムラインに素通りする。祖先は手元の恒久的な corpus
+/// (timeline + inbound)から引く。引けない投稿(未取得の外国の投稿)で探索は打ち切る
+/// (ベストエフォート — 届いている分だけで構造を復元する分散設計の限界)。
+pub(crate) fn is_thread_muted(d: &AppData, p: &CachedPost) -> bool {
+    if d.muted_threads.is_empty() {
+        return false;
+    }
+    if muted_thread_contains(d, &social::cached_key(p)) {
+        return true;
+    }
+    let mut cur = social::ref_target(&p.refs, social::REF_REPLY).map(str::to_string);
+    let mut hops = 0;
+    while let Some(key) = cur {
+        if muted_thread_contains(d, &key) {
+            return true;
+        }
+        hops += 1;
+        if hops >= MAX_THREAD_MUTE_ANCESTOR_HOPS {
+            break;
+        }
+        let parent_id = social::identity_of_post_key(&key);
+        let parent = d
+            .timeline
+            .iter()
+            .chain(d.inbound.iter())
+            .find(|q| social::cached_identity(q) == parent_id);
+        match parent {
+            Some(q) => {
+                cur = social::ref_target(&q.refs, social::REF_REPLY).map(str::to_string);
+            }
+            None => break,
+        }
+    }
+    false
+}
+
+/// ミュートしたスレッド・アカウントの投稿か、ミュートした語句を含む投稿か(自分の投稿はアカウント/語句ミュートからは除く)。
 pub(crate) fn is_muted(d: &AppData, p: &CachedPost, self_hex: &str) -> bool {
+    if is_thread_muted(d, p) {
+        return true;
+    }
     if p.author_hex == self_hex {
         return false;
     }
@@ -791,6 +1227,7 @@ pub(crate) fn is_muted(d: &AppData, p: &CachedPost, self_hex: &str) -> bool {
 pub struct MuteSettings {
     pub words: Vec<String>,
     pub accounts: Vec<UserHit>,
+    pub threads: Vec<String>,
 }
 
 #[tauri::command(async)]
@@ -800,6 +1237,7 @@ pub fn get_mutes(state: tauri::State<AppState>) -> Result<MuteSettings, String> 
     Ok(MuteSettings {
         words: d.muted_words.clone(),
         accounts: d.muted_accounts.iter().map(|a| user_hit(&d, a, &self_hex)).collect(),
+        threads: d.muted_threads.clone(),
     })
 }
 
@@ -852,6 +1290,27 @@ pub fn mute_account(account: String, muted: bool, state: tauri::State<AppState>)
     })?;
     if !ok {
         return Err(format!("ミュートできるアカウントは {MAX_MUTED_ACCOUNTS} 件までです"));
+    }
+    Ok(())
+}
+
+#[tauri::command(async)]
+pub fn mute_thread(post_key: String, muted: bool, state: tauri::State<AppState>) -> Result<(), String> {
+    let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
+    let key = post_key.trim().to_ascii_lowercase();
+    social::parse_post_key(&key).ok_or("bad post key")?;
+    let ok = update_for(&state, gen, |d| {
+        d.muted_threads.retain(|k| *k != key);
+        if muted {
+            if d.muted_threads.len() >= MAX_MUTED_THREADS {
+                return false;
+            }
+            d.muted_threads.push(key.clone());
+        }
+        true
+    })?;
+    if !ok {
+        return Err(format!("ミュートできるスレッドは {MAX_MUTED_THREADS} 件までです"));
     }
     Ok(())
 }
@@ -1337,6 +1796,12 @@ pub(crate) fn publish_profile_ext_with(
                 let (h, p) = sanitize_ext(&self_hex, &s.header_ref, &s.pinned);
                 d.profile_header = h;
                 d.pinned_post = p;
+                // フォロー中・フォロワー一覧の公開設定も版の新しい方に揃える。
+                // 揃えないと、片方の端末で有効にした公開を、もう片方の端末の出し直し
+                // (固定投稿・ヘッダーの変更や 3 日ごとの自動再公開)が設定ごと消してしまう。
+                // トグル操作はこの後に適用されるので、利用者の明示的な変更が常に勝つ。
+                d.publish_following = s.following.is_some();
+                d.publish_followers = s.followers.is_some();
             }
             // 外す対象が手元でもノード上の最新の版でも固定されていなければ、変えるものは
             // 無い(出し直さない)。手元は削除の時点で先に外していることがある。

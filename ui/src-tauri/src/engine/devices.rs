@@ -370,6 +370,7 @@ pub(crate) fn revoke_device_core(state: &AppState, device: String) -> Result<(),
                     post_key: String::new(),
                     text: hex.clone(),
                     at: t_now,
+                    event_at: 0,
                 },
             );
         })?;
@@ -386,10 +387,38 @@ const LINK_PREFIX: &str = "kamelio://link?";
 const RDV_MAGIC: &[u8; 8] = b"KMLRDV01";
 /// リンクの手続きの有効時間。過ぎたら最初からやり直す。
 const LINK_TTL_SECS: u64 = 30 * 60;
-/// 転送するアプリデータの上限(メールボックスの 1 通の上限 1 MiB に収める)。
-const MAX_TRANSFER_APP_BYTES: usize = 800 * 1024;
+/// 転送するアプリデータの 1 チャンク上限(1 通 1 MiB のメールボックス制限に余裕を持って収める)。
+const LINK_CHUNK_BYTES: usize = 700 * 1024;
+/// 転送に使う最大チャンク数(1 チャンク目 + 追加最大 5 チャンク = 最大約 4.2 MiB)。
+const MAX_TRANSFER_CHUNKS: usize = 6;
+/// 転送するアプリデータの合計上限(4 MiB: DM 履歴・連絡先・設定・ModList 購読を丸ごと運ぶ)。
+const MAX_TRANSFER_APP_BYTES: usize = 4 * 1024 * 1024;
+const LINK_CHUNK_AAD: &[u8] = b"kamelio-link-app-chunk-v1";
 /// 届いていないかもしれない挨拶・端末情報を送り直す間隔(秒)。
 const RDV_RESEND_SECS: u64 = 15;
+
+fn link_chunk_nonce(chunk_idx: u32) -> [u8; 12] {
+    let mut n = [0u8; 12];
+    n[4..].copy_from_slice(&(chunk_idx as u64).to_be_bytes());
+    n
+}
+
+fn seal_app_chunk(app_key: &[u8; 32], chunk_idx: u32, pt: &[u8]) -> Result<Vec<u8>, String> {
+    let nonce = link_chunk_nonce(chunk_idx);
+    kamelio_crypto::aead::encrypt(app_key, &nonce, LINK_CHUNK_AAD, pt)
+        .map_err(|_| "seal failed".to_string())
+}
+
+fn open_app_chunk(
+    app_key: &[u8; 32],
+    chunk_idx: u32,
+    ct: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, String> {
+    let nonce = link_chunk_nonce(chunk_idx);
+    kamelio_crypto::aead::decrypt(app_key, &nonce, LINK_CHUNK_AAD, ct)
+        .map(Zeroizing::new)
+        .map_err(|_| "bad link".to_string())
+}
 
 fn rdv_master(k: &[u8; 16], who: &str) -> Result<Zeroizing<[u8; 32]>, String> {
     kamelio_crypto::hkdf::derive_key32(None, k, "kamelio-link-mailbox-v1", who.as_bytes())
@@ -478,7 +507,7 @@ fn rdv_open(k: &[u8; 16], dir: &str, blob: &[u8]) -> Option<(u32, Zeroizing<Vec<
         return None;
     }
     let counter = u32::from_be_bytes(blob[hl - 4..hl].try_into().ok()?);
-    if counter > 1 {
+    if counter > MAX_TRANSFER_CHUNKS as u32 {
         return None;
     }
     let ctx = [dir.as_bytes(), &counter.to_be_bytes()].concat();
@@ -530,7 +559,20 @@ pub struct JoinState {
     acceptor_vk: Option<Vec<u8>>,
     code: Option<String>,
     transfer: Option<Zeroizing<Vec<u8>>>,
+    /// 大容量転送時の期待総チャンク数(1 なら単一チャンク、2..=MAX_TRANSFER_CHUNKS なら分割)。
+    expected_chunks: u32,
+    /// 2 チャンク目以降(counter = 2..=N)の未復号ペイロード。順序逆転して届いても保持できる。
+    extra_chunks: std::collections::BTreeMap<u32, Vec<u8>>,
     started: u64,
+}
+
+impl JoinState {
+    fn transfer_ready(&self) -> bool {
+        if self.transfer.is_none() || self.expected_chunks == 0 {
+            return false;
+        }
+        (2..=self.expected_chunks).all(|c| self.extra_chunks.contains_key(&c))
+    }
 }
 
 #[derive(Serialize)]
@@ -618,6 +660,8 @@ pub(crate) fn link_join_start_core_with_label(
         acceptor_vk: None,
         code: None,
         transfer: None,
+        expected_chunks: 1,
+        extra_chunks: std::collections::BTreeMap::new(),
         started: now(),
     });
     Ok(code)
@@ -705,14 +749,27 @@ pub(crate) fn link_join_poll_core(state: &AppState) -> Result<LinkStatus, String
         } else if counter == 1 && j.transfer.is_none() {
             if let Some(ch) = j.channel.as_mut() {
                 if let Ok(inner) = ch.open(&pt) {
-                    j.transfer = Some(inner);
+                    let expected = kamelio_cbor::decode_secret_with_limits(
+                        &inner,
+                        kamelio_core::vault::MAX_PAYLOAD_LEN,
+                        64,
+                    )
+                    .ok()
+                    .and_then(|v| v.get_uint("app_chunks"))
+                    .unwrap_or(1);
+                    if (1..=MAX_TRANSFER_CHUNKS as u64).contains(&expected) {
+                        j.expected_chunks = expected as u32;
+                        j.transfer = Some(inner);
+                    }
                 }
             }
+        } else if (2..=MAX_TRANSFER_CHUNKS as u32).contains(&counter) && pt.len() <= 1024 * 1024 {
+            j.extra_chunks.entry(counter).or_insert_with(|| pt.to_vec());
         }
     }
     // 自分の情報を既存の端末へ送る(届くまで同じバイト列を送り直す。受け取った側は
     // 受領確認で消すので、重複は相手の受信箱に溜まらない)。
-    if j.transfer.is_none() && now().saturating_sub(j.info_sent_at) >= RDV_RESEND_SECS {
+    if !j.transfer_ready() && now().saturating_sub(j.info_sent_at) >= RDV_RESEND_SECS {
         if let Some(blob) = j.info_blob.clone() {
             j.info_sent_at = now();
             drop(g);
@@ -722,7 +779,7 @@ pub(crate) fn link_join_poll_core(state: &AppState) -> Result<LinkStatus, String
     }
     let j = g.as_ref().ok_or("no link in progress")?;
     let code = j.code.as_deref().map(code_groups).unwrap_or_default();
-    let phase = if j.transfer.is_some() {
+    let phase = if j.transfer_ready() {
         "ready"
     } else if j.code.is_some() {
         "verify"
@@ -751,13 +808,15 @@ pub fn link_join_finish(
     Ok(())
 }
 
-/// 端末リスト・プロフィールの公開を別スレッドで行う(リンクの直後)。
+/// 端末リスト・プロフィールの公開と ModList の同期を別スレッドで行う(リンクの直後)。
 fn spawn_publish(app: &tauri::AppHandle) {
     let handle = app.clone();
     crate::platform::spawn("kamelio-link-publish", move || {
         use tauri::Manager;
         let st = handle.state::<AppState>();
         let _ = publish_identity_core(&st, None);
+        let _ = super::moderation::sync_own_mod_list(&st);
+        let _ = super::moderation::sync_subscribed_mod_lists(&st);
     });
 }
 
@@ -804,6 +863,16 @@ pub(crate) fn link_join_finish_core(state: &AppState, password: String) -> Resul
         {
             return Err("bad link".into());
         }
+        // 承認された暗号鍵がこの端末自身のものと一致すること。検証コードが束縛するのは
+        // 署名鍵(検証鍵)だけなので、ランデブーを制した中間者が端末情報の暗号鍵だけを
+        // 差し替えると、承認は有効なまま連絡の暗号が攻撃者に読まれる(差し替えを
+        // 検出できずアカウントを作ってしまう)。一致しなければ手続きをやり直す。
+        let own_pk = device.public_keys();
+        if link.device_link.payload.new_device_ikx != own_pk.ikx.to_bytes()
+            || link.device_link.payload.new_device_pq != own_pk.pq_encapsulation
+        {
+            return Err("bad link".into());
+        }
         // 受け取った種から作ったルート鍵が、挨拶で名乗ったアカウントのものであること。
         let seeds = kamelio_core::recovery::derive_root_seeds(&entropy)
             .map_err(|_| "bad link".to_string())?;
@@ -814,9 +883,54 @@ pub(crate) fn link_join_finish_core(state: &AppState, password: String) -> Resul
         {
             return Err("bad link".into());
         }
-        let mut app = app_data_from_cbor(v.get_bytes("app").unwrap_or(&[]));
+        let app_raw: Zeroizing<Vec<u8>> = if js.expected_chunks <= 1 {
+            Zeroizing::new(v.get_bytes("app").unwrap_or(&[]).to_vec())
+        } else {
+            let app_key: Zeroizing<[u8; 32]> = Zeroizing::new(
+                v.get_bytes("app_key")
+                    .and_then(|b| <[u8; 32]>::try_from(b).ok())
+                    .ok_or("bad link")?,
+            );
+            let expected_hash: [u8; 32] = v
+                .get_bytes("app_sha256")
+                .and_then(|b| <[u8; 32]>::try_from(b).ok())
+                .ok_or("bad link")?;
+            let mut full = Zeroizing::new(v.get_bytes("app").unwrap_or(&[]).to_vec());
+            for counter in 2..=js.expected_chunks {
+                let ct = js.extra_chunks.get(&counter).ok_or("link not ready")?;
+                let chunk_idx = counter - 1;
+                let part = open_app_chunk(&app_key, chunk_idx, ct)?;
+                if full.len().saturating_add(part.len()) > kamelio_core::vault::MAX_PAYLOAD_LEN {
+                    return Err("bad link".into());
+                }
+                full.extend_from_slice(&part);
+            }
+            if kamelio_crypto::hash::sha256(&full) != expected_hash {
+                return Err("bad link".into());
+            }
+            full
+        };
+        let mut app = app_data_from_cbor(&app_raw);
         app.this_device_label = js.label.clone();
-        Ok((kamelio_client::Client::new(account, PREKEY_STOCK, PREKEY_STOCK), entropy, app))
+        let mut client = kamelio_client::Client::new(account, PREKEY_STOCK, PREKEY_STOCK);
+        if let Some(ml_bytes) = v.get_bytes("own_mod_list") {
+            if let Ok(ml_val) = kamelio_cbor::decode_with_limits(
+                ml_bytes,
+                kamelio_core::vault::MAX_PAYLOAD_LEN,
+                32,
+            ) {
+                if let Ok(ml) =
+                    <kamelio_core::objects::ModList as kamelio_core::objects::SignedPayload>::decode_body(&ml_val)
+                {
+                    client.adopt_own_mod_list(ml);
+                }
+            }
+        } else {
+            // 旧端末からの転送(own_mod_list 未同梱)では公開済み版を引き継がない。
+            app.mod_list_published_seq = 0;
+            app.mod_list_pending_publish = false;
+        }
+        Ok((client, entropy, app))
     })();
     let (client, entropy, app_data) = result?;
     crate::install_linked_account(state, client, entropy, password, app_data)
@@ -842,12 +956,12 @@ pub struct AcceptState {
     channel: Option<LinkChannel>,
     code: Option<String>,
     /// 封をした転送(再試行では同じバイト列を送る。封じ直すと同じ鍵で別の内容を
-    /// 暗号化することになる)と、新しい端末の項目。
-    transfer_blob: Option<(Vec<u8>, DeviceListEntry)>,
+    /// 暗号化することになる)と、新しい端末の項目。大容量時は複数チャンクに分かれる。
+    transfer_blobs: Option<(Vec<Vec<u8>>, DeviceListEntry)>,
     qr: Option<QrPayload>,
     peer_label: String,
-    ikx: [u8; 32],
-    pq: Vec<u8>,
+    pub(crate) ikx: [u8; 32],
+    pub(crate) pq: Vec<u8>,
     gen: u64,
     done: bool,
     started: u64,
@@ -919,7 +1033,7 @@ pub(crate) fn link_accept_start_core(state: &AppState, code: String) -> Result<(
         hello_sent_at: now(),
         channel: None,
         code: None,
-        transfer_blob: None,
+        transfer_blobs: None,
         qr: None,
         peer_label: String::new(),
         ikx: [0u8; 32],
@@ -1065,6 +1179,9 @@ fn transfer_app_data(d: &AppData, this_device: OwnDevice) -> Zeroizing<Vec<u8>> 
     t.notif_seen_at = d.notif_seen_at;
     t.muted_words = d.muted_words.clone();
     t.muted_accounts = d.muted_accounts.clone();
+    t.muted_threads = d.muted_threads.clone();
+    t.dm_disappear_secs = d.dm_disappear_secs.clone();
+    t.group_disappear_secs = d.group_disappear_secs.clone();
     t.lists = d.lists.clone();
     t.followers = d.followers.clone();
     t.sender_map = d.sender_map.clone();
@@ -1073,8 +1190,11 @@ fn transfer_app_data(d: &AppData, this_device: OwnDevice) -> Zeroizing<Vec<u8>> 
     t.own_mod_flags = d.own_mod_flags.clone();
     t.mod_flag_threshold = d.mod_flag_threshold;
     t.mod_sensitive_mode = d.mod_sensitive_mode.clone();
-    // 自分の ModList 本体(Client.own_mod_list)は転送しないため、公開済み版や
-    // 未公開フラグは引き継がない(空の ModList でノード上を上書きする事故を防ぐ)。
+    t.mod_image_safety_enabled = d.mod_image_safety_enabled;
+    t.mod_pdq_enabled = d.mod_pdq_enabled;
+    t.mod_pdq_threshold = d.mod_pdq_threshold;
+    t.mod_list_published_seq = d.mod_list_published_seq;
+    t.mod_list_pending_publish = d.mod_list_pending_publish;
     t.my_like_ops = d.my_like_ops.clone();
     t.my_repost_ops = d.my_repost_ops.clone();
     // 投票の操作と削除の記録も転送する。無いと新しい端末では取消し済みの
@@ -1092,8 +1212,14 @@ fn transfer_app_data(d: &AppData, this_device: OwnDevice) -> Zeroizing<Vec<u8>> 
     t.own_devices.truncate(kamelio_client::social::MAX_LINKED_DEVICES.saturating_sub(2));
     t.own_devices.insert(0, this_device);
     t.messages = d.messages.clone();
-    // 上限に収まるまで落とす。ネットワークから学び直せる情報(削除記録・購読モデレーション状態・
-    // フォロワー)を先に落とし、利用者の設定・連絡先・DM 履歴・ブックマークを守る。
+    t.dm_read = d.dm_read.clone();
+    t.dm_opened = d.dm_opened.clone();
+    t.group_messages = d.group_messages.clone();
+    t.group_read = d.group_read.clone();
+    t.group_opened = d.group_opened.clone();
+    // 上限(4 MiB)に収まるまで落とす。ネットワークから学び直せる情報(削除記録・
+    // フォロワー・購読モデレーション状態)を先に落とし、利用者の設定・連絡先・DM 履歴・
+    // 既読位置・ブックマークを守る。
     loop {
         let bytes = app_data_to_cbor(&t);
         if bytes.len() <= MAX_TRANSFER_APP_BYTES {
@@ -1105,11 +1231,14 @@ fn transfer_app_data(d: &AppData, this_device: OwnDevice) -> Zeroizing<Vec<u8>> 
         } else if !t.inbound_deleted.is_empty() {
             let drop = (t.inbound_deleted.len() / 4).max(1);
             t.inbound_deleted.drain(..drop);
-        } else if !t.mod_list_states.is_empty() {
-            t.mod_list_states.clear();
         } else if !t.followers.is_empty() {
             let drop = (t.followers.len() / 4).max(1);
             t.followers.drain(..drop);
+        } else if !t.group_messages.is_empty() {
+            let drop = (t.group_messages.len() / 4).max(1);
+            t.group_messages.drain(..drop);
+        } else if !t.mod_list_states.is_empty() {
+            t.mod_list_states.clear();
         } else if !t.messages.is_empty() {
             let drop = (t.messages.len() / 4).max(1);
             t.messages.drain(..drop);
@@ -1127,6 +1256,10 @@ fn transfer_app_data(d: &AppData, this_device: OwnDevice) -> Zeroizing<Vec<u8>> 
             t.my_vote_ops.clear();
             t.deleted_posts.clear();
             t.sender_map.clear();
+            t.dm_read.clear();
+            t.dm_opened.clear();
+            t.group_read.clear();
+            t.group_opened.clear();
             let bytes = app_data_to_cbor(&t);
             return if bytes.len() <= MAX_TRANSFER_APP_BYTES {
                 bytes
@@ -1164,7 +1297,7 @@ pub(crate) fn link_accept_confirm_core(state: &AppState) -> Result<(), String> {
 
 pub(crate) fn link_accept_confirm_core_with(
     state: &AppState,
-    deposit: impl FnOnce(&AppState, &str, &[u8; 32], &[u8]) -> Result<(), String>,
+    mut deposit: impl FnMut(&AppState, &str, &[u8; 32], &[u8]) -> Result<(), String>,
 ) -> Result<(), String> {
     let (node, k, gen) = {
         let g = state.link_accept.lock().map_err(|_| "lock poisoned")?;
@@ -1188,15 +1321,15 @@ pub(crate) fn link_accept_confirm_core_with(
         .as_ref()
         .map(|e| Zeroizing::new(**e))
         .ok_or("locked")?;
-    let (blob, new_entry, peer_label) = {
+    let (blobs, new_entry, peer_label) = {
         let mut g = state.link_accept.lock().map_err(|_| "lock poisoned")?;
         let a = g.as_mut().ok_or("no link in progress")?;
         let label = a.peer_label.clone();
-        if let Some(t) = &a.transfer_blob {
+        if let Some(t) = &a.transfer_blobs {
             (t.0.clone(), t.1.clone(), label)
         } else {
             let qr = a.qr.clone().ok_or("link not ready")?;
-            let (transfer, this_device) = with_client(state, |c| {
+            let (transfer, this_device, own_mod_list_bytes) = with_client(state, |c| {
                 let t = LinkTransfer::build(
                     c.account().device(),
                     &c.account().account_id(),
@@ -1215,7 +1348,13 @@ pub(crate) fn link_accept_confirm_core_with(
                     pq_encapsulation: pk.pq_encapsulation,
                     added_epoch: c.account().created_at(),
                 };
-                Ok((t, this))
+                let ml_bytes = <kamelio_core::objects::ModList as kamelio_core::objects::SignedPayload>::encode_body(
+                    c.own_mod_list(),
+                )
+                .ok()
+                .and_then(|v| kamelio_cbor::encode(&v).ok())
+                .filter(|b| b.len() <= 200 * 1024);
+                Ok((t, this, ml_bytes))
             })?;
             let app_bytes = {
                 let d = state.app_data.lock().map_err(|_| "lock poisoned")?;
@@ -1224,19 +1363,41 @@ pub(crate) fn link_accept_confirm_core_with(
                     own_of_with_label(&this_device, this_device.added_epoch, d.this_device_label.clone()),
                 )
             };
-            let payload = Zeroizing::new(
-                kamelio_cbor::encode_secret(&Zeroizing::new(kamelio_cbor::Value::map(vec![
-                    ("v", kamelio_cbor::Value::Uint(1)),
-                    (
-                        "link",
-                        kamelio_cbor::Value::bytes(
-                            transfer.encode().map_err(|_| "encode failed".to_string())?,
-                        ),
+            let chunks: Vec<&[u8]> = if app_bytes.is_empty() {
+                vec![&[]]
+            } else {
+                app_bytes.chunks(LINK_CHUNK_BYTES).collect()
+            };
+            let mut fields = vec![
+                ("v", kamelio_cbor::Value::Uint(1)),
+                (
+                    "link",
+                    kamelio_cbor::Value::bytes(
+                        transfer.encode().map_err(|_| "encode failed".to_string())?,
                     ),
-                    ("entropy", kamelio_cbor::Value::bytes(entropy.to_vec())),
-                    ("app", kamelio_cbor::Value::bytes(app_bytes.to_vec())),
-                ])))
-                .map_err(|_| "encode failed".to_string())?,
+                ),
+                ("entropy", kamelio_cbor::Value::bytes(entropy.to_vec())),
+                ("app", kamelio_cbor::Value::bytes(chunks[0].to_vec())),
+            ];
+            if let Some(ml) = own_mod_list_bytes {
+                fields.push(("own_mod_list", kamelio_cbor::Value::bytes(ml)));
+            }
+            let mut extra_rdv_blobs = Vec::new();
+            if chunks.len() > 1 {
+                let app_key: Zeroizing<[u8; 32]> =
+                    Zeroizing::new(kamelio_crypto::rng::random_bytes());
+                let app_hash = kamelio_crypto::hash::sha256(&app_bytes);
+                fields.push(("app_chunks", kamelio_cbor::Value::Uint(chunks.len() as u64)));
+                fields.push(("app_sha256", kamelio_cbor::Value::bytes(app_hash.to_vec())));
+                fields.push(("app_key", kamelio_cbor::Value::bytes(app_key.to_vec())));
+                for (i, chunk) in chunks.iter().enumerate().skip(1) {
+                    let ct = seal_app_chunk(&app_key, i as u32, chunk)?;
+                    extra_rdv_blobs.push(rdv_seal(&k, "a2j", 1 + i as u32, &ct)?);
+                }
+            }
+            let payload = Zeroizing::new(
+                kamelio_cbor::encode_secret(&Zeroizing::new(kamelio_cbor::Value::map(fields)))
+                    .map_err(|_| "encode failed".to_string())?,
             );
             let ch = a.channel.as_mut().ok_or("link not ready")?;
             let sealed = ch.seal(&payload).map_err(|_| "seal failed".to_string())?;
@@ -1247,10 +1408,17 @@ pub(crate) fn link_accept_confirm_core_with(
                 pq_encapsulation: a.pq.clone(),
                 added_epoch: now,
             };
-            let t = (rdv_seal(&k, "a2j", 1, &sealed)?, new_entry);
-            a.transfer_blob = Some(t.clone());
+            let mut all_blobs = Vec::with_capacity(1 + extra_rdv_blobs.len());
+            all_blobs.push(rdv_seal(&k, "a2j", 1, &sealed)?);
+            all_blobs.extend(extra_rdv_blobs);
+            let t = (all_blobs, new_entry);
+            a.transfer_blobs = Some(t.clone());
             (t.0, t.1, label)
         }
+    };
+    let (primary_blob, extra_blobs) = match blobs.split_first() {
+        Some((first, rest)) => (first.clone(), rest.to_vec()),
+        None => return Err("link not ready".into()),
     };
     let mj = rdv_master(&k, "j")?;
     let device_hex = hex_encode(&new_entry.device_id);
@@ -1278,7 +1446,8 @@ pub(crate) fn link_accept_confirm_core_with(
             d.pending_link_transfers.push(crate::engine::PendingLinkTransfer {
                 node: node.clone(),
                 master: mj.clone(),
-                blob: blob.clone(),
+                blob: primary_blob.clone(),
+                extra_blobs: extra_blobs.clone(),
                 device_hex: device_hex.clone(),
                 started: now,
                 last_attempt: now,
@@ -1296,6 +1465,7 @@ pub(crate) fn link_accept_confirm_core_with(
                     post_key: String::new(),
                     text: device_hex.clone(),
                     at: now,
+                    event_at: 0,
                 },
             );
             Ok(())
@@ -1311,9 +1481,11 @@ pub(crate) fn link_accept_confirm_core_with(
             return Err("account switched".into());
         }
     }
-    if let Err(e) = deposit(state, &node, &mj, &blob) {
-        let _ = e;
-        return Err(LINK_TRANSFER_DEPOSIT_FAILED.into());
+    for b in std::iter::once(&primary_blob).chain(extra_blobs.iter()) {
+        if let Err(e) = deposit(state, &node, &mj, b) {
+            let _ = e;
+            return Err(LINK_TRANSFER_DEPOSIT_FAILED.into());
+        }
     }
     // 届いた。pending と対話状態を同じ世代のまま片付ける。片付けの永続化に
     // 失敗しても配送は済んでいるため、利用者には成功を返す(再送は冪等)。
@@ -1340,6 +1512,7 @@ pub(crate) fn process_pending_link_transfers(state: &AppState) {
     struct Snapshot {
         node: String,
         blob: Vec<u8>,
+        extra_blobs: Vec<Vec<u8>>,
         device_hex: String,
         started: u64,
         last_attempt: u64,
@@ -1386,6 +1559,7 @@ pub(crate) fn process_pending_link_transfers(state: &AppState) {
                             .map(|p| Snapshot {
                                 node: p.node.clone(),
                                 blob: p.blob.clone(),
+                                extra_blobs: p.extra_blobs.clone(),
                                 device_hex: p.device_hex.clone(),
                                 started: p.started,
                                 last_attempt: p.last_attempt,
@@ -1455,7 +1629,10 @@ pub(crate) fn process_pending_link_transfers(state: &AppState) {
             remove(state);
             continue;
         };
-        if rdv_deposit(state, &p.node, &master, &p.blob).is_ok() {
+        let all_ok = std::iter::once(&p.blob)
+            .chain(p.extra_blobs.iter())
+            .all(|b| rdv_deposit(state, &p.node, &master, b).is_ok());
+        if all_ok {
             remove(state);
         } else if let Ok(_persist) = state.persist_lock.lock() {
             if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
@@ -1685,9 +1862,8 @@ mod tests {
         assert_eq!(decoded.lists.len(), 1);
         assert_eq!(decoded.lists[0].name, "ニュース");
         assert_eq!(decoded.mod_list_subscriptions, vec!["ef".repeat(32)]);
-        // 自分の ModList 公開状態は引き継がない(空 ModList での上書き防止)。
-        assert_eq!(decoded.mod_list_published_seq, 0);
-        assert!(!decoded.mod_list_pending_publish);
+        assert_eq!(decoded.mod_list_published_seq, 7);
+        assert!(decoded.mod_list_pending_publish);
         assert_eq!(
             decoded.own_devices.len(),
             kamelio_client::social::MAX_LINKED_DEVICES - 1

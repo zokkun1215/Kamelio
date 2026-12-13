@@ -48,8 +48,8 @@ struct Rec {
 }
 
 /// 覚えておく操作の数(アカウント・対象・種類ごと)。最後の操作の投稿が削除されたら、
-/// 削除されていない 1 つ前の操作に戻す(引用の後に本文の無いリポストをして、そのリポストを
-/// 消したら引用のリポストが残る — アプリの集計と同じ)。
+/// 削除されていない 1 つ前の操作に戻す(リポスト → 取り消し → 取り消しの投稿を消すと
+/// リポストに戻る — アプリの集計と同じ)。
 const MAX_RECS: usize = 4;
 
 /// 反応 1 件の状態。操作を時刻の古い順に持ち、最後のものが今の状態。
@@ -215,6 +215,9 @@ impl ReactionIndex {
         }
         let stamp: Stamp = (p.created_at, p.device_sequence);
         let author = p.author_id.to_vec();
+        // 本文・添付のある投稿は引用の可能性がある(rp: を素のリポストとして数えない判定に使う)。
+        let contentful = !p.content.trim().is_empty()
+            || p.attachment_refs.iter().any(|x| x.starts_with("att:"));
         for r in p.attachment_refs.iter().take(MAX_REFS) {
             if let Some(t) = r.strip_prefix("dl:") {
                 // 削除は著者自身の投稿にだけ効く。
@@ -239,13 +242,22 @@ impl ReactionIndex {
                 }
                 continue;
             }
+            // 本文・添付のある投稿の rp: は引用リポスト — 素のリポストとしては数えない
+            // (引用は独立した投稿で、批判の引用で元の投稿のリポスト数が増えるのは誤り。
+            // アプリの集計・通知の区別と同じ判定)。引用の中の ur: も同様に読み飛ばす。
             let (kind, on, target) = if let Some(t) = r.strip_prefix("lk:") {
                 (LIKE, true, t)
             } else if let Some(t) = r.strip_prefix("ul:") {
                 (LIKE, false, t)
             } else if let Some(t) = r.strip_prefix("rp:") {
+                if contentful {
+                    continue;
+                }
                 (REPOST, true, t)
             } else if let Some(t) = r.strip_prefix("ur:") {
+                if contentful {
+                    continue;
+                }
                 (REPOST, false, t)
             } else if let Some(t) = r.strip_prefix("re:") {
                 (REPLY, true, t)
@@ -383,6 +395,35 @@ mod tests {
         assert_eq!(unpack(pack(u64::MAX, 0, 0)).0, COUNT_MAX);
     }
 
+    fn quote_post(author: u8, at: u64, seq: u64, refs: Vec<String>) -> PublicPost {
+        PublicPost {
+            content: "これは酷い".into(),
+            device_sequence: seq,
+            ..post(author, at, refs)
+        }
+    }
+
+    #[test]
+    fn quotes_do_not_count_as_reposts() {
+        let target = key_str(1, 5);
+        let tk = node_key(&target).unwrap();
+        let mut idx = ReactionIndex::new();
+        // 本文つきの rp:(引用)はリポスト数に入らない — 批判の引用で数が増えるのは誤り。
+        idx.apply(&pk(2, 1), &quote_post(2, 10, 1, vec![format!("rp:{target}")]));
+        assert_eq!(idx.counts(&tk, |_| true), (0, 0, 0));
+        // 添付だけの rp: も引用(本文は無くても内容を持つ投稿)。
+        let mut with_att = post(3, 11, vec!["att:abc".into(), format!("rp:{target}")]);
+        with_att.device_sequence = 2;
+        idx.apply(&pk(3, 1), &with_att);
+        assert_eq!(idx.counts(&tk, |_| true), (0, 0, 0));
+        // 本文の無い素のリポストは数える。
+        idx.apply(&pk(4, 1), &post_seq(4, 12, 1, vec![format!("rp:{target}")]));
+        assert_eq!(idx.counts(&tk, |_| true), (0, 1, 0));
+        // 引用と素のリポストの併存 — 引用側を消しても数は変わらない(引用は最初から無関係)。
+        idx.apply(&pk(2, 2), &post_seq(2, 13, 2, vec![format!("dl:{}", key_str(2, 1))]));
+        assert_eq!(idx.counts(&tk, |_| true), (0, 1, 0));
+    }
+
     fn post_seq(author: u8, at: u64, seq: u64, refs: Vec<String>) -> PublicPost {
         PublicPost {
             device_sequence: seq,
@@ -402,16 +443,16 @@ mod tests {
     }
 
     #[test]
-    fn deleting_a_quote_keeps_a_later_repost() {
+    fn deleting_an_older_repost_keeps_the_newer_one() {
         let target = key_str(1, 5);
         let tk = node_key(&target).unwrap();
         let mut idx = ReactionIndex::new();
-        // 引用(連番 1)の後に本文の無いリポスト(連番 2)。引用を消してもリポストは残る。
+        // リポスト(連番 1)の後にリポストの付け直し(連番 2)。前のを消しても後のは残る。
         idx.apply(&pk(2, 1), &post_seq(2, 10, 1, vec![format!("rp:{target}")]));
         idx.apply(&pk(2, 2), &post_seq(2, 11, 2, vec![format!("rp:{target}")]));
         idx.apply(&pk(2, 3), &post_seq(2, 12, 3, vec![format!("dl:{}", key_str(2, 1))]));
         assert_eq!(idx.counts(&tk, |_| true), (0, 1, 0));
-        // リポストを消せば 0。
+        // 後のを消せば 0(前のは削除済みで戻らない)。
         idx.apply(&pk(2, 4), &post_seq(2, 13, 4, vec![format!("dl:{}", key_str(2, 2))]));
         assert_eq!(idx.counts(&tk, |_| true), (0, 0, 0));
     }
@@ -421,7 +462,7 @@ mod tests {
         let target = key_str(1, 5);
         let tk = node_key(&target).unwrap();
         let mut idx = ReactionIndex::new();
-        // 引用(連番 1)の後に本文の無いリポスト(連番 2)。リポストを消しても引用のリポストが残る。
+        // リポスト(連番 1)の後に付け直し(連番 2)。後のを消しても前のリポストに戻る。
         idx.apply(&pk(2, 1), &post_seq(2, 10, 1, vec![format!("rp:{target}")]));
         idx.apply(&pk(2, 2), &post_seq(2, 11, 2, vec![format!("rp:{target}")]));
         idx.apply(&pk(2, 3), &post_seq(2, 12, 3, vec![format!("dl:{}", key_str(2, 2))]));

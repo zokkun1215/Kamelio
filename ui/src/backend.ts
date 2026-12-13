@@ -459,6 +459,7 @@ export interface PostInfo {
   at: number;
   from_me: boolean;
   atts: string[];
+  alt_texts?: string[];
   reply_to: string | null;
   repost_of: string | null;
   like_count: number;
@@ -543,7 +544,7 @@ export interface PublishFollowsInfo {
   followers: boolean;
 }
 
-let mockPublishFollows: PublishFollowsInfo = { following: false, followers: false };
+let mockPublishFollows: PublishFollowsInfo = { following: true, followers: true };
 
 export async function getPublishFollows(): Promise<PublishFollowsInfo> {
   if (inTauri()) return invoke<PublishFollowsInfo>("get_publish_follows");
@@ -632,6 +633,8 @@ export async function setLockOnClose(on: boolean): Promise<void> {
 }
 
 export interface PublishOptions {
+  /** 添付画像ごとの代替テキスト(最大 200 文字)。 */
+  altTexts?: string[];
   /** 返信先の投稿キー。 */
   replyTo?: string;
   /** 引用する投稿キー。 */
@@ -649,6 +652,7 @@ export async function publishPost(content: string, attachments: string[] = [], o
     return invoke<PostInfo>("publish_post_cmd", {
       content,
       attachments,
+      altTexts: opts.altTexts ?? null,
       replyTo: opts.replyTo ?? null,
       quoteOf: opts.quoteOf ?? null,
       mentions: opts.mentions ?? [],
@@ -663,7 +667,7 @@ export async function publishPost(content: string, attachments: string[] = [], o
 // ---------------------------------------------------------------------------
 
 export interface ModTargetInfo {
-  kind: "account" | "post";
+  kind: "account" | "post" | "pdq";
   id: string;
   name: string;
 }
@@ -686,6 +690,9 @@ export interface ModListSubscriptionInfo {
 export interface ModerationPolicyInfo {
   account_threshold: number;
   sensitive_mode: "fold" | "show" | "hide" | string;
+  image_safety_enabled: boolean;
+  pdq_enabled: boolean;
+  pdq_threshold: number;
 }
 
 export interface OwnModFlagInfo {
@@ -696,19 +703,49 @@ export interface OwnModFlagInfo {
   created_at: number;
 }
 
+let mockModSeq = 0;
+let mockOwnModTargets: ModTargetInfo[] = [];
+let mockModPolicy: ModerationPolicyInfo = {
+  account_threshold: 2,
+  sensitive_mode: "fold",
+  image_safety_enabled: true,
+  pdq_enabled: true,
+  pdq_threshold: 31,
+};
+
 export async function getOwnModList(): Promise<OwnModListInfo> {
   if (inTauri()) return invoke<OwnModListInfo>("get_own_mod_list");
-  return { seq: 0, targets: [], published_seq: 0, pending_publish: false };
+  return { seq: mockModSeq, targets: [...mockOwnModTargets], published_seq: mockModSeq, pending_publish: false };
 }
 
-export async function modListAddTarget(kind: "account" | "post", idHex: string): Promise<boolean> {
+export async function modListAddTarget(kind: "account" | "post" | "pdq", idHex: string): Promise<boolean> {
   if (inTauri()) return invoke<boolean>("mod_list_add_target", { kind, idHex });
-  return true;
+  return modListAddTargets([[kind, idHex]]);
 }
 
-export async function modListRemoveTarget(kind: "account" | "post", idHex: string): Promise<boolean> {
+/** 複数対象を 1 回の版更新でまとめて追加する。 */
+export async function modListAddTargets(targets: [("account" | "post" | "pdq"), string][]): Promise<boolean> {
+  if (inTauri()) return invoke<boolean>("mod_list_add_targets", { targets });
+  let changed = false;
+  for (const [kind, raw] of targets) {
+    const id = raw.trim().toLowerCase();
+    if (!mockOwnModTargets.some((t) => t.kind === kind && t.id === id)) {
+      mockOwnModTargets.push({ kind, id, name: "" });
+      changed = true;
+    }
+  }
+  if (changed) mockModSeq += 1;
+  return changed;
+}
+
+export async function modListRemoveTarget(kind: "account" | "post" | "pdq", idHex: string): Promise<boolean> {
   if (inTauri()) return invoke<boolean>("mod_list_remove_target", { kind, idHex });
-  return true;
+  const id = idHex.trim().toLowerCase();
+  const before = mockOwnModTargets.length;
+  mockOwnModTargets = mockOwnModTargets.filter((t) => !(t.kind === kind && t.id === id));
+  const changed = mockOwnModTargets.length !== before;
+  if (changed) mockModSeq += 1;
+  return changed;
 }
 
 export async function subscribeModList(accountHex: string): Promise<void> {
@@ -732,11 +769,39 @@ export async function syncModListsNow(): Promise<boolean> {
 
 export async function getModerationPolicy(): Promise<ModerationPolicyInfo> {
   if (inTauri()) return invoke<ModerationPolicyInfo>("get_moderation_policy");
-  return { account_threshold: 2, sensitive_mode: "fold" };
+  return { ...mockModPolicy };
 }
 
-export async function setModerationPolicy(accountThreshold: number, sensitiveMode: "fold" | "show" | "hide"): Promise<void> {
-  if (inTauri()) await invoke("set_moderation_policy", { accountThreshold, sensitiveMode });
+export async function setModerationPolicy(
+  accountThreshold: number,
+  sensitiveMode: "fold" | "show" | "hide",
+  imageSafetyEnabled?: boolean,
+  pdqEnabled?: boolean,
+  pdqThreshold?: number,
+): Promise<void> {
+  if (inTauri()) {
+    await invoke("set_moderation_policy", {
+      accountThreshold,
+      sensitiveMode,
+      imageSafetyEnabled: imageSafetyEnabled ?? null,
+      pdqEnabled: pdqEnabled ?? null,
+      pdqThreshold: pdqThreshold ?? null,
+    });
+    return;
+  }
+  mockModPolicy = {
+    account_threshold: Math.max(1, Math.min(10, accountThreshold)),
+    sensitive_mode: sensitiveMode,
+    image_safety_enabled: imageSafetyEnabled ?? mockModPolicy.image_safety_enabled,
+    pdq_enabled: pdqEnabled ?? mockModPolicy.pdq_enabled,
+    pdq_threshold: pdqThreshold !== undefined ? Math.max(0, Math.min(64, pdqThreshold)) : mockModPolicy.pdq_threshold,
+  };
+}
+
+/** 自分の ModList と購読中の ModList に含まれる PDQ 知覚ハッシュ(64 桁 hex)の和集合を返す。 */
+export async function listBlockedPdqHashes(): Promise<string[]> {
+  if (inTauri()) return invoke<string[]>("list_blocked_pdq_hashes");
+  return mockOwnModTargets.filter((t) => t.kind === "pdq").map((t) => t.id);
 }
 
 /** 公開投稿やアカウントにフラグを付ける。フラグ自体は公開の発言になる。 */
@@ -1082,15 +1147,19 @@ export async function listFollowing(): Promise<UserHit[]> {
 export interface MuteSettings {
   words: string[];
   accounts: UserHit[];
+  threads: string[];
 }
 
-const mockMutes: { words: string[]; accounts: string[] } = { words: [], accounts: [] };
+const mockMutes: { words: string[]; accounts: string[]; threads: string[] } = { words: [], accounts: [], threads: [] };
+const mockDmDisappear = new Map<string, number>();
+const mockGroupDisappear = new Map<string, number>();
 
 export async function getMutes(): Promise<MuteSettings> {
   if (inTauri()) return invoke<MuteSettings>("get_mutes");
   return {
     words: [...mockMutes.words],
     accounts: mockMutes.accounts.map((a) => ({ account: a, name: `${a.slice(0, 8)}…`, avatar: "", following: false })),
+    threads: [...mockMutes.threads],
   };
 }
 
@@ -1109,6 +1178,43 @@ export async function muteAccount(account: string, muted: boolean): Promise<void
   }
   mockMutes.accounts = mockMutes.accounts.filter((a) => a !== account);
   if (muted) mockMutes.accounts.push(account);
+}
+
+export async function muteThread(postKey: string, muted: boolean): Promise<void> {
+  if (inTauri()) {
+    await invoke("mute_thread", { postKey, muted });
+    return;
+  }
+  mockMutes.threads = mockMutes.threads.filter((k) => k !== postKey);
+  if (muted) mockMutes.threads.push(postKey);
+}
+
+export async function getDmDisappear(peer: string): Promise<number> {
+  if (inTauri()) return invoke<number>("get_dm_disappear", { peer });
+  return mockDmDisappear.get(peer) ?? 0;
+}
+
+export async function setDmDisappear(peer: string, ttlSecs: number): Promise<void> {
+  if (inTauri()) {
+    await invoke("set_dm_disappear", { peer, ttlSecs });
+    return;
+  }
+  if (ttlSecs > 0) mockDmDisappear.set(peer, ttlSecs);
+  else mockDmDisappear.delete(peer);
+}
+
+export async function getGroupDisappear(groupHex: string): Promise<number> {
+  if (inTauri()) return invoke<number>("get_group_disappear", { groupHex });
+  return mockGroupDisappear.get(groupHex) ?? 0;
+}
+
+export async function setGroupDisappear(groupHex: string, ttlSecs: number): Promise<void> {
+  if (inTauri()) {
+    await invoke("set_group_disappear", { groupHex, ttlSecs });
+    return;
+  }
+  if (ttlSecs > 0) mockGroupDisappear.set(groupHex, ttlSecs);
+  else mockGroupDisappear.delete(groupHex);
 }
 
 export interface ListInfo {

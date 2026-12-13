@@ -22,8 +22,9 @@
 
 - ラベル: `kamelio-mod-list-v1`
 - body: `{ "seq": uint, "updated_at": uint, "add": [target...], "del": [target...] }`
-- target は `{ "kind": "account"|"post", "id": bytes(32) }`
-  (account = アカウント ID、post = post_id。32 バイトに統一)
+- target は `{ "kind": "account"|"post"|"pdq", "id": bytes(32) }`
+  (account = アカウント ID、post = post_id、pdq = 画像の PDQ 知覚ハッシュ。
+  32 バイトに統一)
 - `del` は過去の `add` の取り消し(累積適用で現状態が決まる)。
   同一 target が add/del 双方にあれば del が勝つ
 - version は `seq`。改ざん・巻き戻しは §17 の版検査で拒否
@@ -87,6 +88,30 @@
 version mismatch は恒久な negative cache にせずノード固有の不正として扱う。
 端末リスト文脈の検証失敗はフラグ鍵ごとに端末リスト版をセッション内へ記憶し、
 端末リストが更新されたときだけ再検証する。
+
+### 画像のローカル自動モデレーション(端末内判定)
+
+公開投稿の添付画像・アバター・ヘッダー画像を、表示前に端末内で検査する。
+外部通信は一切行わず、判定はすべてローカルで完結する。DM 添付には適用しない
+(「対象は公開投稿のみ」の原則どおり)。
+
+1. **PDQ 知覚ハッシュ照合**: ModList の `pdq` target は画像の PDQ 知覚ハッシュ
+   (Meta ThreatExchange の参照アルゴリズム、256 ビット)を指す。クライアントは
+   表示しようとする画像の PDQ を計算し、自分の ModList と購読中の ModList に
+   含まれるハッシュとのハミング距離がしきい値(既定 31、0〜64 で設定可)以下なら
+   一致とみなす。近単色など勾配の少ない画像(品質スコア 10 未満)はハッシュが
+   不安定なため照合自体を行わない。一致した画像は ModList の account/post と
+   同じく「利用者自身の明示的な遮断」なので、表示ポリシーが show でも
+   折りたたむ(hide なら表示しない)
+2. **ローカル画像分類**: 同梱の ONNX モデル(image-safety-classifier-xs、
+   3 クラス NSFL/NSFW/SFW)を onnxruntime-web(WASM)で実行し、NSFL または
+   NSFW の確率がしきい値を超えた画像をセンシティブとみなす。こちらは統計的な
+   推測なので、表示ポリシー(fold/show/hide)に従う — show ならそのまま表示する
+
+埋め込みノードの deny 機構には pdq を反映しない。ノードが保管する添付は
+E2EE の暗号文であり平文の画像を計算できないため、pdq の適用は表示側
+クライアントに限られる。旧クライアントは pdq target を未知 kind として
+読み飛ばす(既存の寛容規則どおり)ため、混在しても互換性の問題は起きない。
 
 ### 自分のリストの管理
 

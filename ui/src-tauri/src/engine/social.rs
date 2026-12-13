@@ -26,6 +26,8 @@ pub(crate) const REF_UNREPOST: &str = "ur:";
 pub(crate) const REF_LIKE: &str = "lk:";
 pub(crate) const REF_UNLIKE: &str = "ul:";
 pub(crate) const REF_ATT: &str = "att:";
+pub(crate) const REF_ALT: &str = "alt:";
+pub(crate) const MAX_ALT_CHARS: usize = 200;
 pub(crate) const REF_MENTION: &str = "mn:";
 pub(crate) const REF_DELETE: &str = "dl:";
 pub(crate) const REF_VOTE: &str = "vt:";
@@ -226,6 +228,28 @@ pub(crate) fn atts_of(refs: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// 添付ごとの Alt テキスト(`alt:<idx>:<説明文>`)を添付順に並べて返す。1 件も無ければ空。
+pub(crate) fn alts_of(refs: &[String], att_count: usize) -> Vec<String> {
+    if att_count == 0 {
+        return Vec::new();
+    }
+    let mut out = vec![String::new(); att_count];
+    let mut any = false;
+    for r in refs {
+        let Some(rest) = r.strip_prefix(REF_ALT) else { continue };
+        let Some((idx_s, text)) = rest.split_once(':') else { continue };
+        let Ok(idx) = idx_s.parse::<usize>() else { continue };
+        if idx < att_count && out[idx].is_empty() {
+            let clean: String = text.trim().chars().take(MAX_ALT_CHARS).collect();
+            if !clean.is_empty() {
+                out[idx] = clean;
+                any = true;
+            }
+        }
+    }
+    if any { out } else { Vec::new() }
+}
+
 /// メンションした相手(16 進)。
 pub(crate) fn mentions_of(refs: &[String]) -> Vec<String> {
     refs.iter()
@@ -267,6 +291,11 @@ pub(crate) struct AppMeta {
     pub sacct: Option<String>,
     /// DM の既読水位(見た相手のメッセージの最大 at)。
     pub wm: Option<u64>,
+    /// 消えるメッセージのタイマー(秒)の同期ヒント。送り手のこの会話での現在の設定。
+    /// 0 は「オフ」の明示(受け手はヒントが無い旧クライアントと区別する)。
+    pub disappear_ttl: Option<u64>,
+    /// タイマーを設定した時刻(unix 秒)。同期の競合は新しい方が勝つ。
+    pub disappear_set_at: Option<u64>,
 }
 
 impl AppMeta {
@@ -279,6 +308,8 @@ impl AppMeta {
             && self.notice.is_none()
             && self.sacct.is_none()
             && self.wm.is_none()
+            && self.disappear_ttl.is_none()
+            && self.disappear_set_at.is_none()
     }
 
     pub fn encode(&self) -> Option<Vec<u8>> {
@@ -310,6 +341,10 @@ impl AppMeta {
         }
         if let Some(wm) = self.wm {
             fields.push(("wm", Value::Uint(wm)));
+        }
+        if let (Some(ttl), Some(set_at)) = (self.disappear_ttl, self.disappear_set_at) {
+            fields.push(("dt", Value::Uint(ttl)));
+            fields.push(("ds", Value::Uint(set_at)));
         }
         kamelio_cbor::encode(&Value::map(fields)).ok()
     }
@@ -355,6 +390,8 @@ impl AppMeta {
                 .map(|s| s.to_ascii_lowercase())
                 .filter(|s| hex_to_account(s).is_some()),
             wm: v.get_uint("wm"),
+            disappear_ttl: v.get_uint("dt"),
+            disappear_set_at: v.get_uint("ds"),
         }
     }
 }
@@ -374,6 +411,9 @@ pub struct PostInfo {
     pub at: u64,
     pub from_me: bool,
     pub atts: Vec<String>,
+    /// 添付画像ごとの代替テキスト(1 件も設定されていなければ空)。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub alt_texts: Vec<String>,
     pub reply_to: Option<String>,
     pub repost_of: Option<String>,
     pub like_count: usize,
@@ -570,18 +610,26 @@ pub(crate) fn aggregate(d: &AppData, self_hex: &str) -> Agg {
                     *e = (ord, false);
                 }
             } else if let Some(t) = r.strip_prefix(REF_REPOST).map(identity_of_post_key) {
-                let e = rep
-                    .entry((p.author_hex.clone(), t))
-                    .or_insert_with(|| (ord, true, cached_identity(p)));
-                if ord >= e.0 {
-                    *e = (ord, true, cached_identity(p));
+                // 本文・添付のある rp: は引用リポスト — 元の投稿のリポスト数には入れない。
+                // 引用は独立した投稿で、書いた側の意図は素のリポスト(推薦としての拡散)とは
+                // 限らない(批判の引用で元の投稿のリポスト数が増えるのは誤り)。通知の
+                // 区別(notify_from_posts)と同じ判定。
+                if p.body.trim().is_empty() && atts_of(&p.refs).is_empty() {
+                    let e = rep
+                        .entry((p.author_hex.clone(), t))
+                        .or_insert_with(|| (ord, true, cached_identity(p)));
+                    if ord >= e.0 {
+                        *e = (ord, true, cached_identity(p));
+                    }
                 }
             } else if let Some(t) = r.strip_prefix(REF_UNREPOST).map(identity_of_post_key) {
-                let e = rep
-                    .entry((p.author_hex.clone(), t))
-                    .or_insert((ord, false, String::new()));
-                if ord >= e.0 {
-                    *e = (ord, false, String::new());
+                if p.body.trim().is_empty() && atts_of(&p.refs).is_empty() {
+                    let e = rep
+                        .entry((p.author_hex.clone(), t))
+                        .or_insert((ord, false, String::new()));
+                    if ord >= e.0 {
+                        *e = (ord, false, String::new());
+                    }
                 }
             } else if let Some(t) = r.strip_prefix(REF_REPLY).map(identity_of_post_key) {
                 *replies.entry(t).or_default() += 1;
@@ -717,6 +765,7 @@ pub(crate) fn post_info(d: &AppData, p: &CachedPost, self_hex: &str, agg: &Agg) 
         at: p.at,
         from_me: p.author_hex == self_hex,
         atts: atts_of(&p.refs),
+        alt_texts: alts_of(&p.refs, atts_of(&p.refs).len()),
         reply_to: ref_target(&p.refs, REF_REPLY).map(str::to_string),
         repost_of: ref_target(&p.refs, REF_REPOST).map(str::to_string),
         like_count: agg.likes.get(&cached_identity(p)).copied().unwrap_or(0) + liked as usize,
@@ -1662,6 +1711,7 @@ pub struct PollDraft {
 pub fn publish_post_cmd(
     content: String,
     attachments: Option<Vec<String>>,
+    alt_texts: Option<Vec<String>>,
     reply_to: Option<String>,
     quote_of: Option<String>,
     mentions: Option<Vec<String>>,
@@ -1694,6 +1744,14 @@ pub fn publish_post_cmd(
         refs.push(format!("{REF_REPOST}{}", q.to_ascii_lowercase()));
     }
     refs.extend(atts.iter().map(|a| format!("{REF_ATT}{a}")));
+    if let Some(alts) = alt_texts {
+        for (i, alt) in alts.into_iter().take(atts.len()).enumerate() {
+            let clean: String = alt.trim().chars().take(MAX_ALT_CHARS).collect();
+            if !clean.is_empty() {
+                refs.push(format!("{REF_ALT}{i}:{clean}"));
+            }
+        }
+    }
     let mut ms: Vec<String> = Vec::new();
     for m in mentions.unwrap_or_default() {
         let m = m.trim().to_ascii_lowercase();
@@ -2099,15 +2157,23 @@ pub(crate) fn merge_own_reaction_ops(d: &mut AppData, self_hex: &str) -> bool {
             .iter()
             .find_map(|(pre, is_like, on)| r.strip_prefix(pre).map(|t| (*is_like, t, *on)));
             if let Some((is_like, target, on)) = parsed {
-                found.push((
-                    is_like,
-                    target.to_string(),
-                    on,
-                    p.created_at,
-                    p.device_sequence,
-                    p.device_hex.clone(),
-                ));
-                continue;
+                // 本文・添付のある rp:/ur: は引用リポスト — リポスト操作として拾わない。
+                // ここを通さないと、自分が書いた引用が端末間同期で届いたときに
+                // 「リポストした」操作として記録され、集計(my_repost_on 経由)と
+                // リポストボタンの状態が誤る(集計側と同じ判定)。
+                let quote = !is_like
+                    && (!p.body.trim().is_empty() || !atts_of(&p.refs).is_empty());
+                if !quote {
+                    found.push((
+                        is_like,
+                        target.to_string(),
+                        on,
+                        p.created_at,
+                        p.device_sequence,
+                        p.device_hex.clone(),
+                    ));
+                    continue;
+                }
             }
             if let Some(rest) = r.strip_prefix(REF_VOTE) {
                 let single = p.refs.iter().filter(|x| x.starts_with(REF_VOTE)).count() == 1;
@@ -2925,21 +2991,25 @@ pub(crate) fn send_app_meta(
     meta: AppMeta,
     policy: SendPolicy,
 ) -> Result<MetaSendOutcome, String> {
-    send_app_meta_impl(state, gen, account, meta, policy, || {})
+    send_app_meta_impl(state, gen, account, meta, None, policy, || {})
 }
 
+/// `copy_meta` を渡すと、自分の別端末へも写しを送る(sync_peer 入りのメタ。
+/// DM 本文の写しと同じ仕組み)。写しの失敗は送信自体の成否に影響させない —
+/// 相手への伝達が主目的で、自分の端末は後の DM でも収束する。
 pub(crate) fn send_app_meta_impl(
     state: &AppState,
     gen: u64,
     account: &AccountId,
     meta: AppMeta,
+    copy_meta: Option<AppMeta>,
     policy: SendPolicy,
     before_encrypt: impl FnOnce(),
 ) -> Result<MetaSendOutcome, String> {
     let own = own_node_addrs(state);
     // 世代と送信設定を同じ persist_lock の下で読む。切り替え途中に旧世代の宛先を
     // 新しいアカウントのノードへ問い合わせない。
-    let (nodes, revoked) = {
+    let (nodes, revoked, self_info) = {
         let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
         if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
             return Err(ACCOUNT_SWITCHED.into());
@@ -2947,19 +3017,52 @@ pub(crate) fn send_app_meta_impl(
         if policy == SendPolicy::ReadReceipt && !read_receipts_enabled_locked(state)? {
             return Err(READ_RECEIPTS_DISABLED.into());
         }
-        state
+        let (nodes, revoked, has_other) = state
             .app_data
             .lock()
             .map_err(|_| "lock poisoned")
-            .map(|d| (effective_nodes(&d, &own), d.device_revoked))?
+            .map(|d| (effective_nodes(&d, &own), d.device_revoked, !d.own_devices.is_empty()))?;
+        // 自分の端末の情報は写しを送るときだけ読む(既読通知のたびにクライアントの
+        // ロックを取らない)。
+        let self_info = if copy_meta.is_some() && has_other {
+            with_same_client(state, gen, |c| {
+                Ok(Some((
+                    c.account().account_id(),
+                    c.account().device().device_id(),
+                )))
+            })?
+        } else {
+            None
+        };
+        (nodes, revoked, self_info)
     };
     if revoked || nodes.is_empty() {
         return Ok(MetaSendOutcome::NotSendable);
     }
     let now = now();
-    let jobs = discover_peer_devices(state, &nodes, account, now)?;
+    // 写しを送る用途では、相手の端末が見つからなくても自分の端末へは届けにいく
+    // (自分の端末間の収束を相手の到達可能性に依存させない)。写しの無い用途
+    // (既読通知など)では従来どおり相手の発見失敗 = 送信失敗。
+    let jobs = match discover_peer_devices(state, &nodes, account, now) {
+        Ok(js) => js,
+        Err(e) if copy_meta.is_none() => return Err(e),
+        Err(_) => Vec::new(),
+    };
+    // 自分の別端末への写し(§18)。見つからなくても送信は続ける(DM と同じ扱い)。
+    let own_jobs: Vec<PeerJob> = match (&copy_meta, self_info) {
+        (Some(_), Some((self_acc, own_dev))) => discover_peer_devices(state, &nodes, &self_acc, now)
+            .map(|js| {
+                js.into_iter()
+                    .filter(|j| j.peer.device_id != own_dev)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    };
     let meta = meta.encode();
+    let copy_meta = copy_meta.map(|m| m.encode());
     let mut prepared: Vec<(Vec<Destination>, Vec<u8>)> = Vec::new();
+    let mut copies: Vec<(Vec<Destination>, Vec<u8>)> = Vec::new();
     {
         // 暗号化と永続化を、アカウントの差し替えと同じロックの下で続けて行う。
         let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
@@ -2984,21 +3087,37 @@ pub(crate) fn send_app_meta_impl(
                     prepared.push((job.dests.clone(), blob));
                 }
             }
+            if let Some(cm) = &copy_meta {
+                bind_job_session_vks(c, &own_jobs);
+                for job in &own_jobs {
+                    if let Ok(blob) = c.send_text_with_app(&job.peer, "", cm.clone(), now) {
+                        copies.push((job.dests.clone(), blob));
+                    }
+                }
+            }
             Ok(())
         })?;
-        if prepared.is_empty() {
-            return Err("notice not encrypted".into());
+        // 暗号化した分はすべて永続化する — 写しだけでも進んだラチェットを
+        // 巻き戻さない(巻き戻しはメッセージ鍵の再利用に直結する、§15.7)。
+        if !prepared.is_empty() || !copies.is_empty() {
+            crate::persist_vault_locked(state)?;
         }
-        crate::persist_vault_locked(state)?;
     }
     // 永続化後の最初の network commit 直前にも世代を照合する。
     // ここで止めた分は永続化済みだが未配送として扱い、旧アカウントの送信を
     // 切り替え後のプロセスから出さない。
     ensure_generation_current(state, gen)?;
     let expires = now + 30 * 86400;
+    // 写しは相手への結果と独立して届けにいく(自分の端末間の収束は相手に依存しない)。
+    for (dests, blob) in &copies {
+        deposit_to_dests(state, dests, blob, expires);
+    }
     let mut delivered = 0usize;
     for (dests, blob) in &prepared {
         delivered += deposit_to_dests(state, dests, blob, expires);
+    }
+    if prepared.is_empty() {
+        return Err("notice not encrypted".into());
     }
     // 相手のどの端末にも預けられなかったら失敗(呼び出し側が試し直せるように)。
     if delivered == 0 {
@@ -3934,6 +4053,7 @@ fn process_claim(
                             // 連絡先でない相手の表示名(一覧では連絡先の名前を優先する)。
                             text: name.clone(),
                             at,
+                            event_at: 0,
                         },
                     );
                 }
@@ -4112,6 +4232,7 @@ fn process_claim(
                                     post_key: String::new(),
                                     text: body.chars().take(40).collect(),
                                     at,
+                                    event_at: msg_at,
                                 },
                             );
                         }
@@ -4335,6 +4456,9 @@ pub(crate) fn notify_from_posts(d: &mut AppData, self_hex: &str, posts: &[Cached
                     text: p.body.chars().take(140).collect(),
                     // 届いた時刻(未読の判定に使う。投稿時刻だと、遅れて届いた反応が既読扱いになる)。
                     at: now(),
+                    // 出来事の時刻(署名済み)。初回同期や復元で過去の反応がまとめて
+                    // 届いても、OS 通知は新しいものだけに絞れるようにする。
+                    event_at: p.created_at,
                 },
             );
         }
@@ -4351,6 +4475,7 @@ pub(crate) fn notify_from_posts(d: &mut AppData, self_hex: &str, posts: &[Cached
                     post_key: cached_key(p),
                     text: p.body.chars().take(140).collect(),
                     at: now(),
+                    event_at: p.created_at,
                 },
             );
         }
@@ -4362,6 +4487,23 @@ pub(crate) fn notify_from_posts(d: &mut AppData, self_hex: &str, posts: &[Cached
 pub(crate) fn notif_visible(d: &AppData, n: &Notif) -> bool {
     if d.blocked.contains(&n.actor_hex) || d.muted_accounts.contains(&n.actor_hex) {
         return false;
+    }
+    if !n.post_key.is_empty() {
+        // 通知の元になった投稿がミュートしたスレッドに属するか。祖先まで遡って
+        // 判定する(ミュートはスレッド全体に効く)。対象の投稿が手元に無いときは
+        // キーの直接一致だけで判断する(ベストエフォート)。
+        if crate::engine::extras::muted_thread_contains(d, &n.post_key) {
+            return false;
+        }
+        let id = identity_of_post_key(&n.post_key);
+        let post = d
+            .timeline
+            .iter()
+            .chain(d.inbound.iter())
+            .find(|q| cached_identity(q) == id);
+        if post.is_some_and(|p| crate::engine::extras::is_thread_muted(d, p)) {
+            return false;
+        }
     }
     // 語句で隠すのは投稿の本文を持つ通知だけ(グループ名などの補足は対象外)。
     if !matches!(n.kind.as_str(), "reply" | "quote" | "mention") || d.muted_words.is_empty() {
@@ -5269,6 +5411,7 @@ mod tests {
             post_key: cached_key(&reply),
             text: "数日前の返信".into(),
             at: 1000,
+            event_at: 0,
         });
         notify_from_posts(&mut d, &me, std::slice::from_ref(&reply));
         assert_eq!(d.notifications.len(), 1);
@@ -5290,6 +5433,7 @@ mod tests {
             post_key: format!("{alice}.{}.1.r2", "aa".repeat(16)),
             text: "旧端末の返信".into(),
             at: 1500,
+            event_at: 0,
         });
         let mut alice_other_dev = post("r2", &alice, "別端末の返信", 2500, vec![format!("re:{target}")]);
         alice_other_dev.device_hex = "bb".repeat(16);
@@ -5988,6 +6132,7 @@ mod tests {
             post_key: String::new(),
             text: text.into(),
             at: 1,
+            event_at: 0,
         };
         // 後からミュートしたものも、一覧・バッジで隠す。グループ名などの補足は語句で隠さない。
         assert!(!notif_visible(&d, &n("mention", "a spoiler")));
@@ -6016,6 +6161,35 @@ mod tests {
         assert_eq!(back.sync_peer, m.sync_peer);
         assert_eq!(back.follow, m.follow);
         assert!(AppMeta::default().encode().is_none());
+        // 消えるメッセージのヒント: 秒と設定時刻はそろって載り、デコードで戻る。
+        let dm = AppMeta {
+            disappear_ttl: Some(86_400),
+            disappear_set_at: Some(1_234_567),
+            ..Default::default()
+        };
+        let back = AppMeta::decode(&dm.encode().unwrap());
+        assert_eq!(back.disappear_ttl, Some(86_400));
+        assert_eq!(back.disappear_set_at, Some(1_234_567));
+        // 片方だけのヒントは載らない(半端なヒントを流さない)。
+        let half = AppMeta {
+            disappear_ttl: Some(86_400),
+            ..Default::default()
+        };
+        if let Some(enc) = half.encode() {
+            let back = AppMeta::decode(&enc);
+            assert!(
+                back.disappear_ttl.is_none() && back.disappear_set_at.is_none(),
+                "片方だけのヒントはワイヤに載らない"
+            );
+        }
+        // 型違いのヒント欄は読み飛ばす。
+        let bad = kamelio_cbor::encode(&Value::map(vec![
+            ("v", Value::Uint(1)),
+            ("dt", Value::text("86400")),
+        ]))
+        .unwrap();
+        let j = AppMeta::decode(&bad);
+        assert!(j.disappear_ttl.is_none() && j.disappear_set_at.is_none());
         // 形式違いの欄は捨てる。
         use kamelio_cbor::Value;
         let junk = kamelio_cbor::encode(&Value::map(vec![

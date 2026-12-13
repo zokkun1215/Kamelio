@@ -21,6 +21,7 @@ const KIND_META: Record<string, { icon: IconName; color: string }> = {
   mention: { icon: "at", color: "var(--blue)" },
   group_invite: { icon: "groups", color: "var(--blue)" },
   dm: { icon: "messages", color: "var(--blue)" },
+  dm_disappear: { icon: "messages", color: "var(--text-secondary)" },
   group_message: { icon: "groups", color: "var(--green)" },
   group_removed: { icon: "groups", color: "var(--text-secondary)" },
   device_linked: { icon: "devices", color: "var(--green)" },
@@ -52,6 +53,15 @@ function describe(n: NotifInfo): React.ReactNode {
       ) : (
         <>新しいメッセージが届いています{n.text ? `：「${n.text}」` : ""}</>
       );
+    case "dm_disappear": {
+      const label = n.text === "86400" ? "24時間" : n.text === "604800" ? "7日" : n.text === "2592000" ? "30日" : "";
+      const what = n.text === "0" ? "オフにしました" : label ? `${label}で消去に設定しました` : "変更しました";
+      return who ? (
+        <>{who}が消えるメッセージのタイマーを{what}</>
+      ) : (
+        <>消えるメッセージのタイマーが{what}</>
+      );
+    }
     case "group_message":
       return who ? (
         <>{who}からグループメッセージが届いています{n.text ? `：「${n.text}」` : ""}</>
@@ -101,9 +111,9 @@ export function NotificationsScreen() {
 
   const open = (n: NotifInfo) => {
     if (n.post_key) navigate(postPath(n.post_key));
-    else if (n.kind === "dm") navigate("/messages");
+    else if (n.kind === "dm" || n.kind === "dm_disappear") navigate("/messages");
     else if (n.kind.startsWith("group")) navigate("/groups");
-    else if (n.kind.startsWith("device")) navigate("/settings");
+    else if (n.kind.startsWith("device")) navigate("/settings?tab=security");
     else if (n.actor) navigate(`/u/${n.actor}`);
   };
 

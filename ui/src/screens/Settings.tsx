@@ -1,12 +1,13 @@
 import React from "react";
 import { ScreenHeader } from "../components/ScreenHeader";
 import { Icon, type IconName } from "../components/Icon";
+import { invalidateAutoModerationCache } from "../moderation/imageSafety";
 import { Button } from "../components/Button";
 import { Toggle } from "../components/Toggle";
 import { QrCameraScanner, decodeQrFromImageFile, supportsQrScan } from "../components/QrCode";
 import { useUiStore } from "../store";
-import { useNavigate } from "react-router-dom";
-import { getMutes, muteAccount, setMutedWords,
+import { useNavigate, useSearchParams } from "react-router-dom";
+import { getMutes, muteAccount, muteThread, setMutedWords,
   exportRecoveryPhrase,
   getCommMode,
   getDmOpen,
@@ -174,19 +175,43 @@ function hostingStatusText(h: NodeHostingInfo): string {
 
 // 分散モデレーションの設定。自分の ModList・購読先・表示ポリシー・自分のフラグを管理する。
 function ModerationSettings() {
+  const me = useUiStore((s) => s.me);
   const showToast = useUiStore((s) => s.showToast);
   const bumpFeed = useUiStore((s) => s.bumpFeed);
+  const [searchParams, setSearchParams] = useSearchParams();
   const [own, setOwn] = React.useState<OwnModListInfo | null>(null);
   const [subs, setSubs] = React.useState<ModListSubscriptionInfo[]>([]);
   const [ownFlags, setOwnFlags] = React.useState<OwnModFlagInfo[]>([]);
-  const [policy, setPolicy] = React.useState<ModerationPolicyInfo>({ account_threshold: 2, sensitive_mode: "fold" });
+  const [policy, setPolicy] = React.useState<ModerationPolicyInfo>({
+    account_threshold: 2,
+    sensitive_mode: "fold",
+    image_safety_enabled: true,
+    pdq_enabled: true,
+    pdq_threshold: 31,
+  });
   const [expandedSub, setExpandedSub] = React.useState<string | null>(null);
-  const [targetKind, setTargetKind] = React.useState<"account" | "post">("account");
+  const [targetKind, setTargetKind] = React.useState<"account" | "post" | "pdq">("account");
   const [targetId, setTargetId] = React.useState("");
   const [subInput, setSubInput] = React.useState("");
   const [confirmAdd, setConfirmAdd] = React.useState(false);
   const [busy, setBusy] = React.useState(false);
   const validHex = (v: string) => /^[0-9a-f]{64}$/.test(v.trim().toLowerCase());
+  const parseModListAccount = (raw: string): string | null => {
+    const s = raw.trim();
+    if (/^[0-9a-f]{64}$/i.test(s)) return s.toLowerCase();
+    const m = s.match(/(?:[?&#](?:a|modlist)=)([0-9a-f]{64})/i);
+    return m ? m[1].toLowerCase() : null;
+  };
+  const parsedSubAccount = parseModListAccount(subInput);
+  React.useEffect(() => {
+    const ml = searchParams.get("modlist");
+    if (ml && /^[0-9a-f]{64}$/i.test(ml.trim())) {
+      setSubInput(ml.trim().toLowerCase());
+      const next = new URLSearchParams(searchParams);
+      next.delete("modlist");
+      setSearchParams(next, { replace: true });
+    }
+  }, [searchParams, setSearchParams]);
   const categoryName = (n: number) => ({ 1: "スパム", 2: "違法", 3: "センシティブな内容", 4: "ハラスメント", 5: "その他" })[n] ?? "その他";
   const reload = React.useCallback(() => {
     void Promise.all([getOwnModList(), listModListSubscriptions(), listOwnModFlags(), getModerationPolicy()])
@@ -204,6 +229,7 @@ function ModerationSettings() {
     setBusy(true);
     try {
       await f();
+      invalidateAutoModerationCache();
       showToast(done);
       bumpFeed();
       reload();
@@ -213,34 +239,49 @@ function ModerationSettings() {
       setBusy(false);
     }
   };
-  const savePolicy = async (nextThreshold: number, nextSensitive: "fold" | "show" | "hide") => {
+  const [policyBusy, setPolicyBusy] = React.useState(false);
+  const savePolicy = async (next: ModerationPolicyInfo) => {
+    if (policyBusy) return;
     const prev = policy;
-    setPolicy({ account_threshold: nextThreshold, sensitive_mode: nextSensitive });
+    setPolicyBusy(true);
+    setPolicy(next);
     try {
-      await setModerationPolicy(nextThreshold, nextSensitive);
+      await setModerationPolicy(
+        next.account_threshold,
+        (next.sensitive_mode as "fold" | "show" | "hide") || "fold",
+        next.image_safety_enabled,
+        next.pdq_enabled,
+        next.pdq_threshold,
+      );
+      invalidateAutoModerationCache();
       bumpFeed();
       showToast("表示ポリシーを保存しました");
     } catch (e) {
       setPolicy(prev);
       showToast(friendlyError(e));
+    } finally {
+      setPolicyBusy(false);
     }
   };
+  const pdqPresets = [16, 24, 31, 40, 48];
+  const kindLabel = (k: string) => (k === "account" ? "アカウント" : k === "pdq" ? "PDQ 画像" : "投稿");
   const inputStyle: React.CSSProperties = { width: "100%", boxSizing: "border-box", padding: "9px 10px", borderRadius: 8, border: "1px solid var(--border)", background: "none", color: "var(--text-primary)", fontSize: 14 };
   return (
     <Section icon="shield" title="モデレーション">
       <p style={muted}>
-        自分の ModList に入れたアカウント・投稿は、購読している人の画面で表示されません。
+        自分の ModList に入れたアカウント・投稿・PDQ 画像は、購読している人の画面で遮断されます。
         ユーザーページや投稿の「…」メニューからも直接追加・購読できます。
       </p>
 
       <strong style={{ fontSize: 15 }}>表示ポリシー(この端末)</strong>
-      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, marginTop: 8, marginBottom: 16 }}>
+      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, marginTop: 8, marginBottom: 14 }}>
         <label style={{ fontSize: 13, color: "var(--text-secondary)" }}>
           アカウントフラグのしきい値
           <select
             aria-label="アカウントフラグのしきい値"
+            disabled={policyBusy}
             value={policy.account_threshold}
-            onChange={(e) => void savePolicy(Number(e.target.value), (policy.sensitive_mode as "fold" | "show" | "hide") || "fold")}
+            onChange={(e) => void savePolicy({ ...policy, account_threshold: Number(e.target.value) })}
             style={{ ...inputStyle, background: "var(--black)", marginTop: 4 }}
           >
             {[1, 2, 3, 4, 5, 10].map((n) => (
@@ -249,11 +290,12 @@ function ModerationSettings() {
           </select>
         </label>
         <label style={{ fontSize: 13, color: "var(--text-secondary)" }}>
-          センシティブフラグの扱い
+          センシティブフラグ・自動判定の扱い
           <select
-            aria-label="センシティブフラグの扱い"
+            aria-label="センシティブフラグ・自動判定の扱い"
+            disabled={policyBusy}
             value={policy.sensitive_mode}
-            onChange={(e) => void savePolicy(policy.account_threshold, e.target.value as "fold" | "show" | "hide")}
+            onChange={(e) => void savePolicy({ ...policy, sensitive_mode: e.target.value })}
             style={{ ...inputStyle, background: "var(--black)", marginTop: 4 }}
           >
             <option value="fold">折りたたんで表示</option>
@@ -263,26 +305,101 @@ function ModerationSettings() {
         </label>
       </div>
 
-      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+      <strong style={{ fontSize: 15 }}>画像自動モデレーション(この端末・オフライン)</strong>
+      <p style={{ ...muted, marginTop: 4, marginBottom: 8 }}>
+        公開投稿の添付画像・アバター・ヘッダー画像のみを端末内でローカル判定します(DM の添付には適用されません)。
+      </p>
+      <div style={{ display: "grid", gap: 8, marginBottom: 16 }}>
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, fontSize: 14 }}>
+          <span>
+            AI 画像安全判定 (image-safety-classifier-xs)
+            <span style={{ display: "block", fontSize: 12, color: "var(--text-secondary)" }}>
+              同梱 ONNX モデルで NSFL / NSFW 画像を自動検出し、上の表示方針に従って扱います
+            </span>
+          </span>
+          <Toggle
+            checked={policy.image_safety_enabled}
+            disabled={policyBusy}
+            label="AI 画像安全判定の切り替え"
+            onChange={(next) => void savePolicy({ ...policy, image_safety_enabled: next })}
+          />
+        </div>
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, fontSize: 14 }}>
+          <span>
+            PDQ 知覚ハッシュ ブラックリスト照合
+            <span style={{ display: "block", fontSize: 12, color: "var(--text-secondary)" }}>
+              自分・購読中の ModList に含まれる PDQ ハッシュに類似する画像を自動遮断します
+            </span>
+          </span>
+          <Toggle
+            checked={policy.pdq_enabled}
+            disabled={policyBusy}
+            label="PDQ ブラックリスト照合の切り替え"
+            onChange={(next) => void savePolicy({ ...policy, pdq_enabled: next })}
+          />
+        </div>
+        {policy.pdq_enabled && (
+          <label style={{ fontSize: 13, color: "var(--text-secondary)" }}>
+            PDQ 一致しきい値(ハミング距離: 小さいほど厳格)
+            <select
+              aria-label="PDQ 一致しきい値"
+              disabled={policyBusy}
+              value={policy.pdq_threshold}
+              onChange={(e) => void savePolicy({ ...policy, pdq_threshold: Number(e.target.value) })}
+              style={{ ...inputStyle, background: "var(--black)", marginTop: 4 }}
+            >
+              {!pdqPresets.includes(policy.pdq_threshold) && (
+                <option value={policy.pdq_threshold}>{policy.pdq_threshold} (カスタム)</option>
+              )}
+              <option value={16}>16 (厳格・ほぼ同一画像のみ)</option>
+              <option value={24}>24 (やや厳格)</option>
+              <option value={31}>31 (推奨・既定)</option>
+              <option value={40}>40 (広め)</option>
+              <option value={48}>48 (非常に広め)</option>
+            </select>
+          </label>
+        )}
+      </div>
+
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
         <strong style={{ fontSize: 15 }}>自分の ModList</strong>
-        <Button
-          variant="secondary"
-          disabled={busy}
-          style={{ height: 30, fontSize: 12 }}
-          onClick={() => void run(() => syncModListsNow(), "ModList を同期しました")}
-        >
-          今すぐ同期
-        </Button>
+        <div style={{ display: "flex", gap: 6 }}>
+          {me?.account && (
+            <Button
+              variant="secondary"
+              disabled={busy}
+              style={{ height: 30, fontSize: 12 }}
+              onClick={() => {
+                const link = `kamelio://modlist?a=${me.account}`;
+                void navigator.clipboard
+                  .writeText(link)
+                  .then(() => showToast("ModList 共有リンクをコピーしました"))
+                  .catch(() => showToast("クリップボードへのコピーに失敗しました"));
+              }}
+            >
+              共有リンクをコピー
+            </Button>
+          )}
+          <Button
+            variant="secondary"
+            disabled={busy}
+            style={{ height: 30, fontSize: 12 }}
+            onClick={() => void run(() => syncModListsNow(), "ModList を同期しました")}
+          >
+            今すぐ同期
+          </Button>
+        </div>
       </div>
       <div style={{ ...muted, marginTop: 4 }}>
         バージョン {own?.seq ?? 0}{own?.pending_publish ? "・公開処理中" : ""}{own && own.published_seq < own.seq ? "・未公開の変更あり" : ""}
       </div>
-      <div style={{ display: "grid", gridTemplateColumns: "130px 1fr auto", gap: 8, marginTop: 8 }}>
-        <select aria-label="対象の種類" value={targetKind} onChange={(e) => setTargetKind(e.target.value as "account" | "post")} style={{ ...inputStyle, background: "var(--black)" }}>
+      <div style={{ display: "grid", gridTemplateColumns: "140px 1fr auto", gap: 8, marginTop: 8 }}>
+        <select aria-label="対象の種類" value={targetKind} onChange={(e) => setTargetKind(e.target.value as "account" | "post" | "pdq")} style={{ ...inputStyle, background: "var(--black)" }}>
           <option value="account">アカウント</option>
           <option value="post">投稿</option>
+          <option value="pdq">PDQ 画像</option>
         </select>
-        <input aria-label="対象 ID" value={targetId} onChange={(e) => setTargetId(e.target.value)} placeholder="64 文字の 16 進 ID" style={inputStyle} />
+        <input aria-label="対象 ID" value={targetId} onChange={(e) => setTargetId(e.target.value)} placeholder={targetKind === "pdq" ? "64 文字の PDQ ハッシュ (16 進)" : "64 文字の 16 進 ID"} style={inputStyle} />
         <Button disabled={busy || !validHex(targetId)} onClick={() => setConfirmAdd(true)}>追加</Button>
       </div>
       {confirmAdd && validHex(targetId) && (
@@ -307,7 +424,7 @@ function ModerationSettings() {
       <div style={{ marginTop: 10, display: "grid", gap: 6 }}>
         {(own?.targets ?? []).length === 0 ? <div style={muted}>対象はまだありません</div> : own?.targets.map((t) => (
           <div key={`${t.kind}:${t.id}`} style={{ display: "flex", alignItems: "center", gap: 8, padding: "7px 0", borderBottom: "1px solid var(--border)" }}>
-            <span style={{ color: "var(--text-secondary)", fontSize: 13, width: 76, flexShrink: 0 }}>{t.kind === "account" ? "アカウント" : "投稿"}</span>
+            <span style={{ color: "var(--text-secondary)", fontSize: 13, width: 76, flexShrink: 0 }}>{kindLabel(t.kind)}</span>
             <div style={{ flex: 1, minWidth: 0 }}>
               {t.name && <div className="truncate" style={{ fontWeight: 700, fontSize: 13 }}>{t.name}</div>}
               <code className="truncate" style={{ display: "block", fontSize: 12, color: t.name ? "var(--text-secondary)" : "inherit" }}>{t.id}</code>
@@ -319,13 +436,19 @@ function ModerationSettings() {
 
       <strong style={{ display: "block", fontSize: 15, marginTop: 18 }}>購読している ModList</strong>
       <div style={{ display: "grid", gridTemplateColumns: "1fr auto", gap: 8, marginTop: 8 }}>
-        <input aria-label="購読するアカウント ID" value={subInput} onChange={(e) => setSubInput(e.target.value)} placeholder="アカウント ID(64 文字の 16 進)" style={inputStyle} />
+        <input
+          aria-label="購読するアカウント ID または共有リンク"
+          value={subInput}
+          onChange={(e) => setSubInput(e.target.value)}
+          placeholder="アカウント ID または kamelio://modlist?a=…"
+          style={inputStyle}
+        />
         <Button
-          disabled={busy || !validHex(subInput) || subs.length >= 32}
+          disabled={busy || !parsedSubAccount || subs.length >= 32}
           onClick={() =>
             void run(async () => {
-              const id = subInput.trim().toLowerCase();
-              await subscribeModList(id);
+              if (!parsedSubAccount) return;
+              await subscribeModList(parsedSubAccount);
               setSubInput("");
               await syncModListsNow().catch(() => {});
             }, "購読を追加しました")
@@ -359,7 +482,7 @@ function ModerationSettings() {
                 <div style={{ marginTop: 8, padding: "8px 10px", backgroundColor: "var(--surface)", borderRadius: 8, display: "grid", gap: 4 }}>
                   {x.targets.map((t) => (
                     <div key={`${t.kind}:${t.id}`} style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12 }}>
-                      <span style={{ color: "var(--text-secondary)", width: 64, flexShrink: 0 }}>{t.kind === "account" ? "アカウント" : "投稿"}</span>
+                      <span style={{ color: "var(--text-secondary)", width: 64, flexShrink: 0 }}>{kindLabel(t.kind)}</span>
                       <span className="truncate" style={{ flex: 1 }}>
                         {t.name ? `${t.name} (${t.id.slice(0, 8)}…)` : t.id}
                       </span>
@@ -430,6 +553,10 @@ export function SettingsScreen() {
   const me = useUiStore((s) => s.me);
   const refreshMe = useUiStore((s) => s.refreshMe);
   const navigate = useNavigate();
+  const [params, setParams] = useSearchParams();
+  const tabRaw = params.get("tab");
+  const tab: "general" | "moderation" | "network" | "security" =
+    tabRaw === "moderation" || tabRaw === "network" || tabRaw === "security" ? tabRaw : "general";
 
   const [commMode, setCommModeState] = React.useState<TorMode>("standard");
 
@@ -473,7 +600,7 @@ export function SettingsScreen() {
       showToast(friendlyError(e));
     }
   };
-  // フォロー中・フォロワー一覧の公開(既定でオフ・プライバシー保護)。
+  // フォロー中・フォロワー一覧の公開(既定でオン。公開プロフィールを出しているときだけ実際に公開される)。
   const [publishFollows, setPublishFollowsState] = React.useState({ following: false, followers: false });
   const [publishFollowsBusy, setPublishFollowsBusy] = React.useState(false);
   React.useEffect(() => {
@@ -807,7 +934,32 @@ export function SettingsScreen() {
   return (
     <div>
       <ScreenHeader title="設定" />
+      <div role="tablist" style={{ display: "flex", borderBottom: "1px solid var(--border)" }}>
+        {(
+          [
+            ["general", "一般"],
+            ["moderation", "モデレーション"],
+            ["network", "ネットワーク"],
+            ["security", "セキュリティ"],
+          ] as const
+        ).map(([key, label]) => (
+          <button
+            key={key}
+            role="tab"
+            aria-selected={tab === key}
+            onClick={() => setParams(key === "general" ? {} : { tab: key }, { replace: true })}
+            className="row-hover"
+            style={{ flex: 1, background: "none", border: "none", padding: "14px 0", fontSize: 14, fontWeight: tab === key ? 700 : 500, color: tab === key ? "var(--text-primary)" : "var(--text-secondary)", cursor: "pointer", position: "relative", whiteSpace: "nowrap" }}
+          >
+            {label}
+            {tab === key && (
+              <span style={{ position: "absolute", bottom: 0, left: "50%", transform: "translateX(-50%)", width: 56, height: 4, borderRadius: 2, backgroundColor: "var(--blue)" }} />
+            )}
+          </button>
+        ))}
+      </div>
 
+      <div style={{ display: tab === "general" ? undefined : "none" }}>
       <Section icon="profile" title="アカウント">
         <p style={muted}>
           この端末に追加されているアカウントです。切り替えにはパスワードが必要です。
@@ -982,9 +1134,13 @@ export function SettingsScreen() {
       {/* web 版ではアプリの更新セクションが出ないので、デスクトップ版の案内をここに出す
           (マニフェストが無ければ DesktopDownloadLink 自身が何も描画しない) */}
       <DesktopDownloadLink />
+      </div>
 
-      <ModerationSettings />
+      <div style={{ display: tab === "moderation" ? undefined : "none" }}>
+        <ModerationSettings />
+      </div>
 
+      <div style={{ display: tab === "network" ? undefined : "none" }}>
       <Section icon="devices" title="ノード">
         <p style={muted}>
           メッセージの預け入れ・受け取りに使うノードです(host:port または .onion)。
@@ -1098,6 +1254,9 @@ export function SettingsScreen() {
         )}
       </Section>
 
+      </div>
+
+      <div style={{ display: tab === "general" ? undefined : "none" }}>
       <Section icon="profile" title="公開プロフィール">
         <p style={muted}>
           表示名・自己紹介・アイコンを公開すると、あなたのアカウント ID を知る相手が、ノード経由であなたを
@@ -1171,9 +1330,9 @@ export function SettingsScreen() {
             />
           </div>
           <p style={muted}>
-            既定ではオフ(非公開)です。オンにすると、他の利用者があなたのプロフィール画面から
-            フォロー中のアカウント一覧(最大 512 件)を見られるようになります。プライバシーを重視する場合は
-            オフのままにしてください。
+            既定でオン(公開)です。他の利用者があなたのプロフィール画面から
+            フォロー中のアカウント一覧(最大 512 件)を見られるようになります。公開したくない場合は
+            オフにしてください。
           </p>
         </div>
         <div style={{ marginTop: 20, borderTop: "1px solid var(--border)", paddingTop: 16 }}>
@@ -1187,7 +1346,7 @@ export function SettingsScreen() {
             />
           </div>
           <p style={muted}>
-            既定ではオフ(非公開)です。オンにすると、あなたが把握しているフォロワーの一覧(最大 512 件)を
+            既定でオン(公開)です。あなたが把握しているフォロワーの一覧(最大 512 件)を
             プロフィール画面で公開します。オフにすると非公開に戻ります。
           </p>
         </div>
@@ -1230,6 +1389,9 @@ export function SettingsScreen() {
         </p>
       </Section>
 
+      </div>
+
+      <div style={{ display: tab === "network" ? undefined : "none" }}>
       <Section icon="shield" title="通信モード">
         <div role="radiogroup" aria-label="通信モード">
           {runtime() === "web" && (
@@ -1300,15 +1462,9 @@ export function SettingsScreen() {
         )}
       </Section>
 
-      <VerificationSection />
+      </div>
 
-      <DevicesSection />
-
-      <RecoverySection />
-
-      <MuteSection />
-      <BlockedSection />
-
+      <div style={{ display: tab === "security" ? undefined : "none" }}>
       <Section icon="lock" title="ロック">
         <p style={muted}>
           アプリをロックすると、鍵はメモリから消去されます。再開するにはパスワードが必要です。
@@ -1356,6 +1512,20 @@ export function SettingsScreen() {
         </div>
       </Section>
 
+      <VerificationSection />
+
+      <DevicesSection />
+
+      <RecoverySection />
+      </div>
+
+      <div style={{ display: tab === "moderation" ? undefined : "none" }}>
+      <MuteSection />
+      <BlockedSection />
+      </div>
+
+
+      <div style={{ display: tab === "security" ? undefined : "none" }}>
       <Section icon="shield" title="使用している暗号方式">
         <dl style={{ margin: 0 }}>
           {[
@@ -1371,6 +1541,7 @@ export function SettingsScreen() {
           ))}
         </dl>
       </Section>
+      </div>
 
       <div
         style={{
@@ -1419,12 +1590,14 @@ function MuteSection() {
   const bumpFeed = useUiStore((s) => s.bumpFeed);
   const [words, setWords] = React.useState<string[]>([]);
   const [accounts, setAccounts] = React.useState<{ account: string; name: string }[]>([]);
+  const [threads, setThreads] = React.useState<string[]>([]);
   const [draft, setDraft] = React.useState("");
   const reload = React.useCallback(() => {
     getMutes()
       .then((m) => {
         setWords(m.words);
         setAccounts(m.accounts);
+        setThreads(m.threads ?? []);
       })
       .catch(logFailure("getMutes"));
   }, []);
@@ -1454,6 +1627,16 @@ function MuteSection() {
     try {
       await muteAccount(account, false);
       showToast("ミュートを解除しました");
+      bumpFeed();
+      reload();
+    } catch (e) {
+      showToast(friendlyError(e));
+    }
+  };
+  const unmuteThread = async (postKey: string) => {
+    try {
+      await muteThread(postKey, false);
+      showToast("スレッドのミュートを解除しました");
       bumpFeed();
       reload();
     } catch (e) {
@@ -1515,6 +1698,19 @@ function MuteSection() {
             </Button>
           </div>
         ))
+      )}
+      {threads.length > 0 && (
+        <div style={{ marginTop: 14 }}>
+          <strong style={{ display: "block", fontSize: 14, marginBottom: 6 }}>ミュート中のスレッド ({threads.length})</strong>
+          {threads.map((k) => (
+            <div key={k} style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, padding: "6px 0", borderBottom: "1px solid var(--border)" }}>
+              <code className="truncate" style={{ fontSize: 12, color: "var(--text-secondary)" }}>{k}</code>
+              <Button variant="secondary" style={{ height: 30, fontSize: 12 }} onClick={() => void unmuteThread(k)}>
+                解除
+              </Button>
+            </div>
+          ))}
+        </div>
       )}
     </Section>
   );

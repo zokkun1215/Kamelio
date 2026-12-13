@@ -111,6 +111,8 @@ export function ComposeModal() {
   const [focus, setFocus] = React.useState(0);
   // 添付(送れる大きさに整えたデータ URL)。最初の投稿に付ける。投稿時にアップロードする。
   const [media, setMedia] = React.useState<string[]>([]);
+  const [mediaAlts, setMediaAlts] = React.useState<string[]>([]);
+  const [editingAlt, setEditingAlt] = React.useState<number | null>(null);
   const [mentions, setMentions] = React.useState<UserHit[]>([]);
   const [picking, setPicking] = React.useState(false);
   // スレッドの途中で失敗したとき、投稿できた最後の投稿のキー(やり直しはその続きから。
@@ -173,6 +175,7 @@ export function ComposeModal() {
       try {
         const url = await prepareMedia(f);
         setMedia((xs) => (xs.length < MAX_MEDIA ? [...xs, url] : xs));
+        setMediaAlts((xs) => (xs.length < MAX_MEDIA ? [...xs, ""] : xs));
       } catch (e) {
         showToast(friendlyError(e, "このファイルは添付できません"));
       }
@@ -213,6 +216,7 @@ export function ComposeModal() {
       setPosting("post");
       for (let i = 0; i < parts.length; i++) {
         const p = await publishPost(parts[i].trim(), i === 0 ? refs : [], {
+          altTexts: i === 0 ? mediaAlts.slice(0, refs.length) : undefined,
           replyTo: prev,
           quoteOf: fresh && i === 0 ? quote?.key : undefined,
           // 本文から「@名前」を消した相手はメンションから外す(本文に無い相手に通知しない)。
@@ -244,6 +248,8 @@ export function ComposeModal() {
         setParts((ps) => ps.slice(done));
         setContinueFrom(prev ?? null);
         setMedia([]);
+        setMediaAlts([]);
+        setEditingAlt(null);
         setMentions([]);
         setPollEnabled(false);
         setPollOptions(["", ""]);
@@ -409,21 +415,77 @@ export function ComposeModal() {
                   <MentionPicker onPick={pickMention} onClose={() => setPicking(false)} exclude={mentions.map((m) => m.account)} />
                 )}
                 {i === 0 && media.length > 0 && (
-                  <div style={{ display: "grid", gridTemplateColumns: `repeat(${Math.min(media.length, 2)}, minmax(0, 1fr))`, gap: 8, marginTop: 8 }}>
-                    {media.map((src, j) => (
-                      <div key={j} style={{ position: "relative", borderRadius: 16, overflow: "hidden", height: media.length === 1 ? 280 : 140 }}>
-                        <MediaPreview src={src} />
-                        <button
-                          type="button"
-                          aria-label="添付を外す"
+                  <div style={{ display: "grid", gap: 8, marginTop: 8 }}>
+                    <div style={{ display: "grid", gridTemplateColumns: `repeat(${Math.min(media.length, 2)}, minmax(0, 1fr))`, gap: 8 }}>
+                      {media.map((src, j) => (
+                        <div key={j} style={{ position: "relative", borderRadius: 16, overflow: "hidden", height: media.length === 1 ? 280 : 140 }}>
+                          <MediaPreview src={src} />
+                          <button
+                            type="button"
+                            aria-label="添付を外す"
+                            disabled={!!posting}
+                            onClick={() => {
+                              setMedia((xs) => xs.filter((_, k) => k !== j));
+                              setMediaAlts((xs) => xs.filter((_, k) => k !== j));
+                              setEditingAlt((cur) => (cur === j ? null : cur !== null && cur > j ? cur - 1 : cur));
+                            }}
+                            style={{ position: "absolute", top: 6, left: 6, background: "rgba(15,20,25,0.75)", border: "none", borderRadius: 999, padding: 6, color: "#fff", cursor: "pointer", display: "flex" }}
+                          >
+                            <Icon name="close" size={16} />
+                          </button>
+                          {!src.startsWith("data:video/") && (
+                            <button
+                              type="button"
+                              aria-label={`画像 ${j + 1} の代替テキスト(ALT)を編集`}
+                              disabled={!!posting}
+                              onClick={() => setEditingAlt((cur) => (cur === j ? null : j))}
+                              style={{
+                                position: "absolute",
+                                bottom: 6,
+                                left: 6,
+                                background: mediaAlts[j]?.trim() ? "var(--blue)" : "rgba(15,20,25,0.78)",
+                                border: "none",
+                                borderRadius: 6,
+                                padding: "3px 8px",
+                                color: "#fff",
+                                fontSize: 11,
+                                fontWeight: 700,
+                                cursor: "pointer",
+                              }}
+                            >
+                              {mediaAlts[j]?.trim() ? "ALT ✓" : "+ ALT"}
+                            </button>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                    {editingAlt !== null && editingAlt < media.length && (
+                      <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                        <input
+                          aria-label={`画像 ${editingAlt + 1} の代替テキスト`}
+                          value={mediaAlts[editingAlt] ?? ""}
                           disabled={!!posting}
-                          onClick={() => setMedia((xs) => xs.filter((_, k) => k !== j))}
-                          style={{ position: "absolute", top: 6, left: 6, background: "rgba(15,20,25,0.75)", border: "none", borderRadius: 999, padding: 6, color: "#fff", cursor: "pointer", display: "flex" }}
-                        >
-                          <Icon name="close" size={16} />
-                        </button>
+                          onChange={(e) => {
+                            const val = e.target.value.slice(0, 200);
+                            setMediaAlts((xs) => xs.map((v, k) => (k === editingAlt ? val : v)));
+                          }}
+                          placeholder={`画像 ${editingAlt + 1} の説明文 (ALT・最大 200 文字)`}
+                          style={{
+                            flex: 1,
+                            padding: "8px 10px",
+                            borderRadius: 8,
+                            border: "1px solid var(--border)",
+                            background: "none",
+                            color: "var(--text-primary)",
+                            fontSize: 13,
+                            outline: "none",
+                          }}
+                        />
+                        <Button variant="secondary" style={{ height: 32, fontSize: 12 }} onClick={() => setEditingAlt(null)}>
+                          完了
+                        </Button>
                       </div>
-                    ))}
+                    )}
                   </div>
                 )}
                 {i === 0 && quote && continueFrom === null && <QuotedPost post={quote} />}

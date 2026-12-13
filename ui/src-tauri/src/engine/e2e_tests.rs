@@ -149,6 +149,96 @@ fn link_device_account(a: &Dev, j: &Dev) {
     publish_identity_core(&j.state, None).unwrap();
 }
 
+/// 中間者が端末情報の暗号鍵(ikx/pq)だけを差し替えたリンクは、検証コードが
+/// 一致していても新しい端末の側で拒否される。差し替えを通すと、承認は有効なまま
+/// 連絡先がこの端末宛ての暗号を攻撃者の鍵で始める(DM が読まれる)。
+#[test]
+fn e2e_link_with_substituted_encryption_keys_is_rejected() {
+    let node = start_node();
+    let a = device("la", &node);
+    let j = device("lj", &node);
+    let a_hex = create_account(&a, &node, "Alice");
+    let _ = a_hex;
+    let code = devices::link_join_start_core(&j.state).unwrap();
+    devices::link_accept_start_core(&a.state, code).unwrap();
+    let mut verified = false;
+    for _ in 0..20 {
+        let js = devices::link_join_poll_core(&j.state).unwrap();
+        let as_ = devices::link_accept_poll_core(&a.state).unwrap();
+        if js.phase == "verify" && as_.phase == "verify" {
+            assert_eq!(js.code, as_.code);
+            verified = true;
+            break;
+        }
+    }
+    assert!(verified);
+    // 中間者のなりすまし結果を再現する: 承認側が受け取った暗号鍵を攻撃者のものに
+    // 差し替える(検証コードは署名鍵だけを束縛するので、両画面の一致は変わらない)。
+    {
+        let mut g = a.state.link_accept.lock().unwrap();
+        let st = g.as_mut().unwrap();
+        st.ikx = [7u8; 32];
+        st.pq = vec![9u8; kamelio_crypto::mlkem::EK_LEN];
+    }
+    devices::link_accept_confirm_core(&a.state).unwrap();
+    let mut ready = false;
+    for _ in 0..20 {
+        if devices::link_join_poll_core(&j.state).unwrap().phase == "ready" {
+            ready = true;
+            break;
+        }
+    }
+    assert!(ready, "転送自体は届く(暗号チャネルは正しい)");
+    // 仕上げで拒否される(以前は差し替えを検出できずアカウントが作られた)。
+    let err = devices::link_join_finish_core(&j.state, PASSWORD.into())
+        .expect_err("差し替えられた承認は拒否される");
+    assert_eq!(err, "bad link");
+    // アカウントは作られていない。
+    assert!(j.state.client.lock().unwrap().is_none());
+}
+
+/// 片方の端末でのプロフィール編集が、もう片方の端末の自動再公開で巻き戻らない。
+/// 以前は自動再公開が常に手元の古い表示名で出し直し、編集が消えた。
+#[test]
+fn e2e_profile_edit_survives_other_devices_republish() {
+    let node = start_node();
+    let a = device("pa", &node);
+    let b = device("pb", &node);
+    let a_hex = create_account(&a, &node, "Alice");
+    link_device_account(&a, &b);
+
+    // A で表示名を編集して公開する。
+    publish_identity_core(
+        &a.state,
+        Some(ProfileInput {
+            name: "Alice 2".into(),
+            bio: "新しい自己紹介".into(),
+            avatar: None,
+        }),
+    )
+    .unwrap();
+
+    // B が自動再公開する(入力なし = 手元の値の出し直し)。
+    publish_identity_core(&b.state, None).unwrap();
+
+    // ノード上のプロフィールは A の編集を保っている(巻き戻らない)。
+    let acc = hex_to_account(&a_hex).unwrap();
+    let (v, raw) = {
+        let mut conn = kamelio_net::NodeClient::connect(&node).unwrap();
+        conn.get_object(kamelio_net::protocol::objkind::PROFILE, &acc)
+            .unwrap()
+            .expect("プロフィールがある")
+    };
+    let _ = v;
+    let prof = kamelio_core::objects::SignedObject::<kamelio_core::objects::Profile>::decode_envelope(&raw)
+        .unwrap();
+    assert_eq!(prof.payload.display_name, "Alice 2", "編集が巻き戻らない");
+    assert_eq!(prof.payload.bio, "新しい自己紹介");
+    // B の手元の状態も新しい編集に揃う。
+    let d = b.state.app_data.lock().unwrap();
+    assert_eq!(d.profile_name, "Alice 2");
+}
+
 /// 招待 → 承認 → 最初のシード配布まで済んだ 2 人のグループを作る。
 fn accepted_group(a: &Dev, b: &Dev, b_hex: &str) -> ([u8; 32], String) {
     let gid = with_client(&a.state, |c| Ok(c.create_group())).unwrap();
@@ -750,14 +840,26 @@ fn e2e_notices_followers_delete_and_pin() {
         let info = social::post_info(&d, &post, &a_hex, &agg);
         assert_eq!(info.like_count, 1);
         assert_eq!(info.reply_count, 1);
+        // 手元の集計でも、引用は元の投稿のリポスト数に入らない。
+        assert_eq!(info.repost_count, 0, "引用はリポスト数に入らない");
         // 連絡先でない相手の名前も出る(通知で確かめたときにプロフィールを読む)。
         assert_eq!(social::identity_of(&d, &b_hex, &a_hex).0, "Bob");
     }
     // ノードの反応の数(誰の手元にも無い反応も数える)と、本文の検索。
+    // 引用リポストは元の投稿のリポスト数に入らない(批判の引用で数が増えるのは誤り)。
     let counts = social::reaction_counts_core(&b.state, std::slice::from_ref(&key)).unwrap();
     assert_eq!(
         (counts[0].likes, counts[0].reposts, counts[0].replies),
-        (1, 1, 1)
+        (1, 0, 1),
+        "引用はリポスト数に入らない"
+    );
+    // 本文の無い素のリポストは従来どおり数える。
+    social::react_post_core(&b.state, key.clone(), "repost".into()).unwrap();
+    let counts = social::reaction_counts_core(&b.state, std::slice::from_ref(&key)).unwrap();
+    assert_eq!(
+        (counts[0].likes, counts[0].reposts, counts[0].replies),
+        (1, 1, 1),
+        "素のリポストは数える"
     );
     social::publish_post_core(&a.state, "今日の #kamelio テスト", Vec::new()).unwrap();
     let hits = social::search_public_core(&b.state, "#KAMELIO", None).unwrap();
@@ -2015,6 +2117,115 @@ fn e2e_os_notifications_evaluate_mute_and_body_at_drain() {
     assert!(shown[0].body.contains("三番目の秘密"), "{}", shown[0].body);
 }
 
+/// タイマー変更の通知(dm_disappear)は OS 通知に出さない — 反復の変更で
+/// OS 通知を連打される嫌がらせの経路を断つ(アプリ内の一覧には出る)。
+#[test]
+fn dm_disappear_notif_never_reaches_os_notifications() {
+    let node = start_node();
+    let a = device("nosd", &node);
+    let _a_hex = create_account(&a, &node, "Alice");
+    let peer = "bb".repeat(32);
+    let now_ts = now();
+    with_app_data(&a.state, |d| {
+        d.notifications.push(Notif {
+            id: format!("dmsec:{peer}"),
+            kind: "dm_disappear".into(),
+            actor_hex: peer.clone(),
+            post_key: String::new(),
+            text: "86400".into(),
+            at: now_ts,
+            event_at: 0,
+        });
+    })
+    .unwrap();
+    crate::engine::collect_os_notifications(&a.state, 0);
+    assert!(
+        crate::engine::drain_os_notifications(&a.state).is_empty(),
+        "dm_disappear は OS 通知に出さない"
+    );
+    // アプリ内の通知一覧には残る(利用者は変更に気付ける)。
+    assert!(a
+        .state
+        .app_data
+        .lock()
+        .unwrap()
+        .notifications
+        .iter()
+        .any(|n| n.kind == "dm_disappear"));
+}
+
+/// 初回同期や復元でまとめて届く過去の反応は OS 通知に出さず(event_at が古いもの)、
+/// 新しいものでも閾値以上まとまるときは集約の 1 件にする。
+#[test]
+fn e2e_os_notifications_suppress_stale_and_coalesce_bursts() {
+    let node = start_node();
+    let a = device("osage", &node);
+    let a_hex = create_account(&a, &node, "Alice");
+    let _ = a_hex;
+    let now_ts = now();
+    let notif = |id: &str, kind: &str, event_at: u64| Notif {
+        id: id.into(),
+        kind: kind.into(),
+        actor_hex: "aa".repeat(32),
+        post_key: String::new(),
+        text: "本文".into(),
+        at: now_ts,
+        event_at,
+    };
+    let queue = |state: &AppState, items: Vec<Notif>| {
+        state.os_notifs.lock().unwrap().extend(items);
+    };
+
+    // 古い出来事(event_at が 24h より前)は drain しても出ない。時刻不明(0)は従来どおり出る。
+    queue(
+        &a.state,
+        vec![
+            notif("old1", "like", now_ts - 48 * 3600),
+            notif("old2", "reply", now_ts - 25 * 3600),
+        ],
+    );
+    assert!(
+        drain_os_notifications(&a.state).is_empty(),
+        "古い出来事は OS 通知に出さない"
+    );
+    queue(&a.state, vec![notif("unknown-age", "follow", 0)]);
+    assert_eq!(
+        drain_os_notifications(&a.state).len(),
+        1,
+        "時刻不明は従来どおり出す"
+    );
+
+    // 新しいものが閾値(4)未満なら個別に出る。
+    queue(
+        &a.state,
+        vec![
+            notif("f1", "like", now_ts - 60),
+            notif("f2", "like", now_ts - 30),
+        ],
+    );
+    assert_eq!(drain_os_notifications(&a.state).len(), 2);
+
+    // 閾値以上まとまると集約の 1 件になり、種類ごとの件数が本文に入る。
+    queue(
+        &a.state,
+        vec![
+            notif("b1", "like", now_ts),
+            notif("b2", "like", now_ts),
+            notif("b3", "like", now_ts),
+            notif("b4", "reply", now_ts),
+        ],
+    );
+    let digested = drain_os_notifications(&a.state);
+    assert_eq!(digested.len(), 1, "まとまった分は集約の 1 件");
+    assert_eq!(digested[0].id, "digest");
+    assert!(
+        digested[0].body.contains("いいね 3 件") && digested[0].body.contains("返信 1 件"),
+        "kind ごとの件数を載せる: {}",
+        digested[0].body
+    );
+}
+
+
 /// 既読送信を切る setter は、次の poll を待たずその viewer の pending を即時に捨てる。
 #[test]
 fn read_receipts_off_discards_pending_immediately_via_setter() {
@@ -2260,6 +2471,7 @@ fn read_receipt_meta_reports_not_sendable_when_nodes_disappear_in_race() {
             wm: Some(42),
             ..Default::default()
         },
+        None,
         SendPolicy::ReadReceipt,
         || {
             with_app_data(&a.state, |d| d.nodes.clear()).unwrap();
@@ -2595,6 +2807,7 @@ fn pending_link_transfer_master_survives_secret_cbor_roundtrip() {
         node: "127.0.0.1:1".into(),
         master: Zeroizing::new(master),
         blob: vec![1, 2, 3, 4],
+        extra_blobs: Vec::new(),
         device_hex: "aa".repeat(16),
         started: 10,
         last_attempt: 20,
@@ -3039,6 +3252,44 @@ fn reactions_converge_across_linked_devices() {
     let tl_j = fetch_timeline_core(&j.state).unwrap();
     let seen = tl_j.iter().find(|p| p.key == key).expect("J に投稿が届く");
     assert!(seen.liked, "付け直しも端末をまたいで収束する");
+}
+
+/// 引用リポストは端末間同期で自分の「リポストした」状態に化けない。
+/// merge_own_reaction_ops が引用の rp: を操作として拾うと、別端末でリポスト数と
+/// ボタンの状態が誤っていた。
+#[test]
+fn quotes_do_not_become_reposts_across_linked_devices() {
+    let node = start_node();
+    let a = device("quotelinka", &node);
+    let j = device("quotelinkj", &node);
+    let _a_hex = create_account(&a, &node, "QuoteLink");
+    link_device_account(&a, &j);
+
+    // A の投稿を引用する(本文つきの rp: — 引用)。
+    let post = social::publish_post_core(&a.state, "引用される投稿", vec![]).unwrap();
+    let key = social::cached_key(&post);
+    social::publish_post_core(
+        &a.state,
+        "引用の本文",
+        vec![format!("{}{key}", social::REF_REPOST)],
+    )
+    .unwrap();
+
+    // J への同期の後でも、リポストの操作は記録されず数にも入らない。
+    let tl_j = fetch_timeline_core(&j.state).unwrap();
+    let seen = tl_j.iter().find(|p| p.key == key).expect("J に投稿が届く");
+    assert!(!seen.reposted, "引用はリポストした状態に化けない");
+    assert_eq!(seen.repost_count, 0, "引用はリポスト数に入らない");
+    assert!(
+        !social::reaction_on(&j.state.app_data.lock().unwrap(), &key, false),
+        "リポストの操作として記録されない"
+    );
+
+    // 素のリポストは従来どおり端末間で収束する。
+    social::react_post_core(&a.state, key.clone(), "repost".into()).unwrap();
+    let tl_j = fetch_timeline_core(&j.state).unwrap();
+    let seen = tl_j.iter().find(|p| p.key == key).expect("J に投稿が届く");
+    assert!(seen.reposted, "素のリポストは収束する");
 }
 
 /// リンク済み端末の間で投票が収束し、新しい投票が古い投票を上書きする。
@@ -3713,7 +3964,13 @@ fn e2e_public_following_and_followers_opt_in_and_opt_out() {
         });
     }
 
-    // 既定(オフ): Viewer からはどちらも非公開(None)。
+    // 既定はオン(新しいアカウントは公開する状態で作られる)。
+    {
+        let d = alice.state.app_data.lock().unwrap();
+        assert!(d.publish_following && d.publish_followers, "default is publishing");
+    }
+    // 両方オフにすると Viewer からはどちらも非公開(None)。
+    extras::set_publish_follows_core(&alice.state, false, false, None).unwrap();
     let u0 = social::fetch_user_core(&viewer.state, a_hex.clone()).unwrap();
     assert!(u0.public_following.is_none());
     assert!(u0.public_followers.is_none());
@@ -3739,4 +3996,1039 @@ fn e2e_public_following_and_followers_opt_in_and_opt_out() {
     let u3 = social::fetch_user_core(&viewer.state, a_hex.clone()).unwrap();
     assert!(u3.public_following.is_none());
     assert!(u3.public_followers.is_none());
+}
+
+/// フォロワー一覧の公開を有効にした端末とは別の端末がプロフィール拡張を出し直しても、
+/// 公開設定と一覧が消えないこと(複数端末で片方の設定がもう片方を上書きしない)の確認。
+#[test]
+fn e2e_publish_follows_survives_other_device_republish() {
+    let node = start_node();
+    let alice = device("pfm-alice", &node);
+    let alice2 = device("pfm-alice2", &node);
+    let bob = device("pfm-bob", &node);
+    let viewer = device("pfm-viewer", &node);
+    let a_hex = create_account(&alice, &node, "Alice");
+    let b_hex = create_account(&bob, &node, "Bob");
+    let _v_hex = create_account(&viewer, &node, "Viewer");
+    link_device_account(&alice, &alice2);
+
+    // フォロワー記録はフォロー通知がアカウントの全端末に届くので両端末にある想定。
+    for dev in [&alice, &alice2] {
+        let mut d = dev.state.app_data.lock().unwrap();
+        d.followers.push(extras::Follower {
+            account_hex: b_hex.clone(),
+            name: "Bob".into(),
+            at: now(),
+        });
+    }
+
+    // 端末 A で公開を有効化 → viewer から見える。
+    extras::set_publish_follows_core(&alice.state, true, true, None).unwrap();
+    let u1 = social::fetch_user_core(&viewer.state, a_hex.clone()).unwrap();
+    assert!(u1.public_followers.is_some(), "published on device A");
+
+    // 端末 B(設定が伝わっていない or リンク後に片方だけで変えた状態を再現するため明示的にoff)
+    {
+        let mut d = alice2.state.app_data.lock().unwrap();
+        d.publish_following = false;
+        d.publish_followers = false;
+    }
+    // 端末 B が関係ない変更(ヘッダーではなく再公開)で拡張を出し直す。
+    extras::publish_profile_ext_core(&alice2.state).unwrap();
+
+    // viewer から依然として見えること(端末 B の出し直しで消えない)。
+    let u2 = social::fetch_user_core(&viewer.state, a_hex.clone()).unwrap();
+    let fr = u2.public_followers.as_ref().unwrap_or_else(|| {
+        panic!("republish from device B must not wipe the followers list")
+    });
+    assert_eq!(fr.len(), 1, "content should survive");
+    assert_eq!(fr[0].account, b_hex);
+}
+
+#[test]
+fn e2e_pdq_mod_list_subscription_and_policy_persistence() {
+    let node = start_node();
+    let curator = device("pdq-curator", &node);
+    let viewer = device("pdq-viewer", &node);
+    let curator_hex = create_account(&curator, &node, "Curator");
+    let _viewer_hex = create_account(&viewer, &node, "Viewer");
+
+    let pdq_a = [0x12u8; 32];
+    let pdq_b = [0x34u8; 32];
+    let pdq_a_hex = hex_encode(&pdq_a);
+    let pdq_b_hex = hex_encode(&pdq_b);
+
+    // キュレーターが PDQ ハッシュを ModList に追加・公開する。
+    let changed = moderation::mod_list_update_core(
+        &curator.state,
+        vec![kamelio_core::objects::ModTarget::pdq(pdq_a)],
+        Vec::new(),
+    )
+    .unwrap();
+    assert!(changed);
+
+    // 閲覧者が自分にも PDQ ハッシュを追加し、キュレーターの ModList を購読して同期する。
+    moderation::mod_list_update_core(
+        &viewer.state,
+        vec![kamelio_core::objects::ModTarget::pdq(pdq_b)],
+        Vec::new(),
+    )
+    .unwrap();
+    {
+        let mut d = viewer.state.app_data.lock().unwrap();
+        d.mod_list_subscriptions.push(curator_hex.clone());
+    }
+    let synced = moderation::sync_subscribed_mod_lists(&viewer.state).unwrap();
+    assert!(synced);
+
+    // 自分の分と購読分の PDQ ハッシュが統合されて返る。
+    let hashes = moderation::list_blocked_pdq_hashes_core(&viewer.state);
+    assert_eq!(hashes, vec![pdq_a_hex.clone(), pdq_b_hex.clone()]);
+
+    // 購読分の PDQ ハッシュが Vault CBOR 往復で消えずに復元されること。
+    {
+        let raw = {
+            let d = viewer.state.app_data.lock().unwrap();
+            app_data_to_cbor(&d)
+        };
+        let restored = app_data_from_cbor(&raw);
+        let sub_state = restored
+            .mod_list_states
+            .iter()
+            .find(|l| l.account_hex == curator_hex)
+            .expect("subscribed mod list survives CBOR roundtrip");
+        assert!(
+            sub_state
+                .targets
+                .iter()
+                .any(|(k, id)| k == "pdq" && id == &pdq_a_hex),
+            "subscribed pdq target must survive Vault reload"
+        );
+    }
+
+    // 2 本の巨大な PDQ リストがあっても、他の購読先の account/post は均等配分で守られる。
+    {
+        let mut states = vec![
+            StoredModListState {
+                account_hex: "aa".repeat(32),
+                seq: 1,
+                targets: (0..4096u32)
+                    .map(|i| ("pdq".to_string(), format!("{i:064x}")))
+                    .collect(),
+            },
+            StoredModListState {
+                account_hex: "bb".repeat(32),
+                seq: 1,
+                targets: (0..4096u32)
+                    .map(|i| ("pdq".to_string(), format!("{:064x}", i + 10_000)))
+                    .collect(),
+            },
+            StoredModListState {
+                account_hex: "cc".repeat(32),
+                seq: 1,
+                targets: vec![
+                    ("pdq".to_string(), "11".repeat(32)),
+                    ("post".to_string(), "22".repeat(32)),
+                    ("account".to_string(), "33".repeat(32)),
+                ],
+            },
+        ];
+        moderation::enforce_mod_list_states_budget(&mut states);
+        let total: usize = states.iter().map(|s| s.targets.len()).sum();
+        assert!(total <= MAX_STORED_MOD_LIST_TARGETS_TOTAL);
+        assert_eq!(states[2].targets.len(), 3);
+        assert_eq!(states[2].targets[0].0, "account");
+        assert_eq!(states[2].targets[1].0, "post");
+        assert_eq!(states[2].targets[2].0, "pdq");
+    }
+
+    // キュレーターが PDQ ハッシュを削除して再公開すると、再同期で購読側からも消える。
+    moderation::mod_list_update_core(
+        &curator.state,
+        Vec::new(),
+        vec![kamelio_core::objects::ModTarget::pdq(pdq_a)],
+    )
+    .unwrap();
+    let synced2 = moderation::sync_subscribed_mod_lists(&viewer.state).unwrap();
+    assert!(synced2);
+    let hashes2 = moderation::list_blocked_pdq_hashes_core(&viewer.state);
+    assert_eq!(hashes2, vec![pdq_b_hex]);
+
+    // 画像自動モデレーションのポリシー設定が CBOR 往復で保持される。
+    let mut d = AppData::new();
+    assert!(d.mod_image_safety_enabled);
+    assert!(d.mod_pdq_enabled);
+    assert_eq!(d.mod_pdq_threshold, 31);
+    d.mod_image_safety_enabled = false;
+    d.mod_pdq_enabled = true;
+    d.mod_pdq_threshold = 24;
+    let raw = app_data_to_cbor(&d);
+    let decoded = app_data_from_cbor(&raw);
+    assert!(!decoded.mod_image_safety_enabled);
+    assert!(decoded.mod_pdq_enabled);
+    assert_eq!(decoded.mod_pdq_threshold, 24);
+}
+
+/// フォロー中タイムラインの継続同期: 初回の取り込み後も、著者の新しい投稿が
+/// 複数ラウンドにわたって届き続ける。マルチデバイス著者(リンクした第 2 端末からの
+/// 投稿)も届く。
+#[test]
+fn e2e_following_timeline_continues_across_rounds() {
+    let node = start_node();
+    let a = device("ca", &node);
+    let b = device("cb", &node);
+    let a_hex = create_account(&a, &node, "Alice");
+    let _b_hex = create_account(&b, &node, "Bob");
+    add_contact_core(&b.state, &a_hex).unwrap();
+
+    // ラウンド 1: 最初の投稿が届く。
+    social::publish_post_core(&a.state, "1 つめ", Vec::new()).unwrap();
+    let tl = fetch_timeline_core(&b.state).unwrap();
+    assert!(tl.iter().any(|p| p.body == "1 つめ"), "初回: {:?}", tl.iter().map(|p| p.body.as_str()).collect::<Vec<_>>());
+
+    // ラウンド 2: 追加の投稿が届く(継続)。
+    social::publish_post_core(&a.state, "2 つめ", Vec::new()).unwrap();
+    let tl = fetch_timeline_core(&b.state).unwrap();
+    assert!(tl.iter().any(|p| p.body == "2 つめ"), "2 回目: {:?}", tl.iter().map(|p| p.body.as_str()).collect::<Vec<_>>());
+
+    // ラウンド 3: 空の同期(新着なし)を挟んでも次が届く。
+    let tl = fetch_timeline_core(&b.state).unwrap();
+    assert!(tl.iter().any(|p| p.body == "2 つめ"));
+    social::publish_post_core(&a.state, "3 つめ", Vec::new()).unwrap();
+    let tl = fetch_timeline_core(&b.state).unwrap();
+    assert!(tl.iter().any(|p| p.body == "3 つめ"), "3 回目: {:?}", tl.iter().map(|p| p.body.as_str()).collect::<Vec<_>>());
+
+    // マルチデバイス: 著者が第 2 端末をリンクしてそこから投稿しても届く。
+    let a2 = device("ca2", &node);
+    link_device_account(&a, &a2);
+    social::publish_post_core(&a2.state, "第 2 端末から", Vec::new()).unwrap();
+    // 端末リストのキャッシュ(30 秒)を無効化するためキャッシュをクリアする。
+    a2.state.device_list_cache.lock().unwrap().clear();
+    b.state.device_list_cache.lock().unwrap().clear();
+    let tl = fetch_timeline_core(&b.state).unwrap();
+    assert!(
+        tl.iter().any(|p| p.body == "第 2 端末から"),
+        "マルチデバイス: {:?}",
+        tl.iter().map(|p| p.body.as_str()).collect::<Vec<_>>()
+    );
+}
+
+/// 著者が投稿を消してから新しく投稿しても、フォロワーのタイムラインは進み続ける。
+/// 削除の印は恒久な欠落で配布途中ではない — 新しい投稿でリベースを待つと、
+/// 削除のたびに取り込みが止まりタイムラインが更新されなくなる(実ノードで再現した不具合)。
+#[test]
+fn e2e_following_timeline_continues_after_author_deletes_posts() {
+    let node = start_node();
+    let a = device("da", &node);
+    let b = device("db", &node);
+    let a_hex = create_account(&a, &node, "Alice");
+    let _b_hex = create_account(&b, &node, "Bob");
+    add_contact_core(&b.state, &a_hex).unwrap();
+
+    // 3 件投稿してフォロワーに全部届ける。
+    social::publish_post_core(&a.state, "1 件め", Vec::new()).unwrap();
+    social::publish_post_core(&a.state, "消す投稿", Vec::new()).unwrap();
+    social::publish_post_core(&a.state, "3 件め", Vec::new()).unwrap();
+    let tl = fetch_timeline_core(&b.state).unwrap();
+    assert!(tl.iter().any(|p| p.body == "消す投稿"));
+
+    // 著者が真ん中の投稿を消す(ノードには削除の印が残り、連鎖に永久の欠落ができる)。
+    let key = social::timeline_view(&a.state, &a_hex)
+        .unwrap()
+        .iter()
+        .find(|p| p.body == "消す投稿")
+        .map(|p| p.key.clone())
+        .expect("消す投稿のキー");
+    extras::delete_post_core(&a.state, key).unwrap();
+
+    // 削除の直後に新しい投稿(鮮度は高い — 待機の対象になりうる)。
+    social::publish_post_core(&a.state, "削除のあとの投稿", Vec::new()).unwrap();
+    let tl = fetch_timeline_core(&b.state).unwrap();
+    assert!(
+        tl.iter().any(|p| p.body == "削除のあとの投稿"),
+        "削除をまたいで新着が届く: {:?}",
+        tl.iter().map(|p| p.body.as_str()).collect::<Vec<_>>()
+    );
+    // 削除された投稿はフォロワー側でも消える(著者の後続投稿が運ぶ削除参照で)。
+    assert!(
+        !tl.iter().any(|p| p.body == "消す投稿"),
+        "削除はフォロワーにも伝わる"
+    );
+
+    // さらに次のラウンドでも新着が届く(停滞していない)。
+    social::publish_post_core(&a.state, "さらに次", Vec::new()).unwrap();
+    let tl = fetch_timeline_core(&b.state).unwrap();
+    assert!(
+        tl.iter().any(|p| p.body == "さらに次"),
+        "停滞していない: {:?}",
+        tl.iter().map(|p| p.body.as_str()).collect::<Vec<_>>()
+    );
+}
+
+/// 悪意あるノード(または鍵の先取り)が本物の投稿の位置に偽の削除の印を置いても、
+/// 正直なノードに残る本物が勝って検閲にならないことのリグレッション。
+#[test]
+fn e2e_forged_tombstone_does_not_censor_genuine_posts() {
+    let node1 = start_node();
+    let node2 = start_node();
+    // Alice は node2(正直)だけに投稿を配る。Bob は node1(占拠された)を先に当たる。
+    let a = device("da", &node2);
+    let b = device("db", &node1);
+    let a_hex = create_account(&a, &node2, "Alice");
+    let _b_hex = create_account(&b, &node1, "Bob");
+    with_app_data(&b.state, |d| {
+        d.nodes.push(node2.clone());
+    })
+    .unwrap();
+    add_contact_core(&b.state, &a_hex).unwrap();
+
+    // 攻撃者が node1 の投稿キー位置を偽の印で先に占拠する(版は 1 — 本物の投稿も
+    // 版 1 で不変なので、先に置かれると版の床で本物が拒否される位置取り)。
+    let (acc, dev_id) = with_client(&a.state, |c| {
+        Ok((c.account().account_id(), c.account().device().device_id()))
+    })
+    .unwrap();
+    let expires = now() + 30 * 24 * 3600;
+    let mut conn = kamelio_net::NodeClient::connect(&node1).unwrap();
+    for pos in 0u64..8 {
+        let key = kamelio_client::social::post_key(&acc, &dev_id, pos);
+        conn.put_object(
+            kamelio_net::protocol::objkind::POST,
+            &key,
+            1,
+            extras::DELETED_MARKER,
+            expires,
+        )
+        .unwrap();
+    }
+
+    // Alice の投稿は node2 にだけ載る(node1 は占拠で本物を置けない)。
+    social::publish_post_core(&a.state, "検閲されない投稿 1", Vec::new()).unwrap();
+    social::publish_post_core(&a.state, "検閲されない投稿 2", Vec::new()).unwrap();
+
+    // Bob は node1 を先に当たるが、node2 の本物が偽の印に勝って届く。
+    let tl = fetch_timeline_core(&b.state).unwrap();
+    for body in ["検閲されない投稿 1", "検閲されない投稿 2"] {
+        assert!(
+            tl.iter().any(|p| p.body == body),
+            "{body} が偽の印に隠されない: {:?}",
+            tl.iter().map(|p| p.body.as_str()).collect::<Vec<_>>()
+        );
+    }
+}
+
+/// 端末リンクで DM 履歴(700 KiB 超の複数チャンク分割)・既読位置・グループ履歴・
+/// 連絡先・設定・自分の ModList(PDQ 含む)・購読中 ModList が丸ごと同期されること。
+#[test]
+fn e2e_device_link_transfers_full_dm_history_settings_and_modlists_chunked() {
+    let node = start_node();
+    let a = device("fullsync-a", &node);
+    let j = device("fullsync-j", &node);
+    let _a_hex = create_account(&a, &node, "FullSyncA");
+
+    let peer_hex = "11".repeat(32);
+    let curator_hex = "22".repeat(32);
+    let own_pdq = [0xab_u8; 32];
+    let sub_pdq = [0xcd_u8; 32];
+    let own_pdq_hex = hex_encode(&own_pdq);
+    let sub_pdq_hex = hex_encode(&sub_pdq);
+
+    // 自分の ModList に PDQ ハッシュを追加・公開。
+    moderation::mod_list_update_core(
+        &a.state,
+        vec![kamelio_core::objects::ModTarget::pdq(own_pdq)],
+        Vec::new(),
+    )
+    .unwrap();
+
+    // 700 KiB を超える DM 履歴・既読・グループ履歴・連絡先・設定・購読 ModList をセット。
+    {
+        let mut d = a.state.app_data.lock().unwrap();
+        d.contacts.push(Contact {
+            account_hex: peer_hex.clone(),
+            display_name: "Peer".into(),
+            devices: Vec::new(),
+            bio: "hello".into(),
+            avatar: String::new(),
+            follow: true,
+            verified_fp: String::new(),
+        });
+        let chunk_text = "x".repeat(2048);
+        for i in 0..420u64 {
+            d.messages.push(StoredMessage {
+                id: format!("m-{i}"),
+                peer_hex: peer_hex.clone(),
+                from_me: i % 2 == 0,
+                body: format!("msg-{i}:{chunk_text}"),
+                at: 2000 + i,
+                atts: Vec::new(),
+                unsent: false,
+            });
+        }
+        d.dm_read.push((peer_hex.clone(), 2400));
+        d.dm_opened.push((peer_hex.clone(), 2419));
+        d.group_messages.push(StoredGroupMessage {
+            id: "gm-1".into(),
+            group_hex: "33".repeat(32),
+            sender_hex: peer_hex.clone(),
+            body: "group history".into(),
+            at: 3000,
+            mid: None,
+            reply: None,
+        });
+        d.group_read.push(("33".repeat(32), vec![(peer_hex.clone(), 3000)]));
+        d.group_opened.push(("33".repeat(32), 3001));
+        d.mod_list_subscriptions.push(curator_hex.clone());
+        d.mod_list_states.push(StoredModListState {
+            account_hex: curator_hex.clone(),
+            seq: 5,
+            targets: vec![("pdq".into(), sub_pdq_hex.clone())],
+        });
+        d.mod_image_safety_enabled = false;
+        d.mod_pdq_enabled = true;
+        d.mod_pdq_threshold = 24;
+        d.muted_words.push("spoiler".into());
+    }
+
+    // 端末リンクを実行(送信側が 2 チャンク以上に分割して配送し、受信側が再結合する)。
+    let code = devices::link_join_start_core(&j.state).unwrap();
+    devices::link_accept_start_core(&a.state, code).unwrap();
+    let mut verified = false;
+    for _ in 0..20 {
+        let js = devices::link_join_poll_core(&j.state).unwrap();
+        let as_ = devices::link_accept_poll_core(&a.state).unwrap();
+        if js.phase == "verify" && as_.phase == "verify" {
+            verified = true;
+            break;
+        }
+    }
+    assert!(verified, "リンクがコード照合まで進む");
+
+    devices::link_accept_confirm_core(&a.state).unwrap();
+    let mut ready = false;
+    for _ in 0..20 {
+        let js = devices::link_join_poll_core(&j.state).unwrap();
+        if js.phase == "ready" {
+            ready = true;
+            break;
+        }
+    }
+    assert!(ready, "複数チャンクの転送がすべて届き ready になる");
+
+    devices::link_join_finish_core(&j.state, "link-pass-1234".into()).unwrap();
+
+    // 受信側で全データが復元されていることを検証。
+    {
+        let d = j.state.app_data.lock().unwrap();
+        assert_eq!(d.messages.len(), 420);
+        assert!(d.messages[0].body.starts_with("msg-0:"));
+        assert!(d.messages[419].body.starts_with("msg-419:"));
+        assert_eq!(d.dm_read, vec![(peer_hex.clone(), 2400)]);
+        assert_eq!(d.dm_opened, vec![(peer_hex.clone(), 2419)]);
+        assert_eq!(d.group_messages.len(), 1);
+        assert_eq!(d.group_messages[0].body, "group history");
+        assert_eq!(d.group_opened, vec![("33".repeat(32), 3001)]);
+        assert_eq!(d.contacts.len(), 1);
+        assert_eq!(d.contacts[0].account_hex, peer_hex);
+        assert_eq!(d.mod_list_subscriptions, vec![curator_hex]);
+        assert!(!d.mod_image_safety_enabled);
+        assert!(d.mod_pdq_enabled);
+        assert_eq!(d.mod_pdq_threshold, 24);
+        assert_eq!(d.muted_words, vec!["spoiler".to_string()]);
+    }
+    // 自分の ModList と購読中 ModList の両方の PDQ ハッシュが即座に有効。
+    let pdqs = moderation::list_blocked_pdq_hashes_core(&j.state);
+    assert_eq!(pdqs, vec![own_pdq_hex, sub_pdq_hex]);
+}
+
+/// スレッドミュート・画像 Alt テキスト・消えるメッセージ(DM/グループ)のロジックと永続化。
+#[test]
+fn thread_mute_alt_text_and_disappearing_messages_roundtrip() {
+    let peer = "aa".repeat(32);
+    let group = "bb".repeat(32);
+    let root_key = format!("{}.{}.0.{}", "cc".repeat(32), "dd".repeat(16), "ee".repeat(32));
+
+    let mut d = AppData::new();
+    d.muted_threads.push(root_key.clone());
+    d.dm_disappear_secs.push((peer.clone(), 86_400, 500));
+    d.group_disappear_secs.push((group.clone(), 604_800));
+    d.messages.push(StoredMessage {
+        id: "old".into(),
+        peer_hex: peer.clone(),
+        from_me: false,
+        body: "expired".into(),
+        at: 1_000,
+        atts: Vec::new(),
+        unsent: false,
+    });
+    d.messages.push(StoredMessage {
+        id: "fresh".into(),
+        peer_hex: peer.clone(),
+        from_me: true,
+        body: "keep".into(),
+        at: 700_000,
+        atts: Vec::new(),
+        unsent: false,
+    });
+    d.group_messages.push(StoredGroupMessage {
+        id: "g-old".into(),
+        group_hex: group.clone(),
+        sender_hex: peer.clone(),
+        body: "expired-g".into(),
+        at: 1_000,
+        mid: None,
+        reply: None,
+    });
+    d.group_messages.push(StoredGroupMessage {
+        id: "g-fresh".into(),
+        group_hex: group.clone(),
+        sender_hex: peer.clone(),
+        body: "keep-g".into(),
+        at: 700_000,
+        mid: None,
+        reply: None,
+    });
+
+    // CBOR 往復でスレッドミュートと消えるメッセージ設定が保持される。
+    let raw = app_data_to_cbor(&d);
+    let mut back = app_data_from_cbor(&raw);
+    assert_eq!(back.muted_threads, vec![root_key.clone()]);
+    assert_eq!(back.dm_disappear_secs, vec![(peer.clone(), 86_400, 500)]);
+    assert_eq!(back.group_disappear_secs, vec![(group.clone(), 604_800)]);
+
+    // 期限切れメッセージのみ自動消去される。
+    assert!(extras::purge_expired_messages(&mut back, 700_100));
+    assert_eq!(back.messages.len(), 1);
+    assert_eq!(back.messages[0].id, "fresh");
+    assert_eq!(back.group_messages.len(), 1);
+    assert_eq!(back.group_messages[0].id, "g-fresh");
+
+    // スレッドミュートはルート投稿とその返信の両方を隠す。
+    let reply_post = CachedPost {
+        id: "ff".repeat(32),
+        author_hex: "cc".repeat(32),
+        device_hex: "dd".repeat(16),
+        body: "reply".into(),
+        at: 100,
+        created_at: 100,
+        key_seq: 1,
+        device_sequence: 1,
+        refs: vec![format!("{}{}", social::REF_REPLY, root_key)],
+        cw: None,
+        poll: None,
+        poll_known: false,
+    };
+    assert!(extras::is_muted(&back, &reply_post, &"00".repeat(32)));
+
+    // 画像 Alt テキストの抽出(alt:<idx>:<text>)。
+    let refs = vec![
+        "att:km1|image/png|10|1|a|b|c".to_string(),
+        "att:km1|image/png|10|1|d|e|f".to_string(),
+        "alt:1:夕焼けの海".to_string(),
+    ];
+    assert_eq!(
+        social::alts_of(&refs, 2),
+        vec![String::new(), "夕焼けの海".to_string()]
+    );
+}
+
+// 消えるメッセージのタイマーは DM のメタ情報で相手に伝わり、双方向に同じ
+// タイマーで消える。競合は設定時刻の新しい方が勝ち、オフも伝わる。
+#[test]
+fn e2e_dm_disappearing_timer_syncs_to_peer() {
+    let node = start_node();
+    let a = device("dpa", &node);
+    let b = device("dpb", &node);
+    let a_hex = create_account(&a, &node, "Alice");
+    let b_hex = create_account(&b, &node, "Bob");
+    add_contact_core(&a.state, &b_hex).unwrap();
+    add_contact_core(&b.state, &a_hex).unwrap();
+
+    // A が 24 時間に設定すると、本文のやり取りが無くても制御メッセージで B に伝わる。
+    extras::set_dm_disappear_core(&a.state, &b_hex, 86_400).unwrap();
+    poll_messages_core(&b.state).unwrap();
+    let rule = b
+        .state
+        .app_data
+        .lock()
+        .unwrap()
+        .dm_disappear_secs
+        .iter()
+        .find(|(p, ..)| *p == a_hex)
+        .cloned();
+    assert_eq!(
+        rule.map(|(_, t, _)| t),
+        Some(86_400),
+        "相手の設定が制御メッセージで採用される"
+    );
+    // 相手が値を変えたので通知が出る(気付かずに履歴の消え方が変わらないように)。
+    assert!(
+        b.state
+            .app_data
+            .lock()
+            .unwrap()
+            .notifications
+            .iter()
+            .any(|n| n.kind == "dm_disappear" && n.actor_hex == a_hex && n.text == "86400"),
+        "タイマーの設定は通知される"
+    );
+
+    // B の手元にある古いメッセージは採用時点で消えている(遡って適用)。
+    // 直接仕込んで消去を確かめる(採用は済んでいるので周期の消去で落ちる)。
+    let old_at = now().saturating_sub(90_000);
+    with_app_data(&b.state, |d| {
+        d.messages.push(StoredMessage {
+            id: "oldmsg".into(),
+            peer_hex: a_hex.clone(),
+            from_me: false,
+            body: "expired".into(),
+            at: old_at,
+            atts: Vec::new(),
+            unsent: false,
+        });
+    })
+    .unwrap();
+    with_app_data(&b.state, |d| {
+        assert!(extras::purge_expired_messages(d, now()));
+    })
+    .unwrap();
+    assert!(
+        !messages(&b).iter().any(|m| m.id == "oldmsg"),
+        "タイマー超過のメッセージは消える"
+    );
+
+    // 本文つきの DM でもヒントは届く — B 側の項目を消しても、制御メッセージを
+    // 新たに送らず通常の DM だけで再び採用される(経路の独立性)。
+    with_app_data(&b.state, |d| {
+        d.dm_disappear_secs.retain(|(p, ..)| *p != a_hex);
+    })
+    .unwrap();
+    send_dm_core(&a.state, b_hex.clone(), "hello".into(), None).unwrap();
+    poll_messages_core(&b.state).unwrap();
+    assert!(messages(&b).iter().any(|m| m.body == "hello"));
+    let rule = b
+        .state
+        .app_data
+        .lock()
+        .unwrap()
+        .dm_disappear_secs
+        .iter()
+        .find(|(p, ..)| *p == a_hex)
+        .cloned();
+    assert_eq!(
+        rule.map(|(_, t, _)| t),
+        Some(86_400),
+        "通常の DM に乗ったヒントでも再採用される"
+    );
+
+    // A がオフに戻すと、オフも伝わる(項目は残り秒が 0 になる)。
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    extras::set_dm_disappear_core(&a.state, &b_hex, 0).unwrap();
+    poll_messages_core(&b.state).unwrap();
+    let rule = b
+        .state
+        .app_data
+        .lock()
+        .unwrap()
+        .dm_disappear_secs
+        .iter()
+        .find(|(p, ..)| *p == a_hex)
+        .cloned();
+    assert_eq!(rule.map(|(_, t, _)| t), Some(0), "オフも同期される");
+    // オフへの変更も通知される(内容は更新されて 1 件のまま)。
+    let notes: Vec<_> = b
+        .state
+        .app_data
+        .lock()
+        .unwrap()
+        .notifications
+        .iter()
+        .filter(|n| n.kind == "dm_disappear" && n.actor_hex == a_hex)
+        .map(|n| n.text.clone())
+        .collect();
+    assert_eq!(notes, vec!["0".to_string()], "オフも通知に反映される");
+}
+
+/// 返したことのない相手(端末リストで解決済みの stranger)のヒントは採用しない —
+/// 乗っていない会話の履歴を、一方的な送信者に消させない(証拠の自動消去を防ぐ)。
+/// 返信すれば双方向の会話として採用される。
+#[test]
+fn e2e_dm_disappear_hint_ignored_for_unilateral_stranger() {
+    let node = start_node();
+    let a = device("uha", &node);
+    let b = device("uhb", &node);
+    let a_hex = create_account(&a, &node, "Alice");
+    let b_hex = create_account(&b, &node, "Bob");
+    add_contact_core(&a.state, &b_hex).unwrap();
+    // A(連絡先でない相手)から B へ — B は返さない。端末リスト検証で解決済みにはなる。
+    send_dm_core(&a.state, b_hex.clone(), "やあ".into(), None).unwrap();
+    poll_messages_core(&b.state).unwrap();
+    assert!(b
+        .state
+        .app_data
+        .lock()
+        .unwrap()
+        .sender_map
+        .iter()
+        .any(|x| x.account_hex == a_hex));
+
+    // A が 24 時間に設定 — 制御メッセージは届くが、返していない相手のヒントは採用しない。
+    extras::set_dm_disappear_core(&a.state, &b_hex, 86_400).unwrap();
+    poll_messages_core(&b.state).unwrap();
+    assert!(
+        !b.state
+            .app_data
+            .lock()
+            .unwrap()
+            .dm_disappear_secs
+            .iter()
+            .any(|(p, ..)| *p == a_hex),
+        "返していない相手のヒントは採用しない"
+    );
+
+    // B が返信すると双方向の会話になる — 以後のヒントは採用される。
+    send_dm_core(&b.state, a_hex.clone(), "はじめまして".into(), None).unwrap();
+    send_dm_core(&a.state, b_hex.clone(), "どうも".into(), None).unwrap();
+    poll_messages_core(&b.state).unwrap();
+    let rule = b
+        .state
+        .app_data
+        .lock()
+        .unwrap()
+        .dm_disappear_secs
+        .iter()
+        .find(|(p, ..)| *p == a_hex)
+        .cloned();
+    assert_eq!(
+        rule.map(|(_, t, _)| t),
+        Some(86_400),
+        "返信後は双方向の会話として採用される"
+    );
+}
+
+/// 連絡先の端末一覧にまだ載っていない新しい端末からでも、解決先が連絡先の
+/// アカウントなら採用する(連絡先の新端末は連絡先と同じ信頼)。
+#[test]
+fn e2e_dm_disappear_hint_adopted_for_contacts_new_device() {
+    let node = start_node();
+    let a = device("cna", &node);
+    let b = device("cnb", &node);
+    let a_hex = create_account(&a, &node, "Alice");
+    let b_hex = create_account(&b, &node, "Bob");
+    add_contact_core(&a.state, &b_hex).unwrap();
+    send_dm_core(&a.state, b_hex.clone(), "やあ".into(), None).unwrap();
+    poll_messages_core(&b.state).unwrap();
+    // B は A を連絡先に足したが、端末一覧が古く A の端末を含まない状態を再現する
+    // (連絡先を足した後で相手が端末を増やした場合に相当)。
+    add_contact_core(&b.state, &a_hex).unwrap();
+    with_app_data(&b.state, |d| {
+        if let Some(c) = d.contacts.iter_mut().find(|c| c.account_hex == a_hex) {
+            c.devices.clear();
+        }
+    })
+    .unwrap();
+    assert!(b
+        .state
+        .app_data
+        .lock()
+        .unwrap()
+        .sender_map
+        .iter()
+        .any(|x| x.account_hex == a_hex));
+
+    // 返していなくても、解決先が連絡先なら採用される。
+    extras::set_dm_disappear_core(&a.state, &b_hex, 86_400).unwrap();
+    poll_messages_core(&b.state).unwrap();
+    let rule = b
+        .state
+        .app_data
+        .lock()
+        .unwrap()
+        .dm_disappear_secs
+        .iter()
+        .find(|(p, ..)| *p == a_hex)
+        .cloned();
+    assert_eq!(
+        rule.map(|(_, t, _)| t),
+        Some(86_400),
+        "連絡先の新しい端末からのヒントは採用される"
+    );
+}
+
+// 消えるメッセージの本文が消えるとき、通知に残った抜粋(先頭 40 文字)も
+// 同じ期限で消える — 残っていると消去の保証が破れる。
+#[test]
+fn dm_disappear_purge_covers_notification_snippets() {
+    let peer = "aa".repeat(32);
+    let now_ts = 1_000_000u64;
+    let mut d = AppData::new();
+    d.dm_disappear_secs.push((peer.clone(), 86_400, 100));
+    // 期限切れのメッセージと、その抜粋を持つ通知。
+    let old_at = now_ts - 90_000;
+    d.messages.push(StoredMessage {
+        id: "m1".into(),
+        peer_hex: peer.clone(),
+        from_me: false,
+        body: "secret body".into(),
+        at: old_at,
+        atts: Vec::new(),
+        unsent: false,
+    });
+    d.notifications.push(Notif {
+        id: format!("dm:{peer}"),
+        kind: "dm".into(),
+        actor_hex: peer.clone(),
+        post_key: String::new(),
+        text: "secret body".into(),
+        at: old_at,
+        event_at: 0,
+    });
+    // 期限内の新しいメッセージと通知は残る。
+    d.messages.push(StoredMessage {
+        id: "m2".into(),
+        peer_hex: peer.clone(),
+        from_me: false,
+        body: "fresh".into(),
+        at: now_ts - 100,
+        atts: Vec::new(),
+        unsent: false,
+    });
+    assert!(extras::purge_expired_messages(&mut d, now_ts));
+    assert!(!d.messages.iter().any(|m| m.id == "m1"), "期限切れは消える");
+    assert!(d.messages.iter().any(|m| m.id == "m2"), "期限内は残る");
+    assert!(
+        d.notifications.is_empty(),
+        "期限切れの発言の通知は残らない(抜粋が消去の保証を破らない)"
+    );
+    // 通知が新しければ(最新発言が期限内なら)残る。
+    d.notifications.push(Notif {
+        id: format!("dm:{peer}"),
+        kind: "dm".into(),
+        actor_hex: peer.clone(),
+        post_key: String::new(),
+        text: "fresh".into(),
+        at: now_ts - 100,
+        event_at: 0,
+    });
+    assert!(!extras::purge_expired_messages(&mut d, now_ts));
+    assert_eq!(d.notifications.len(), 1, "期限内の通知は残る");
+}
+
+// 設定時刻は必ず現在の項目より進む — 端末の時計が逆行しても、明示した変更が
+// タイムスタンプ比較で負けて相手に伝わらない事態を防ぐ。
+#[test]
+fn dm_disappear_set_at_is_monotonic() {
+    let node = start_node();
+    let a = device("dpmon", &node);
+    let a_hex = create_account(&a, &node, "Mono");
+    let peer = "cd".repeat(32);
+    // 未来の設定時刻を持つ項目を直接仕込む(時計が進みすぎていた過去の変更に相当)。
+    let future = now() + 10_000;
+    with_app_data(&a.state, |d| {
+        d.dm_disappear_secs.push((peer.clone(), 86_400, future));
+    })
+    .unwrap();
+    // 時計が逆行した状況を模す — 実時間の now は項目の時刻より小さい。
+    extras::set_dm_disappear_core(&a.state, &peer, 0).ok();
+    let rule = a
+        .state
+        .app_data
+        .lock()
+        .unwrap()
+        .dm_disappear_secs
+        .iter()
+        .find(|(p, ..)| *p == peer)
+        .cloned();
+    assert_eq!(
+        rule.map(|(_, t, s)| (t, s)),
+        Some((0, future + 1)),
+        "新しい変更は既存の時刻+1で勝つ(時計の逆行に負けない)"
+    );
+    let _ = a_hex;
+}
+
+// 設定変更の制御メッセージは自分の別端末にも写しが届く — 相手の活動(エコー)や
+// 本文の DM を待たずに、自分の端末間だけでタイマーが収束する。
+#[test]
+fn e2e_dm_disappearing_timer_syncs_to_own_devices() {
+    let node = start_node();
+    let a = device("dpowna", &node);
+    let j = device("dpownj", &node);
+    let b = device("dpownb", &node);
+    let _a_hex = create_account(&a, &node, "AliceOwn");
+    let b_hex = create_account(&b, &node, "BobOwn");
+    link_device_account(&a, &j);
+    add_contact_core(&a.state, &b_hex).unwrap();
+
+    // A がタイマーを変えると、J には B とのやり取りが一切無くても
+    // (連絡先にも載っていなくても)写しで設定が届く。
+    extras::set_dm_disappear_core(&a.state, &b_hex, 86_400).unwrap();
+    poll_messages_core(&j.state).unwrap();
+    let rule = j
+        .state
+        .app_data
+        .lock()
+        .unwrap()
+        .dm_disappear_secs
+        .iter()
+        .find(|(p, ..)| *p == b_hex)
+        .cloned();
+    assert_eq!(
+        rule.map(|(_, t, _)| t),
+        Some(86_400),
+        "自分の別端末にも制御メッセージの写しで収束する"
+    );
+
+    // オフへの変更も写しで伝わる。
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    extras::set_dm_disappear_core(&a.state, &b_hex, 0).unwrap();
+    poll_messages_core(&j.state).unwrap();
+    let rule = j
+        .state
+        .app_data
+        .lock()
+        .unwrap()
+        .dm_disappear_secs
+        .iter()
+        .find(|(p, ..)| *p == b_hex)
+        .cloned();
+    assert_eq!(rule.map(|(_, t, _)| t), Some(0), "オフも自分の端末に同期される");
+
+    // 相手が見つからない(ネットワークにいない)相手への設定でも、自分の端末間は
+    // 収束する — 自分の端末の収束を相手の到達可能性に依存させない。
+    let ghost = "ef".repeat(32);
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    extras::set_dm_disappear_core(&a.state, &ghost, 86_400).ok();
+    poll_messages_core(&j.state).unwrap();
+    let rule = j
+        .state
+        .app_data
+        .lock()
+        .unwrap()
+        .dm_disappear_secs
+        .iter()
+        .find(|(p, ..)| *p == ghost)
+        .cloned();
+    assert_eq!(
+        rule.map(|(_, t, _)| t),
+        Some(86_400),
+        "相手が到達不能でも自分の端末には写しが届く"
+    );
+}
+
+// タイマーの採用ルール: 新しい設定だけが勝ち、遠未来の設定時刻は頭打ち、
+// 不正な秒数は捨てる。
+#[test]
+fn dm_disappear_hint_adoption_rules() {
+    let peer = "aa".repeat(32);
+    let now_ts = 1_000_000u64;
+    let mut d = AppData::new();
+
+    // 未設定なら採用する。
+    assert!(extras::adopt_dm_disappear_hint(&mut d, &peer, 86_400, 100, now_ts));
+    assert_eq!(
+        d.dm_disappear_secs,
+        vec![(peer.clone(), 86_400, 100)]
+    );
+
+    // 古い・同じ設定時刻のヒントは採用しない。
+    assert!(!extras::adopt_dm_disappear_hint(&mut d, &peer, 604_800, 99, now_ts));
+    assert!(!extras::adopt_dm_disappear_hint(&mut d, &peer, 604_800, 100, now_ts));
+    assert_eq!(d.dm_disappear_secs, vec![(peer.clone(), 86_400, 100)]);
+
+    // 同時刻のタイで同じ値なら変えない(揺れを防ぐ)。
+    assert!(!extras::adopt_dm_disappear_hint(&mut d, &peer, 86_400, 100, now_ts));
+    assert_eq!(d.dm_disappear_secs, vec![(peer.clone(), 86_400, 100)]);
+
+    // 同時刻のタイは短い方に倒れて収束する(両側が同じ秒に変えても発散しない)。
+    // まず新しい時刻で 604_800 にしてから、同じ時刻で短い 86_400 が採用される。
+    assert!(extras::adopt_dm_disappear_hint(&mut d, &peer, 604_800, 150, now_ts));
+    assert!(extras::adopt_dm_disappear_hint(&mut d, &peer, 86_400, 150, now_ts));
+    assert_eq!(d.dm_disappear_secs, vec![(peer.clone(), 86_400, 150)]);
+    // 逆方向(タイで長い方)は拒否される。
+    assert!(!extras::adopt_dm_disappear_hint(&mut d, &peer, 604_800, 150, now_ts));
+    assert_eq!(d.dm_disappear_secs, vec![(peer.clone(), 86_400, 150)]);
+    // オフは無限大として比較する — タイではオン(消える方向)に負ける。
+    assert!(extras::adopt_dm_disappear_hint(&mut d, &peer, 0, 180, now_ts));
+    assert_eq!(d.dm_disappear_secs, vec![(peer.clone(), 0, 180)]);
+    assert!(extras::adopt_dm_disappear_hint(&mut d, &peer, 604_800, 180, now_ts));
+    assert_eq!(d.dm_disappear_secs, vec![(peer.clone(), 604_800, 180)]);
+    // タイでオフへは倒れない。
+    assert!(!extras::adopt_dm_disappear_hint(&mut d, &peer, 0, 180, now_ts));
+    assert_eq!(d.dm_disappear_secs, vec![(peer.clone(), 604_800, 180)]);
+
+    // 新しい設定時刻なら採用する(値はオフでも)。
+    assert!(extras::adopt_dm_disappear_hint(&mut d, &peer, 0, 200, now_ts));
+    assert_eq!(d.dm_disappear_secs, vec![(peer.clone(), 0, 200)]);
+
+    // 許可されない秒数は捨てる。
+    assert!(!extras::adopt_dm_disappear_hint(&mut d, &peer, 123, 300, now_ts));
+    assert_eq!(d.dm_disappear_secs, vec![(peer.clone(), 0, 200)]);
+
+    // 遠未来の設定時刻は受信時刻に頭打ちされる(pinning できない)。
+    let mut d2 = AppData::new();
+    assert!(extras::adopt_dm_disappear_hint(&mut d2, &peer, 86_400, u64::MAX, now_ts));
+    assert_eq!(d2.dm_disappear_secs, vec![(peer.clone(), 86_400, now_ts)]);
+    // 頭打ちされた時刻より今の設定が新しければ上書きできる。
+    assert!(extras::adopt_dm_disappear_hint(&mut d2, &peer, 0, now_ts + 1, now_ts + 1));
+    assert_eq!(d2.dm_disappear_secs, vec![(peer.clone(), 0, now_ts + 1)]);
+}
+
+// スレッドミュートは返信連鎖の祖先にまで遡って効く。直接の親だけでは
+// 孫返信がタイムラインに素通りし、ミュートの意味が無い。
+#[test]
+fn thread_mute_covers_transitive_descendants() {
+    let author = "cc".repeat(32);
+    let device = "dd".repeat(16);
+    let root_key = format!("{author}.{device}.0.{}", "ee".repeat(32));
+    let reply_key = format!("{author}.{device}.1.{}", "ff".repeat(32));
+
+    let post = |id: String, key_seq: u64, refs: Vec<String>| CachedPost {
+        id,
+        author_hex: author.clone(),
+        device_hex: device.clone(),
+        body: "x".into(),
+        at: 100,
+        created_at: 100,
+        key_seq,
+        device_sequence: key_seq,
+        refs,
+        cw: None,
+        poll: None,
+        poll_known: false,
+    };
+
+    let mut d = AppData::new();
+    d.muted_threads.push(root_key.clone());
+    // 親(返信)が corpus にいると、孫返信は祖先を遡ってミュートされる。
+    d.timeline.push(post("ff".repeat(32), 1, vec![format!("{}{}", social::REF_REPLY, root_key)]));
+    let grandchild = post("ab".repeat(32), 2, vec![format!("{}{}", social::REF_REPLY, reply_key)]);
+    assert!(extras::is_thread_muted(&d, &grandchild));
+
+    // 親が corpus に居なければ探索はそこで打ち切り(ベストエフォート)。
+    // クラッシュ・無限ループせず false を返す。
+    let mut d2 = AppData::new();
+    d2.muted_threads.push(root_key.clone());
+    assert!(!extras::is_thread_muted(&d2, &grandchild));
+
+    // ミュートされていない祖先連鎖は false。
+    let mut d3 = AppData::new();
+    d3.muted_threads.push(format!("{author}.{device}.0.{}", "11".repeat(32)));
+    d3.timeline.push(post("ff".repeat(32), 1, vec![format!("{}{}", social::REF_REPLY, root_key)]));
+    assert!(!extras::is_thread_muted(&d3, &grandchild));
+
+    // 循環した参照でも打ち切る(無限ループしない)。
+    let mut d4 = AppData::new();
+    let loop_a_key = format!("{author}.{device}.3.{}", "a1".repeat(32));
+    let loop_b_key = format!("{author}.{device}.4.{}", "b2".repeat(32));
+    d4.timeline.push(post("a1".repeat(32), 3, vec![format!("{}{}", social::REF_REPLY, loop_b_key)]));
+    d4.timeline.push(post("b2".repeat(32), 4, vec![format!("{}{}", social::REF_REPLY, loop_a_key)]));
+    d4.muted_threads.push(format!("{author}.{device}.9.{}", "99".repeat(32)));
+    assert!(!extras::is_thread_muted(&d4, &post("c3".repeat(32), 5, vec![format!("{}{}", social::REF_REPLY, loop_a_key)])));
+
+    // 連番の違うミラーでも同一性ベースでミュートに一致する。
+    let mut d5 = AppData::new();
+    let mirrored = format!("{author}.{device}.7.{}", "ee".repeat(32));
+    d5.muted_threads.push(mirrored);
+    assert!(extras::is_thread_muted(&d5, &post("ee".repeat(32), 0, Vec::new())));
 }

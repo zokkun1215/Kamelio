@@ -1,8 +1,8 @@
-import { hasCachedMedia, useInView, useMedia } from "./Media";
+import { hasCachedMedia, useInView, useMedia, useScreenedImage } from "./Media";
 
 // DESIGN.md §4 Avatar: 完全な円、40px 基準
-// アバター画像は暗号化添付(プロフィールの avatar_ref)。無い・読み込めないときは
-// アカウント ID から決定的に色を決めたイニシャルを出す。
+// アバター画像は暗号化添付(プロフィールの avatar_ref)。無い・読み込めない・
+// 自動モデレーションで非表示のときはアカウント ID から決定的に色を決めたイニシャルを出す。
 export function Avatar({
   name,
   seed,
@@ -20,7 +20,8 @@ export function Avatar({
 }) {
   const { ref, inView } = useInView(!avatarRef || !!src || hasCachedMedia(avatarRef));
   const { url } = useMedia(src || !inView ? null : avatarRef || null);
-  const image = src || url;
+  const { checking, verdict } = useScreenedImage(avatarRef, url, !src && !!avatarRef);
+  const image = src || (!checking && verdict.action === "allow" ? url : null);
   if (image) {
     return (
       <img

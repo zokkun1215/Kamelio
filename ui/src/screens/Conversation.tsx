@@ -11,10 +11,12 @@ import { countGraphemes, MESSAGE_MAX_GRAPHEMES } from "../graphemes";
 import {
   blockAccount,
   getConversation,
+  getDmDisappear,
   listContacts,
   markDmRead,
   sendDm,
   setContactVerified,
+  setDmDisappear,
   uploadMedia,
   verificationCode,
   type ContactInfo,
@@ -49,6 +51,7 @@ function RealConversation({ account }: { account: string }) {
   const [images, setImages] = React.useState<string[]>([]);
   const [sending, setSending] = React.useState(false);
   const [sendErr, setSendErr] = React.useState<string | null>(null);
+  const [disappearSecs, setDisappearSecs] = React.useState(0);
   const bottomRef = React.useRef<HTMLDivElement>(null);
   const fileRef = React.useRef<HTMLInputElement>(null);
   const showToast = useUiStore((s) => s.showToast);
@@ -98,6 +101,31 @@ function RealConversation({ account }: { account: string }) {
   const reload = React.useCallback(() => {
     getConversation(account).then(setMsgs).catch(logFailure("getConversation"));
   }, [account]);
+
+  React.useEffect(() => {
+    let alive = true;
+    getDmDisappear(account)
+      .then((t) => alive && setDisappearSecs(t))
+      .catch(logFailure("getDmDisappear", "debug"));
+    return () => {
+      alive = false;
+    };
+    // dmVersion でも読み直す — 相手が変えたタイマーが同期されて反映される。
+  }, [account, dmVersion]);
+
+  const changeDisappear = async (ttl: number) => {
+    const prev = disappearSecs;
+    setDisappearSecs(ttl);
+    try {
+      await setDmDisappear(account, ttl);
+      reload();
+      showToast(ttl === 0 ? "消えるメッセージをオフにしました" : "消えるメッセージのタイマーを設定しました(相手と同期されます)");
+    } catch (e) {
+      setDisappearSecs(prev);
+      showToast(friendlyError(e));
+    }
+  };
+  const disappearLabel = (s: number) => (s === 86400 ? "24時間" : s === 604800 ? "7日" : s === 2592000 ? "30日" : "");
 
   // 初回と新着通知(dmVersion: AppLayout の単一ポーラーが更新)で会話を読み直す。
   React.useEffect(() => {
@@ -182,6 +210,27 @@ function RealConversation({ account }: { account: string }) {
           </button>
         }
       >
+        <select
+          aria-label="消えるメッセージのタイマー"
+          title="消えるメッセージの自動消去タイマー(相手と同期されます)"
+          value={disappearSecs}
+          onChange={(e) => void changeDisappear(Number(e.target.value))}
+          style={{
+            background: "var(--surface)",
+            color: disappearSecs > 0 ? "var(--blue)" : "var(--text-secondary)",
+            border: "1px solid var(--border)",
+            borderRadius: 999,
+            padding: "4px 8px",
+            fontSize: 12,
+            cursor: "pointer",
+            flexShrink: 0,
+          }}
+        >
+          <option value={0}>消去オフ</option>
+          <option value={86400}>24時間で消去</option>
+          <option value={604800}>7日で消去</option>
+          <option value={2592000}>30日で消去</option>
+        </select>
         <button
           type="button"
           onClick={() => void openVerify()}
@@ -200,6 +249,11 @@ function RealConversation({ account }: { account: string }) {
           ブロック
         </button>
       </ScreenHeader>
+      {disappearSecs > 0 && (
+        <div style={{ padding: "6px 16px", borderBottom: "1px solid var(--border)", backgroundColor: "var(--surface)", color: "var(--text-secondary)", fontSize: 12 }}>
+          この会話のメッセージは {disappearLabel(disappearSecs)} 後に双方の端末から自動消去されます。
+        </div>
+      )}
       {confirmBlock && (
         <div role="alertdialog" aria-label="ブロックの確認" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, padding: "12px 16px", borderBottom: "1px solid var(--border)", backgroundColor: "var(--surface)", fontSize: 14 }}>
           <span>この相手をブロックしますか？ 相手には通知されず、設定からいつでも解除できます。</span>
@@ -250,7 +304,7 @@ function RealConversation({ account }: { account: string }) {
             >
               {m.atts.length > 0 && (
                 <div style={{ marginTop: -12 }}>
-                  <MediaGrid atts={m.atts} maxHeight={220} />
+                  <MediaGrid atts={m.atts} maxHeight={220} moderate={false} />
                 </div>
               )}
               <LinkifiedText text={m.body} linkColor={m.from_me ? "#e8f4ff" : undefined} />

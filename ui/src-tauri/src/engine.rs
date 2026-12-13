@@ -112,6 +112,10 @@ pub struct Notif {
     /// 補足(返信の本文の抜粋・グループ ID など)。
     pub text: String,
     pub at: u64,
+    /// 出来事そのものの時刻(反応を乗せた投稿の created_at。0 なら不明)。
+    /// at は届いた時刻で未読水位に使うが、OS 通知は「いま起きたこと」だけに
+    /// 出したいので、初回同期や復元でまとめて届いた過去の反応を弾く判定にはこちらを使う。
+    pub event_at: u64,
 }
 
 /// ブックマーク(手元だけ)。キャッシュから消えても表示できるよう内容も持つ。
@@ -681,9 +685,16 @@ pub struct AppData {
     pub profile_header: String,
     /// プロフィールの拡張の公開版(単調増加)。
     pub profile_ext_version: u64,
-    /// ミュートした語句とアカウント(手元だけ)。
+    /// ミュートした語句・アカウント・スレッド(手元だけ)。
     pub muted_words: Vec<String>,
     pub muted_accounts: Vec<String>,
+    pub muted_threads: Vec<String>,
+    /// DM の消えるメッセージのタイマー (相手, 秒, 設定した時刻)。
+    /// タイマーは DM のメタ情報で相手と送り合い、競合は設定時刻の新しい方を
+    /// 採用する(双方向に同じタイマーが効く)。秒の 0 は「オフ」の明示で、項目を
+    /// 消すとオフが相手に伝わらないため残す。グループの方はこの端末だけの設定。
+    pub dm_disappear_secs: Vec<(String, u64, u64)>,
+    pub group_disappear_secs: Vec<(String, u64)>,
     /// リスト(手元だけ。メンバーの投稿も同期する)。
     pub lists: Vec<extras::UserList>,
     /// まだ確かめていない相手からの通知(フォロー・解除・反応)。受信の ack より前に
@@ -698,6 +709,12 @@ pub struct AppData {
     pub mod_flag_threshold: u8,
     /// センシティブ(category 3)のみの投稿の表示方針("fold" / "show" / "hide")。
     pub mod_sensitive_mode: String,
+    /// ローカル ONNX 画像自動モデレーションを有効にするか(既定 true)。
+    pub mod_image_safety_enabled: bool,
+    /// PDQ 知覚ハッシュのブラックリスト照合を有効にするか(既定 true)。
+    pub mod_pdq_enabled: bool,
+    /// PDQ ハミング距離しきい値(0〜64、既定 31)。
+    pub mod_pdq_threshold: u8,
     pub mod_list_subscriptions: Vec<String>,
     pub mod_list_states: Vec<StoredModListState>,
     pub mod_list_published_seq: u64,
@@ -747,6 +764,8 @@ pub struct PendingLinkTransfer {
     pub node: String,
     pub master: zeroize::Zeroizing<[u8; 32]>,
     pub blob: Vec<u8>,
+    /// 大容量転送時の 2 チャンク目以降の暗号化済み blob(1 チャンク転送時は空)。
+    pub extra_blobs: Vec<Vec<u8>>,
     pub device_hex: String,
     pub started: u64,
     pub last_attempt: u64,
@@ -809,8 +828,8 @@ impl AppData {
             list_publicly: true,
             public_hide_replies: false,
             dm_open: true,
-            publish_following: false,
-            publish_followers: false,
+            publish_following: true,
+            publish_followers: true,
             read_receipts: true,
             notify_os: true,
             notify_body: true,
@@ -832,6 +851,9 @@ impl AppData {
             profile_ext_version: 0,
             muted_words: Vec::new(),
             muted_accounts: Vec::new(),
+            muted_threads: Vec::new(),
+            dm_disappear_secs: Vec::new(),
+            group_disappear_secs: Vec::new(),
             lists: Vec::new(),
             pending_claims: Vec::new(),
             pending_posts: Vec::new(),
@@ -839,6 +861,9 @@ impl AppData {
             own_mod_flags: Vec::new(),
             mod_flag_threshold: kamelio_client::moderation::ACCOUNT_FLAG_FOLD_THRESHOLD as u8,
             mod_sensitive_mode: "fold".into(),
+            mod_image_safety_enabled: true,
+            mod_pdq_enabled: true,
+            mod_pdq_threshold: 31,
             mod_list_subscriptions: Vec::new(),
             mod_list_states: Vec::new(),
             mod_list_published_seq: 0,
@@ -1846,6 +1871,7 @@ pub fn app_data_to_cbor(d: &AppData) -> zeroize::Zeroizing<Vec<u8>> {
                             ("p", Value::text(n.post_key.clone())),
                             ("t", Value::text(n.text.clone())),
                             ("at", Value::Uint(n.at)),
+                            ("ea", Value::Uint(n.event_at)),
                         ])
                     })
                     .collect(),
@@ -1911,14 +1937,26 @@ pub fn app_data_to_cbor(d: &AppData) -> zeroize::Zeroizing<Vec<u8>> {
                 d.pending_link_transfers
                     .iter()
                     .map(|p| {
-                        Value::map(vec![
+                        let mut m = vec![
                             ("node", Value::text(p.node.clone())),
                             ("m", Value::bytes(p.master.to_vec())),
                             ("blob", Value::bytes(p.blob.clone())),
                             ("dev", Value::text(p.device_hex.clone())),
                             ("st", Value::Uint(p.started)),
                             ("at", Value::Uint(p.last_attempt)),
-                        ])
+                        ];
+                        if !p.extra_blobs.is_empty() {
+                            m.push((
+                                "eb",
+                                Value::Array(
+                                    p.extra_blobs
+                                        .iter()
+                                        .map(|b| Value::bytes(b.clone()))
+                                        .collect(),
+                                ),
+                            ));
+                        }
+                        Value::map(m)
                     })
                     .collect(),
             ),
@@ -1947,6 +1985,8 @@ pub fn app_data_to_cbor(d: &AppData) -> zeroize::Zeroizing<Vec<u8>> {
         ("dmopen", Value::Uint(d.dm_open as u64)),
         ("pfg", Value::Uint(d.publish_following as u64)),
         ("pfr", Value::Uint(d.publish_followers as u64)),
+        ("pf2g", Value::Uint(d.publish_following as u64)),
+        ("pf2r", Value::Uint(d.publish_followers as u64)),
         ("rr", Value::Uint(d.read_receipts as u64)),
         ("nos", Value::Uint(d.notify_os as u64)),
         ("nbd", Value::Uint(d.notify_body as u64)),
@@ -2040,6 +2080,9 @@ pub fn app_data_to_cbor(d: &AppData) -> zeroize::Zeroizing<Vec<u8>> {
         ),
         ("mfth", Value::Uint(d.mod_flag_threshold as u64)),
         ("msmd", Value::text(d.mod_sensitive_mode.clone())),
+        ("mise", Value::Uint(u64::from(d.mod_image_safety_enabled))),
+        ("mpdq", Value::Uint(u64::from(d.mod_pdq_enabled))),
+        ("mpdt", Value::Uint(d.mod_pdq_threshold as u64)),
     ]);
     let root = zeroize::Zeroizing::new(Value::map(fields));
     kamelio_cbor::encode_secret(&root)
@@ -2337,6 +2380,7 @@ pub fn app_data_from_cbor(bytes: &[u8]) -> AppData {
                 post_key: n.get_text("p").unwrap_or("").to_string(),
                 text: n.get_text("t").unwrap_or("").to_string(),
                 at: n.get_uint("at").unwrap_or(0),
+                event_at: n.get_uint("ea").unwrap_or(0),
             });
         }
     }
@@ -2434,10 +2478,21 @@ pub fn app_data_from_cbor(bytes: &[u8]) -> AppData {
             }
             let mut master_arr = zeroize::Zeroizing::new([0u8; 32]);
             master_arr.copy_from_slice(master);
+            let mut extra_blobs = Vec::new();
+            if let Some(Value::Array(eb)) = p.get("eb") {
+                for b in eb.iter().take(8) {
+                    if let Some(raw) = b.as_bytes() {
+                        if raw.len() <= 1024 * 1024 {
+                            extra_blobs.push(raw.to_vec());
+                        }
+                    }
+                }
+            }
             out.pending_link_transfers.push(PendingLinkTransfer {
                 node: node.to_string(),
                 master: master_arr,
                 blob: blob.to_vec(),
+                extra_blobs,
                 device_hex: dev.to_string(),
                 started: p.get_uint("st").unwrap_or(0),
                 last_attempt: p.get_uint("at").unwrap_or(0),
@@ -2483,8 +2538,11 @@ pub fn app_data_from_cbor(bytes: &[u8]) -> AppData {
     out.list_publicly = v.get_uint("lpub").unwrap_or(1) != 0;
     out.public_hide_replies = v.get_uint("phr").unwrap_or(0) != 0;
     out.dm_open = v.get_uint("dmopen").unwrap_or(1) != 0;
-    out.publish_following = v.get_uint("pfg").unwrap_or(0) != 0;
-    out.publish_followers = v.get_uint("pfr").unwrap_or(0) != 0;
+    // 公開の既定はオン。旧キー pfg/pfr は 0.2.5/6 が既定(オフ)を利用者の操作なしに
+    // 書き込んでいたため参照しない — 明示的な操作と区別できず、既定の変更が届かない。
+    // 新キー pf2g/pf2r はこのバージョン以降の明示的な状態として扱う。
+    out.publish_following = v.get_uint("pf2g").unwrap_or(1) != 0;
+    out.publish_followers = v.get_uint("pf2r").unwrap_or(1) != 0;
     out.read_receipts = v.get_uint("rr").unwrap_or(1) != 0;
     out.notify_os = v.get_uint("nos").unwrap_or(1) != 0;
     out.notify_body = v.get_uint("nbd").unwrap_or(1) != 0;
@@ -2616,7 +2674,7 @@ pub fn app_data_from_cbor(bytes: &[u8]) -> AppData {
             if let Some(Value::Array(ts)) = l.get("ts") {
                 for t in ts.iter().take(kamelio_core::objects::MOD_LIST_MAX_TARGETS_PER_VERSION) {
                     let (Some(kind), Some(id)) = (t.get_text("k"), t.get_text("id").and_then(hex_to_32)) else { continue };
-                    if matches!(kind, "account" | "post") {
+                    if matches!(kind, "account" | "post" | "pdq") {
                         targets.push((kind.to_string(), hex_encode(&id)));
                     }
                 }
@@ -2628,14 +2686,7 @@ pub fn app_data_from_cbor(bytes: &[u8]) -> AppData {
             });
         }
     }
-    {
-        let mut total = 0usize;
-        for l in &mut out.mod_list_states {
-            let room = MAX_STORED_MOD_LIST_TARGETS_TOTAL.saturating_sub(total);
-            l.targets.truncate(room);
-            total += l.targets.len();
-        }
-    }
+    moderation::enforce_mod_list_states_budget(&mut out.mod_list_states);
     out.mod_list_published_seq = v.get_uint("mlps").unwrap_or(0);
     out.mod_list_pending_publish = v.get_uint("mlpn").unwrap_or(0) != 0;
     out.last_mod_list_refresh = v.get_uint("mlr").unwrap_or(0);
@@ -2671,6 +2722,12 @@ pub fn app_data_from_cbor(bytes: &[u8]) -> AppData {
         Some("hide") => "hide".into(),
         _ => "fold".into(),
     };
+    out.mod_image_safety_enabled = v.get_uint("mise").map(|n| n != 0).unwrap_or(true);
+    out.mod_pdq_enabled = v.get_uint("mpdq").map(|n| n != 0).unwrap_or(true);
+    out.mod_pdq_threshold = v
+        .get_uint("mpdt")
+        .map(|n| n.min(64) as u8)
+        .unwrap_or(31);
     extras::decode(&v, &mut out);
     if let Some(Value::Array(items)) = v.get("messages") {
         for m in items {
@@ -3508,6 +3565,7 @@ pub(crate) fn publish_identity_with(
         if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
             return Err("account switched".into());
         }
+        let local_profile_version = with_same_client(state, gen, |c| Ok(c.profile_version()))?;
         let (display_name, bio, avatar) = {
             let d = state.app_data.lock().map_err(|_| "lock poisoned")?;
             match &profile {
@@ -3516,11 +3574,28 @@ pub(crate) fn publish_identity_with(
                     p.bio.trim().to_owned(),
                     p.avatar.clone().unwrap_or_else(|| d.profile_avatar.clone()),
                 ),
-                None => (
-                    d.profile_name.clone(),
-                    d.profile_bio.clone(),
-                    d.profile_avatar.clone(),
-                ),
+                None => {
+                    // 別の端末がより新しい版で編集していれば引き継ぐ。引き継がないと、
+                    // 片方の端末での編集が、もう片方の端末の自動再公開(3 日ごと)で
+                    // 古い内容に巻き戻る。明示的な編集(Some)はこの分岐に入らないので、
+                    // 利用者の操作が常に勝つ。
+                    let newer = seen_profile.as_ref().filter(|sp| {
+                        sp.version > local_profile_version && !sp.display_name.trim().is_empty()
+                    });
+                    if let Some(sp) = newer {
+                        (
+                            sp.display_name.clone(),
+                            sp.bio.clone(),
+                            sp.avatar_ref.clone().unwrap_or_default(),
+                        )
+                    } else {
+                        (
+                            d.profile_name.clone(),
+                            d.profile_bio.clone(),
+                            d.profile_avatar.clone(),
+                        )
+                    }
+                }
             }
         };
         if display_name.is_empty() {
@@ -5456,6 +5531,7 @@ pub fn get_group_messages(
     }) else {
         return Vec::new();
     };
+    let now_ts = now();
     state
         .app_data
         .lock()
@@ -5468,7 +5544,7 @@ pub fn get_group_messages(
                 .unwrap_or_default();
             d.group_messages
                 .iter()
-                .filter(|m| m.group_hex == ghex)
+                .filter(|m| m.group_hex == ghex && !extras::is_group_msg_expired(&d, &m.group_hex, m.at, now_ts))
                 .map(|m| GroupMessageInfo {
                     id: m.id.clone(),
                     sender: m.sender_hex.clone(),
@@ -5521,9 +5597,20 @@ fn render_os_notification(d: &AppData, n: &Notif, self_hex: &str) -> OsNotificat
             "repost" => "リポスト",
             "quote" => "引用",
             "mention" => "メンション",
+            "dm_disappear" => "消えるメッセージのタイマー",
             _ => "kamelio",
         };
-        let body = if d.notify_body && !n.text.is_empty() {
+        // dm_disappear の text は秒数の生値なので、意味のある文にする。
+        // 相手の名前は出さない(通知設定に関わらず会話相手のメタデータを漏らさない)。
+        let body = if n.kind == "dm_disappear" {
+            match n.text.as_str() {
+                "0" => "オフになりました".to_string(),
+                "86400" => "24時間で消去になりました".to_string(),
+                "604800" => "7日で消去になりました".to_string(),
+                "2592000" => "30日で消去になりました".to_string(),
+                _ => "変更されました".to_string(),
+            }
+        } else if d.notify_body && !n.text.is_empty() {
             n.text.clone()
         } else {
             "新しい通知".to_string()
@@ -5551,7 +5638,13 @@ pub(crate) fn collect_os_notifications(state: &AppState, since: u64) {
         let Ok(mut seen) = state.os_notif_seen.lock() else {
             return;
         };
-        for n in d.notifications.iter().filter(|n| n.at >= since) {
+        for n in d
+            .notifications
+            .iter()
+            // タイマー変更の通知はアプリ内だけにする — 反復の変更で OS 通知を
+            // 連打される嫌がらせの経路になる上、緊急性のある出来事ではない。
+            .filter(|n| n.at >= since && n.kind != "dm_disappear")
+        {
             let key = (n.id.clone(), n.at, n.text.clone());
             if seen.contains(&key) {
                 continue;
@@ -5573,6 +5666,67 @@ pub(crate) fn collect_os_notifications(state: &AppState, since: u64) {
             let drop = q.len() - 100;
             q.drain(..drop);
         }
+    }
+}
+
+/// OS 通知に出す出来事の鮮度の上限(event_at が分かるもの)。初回同期・復元・
+/// 長期オフラインからの追いつきで過去の反応がまとめて届いても、古いものは
+/// アプリ内の通知一覧にだけ残し、OS 通知は出さない(一覧は未読水位で追える)。
+pub(crate) const OS_NOTIF_MAX_EVENT_AGE_SECS: u64 = 24 * 3600;
+
+/// この件数以上まとまって届いたら、個別ではなく集約の 1 件にする。
+/// 追いつき同期やバーストで OS の通知が連発するのを防ぐ。
+pub(crate) const OS_NOTIF_DIGEST_THRESHOLD: usize = 4;
+
+/// まとめて届いた通知を種類ごとの件数で 1 件に集約する。
+fn digest_os_notification(d: &AppData, items: &[Notif]) -> OsNotification {
+    let label = |kind: &str| match kind {
+        "like" => "いいね",
+        "reply" => "返信",
+        "repost" => "リポスト",
+        "quote" => "引用",
+        "mention" => "メンション",
+        "follow" => "フォロー",
+        "dm" | "group_message" => "メッセージ",
+        "group_invite" => "グループの招待",
+        "group_removed" => "グループ除名",
+        "device_linked" => "端末のリンク",
+        "device_revoked" => "端末の解除",
+        _ => "その他",
+    };
+    // 種類ごとに数える(dm/group_message はまとめる)。表示は件数の多い順。
+    let mut order: Vec<&str> = Vec::new();
+    let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for n in items {
+        let k = label(&n.kind);
+        if !counts.contains_key(k) {
+            order.push(k);
+        }
+        *counts.entry(k).or_insert(0) += 1;
+    }
+    order.sort_by_key(|k| std::cmp::Reverse(counts[k]));
+    let body = if d.notify_body {
+        let mut parts: Vec<String> = order
+            .iter()
+            .take(3)
+            .map(|k| format!("{k} {} 件", counts[k]))
+            .collect();
+        let rest: usize = order.iter().skip(3).map(|k| counts[k]).sum();
+        if rest > 0 {
+            parts.push(format!("他 {rest} 件"));
+        }
+        parts.join("・")
+    } else {
+        "新しい通知".to_string()
+    };
+    OsNotification {
+        // 同じ id にしておくと、ブラウザ版では tag により前の集約が新しいものに
+        // 置き換わり、追いつき中に集約自体が積み上がらない。
+        id: "digest".to_string(),
+        kind: "digest".to_string(),
+        title: "新しい通知".to_string(),
+        body,
+        at: now(),
     }
 }
 
@@ -5600,9 +5754,22 @@ pub(crate) fn drain_os_notifications(state: &AppState) -> Vec<OsNotification> {
     if !d.notify_os {
         return Vec::new();
     }
-    queued
+    let now_ts = now();
+    let visible: Vec<Notif> = queued
         .iter()
         .filter(|n| social::notif_visible(&d, n))
+        // 出来事の時刻が分かっていて古いものは OS 通知に出さない(初回同期や
+        // 復元で過去の反応がまとめて届くのが主な経路)。event_at=0 は時刻不明なので従来どおり出す。
+        .filter(|n| {
+            n.event_at == 0 || now_ts.saturating_sub(n.event_at) <= OS_NOTIF_MAX_EVENT_AGE_SECS
+        })
+        .cloned()
+        .collect();
+    if visible.len() >= OS_NOTIF_DIGEST_THRESHOLD {
+        return vec![digest_os_notification(&d, &visible)];
+    }
+    visible
+        .iter()
         .map(|n| {
             let mut n = (*n).clone();
             n.text = social::moderated_notif_text(&d, &foreign, &n);
@@ -5828,6 +5995,17 @@ fn send_dm_read_receipt_impl(
 ) -> Result<(), String> {
     let account = hex_to_account(account_hex).ok_or("invalid account id")?;
     let self_hex = with_same_client(state, gen, |c| Ok(hex_encode(&c.account().account_id())))?;
+    // タイマーのヒントも同梱する。本文をやり取りしていなくても既読の往復で
+    // 設定が収束する。
+    let disappear_hint = state
+        .app_data
+        .lock()
+        .ok()
+        .and_then(|d| extras::disappear_hint_for(&d, account_hex));
+    let (hint_ttl, hint_set_at) = match disappear_hint {
+        Some((t, s)) => (Some(t), Some(s)),
+        None => (None, None),
+    };
     social::send_app_meta_impl(
         state,
         gen,
@@ -5837,8 +6015,11 @@ fn send_dm_read_receipt_impl(
             // 読んだ側がまだ本文を返していなくても、開始側が端末リストで確かめられる。
             sacct: Some(self_hex),
             wm: Some(wm),
+            disappear_ttl: hint_ttl,
+            disappear_set_at: hint_set_at,
             ..Default::default()
         },
+        None,
         SendPolicy::ReadReceipt,
         before_encrypt,
     )
@@ -6138,17 +6319,32 @@ fn send_dm_core_impl(
     } else {
         Vec::new()
     };
+    // 消えるメッセージのタイマーの設定は、届けるメタ情報に毎回載せる。相手側と
+    // 自分の別端末が同じタイマーで消すようになる(双方向の消去)。
+    let disappear_hint = state
+        .app_data
+        .lock()
+        .ok()
+        .and_then(|d| extras::disappear_hint_for(&d, &hex_encode(&account)));
+    let (hint_ttl, hint_set_at) = match disappear_hint {
+        Some((t, s)) => (Some(t), Some(s)),
+        None => (None, None),
+    };
     let meta = social::AppMeta {
         atts: atts.clone(),
         // 連絡先でない受け手が送信者を特定できるよう、自分のアカウントを添える
         // (受け手は名乗りを信用せず、端末リストで送信端末の鍵を確かめてから使う)。
         sacct: Some(hex_encode(&self_acc)),
+        disappear_ttl: hint_ttl,
+        disappear_set_at: hint_set_at,
         ..Default::default()
     }
     .encode();
     let sync_meta = social::AppMeta {
         atts: atts.clone(),
         sync_peer: Some(hex_encode(&account)),
+        disappear_ttl: hint_ttl,
+        disappear_set_at: hint_set_at,
         ..Default::default()
     }
     .encode();
@@ -6262,7 +6458,8 @@ pub struct PollResult {
     /// 新しく履歴に入った DM/グループメッセージの数(既読制御は数えない)。
     pub received: usize,
     pub errors: usize,
-    /// 既読水位の状態が進んだ(履歴は増えないが、開いている会話は読み直す)。
+    /// 既読水位や消えるメッセージのタイマーが進んだ(履歴は増えないが、開いている
+    /// 会話は読み直す)。
     pub read_receipts_advanced: bool,
 }
 
@@ -6591,6 +6788,7 @@ pub(crate) fn poll_messages_core(state: &AppState) -> Result<PollResult, String>
                                                     post_key: String::new(),
                                                     text: ghex.clone(),
                                                     at: now,
+                                                    event_at: 0,
                                                 },
                                             );
                                         })?;
@@ -6648,6 +6846,7 @@ pub(crate) fn poll_messages_core(state: &AppState) -> Result<PollResult, String>
                                                     post_key: String::new(),
                                                     text: ghex.clone(),
                                                     at: now,
+                                                    event_at: 0,
                                                 },
                                             );
                                         })?;
@@ -6786,6 +6985,7 @@ pub(crate) fn poll_messages_core(state: &AppState) -> Result<PollResult, String>
                                                         post_key: String::new(),
                                                         text: text.chars().take(40).collect(),
                                                         at: now,
+                                                        event_at: 0,
                                                     },
                                                 );
                                                 if d.group_messages.len() > MAX_MESSAGES {
@@ -6805,6 +7005,94 @@ pub(crate) fn poll_messages_core(state: &AppState) -> Result<PollResult, String>
                                 .as_deref()
                                 .map(social::AppMeta::decode)
                                 .unwrap_or_default();
+                            // 消えるメッセージのタイマーの同期。採用は自分が関わった会話の
+                            // 相手(開始/返信で帰属した・連絡先の端末鍵と一致・連絡先へ解決した
+                            // 新しい端末)と自分の別端末からの写しだけに限る — 返したことのない
+                            // stranger には従わない(乗っていない会話の履歴を消させない)。
+                            // 制御だけのメッセージでも届くよう、履歴の記録より前で採用する。
+                            if let (Some(ttl), Some(set_at)) =
+                                (meta.disappear_ttl, meta.disappear_set_at)
+                            {
+                                let hint_peer = if from_own_device {
+                                    meta.sync_peer.clone()
+                                } else {
+                                    // 信頼根拠は既読水位より一段強い(上記)。返信は送信時に
+                                    // セッションへアカウントを束縛するので、双方向の stranger
+                                    // 会話はこれで同期する。
+                                    sender_account
+                                        .clone()
+                                        .filter(|a| hex_to_account(a).is_some())
+                                        .or_else(|| contact_hex.clone())
+                                        .or_else(|| {
+                                            // 連絡先の(連絡先の端末一覧にまだ載っていない)
+                                            // 新しい端末は連絡先と同じ信頼 — 解決先が
+                                            // 連絡先のアカウントなら従う。連絡先でない
+                                            // stranger はここでも従わない。
+                                            resolved_hex.clone().filter(|h| {
+                                                state
+                                                    .app_data
+                                                    .lock()
+                                                    .map(|d| {
+                                                        d.contacts
+                                                            .iter()
+                                                            .any(|c| c.account_hex == *h)
+                                                    })
+                                                    .unwrap_or(false)
+                                            })
+                                        })
+                                };
+                                if let Some(peer) = hint_peer
+                                    .filter(|p| hex_to_account(p).is_some())
+                                    .map(|p| p.to_ascii_lowercase())
+                                {
+                                    let (adopted, prev_ttl) = with_app_data(state, |d| {
+                                        let prev = d
+                                            .dm_disappear_secs
+                                            .iter()
+                                            .find(|(p, ..)| *p == peer)
+                                            .map(|(_, t, _)| *t);
+                                        (
+                                            extras::adopt_dm_disappear_hint(
+                                                d, &peer, ttl, set_at, now,
+                                            ),
+                                            prev,
+                                        )
+                                    })
+                                    .unwrap_or((false, None));
+                                    // 採用でタイマー表示や履歴の消去が変わるので、
+                                    // 開いている会話は読み直す。
+                                    if adopted {
+                                        read_receipts_advanced = true;
+                                    }
+                                    // 相手が値を変えた(または初めて設定した)ときは通知する —
+                                    // 履歴の消え方が変わるのに気付かないと、消えると思って
+                                    // 書いた内容が残る/残ると思って書いた内容が消える。
+                                    // 自分の別端末での変更は自分の操作なので鳴らさない。
+                                    // 無設定へのオフ(実効が変わらない)も鳴らさない。
+                                    if adopted
+                                        && !from_own_device
+                                        && prev_ttl != Some(ttl)
+                                        && !(prev_ttl.is_none() && ttl == 0)
+                                    {
+                                        let _ = with_app_data(state, |d| {
+                                            let nid = format!("dmsec:{peer}");
+                                            d.notifications.retain(|x| x.id != nid);
+                                            social::push_notif(
+                                                d,
+                                                Notif {
+                                                    id: nid,
+                                                    kind: "dm_disappear".into(),
+                                                    actor_hex: peer.clone(),
+                                                    post_key: String::new(),
+                                                    text: ttl.to_string(),
+                                                    at: now,
+                                                    event_at: 0,
+                                                },
+                                            );
+                                        });
+                                    }
+                                }
+                            }
                             // DM の既読水位。制御だけのメッセージは履歴に記録しない。
                             // 確かめ済みの送信者の水位はすぐ覚え、未確かな送信者の分は
                             // sacct の検証待ちとして有界に保留する(無界化の防止)。
@@ -7021,6 +7309,7 @@ pub(crate) fn poll_messages_core(state: &AppState) -> Result<PollResult, String>
                                                 post_key: String::new(),
                                                 text: body.chars().take(40).collect(),
                                                 at: now,
+                                                event_at: 0,
                                             },
                                         );
                                     }
@@ -7116,6 +7405,12 @@ pub(crate) fn poll_messages_core(state: &AppState) -> Result<PollResult, String>
             read_receipts_advanced,
         });
     }
+
+    // 期限切れの「消えるメッセージ」を Vault から自動消去する。
+    extras::purge_expired_messages_and_persist(
+        state,
+        state.session_gen.load(std::sync::atomic::Ordering::SeqCst),
+    );
 
     // 5. グループからの退出の通知を処理する(自分が作成者のグループだけ)。
     for (g, a) in &leave_requests {
@@ -7230,6 +7525,7 @@ pub struct MessageInfo {
 #[tauri::command]
 pub fn get_conversation(account_hex: String, state: tauri::State<AppState>) -> Vec<MessageInfo> {
     let target = account_hex.trim().to_ascii_lowercase();
+    let now_ts = now();
     state
         .app_data
         .lock()
@@ -7242,7 +7538,7 @@ pub fn get_conversation(account_hex: String, state: tauri::State<AppState>) -> V
                 .unwrap_or(0);
             d.messages
                 .iter()
-                .filter(|m| m.peer_hex == target)
+                .filter(|m| m.peer_hex == target && !extras::is_dm_expired(&d, &m.peer_hex, m.at, now_ts))
                 .map(|m| MessageInfo {
                     id: m.id.clone(),
                     peer: m.peer_hex.clone(),
@@ -7294,6 +7590,7 @@ pub struct ConversationSummary {
 
 #[tauri::command]
 pub fn list_conversations(state: tauri::State<AppState>) -> Vec<ConversationSummary> {
+    let now_ts = now();
     state
         .app_data
         .lock()
@@ -7302,6 +7599,9 @@ pub fn list_conversations(state: tauri::State<AppState>) -> Vec<ConversationSumm
             let mut latest: std::collections::HashMap<&str, &StoredMessage> =
                 std::collections::HashMap::new();
             for m in &d.messages {
+                if extras::is_dm_expired(&d, &m.peer_hex, m.at, now_ts) {
+                    continue;
+                }
                 latest
                     .entry(m.peer_hex.as_str())
                     .and_modify(|cur| {
@@ -7663,10 +7963,13 @@ const PROFILE_SYNC_SECS: u64 = 600;
 
 /// 新しい同期結果 `c` が、保存済みの `x` より進んでいるか。
 fn cursor_supersedes(x: &FeedCursor, c: &FeedCursor) -> bool {
-    if x.broken {
-        return false; // 分岐の印は消さない
-    }
-    if c.broken {
+    // 分岐を確かめてのやり直し(未起点・位置 0・最奥からの探索)は、確かめたときの
+    // 位置より新しい情報なので必ず採る。位置の比較だけだとやり直しが常に負けて
+    // Vault に残らず、分岐の手前で永久に止まってしまう。逆向き(やり直しから再び
+    // 起点が決まったもの)は位置が進むのでこのままの比較で正しく勝つ。
+    // broken は恒久には残さない(読み込み時にやり直しに戻る)ので特別扱いしない。
+    let fresh = |v: &FeedCursor| v.unanchored && v.next_key == 0 && v.search_below == u64::MAX;
+    if fresh(c) && !fresh(x) {
         return true;
     }
     if c.next_key != x.next_key {
@@ -7695,6 +7998,11 @@ const MAX_SYNC_PER_DEVICE: usize = 100;
 const MAX_VERIFY_ATTEMPTS: usize = 300;
 /// 1 回の同期で、本物でないキーの取得に費やす上限(同期位置より先)。
 const MAX_FAILED_FETCHES: usize = 16;
+/// 連鎖の欠落を新しい投稿でリベースして越える前に、配布の遅れを待つ時間。
+/// 著者側は最長 7 日(PENDING_POST_SECS)まで配置をやり直すが、実際の遅れは
+/// 分〜時間オーダーなので 1 日あればほぼすべて埋まる。永久の欠落(期限切れ・
+/// 配置断念)でも停滞はこの時間で頭打ちになる。
+const REBASE_WAIT_FRESH_SECS: u64 = 86400;
 /// 初回の同期で最新を探すために一覧をたどるページ数の上限(1 ページ最大 512 件)。
 const MAX_LIST_PAGES: usize = 20;
 /// 一覧の 1 ページの最大件数(ノードと同じ上限。ずれるとページングが
@@ -7733,6 +8041,19 @@ enum ChainStep {
     Fork,
 }
 
+/// 投稿キーの取得結果(連鎖を進める材料)。
+#[derive(Clone)]
+pub(crate) enum FeedItem {
+    /// 署名・著者・端末の検査に通った投稿。
+    Post(Box<kamelio_core::objects::SignedObject<kamelio_core::objects::PublicPost>>),
+    /// 削除の印(ノードが著者の削除参照を確かめたうえでしか置けない恒久な欠落)。
+    /// 配布途中の投稿ではないのでリベースを待つ必要がなく、取得予算も消費しない。
+    Deleted,
+    /// 確かめたうえで本物が無い(ごみ・別位置への再掲・まだ配置されていない)。
+    /// 配布途中の可能性があるので、リベースの待機対象として数える。
+    Hole,
+}
+
 fn chain_step(cur: &FeedCursor, p: &kamelio_core::objects::PublicPost) -> ChainStep {
     if cur.unanchored {
         return ChainStep::Accept;
@@ -7757,34 +8078,44 @@ fn key_matches(key: u64, p: &kamelio_core::objects::PublicPost) -> bool {
 }
 
 /// 候補のキー(昇順、`cur.next_key` 以上)を順に取り、ハッシュ連鎖を確かめながら
-/// 受理する。`get(key)` は、そのキーの署名・著者・端末の検査に通った投稿を返す
-/// (Ok(None) = どのノードにも本物が無い → 飛ばす、Err = 確かめられない → 止める)。
+/// 受理する。`get(key)` はそのキーの取得結果を返す
+/// (Post = 検証に通った投稿、Deleted = 削除の印で恒久な欠落、Hole = 確かめたうえで
+/// 本物が無い → 飛ばす、Err = 確かめられない → 止める)。
 /// 戻り値は受理した投稿とそのキー連番。
 fn advance_feed(
     cur: &mut FeedCursor,
     candidates: &[u64],
     max_accept: usize,
-    mut get: impl FnMut(
-        u64,
-    ) -> Result<
-        Option<kamelio_core::objects::SignedObject<kamelio_core::objects::PublicPost>>,
-        (),
-    >,
+    mut get: impl FnMut(u64) -> Result<FeedItem, ()>,
 ) -> Vec<(u64, kamelio_core::objects::PublicPost)> {
     let mut out = Vec::new();
     // 本物でないキー(ごみ・再掲)に費やす取得の上限。同期位置より先のごみは毎回
     // 一覧に載るので、上限が無いと更新のたびに大量の往復をさせられる。
     let mut failures = 0usize;
+    // 現在の欠落区間(受理した投稿と受理した投稿の間)で、削除の印が確かめられたキー数。
+    // 欠落がすべて印で説明できるときは配布途中の投稿が無いので、リベースを待たない。
+    let mut deleted_in_gap = 0u64;
+    // 一覧は複数ノードの和集合なので同じキーが重複しうる。重複を二重に数えると
+    // 印の数が欠落区間を上回り、未配置のキーが残る新しい欠落を誤って越えうる
+    // (・ごみキーで予算を二重消費する)ので、直前に処理したキーと同じものは飛ばす。
+    let mut last_seen: Option<u64> = None;
     for &key in candidates {
         if out.len() >= max_accept || failures >= MAX_FAILED_FETCHES {
             break;
         }
-        if key < cur.next_key {
+        if key < cur.next_key || last_seen == Some(key) {
             continue;
         }
+        last_seen = Some(key);
         let obj = match get(key) {
-            Ok(Some(o)) => o,
-            Ok(None) => {
+            Ok(FeedItem::Post(o)) => o,
+            Ok(FeedItem::Deleted) => {
+                // 恒久な欠落(著者の削除)。本物が遅れて届くことはないので、ごみと違って
+                // 取得予算を消費しない。位置は本物の投稿だけが進める。
+                deleted_in_gap += 1;
+                continue;
+            }
+            Ok(FeedItem::Hole) => {
                 failures += 1;
                 continue;
             }
@@ -7796,16 +8127,58 @@ fn advance_feed(
             failures += 1;
             continue;
         }
-        match chain_step(cur, &obj.payload) {
+        let step = chain_step(cur, &obj.payload);
+        match step {
             ChainStep::Skip => {
                 failures += 1;
                 continue;
             }
             ChainStep::Fork => {
-                cur.broken = true;
+                // 分岐(同じ連番で直前のハッシュが違う = 端末の二重署名)を確かめても
+                // 恒久には止めず、新しい端末と同じく最新から起点をやり直す。
+                // 分岐は vault の複製や巻き戻しで起き、恒久に止めるとフォロワーの
+                // タイムラインからその端末が消えたままになる(利用者に分かる表示もない)。
+                // 連鎖の連続性はここで失うが、著者は削除でいつでも内容を隠せるので
+                // 連続性の担保はもともと限定的で、可用性を優先する。やり直しの費用は
+                // 1 回の起点走査(上限あり)で頭打ちになり、重複取り込みは投稿 ID で
+                // 重複排除される。第三者には端末鍵が無いと起こせないことに変わりはない。
+                *cur = FeedCursor {
+                    author_hex: cur.author_hex.clone(),
+                    device_hex: cur.device_hex.clone(),
+                    next_key: 0,
+                    last_hash: [0; 32],
+                    next_seq: 0,
+                    unanchored: true,
+                    broken: false,
+                    search_below: u64::MAX,
+                };
                 break;
             }
             ChainStep::Accept | ChainStep::Rebase => {
+                // リベース(間の投稿が欠けている)を新しい投稿で行うときは待つ。
+                // 著者側の配布は投稿ごとに独立で順序の保証がなく(1 件が置けなくても
+                // 後ろを配る)、複数ノードにまたがる部分配置でも一時的な欠落が見える。
+                // 新しいうちに欠落を越えると、遅れて置かれた間の投稿は二度と読めず
+                // (カーソルは戻らない)、反応の端末間収束がそこで永久に失われる。
+                // 新しいうちは欠落を配布途中とみなし、この端末の取り込みをここで止めて
+                // 次回に回す。期限切れ(30 日)や配布断念(7 日)で確実に永久な欠落だけを
+                // 越える。永久の欠落でも停滞はこの時間で頭打ちになり、他の端末の
+                // 取り込みは止まらない。
+                //
+                // ただし欠落区間のキーがすべて削除の印なら、欠けた投稿は著者が消した
+                // もので配布途中ではない(印が無いキー — 未配置・ごみ — が 1 つでも残る
+                // なら配布途中の可能性があるので待つ)。削除の多い連鎖で待機が連鎖し、
+                // タイムラインが何日も止まるのを防ぐ。
+                if step == ChainStep::Rebase {
+                    let gap = key.saturating_sub(cur.next_key);
+                    let uncertain = gap.saturating_sub(deleted_in_gap);
+                    let fresh = now().saturating_sub(obj.payload.created_at)
+                        < REBASE_WAIT_FRESH_SECS
+                        || obj.payload.created_at > now();
+                    if fresh && uncertain > 0 {
+                        break;
+                    }
+                }
                 let Ok(envelope) = obj.encode_envelope() else {
                     break;
                 };
@@ -7813,6 +8186,7 @@ fn advance_feed(
                 cur.next_seq = obj.payload.device_sequence.saturating_add(1);
                 cur.next_key = key.saturating_add(1);
                 cur.unanchored = false;
+                deleted_in_gap = 0;
                 out.push((key, obj.payload));
             }
         }
@@ -7917,6 +8291,51 @@ impl<'a> NodeConns<'a> {
             Err(())
         } else {
             Ok(None)
+        }
+    }
+
+    /// 投稿 1 件を削除の印まで区別して取る(連鎖の窓の外の末端用)。
+    /// あるノードに印があっても、別のノードに本物が残っているかもしれないので
+    /// 全部当たってから印に倒す(版の競合で一時的に食い違うことがある)。
+    fn fetch_post_item(
+        &mut self,
+        key: &[u8],
+        check: &dyn Fn(
+            &[u8],
+        ) -> Option<
+            kamelio_core::objects::SignedObject<kamelio_core::objects::PublicPost>,
+        >,
+    ) -> Result<FeedItem, ()> {
+        let mut answered = false;
+        let mut failed = false;
+        let mut tombstone = false;
+        for i in 0..self.addrs.len() {
+            let Some(c) = self.get(i) else {
+                failed |= self.dropped[i];
+                continue;
+            };
+            match c.get_object(kamelio_net::protocol::objkind::POST, key) {
+                Ok(Some((_v, bytes))) => {
+                    answered = true;
+                    if bytes.as_slice() == extras::DELETED_MARKER {
+                        tombstone = true;
+                    } else if let Some(obj) = check(&bytes) {
+                        return Ok(FeedItem::Post(Box::new(obj)));
+                    }
+                }
+                Ok(None) | Err(kamelio_net::client::NetError::NodeError(_)) => answered = true,
+                Err(_) => {
+                    self.mark_failed(i);
+                    failed = true;
+                }
+            }
+        }
+        if failed || !answered {
+            Err(())
+        } else if tombstone {
+            Ok(FeedItem::Deleted)
+        } else {
+            Ok(FeedItem::Hole)
         }
     }
 
@@ -8483,6 +8902,16 @@ mod tests {
         }
     }
 
+    /// テスト用のオラクル変換: Option<投稿> を FeedItem に(Some=Post, None=Hole)。
+    fn as_item(
+        o: Option<kamelio_core::objects::SignedObject<kamelio_core::objects::PublicPost>>,
+    ) -> Result<FeedItem, ()> {
+        Ok(match o {
+            Some(o) => FeedItem::Post(Box::new(o)),
+            None => FeedItem::Hole,
+        })
+    }
+
     #[test]
     fn replayed_old_post_at_a_higher_key_is_ignored_not_a_fork() {
         let posts = signed_posts(10);
@@ -8493,7 +8922,7 @@ mod tests {
         };
         let mut cur = cursor_at(1);
         let keys: Vec<u64> = (1..=10).chain(std::iter::once(500)).collect();
-        assert_eq!(advance_feed(&mut cur, &keys, 100, |k| Ok(get(k))).len(), 10);
+        assert_eq!(advance_feed(&mut cur, &keys, 100, |k| as_item(get(k))).len(), 10);
         assert!(!cur.broken, "a replay must not stop the author's stream");
         assert_eq!(cur.next_key, 11);
     }
@@ -8507,13 +8936,13 @@ mod tests {
         // 上限ずつ進み、全件(256 件を超えても)受理できる。
         let mut total = 0;
         for _ in 0..4 {
-            total += advance_feed(&mut cur, &keys, 100, |k| Ok(get(k))).len();
+            total += advance_feed(&mut cur, &keys, 100, |k| as_item(get(k))).len();
         }
         assert_eq!(total, 300);
         assert!(!cur.broken);
         assert_eq!(cur.next_seq, 300);
         // 追いついた後は何も取らない(新着だけを取る)。
-        assert!(advance_feed(&mut cur, &keys, 100, |k| Ok(get(k))).is_empty());
+        assert!(advance_feed(&mut cur, &keys, 100, |k| as_item(get(k))).is_empty());
     }
 
     #[test]
@@ -8533,7 +8962,7 @@ mod tests {
             .chain(std::iter::once(1000))
             .collect();
         let mut cur = cursor_at(1);
-        let got = advance_feed(&mut cur, &keys, 100, |k| Ok(get(k)));
+        let got = advance_feed(&mut cur, &keys, 100, |k| as_item(get(k)));
         // 長い欠落を越えて最後まで進む(以前の実装は 8 件より先を見ず、止まっていた)。
         assert_eq!(got.len(), 25);
         assert!(!cur.broken);
@@ -8550,7 +8979,7 @@ mod tests {
             if k == 3 {
                 Err(())
             } else {
-                Ok(posts.get(k as usize - 1).cloned())
+                as_item(posts.get(k as usize - 1).cloned())
             }
         };
         assert_eq!(advance_feed(&mut cur, &keys, 100, flaky).len(), 2);
@@ -8559,9 +8988,191 @@ mod tests {
             "must stop at the unknown key and retry later"
         );
         // 次の同期で取れれば、連鎖どおりに続きを受理する。
-        let ok = |k: u64| Ok(posts.get(k as usize - 1).cloned());
+        let ok = |k: u64| as_item(posts.get(k as usize - 1).cloned());
         assert_eq!(advance_feed(&mut cur, &keys, 100, ok).len(), 3);
         assert!(!cur.broken);
+    }
+
+    /// 配布の遅れで欠けた投稿を、新しい投稿のリベースで越えない。
+    /// 越えるとカーソルは戻らず、遅れて置かれた投稿(反応など)は永久に読めない。
+    #[test]
+    fn fresh_gap_is_not_crossed_until_the_missing_post_arrives() {
+        use kamelio_core::objects::{PublicPost, SignedObject};
+        let account = kamelio_core::account::Account::create(1_000)
+            .unwrap()
+            .account;
+        let mut client = Client::new(account, 1, 1);
+        let t = now();
+        let posts: Vec<_> = (0..5)
+            .map(|i| {
+                let env = client
+                    .publish_post(&format!("post {i}"), "public", t + i as u64)
+                    .unwrap();
+                SignedObject::<PublicPost>::decode_envelope(&env).unwrap()
+            })
+            .collect();
+        let keys: Vec<u64> = (1..=5).collect();
+        let mut cur = cursor_at(1);
+        // キー 3 がまだどのノードにも無い(配布途中)が、後続の 4・5 は見える。
+        let straggler = |k: u64| {
+            if k == 3 {
+                Ok(FeedItem::Hole)
+            } else {
+                as_item(posts.get(k as usize - 1).cloned())
+            }
+        };
+        let got = advance_feed(&mut cur, &keys, 100, straggler);
+        assert_eq!(got.len(), 2, "must stop at the fresh gap");
+        assert_eq!(cur.next_key, 3, "must not cross the gap while it is fresh");
+        assert!(!cur.broken);
+        // 何度同期しても欠落が埋まるまでは進まない(新しい投稿で越えない)。
+        let got = advance_feed(&mut cur, &keys, 100, straggler);
+        assert!(got.is_empty());
+        assert_eq!(cur.next_key, 3);
+        // 配布が追いついて欠落が埋まれば、連鎖どおりに全部受理する。
+        let complete = |k: u64| as_item(posts.get(k as usize - 1).cloned());
+        let got = advance_feed(&mut cur, &keys, 100, complete);
+        assert_eq!(got.len(), 3);
+        assert_eq!(cur.next_key, 6);
+        assert!(!cur.broken);
+    }
+
+    /// 欠落が確実に永久なもの(古い投稿。期限切れ・配布断念)は従来どおり越える。
+    #[test]
+    fn old_gap_is_crossed_by_rebase() {
+        let posts = signed_posts(5); // created_at は 1970 年で古い
+        let keys: Vec<u64> = (1..=5).collect();
+        let mut cur = cursor_at(1);
+        let holed = |k: u64| {
+            if k == 3 {
+                Ok(FeedItem::Hole)
+            } else {
+                as_item(posts.get(k as usize - 1).cloned())
+            }
+        };
+        let got = advance_feed(&mut cur, &keys, 100, holed);
+        assert_eq!(got.len(), 4, "permanent holes are crossed as before");
+        assert_eq!(cur.next_key, 6);
+    }
+
+    /// 削除の印だけの欠落は、新しくても待たずにリベースで越える。
+    /// 印は著者の削除が確かめられた恒久な欠落で、配布途中の投稿ではない。
+    /// 待つと削除の多い連鎖で停滞が連鎖し、タイムラインが何日も更新されない。
+    #[test]
+    fn fresh_gap_of_tombstones_is_crossed_without_waiting() {
+        use kamelio_core::objects::{PublicPost, SignedObject};
+        let account = kamelio_core::account::Account::create(1_000)
+            .unwrap()
+            .account;
+        let mut client = Client::new(account, 1, 1);
+        let t = now();
+        let posts: Vec<_> = (0..5)
+            .map(|i| {
+                let env = client
+                    .publish_post(&format!("post {i}"), "public", t + i as u64)
+                    .unwrap();
+                SignedObject::<PublicPost>::decode_envelope(&env).unwrap()
+            })
+            .collect();
+        let keys: Vec<u64> = (1..=5).collect();
+        let mut cur = cursor_at(1);
+        // キー 3(連番 2)は著者が消した。後続の 4・5 は新しい。
+        let tombstoned = |k: u64| {
+            if k == 3 {
+                Ok(FeedItem::Deleted)
+            } else {
+                as_item(posts.get(k as usize - 1).cloned())
+            }
+        };
+        let got = advance_feed(&mut cur, &keys, 100, tombstoned);
+        assert_eq!(got.len(), 4, "a fully-tombstoned gap is crossed at once");
+        assert_eq!(cur.next_key, 6);
+        assert!(!cur.broken);
+    }
+
+    /// 欠落に印の無いキー(未配置・ごみ)が混ざるなら、新しいうちは従来どおり待つ。
+    /// そのキーには配布途中の本物が届きうる。
+    #[test]
+    fn fresh_gap_with_an_unaccounted_key_still_waits() {
+        use kamelio_core::objects::{PublicPost, SignedObject};
+        let account = kamelio_core::account::Account::create(1_000)
+            .unwrap()
+            .account;
+        let mut client = Client::new(account, 1, 1);
+        let t = now();
+        // アプリの取り決め(キー = 連番 + 1)で 6 件。連番 2・3 が欠けてキー 3 は印、
+        // キー 4 は印が無い(未配置 — 配布途中かもしれない)。
+        let posts: Vec<_> = (0..6)
+            .map(|i| {
+                let env = client
+                    .publish_post(&format!("post {i}"), "public", t + i as u64)
+                    .unwrap();
+                SignedObject::<PublicPost>::decode_envelope(&env).unwrap()
+            })
+            .collect();
+        let keys: Vec<u64> = (1..=6).collect();
+        let mut cur = cursor_at(1);
+        let mixed = |k: u64| match k {
+            3 => Ok(FeedItem::Deleted),
+            4 => Ok(FeedItem::Hole),
+            _ => as_item(posts.get(k as usize - 1).cloned()),
+        };
+        let got = advance_feed(&mut cur, &keys, 100, mixed);
+        assert_eq!(got.len(), 2, "must stop: one key may still be in transit");
+        assert_eq!(cur.next_key, 3);
+    }
+
+    /// 削除の印は取得予算(MAX_FAILED_FETCHES)を消費しない。印の連続で
+    /// 本来の収穫が止まらない。
+    #[test]
+    fn tombstones_do_not_consume_the_failure_budget() {
+        let posts = signed_posts(40); // created_at は古い → 欠落は即座に越えられる
+        let keys: Vec<u64> = (1..=40).collect();
+        let mut cur = cursor_at(1);
+        // キー 2..=39 が全部印(38 件 — 予算 16 を大きく超える)。印が予算を食うなら
+        // キー 40 の本物に届かない。
+        let mostly_deleted = |k: u64| {
+            if (2..=39).contains(&k) {
+                Ok(FeedItem::Deleted)
+            } else {
+                as_item(posts.get(k as usize - 1).cloned())
+            }
+        };
+        let got = advance_feed(&mut cur, &keys, 100, mostly_deleted);
+        assert_eq!(got.len(), 2, "post 1 and post 40 are accepted");
+        assert_eq!(cur.next_key, 41);
+    }
+
+    #[test]
+    fn cursor_supersedes_carries_fork_resets_into_the_vault() {
+        let cur = |next_key: u64, unanchored: bool, search_below: u64| FeedCursor {
+            author_hex: "a".into(),
+            device_hex: "d".into(),
+            next_key,
+            last_hash: [0; 32],
+            next_seq: 0,
+            unanchored,
+            broken: false,
+            search_below,
+        };
+        let anchored = cur(50, false, 0);
+        let reset = cur(0, true, u64::MAX);
+        // 分岐を確かめてのやり直しは、確かめた位置より新しい情報なので必ず採る
+        // (採らないとやり直しが Vault に残らず分岐の手前で永久に止まる)。
+        assert!(cursor_supersedes(&anchored, &reset));
+        // やり直しから起点が決まり直したものは、やり直しに勝つ(位置が進む)。
+        // 逆向きにやり直しはどの位置にも勝つ — 分岐を確かめたという新しい情報なので
+        // (並行した回同士で勝敗が揺れることはあるが、次の回で必ず収束する)。
+        let reanchored = cur(30, false, 0);
+        assert!(cursor_supersedes(&reset, &reanchored));
+        assert!(cursor_supersedes(&reanchored, &reset));
+        // 起点探しの途中経過もやり直しに勝つ(より下まで進んだ分)。
+        let scanning = cur(0, true, 500);
+        assert!(cursor_supersedes(&reset, &scanning));
+        // 通常の進行はこれまでどおり位置の大きい方が勝つ。
+        let further = cur(60, false, 0);
+        assert!(cursor_supersedes(&anchored, &further));
+        assert!(!cursor_supersedes(&further, &anchored));
     }
 
     #[test]
@@ -8579,15 +9190,18 @@ mod tests {
             }
         };
         assert_eq!(
-            advance_feed(&mut cur, &keys, 100, |k| Ok(first_two(k))).len(),
+            advance_feed(&mut cur, &keys, 100, |k| as_item(first_two(k))).len(),
             2
         );
         let forked = |k: u64| if k == 3 { other.get(2).cloned() } else { None };
-        assert!(advance_feed(&mut cur, &keys, 100, |k| Ok(forked(k))).is_empty());
-        assert!(
-            cur.broken,
-            "same sequence with a different predecessor is a fork"
-        );
+        assert!(advance_feed(&mut cur, &keys, 100, |k| as_item(forked(k))).is_empty());
+        // 分岐を確かめると恒久には止めず、最新からのやり直しに戻る(可用性を優先)。
+        assert!(!cur.broken, "forks no longer kill the cursor permanently");
+        assert!(cur.unanchored && cur.search_below == u64::MAX && cur.next_key == 0);
+        // やり直し後は正規の連鎖を再び取り込める(重複は投稿 ID で除かれる)。
+        let mut cur2 = cur.clone();
+        let ok = |k: u64| as_item(posts.get(k as usize - 1).cloned());
+        assert!(!advance_feed(&mut cur2, &keys, 100, ok).is_empty() || cur2.next_key > 0);
     }
 
     #[test]

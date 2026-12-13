@@ -1,6 +1,7 @@
 import React from "react";
 import { Button } from "../components/Button";
 import { Icon } from "../components/Icon";
+import { invalidateAutoModerationCache } from "../moderation/imageSafety";
 import { Logo } from "../components/Logo";
 import { useUiStore } from "../store";
 import {
@@ -354,8 +355,10 @@ export function OnboardingScreen() {
         await finalizeAccount(password);
       } else if (mode === "link") {
         await linkJoinFinish(password);
+        invalidateAutoModerationCache();
       } else {
         await restoreAccount(restoreWords.join(" ").toLowerCase(), password);
+        invalidateAutoModerationCache();
       }
       // 名前があればプロフィールとして公開する。公開に失敗してもアカウント
       // 自体はできているので進める(名前は保存済みとなり、通信が戻れば

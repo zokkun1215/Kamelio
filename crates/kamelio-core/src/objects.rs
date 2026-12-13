@@ -722,6 +722,8 @@ pub enum ModTargetKind {
     Account,
     /// 公開投稿の post_id(32 バイト)を対象にする。
     Post,
+    /// 画像の PDQ 知覚ハッシュ(256 ビット = 32 バイト)を対象にする。
+    Pdq,
     /// この版が知らない種別。判定ロジックでは無効エントリとして落とす。
     Unknown(String),
 }
@@ -732,25 +734,30 @@ impl ModTargetKind {
         match self {
             ModTargetKind::Account => "account",
             ModTargetKind::Post => "post",
+            ModTargetKind::Pdq => "pdq",
             ModTargetKind::Unknown(s) => s,
         }
     }
 
     /// この版が意味を理解する種別か。
     pub fn is_known(&self) -> bool {
-        matches!(self, ModTargetKind::Account | ModTargetKind::Post)
+        matches!(
+            self,
+            ModTargetKind::Account | ModTargetKind::Post | ModTargetKind::Pdq
+        )
     }
 
     fn from_wire(s: &str) -> Self {
         match s {
             "account" => ModTargetKind::Account,
             "post" => ModTargetKind::Post,
+            "pdq" => ModTargetKind::Pdq,
             other => ModTargetKind::Unknown(other.to_string()),
         }
     }
 }
 
-/// ModList の対象。account/post のいずれも id は 32 バイトに統一する。
+/// ModList の対象。account/post/pdq のいずれも id は 32 バイトに統一する。
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ModTarget {
     pub kind: ModTargetKind,
@@ -771,6 +778,14 @@ impl ModTarget {
         ModTarget {
             kind: ModTargetKind::Post,
             id,
+        }
+    }
+
+    /// PDQ 知覚ハッシュ(256 ビット)対象を作る。
+    pub fn pdq(hash: [u8; 32]) -> Self {
+        ModTarget {
+            kind: ModTargetKind::Pdq,
+            id: hash,
         }
     }
 
@@ -1827,14 +1842,20 @@ mod tests {
         let mut list = ModList::empty();
         list.seq = 3;
         list.updated_at = 2000;
-        list.add = vec![ModTarget::account([4u8; 32]), ModTarget::post([5u8; 32])];
+        list.add = vec![
+            ModTarget::account([4u8; 32]),
+            ModTarget::post([5u8; 32]),
+            ModTarget::pdq([9u8; 32]),
+        ];
         list.del = vec![ModTarget::account([4u8; 32])];
         let obj = SignedObject::sign(list.clone(), &root).unwrap();
         let bytes = obj.encode_envelope().unwrap();
         let decoded: SignedObject<ModList> = SignedObject::decode_envelope(&bytes).unwrap();
         decoded.verify(&root.verifying_key()).unwrap();
         assert_eq!(decoded.payload.version(), 3);
-        assert_eq!(decoded.payload.add.len(), 2);
+        assert_eq!(decoded.payload.add.len(), 3);
+        assert_eq!(decoded.payload.add[2], ModTarget::pdq([9u8; 32]));
+        assert!(decoded.payload.add[2].is_known());
         assert_eq!(decoded.payload.del.len(), 1);
 
         // id は 32 バイト厳格、4096 件上限は超過を拒否する。

@@ -88,7 +88,7 @@ impl ModFlagFetchBudget {
     }
 }
 
-/// 表示判定に使う、アカウント/投稿の対象集合。
+/// 表示判定に使う、アカウント/投稿/PDQ ハッシュの対象集合。
 ///
 /// 自分のブロック集合にも ModList の現在状態にも使える形。未知の kind は
 /// 入れない(将来版で意味が変わっても、この版では無効エントリとして落とす)。
@@ -96,6 +96,7 @@ impl ModFlagFetchBudget {
 pub struct ModerationTargets {
     pub accounts: BTreeSet<AccountId>,
     pub posts: BTreeSet<[u8; 32]>,
+    pub pdq_hashes: BTreeSet<[u8; 32]>,
 }
 
 impl ModerationTargets {
@@ -104,6 +105,7 @@ impl ModerationTargets {
         match target.kind {
             ModTargetKind::Account => self.accounts.insert(target.id),
             ModTargetKind::Post => self.posts.insert(target.id),
+            ModTargetKind::Pdq => self.pdq_hashes.insert(target.id),
             ModTargetKind::Unknown(_) => false,
         }
     }
@@ -122,6 +124,9 @@ impl ModerationTargets {
                 }
                 ModTargetKind::Post => {
                     self.posts.remove(&target.id);
+                }
+                ModTargetKind::Pdq => {
+                    self.pdq_hashes.remove(&target.id);
                 }
                 ModTargetKind::Unknown(_) => {}
             }
@@ -144,8 +149,12 @@ impl ModerationTargets {
         self.posts.contains(post_id)
     }
 
+    pub fn contains_pdq(&self, hash: &[u8; 32]) -> bool {
+        self.pdq_hashes.contains(hash)
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.accounts.is_empty() && self.posts.is_empty()
+        self.accounts.is_empty() && self.posts.is_empty() && self.pdq_hashes.is_empty()
     }
 }
 
@@ -189,6 +198,11 @@ where
     for post in &added.posts {
         if !deleted.posts.contains(post) {
             out.posts.insert(*post);
+        }
+    }
+    for pdq in &added.pdq_hashes {
+        if !deleted.pdq_hashes.contains(pdq) {
+            out.pdq_hashes.insert(*pdq);
         }
     }
     Ok(out)
@@ -528,9 +542,9 @@ impl Client {
         comment: &str,
         now: u64,
     ) -> ClientResult<Vec<u8>> {
-        if !target.is_known() {
+        if !matches!(target.kind, ModTargetKind::Account | ModTargetKind::Post) {
             return Err(ClientError::InvalidModerationInput(
-                "unknown mod target kind",
+                "unsupported mod flag target kind",
             ));
         }
         if !(MOD_CATEGORY_RETRACT..=MOD_CATEGORY_OTHER).contains(&category) {
@@ -1322,6 +1336,27 @@ mod tests {
         let (restored, _) = Client::import_state(&snapshot).unwrap();
         assert_eq!(restored.own_mod_list().seq, 3);
         assert!(restored.own_mod_list_targets().is_empty());
+
+        // PDQ 知覚ハッシュ(32 バイト)の add / del / 再生も同様に機能する。
+        let pdq_target = ModTarget::pdq([0xabu8; 32]);
+        client
+            .prepare_mod_list_update(std::slice::from_ref(&pdq_target), &[], 1350)
+            .unwrap()
+            .unwrap();
+        assert!(client.own_mod_list_targets().contains_pdq(&[0xabu8; 32]));
+        let replayed = apply_mod_list_versions([client.own_mod_list()]).unwrap();
+        assert!(replayed.contains_pdq(&[0xabu8; 32]));
+        client
+            .prepare_mod_list_update(&[], std::slice::from_ref(&pdq_target), 1400)
+            .unwrap()
+            .unwrap();
+        assert!(!client.own_mod_list_targets().contains_pdq(&[0xabu8; 32]));
+
+        // ModFlag は account / post のみ許可し、pdq は拒否する。
+        assert!(matches!(
+            client.publish_mod_flag(&pdq_target, MOD_CATEGORY_SPAM, "", 1450),
+            Err(ClientError::InvalidModerationInput(_))
+        ));
 
         let mut full = ModList::empty();
         full.add = (0..MOD_LIST_MAX_TARGETS_PER_VERSION)

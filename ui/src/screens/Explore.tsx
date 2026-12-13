@@ -11,10 +11,15 @@ import { friendlyError, logFailure } from "../format";
 // kamelio には中央の検索サーバーがない。名前・本文は手元に届いている投稿と連絡先から探し、
 // 「みんなの投稿」(ノードが受け取った掲載希望の投稿)はノードに本文で絞り込んでもらう。
 // アカウント ID・招待リンクはノードに直接問い合わせてユーザーページを開く。
-/** 「みんなの投稿」をノードに問い合わせる入力か(アカウント ID・招待リンクでは聞かない)。 */
+function parseModListLink(query: string): string | null {
+  const m = query.trim().match(/^kamelio:\/\/modlist\?(?:.*&)?a=([0-9a-f]{64})(?:&|$)/i);
+  return m ? m[1].toLowerCase() : null;
+}
+
+/** 「みんなの投稿」をノードに問い合わせる入力か(アカウント ID・招待リンク・ModList リンクでは聞かない)。 */
 function asksNode(query: string): boolean {
   const q = query.trim();
-  return !!q && !/^[0-9a-f]{64}$/i.test(q) && !isInviteLink(q);
+  return !!q && !/^[0-9a-f]{64}$/i.test(q) && !isInviteLink(q) && !parseModListLink(q);
 }
 
 export function ExploreScreen() {
@@ -26,6 +31,13 @@ export function ExploreScreen() {
   // ノードの「みんなの投稿」からの結果(null は検索中、supported=false は対応していないノード、
   // error は問い合わせの失敗 — 「見つからない」とは区別して表示する)。
   const [pub, setPub] = React.useState<{ posts: PostInfo[]; supported: boolean; error?: string; modOmitted?: boolean } | null>(null);
+
+  React.useEffect(() => {
+    const ml = parseModListLink(query);
+    if (ml) {
+      navigate(`/settings?modlist=${ml}`, { replace: true });
+    }
+  }, [query, navigate]);
 
   React.useEffect(() => {
     let alive = true;

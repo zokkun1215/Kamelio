@@ -57,21 +57,28 @@ pub(crate) fn sync_round(
     };
 
     // ---- フェーズ B の問い合わせを組み立てる ----
+    let fresh_cursor = |author_hex: &str, device_hex: &str| FeedCursor {
+        author_hex: author_hex.to_string(),
+        device_hex: device_hex.to_string(),
+        next_key: 0,
+        last_hash: [0u8; 32],
+        next_seq: 0,
+        unanchored: true,
+        broken: false,
+        search_below: u64::MAX,
+    };
     let cursor_of = |author_hex: &str, device_hex: &str| -> FeedCursor {
-        cursors
+        let found = cursors
             .iter()
             .find(|c| c.author_hex == author_hex && c.device_hex == device_hex)
-            .cloned()
-            .unwrap_or_else(|| FeedCursor {
-                author_hex: author_hex.to_string(),
-                device_hex: device_hex.to_string(),
-                next_key: 0,
-                last_hash: [0u8; 32],
-                next_seq: 0,
-                unanchored: true,
-                broken: false,
-                search_below: u64::MAX,
-            })
+            .cloned();
+        match found {
+            // 過去の版で分岐の印が残ったカーソルは、恒久停止をやめた現在の意味づけでは
+            // ただの停滞なので、新しい端末と同じく最新からのやり直しに戻す。
+            Some(c) if c.broken => fresh_cursor(author_hex, device_hex),
+            Some(c) => c,
+            None => fresh_cursor(author_hex, device_hex),
+        }
     };
     let mut devs: Vec<DevQuery> = Vec::new();
     for author_hex in authors {
@@ -151,7 +158,15 @@ pub(crate) fn sync_round(
         windows.insert((dq.author_hex.clone(), dq.device_hex.clone()), window);
     }
     // 検証はキーごとに(著者・端末・署名)。端末リストに載らない端末のものは通らない。
-    let key_verify = |key: &[u8], bytes: &[u8]| -> Option<SignedObject<PublicPost>> {
+    // 削除の印は署名が無いので投稿としては検証できないが、ノードは著者の削除参照を
+    // 確かめた鍵にしか置かない。ただし最初に応えたノードの(偽の)印で確定させると、
+    // 悪意あるノードが本物の投稿を隠すのに使える — 印はごみや無応答と違って検証済み
+    // として残り、後続の正直なノードを当たらなくなる唯一の応答だった。そこで印は
+    // 目撃だけ記録して検証済みにはせず、全部のノードを当たっても本物が無かった鍵
+    // だけを後から印に倒す(本物が残っていればそちらが必ず勝つ)。
+    let tombstone_sightings: std::cell::RefCell<HashSet<Vec<u8>>> =
+        std::cell::RefCell::new(HashSet::new());
+    let key_verify = |key: &[u8], bytes: &[u8]| -> Option<FeedItem> {
         if key.len() != 56 {
             return None;
         }
@@ -162,18 +177,30 @@ pub(crate) fn sync_round(
         let author_hex = hex_encode(&author);
         let setup = setups.get(&author_hex)?;
         let (_, vk, max_seq) = setup.post_devices.iter().find(|(id, _, _)| *id == device)?;
+        if bytes == extras::DELETED_MARKER {
+            tombstone_sightings.borrow_mut().insert(key.to_vec());
+            return None;
+        }
         let obj = SignedObject::<PublicPost>::decode_envelope(bytes).ok()?;
         obj.verify(vk).ok()?;
         (obj.payload.author_id == author
             && obj.payload.device_id == device
             && max_seq.is_none_or(|m| obj.payload.device_sequence < m))
-            .then_some(obj)
+            .then_some(FeedItem::Post(Box::new(obj)))
     };
-    let (posts, posts_incomplete) = conns.fetch_objects_verified(
+    let (mut posts, posts_incomplete) = conns.fetch_objects_verified(
         kamelio_net::protocol::objkind::POST,
         &want_keys,
         &key_verify,
     );
+    // 確かめ切れた回だけ、目撃のあった鍵を印に倒す。確かめられなかった回は
+    // 欠けはすべて試し直しになるので、印も次回に確かめ直す(偽の印で欠落扱いを
+    // 確定しない)。
+    if !posts_incomplete {
+        for k in tombstone_sightings.borrow().iter() {
+            posts.entry(k.clone()).or_insert(FeedItem::Deleted);
+        }
+    }
 
     // ---- フェーズ C2: 著者の ModFlag の取得・署名検証 ----
     let mod_flags = prefetch_mod_flags(state, &mut conns, authors, &setups, now);
@@ -228,26 +255,27 @@ pub(crate) fn sync_round(
             };
             let lkey = (author_hex.clone(), device_hex.clone());
             let window = windows.get(&lkey).cloned().unwrap_or_default();
-            let mut memo: HashMap<u64, Result<Option<SignedObject<PublicPost>>, ()>> =
-                HashMap::new();
+            let mut memo: HashMap<u64, Result<FeedItem, ()>> = HashMap::new();
             let posts_ref = &posts;
-            let mut fetch = move |conns: &mut NodeConns,
-                                  k: u64|
-                  -> Result<Option<SignedObject<PublicPost>>, ()> {
+            let mut fetch = move |conns: &mut NodeConns, k: u64| -> Result<FeedItem, ()> {
                 memo.entry(k)
                     .or_insert_with(|| {
                         if window.contains(&k) {
-                            // 事前取得の対象だったキー。検証済みならそれ、無ければ
+                            // 事前取得の対象だったキー。検証済み(投稿か印)ならそれ、無ければ
                             // 在なかった(確かめられなかったときは次回に回す)。
                             let key = kamelio_client::social::post_key(&account, &device_id, k);
-                            if let Some(obj) = posts_ref.get(&key) {
-                                return Ok(Some(obj.clone()));
+                            if let Some(item) = posts_ref.get(&key) {
+                                return Ok(item.clone());
                             }
-                            return if posts_incomplete { Err(()) } else { Ok(None) };
+                            return if posts_incomplete {
+                                Err(())
+                            } else {
+                                Ok(FeedItem::Hole)
+                            };
                         }
                         // 窓の外(起点探しの長い尾)。従来の経路で取り直す。
                         let key = kamelio_client::social::post_key(&account, &device_id, k);
-                        conns.fetch_post(&key, &check)
+                        conns.fetch_post_item(&key, &check)
                     })
                     .clone()
             };
@@ -291,11 +319,10 @@ pub(crate) fn sync_round(
                         break;
                     }
                     last_scanned = Some(k);
-                    if fetch(&mut conns, k)
-                        .ok()
-                        .flatten()
-                        .is_some_and(|o| key_matches(k, &o.payload))
-                    {
+                    if matches!(
+                        fetch(&mut conns, k),
+                        Ok(FeedItem::Post(ref o)) if key_matches(k, &o.payload)
+                    ) {
                         verified += 1;
                         start_key = Some(k);
                     }
@@ -518,7 +545,12 @@ fn prefetch_mod_flags(
             };
             let f = &obj.payload;
             let expected = kamelio_client::moderation::mod_flag_key(&setup.account, &bytes);
-            if !f.target_kind.is_known() || expected.as_slice() != key.as_slice() {
+            if !matches!(
+                f.target_kind,
+                kamelio_core::objects::ModTargetKind::Account
+                    | kamelio_core::objects::ModTargetKind::Post
+            ) || expected.as_slice() != key.as_slice()
+            {
                 bad_keys.push(key);
                 continue;
             }

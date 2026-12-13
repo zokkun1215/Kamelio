@@ -9,7 +9,9 @@ import {
   createGroup,
   declineGroupInvite,
   getAccountId,
+  getGroupDisappear,
   getGroupMessages,
+  setGroupDisappear,
   groupMembers,
   inviteToGroup,
   leaveGroup,
@@ -234,6 +236,7 @@ function GroupConversation({
   const [busy, setBusy] = React.useState(false);
   const [inviteTarget, setInviteTarget] = React.useState("");
   const [showMembers, setShowMembers] = React.useState(false);
+  const [disappearSecs, setDisappearSecs] = React.useState(0);
   const [confirmLeave, setConfirmLeave] = React.useState(false);
   const [confirmRemove, setConfirmRemove] = React.useState<string | null>(null);
   const [replyTarget, setReplyTarget] = React.useState<GroupMessageInfo | null>(null);
@@ -244,6 +247,30 @@ function GroupConversation({
     getGroupMessages(groupId).then(setMessages).catch(logFailure("getGroupMessages"));
     groupMembers(groupId).then(setMembers).catch(logFailure("groupMembers"));
   }, [groupId]);
+
+  React.useEffect(() => {
+    let alive = true;
+    getGroupDisappear(groupId)
+      .then((t) => alive && setDisappearSecs(t))
+      .catch(logFailure("getGroupDisappear", "debug"));
+    return () => {
+      alive = false;
+    };
+  }, [groupId]);
+
+  const changeDisappear = async (ttl: number) => {
+    const prev = disappearSecs;
+    setDisappearSecs(ttl);
+    try {
+      await setGroupDisappear(groupId, ttl);
+      refresh();
+      showToast(ttl === 0 ? "消えるメッセージをオフにしました" : "この端末で自動消去するタイマーを設定しました(相手の端末には効きません)");
+    } catch (e) {
+      setDisappearSecs(prev);
+      showToast(friendlyError(e));
+    }
+  };
+  const disappearLabel = (s: number) => (s === 86400 ? "24時間" : s === 604800 ? "7日" : s === 2592000 ? "30日" : "");
 
   React.useEffect(() => {
     if (ownHex) return;
@@ -366,6 +393,27 @@ function GroupConversation({
   return (
     <div style={{ display: "flex", flexDirection: "column", height: "100%", minHeight: "100vh" }}>
       <ScreenHeader title={title} subtitle={`${members.length || memberCount}人のメンバー`}>
+        <select
+          aria-label="消えるメッセージのタイマー"
+          title="消えるメッセージの自動消去タイマー(この端末)"
+          value={disappearSecs}
+          onChange={(e) => void changeDisappear(Number(e.target.value))}
+          style={{
+            background: "var(--surface)",
+            color: disappearSecs > 0 ? "var(--blue)" : "var(--text-secondary)",
+            border: "1px solid var(--border)",
+            borderRadius: 999,
+            padding: "4px 8px",
+            fontSize: 12,
+            cursor: "pointer",
+            flexShrink: 0,
+          }}
+        >
+          <option value={0}>消去オフ</option>
+          <option value={86400}>24時間で消去(この端末)</option>
+          <option value={604800}>7日で消去(この端末)</option>
+          <option value={2592000}>30日で消去(この端末)</option>
+        </select>
         <Button variant="secondary" style={{ height: 32, fontSize: 14 }} onClick={() => setShowMembers((v) => !v)}>
           メンバー
         </Button>
@@ -373,6 +421,11 @@ function GroupConversation({
           戻る
         </Button>
       </ScreenHeader>
+      {disappearSecs > 0 && (
+        <div style={{ padding: "6px 16px", borderBottom: "1px solid var(--border)", backgroundColor: "var(--surface)", color: "var(--text-secondary)", fontSize: 12 }}>
+          このグループのメッセージは {disappearLabel(disappearSecs)} 後にこの端末から自動消去されます。
+        </div>
+      )}
 
       {showMembers && (
         <section style={{ borderBottom: "1px solid var(--border)", padding: "8px 16px" }}>

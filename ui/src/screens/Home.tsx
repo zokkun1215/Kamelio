@@ -48,6 +48,8 @@ export function HomeScreen() {
   );
   const [moreBusy, setMoreBusy] = React.useState(false);
   const [hidePublicReplies, setHidePublicRepliesState] = React.useState(false);
+  const [filterOpen, setFilterOpen] = React.useState(false);
+  const [filterQuery, setFilterQuery] = React.useState("");
   // タブを切り替えた後や遅れた応答で新しい結果を上書きしない。
   const tabRef = React.useRef(tab);
   tabRef.current = tab;
@@ -204,10 +206,44 @@ export function HomeScreen() {
     });
   };
 
-  const shownPosts = React.useMemo(
-    () => (tab === "public" && hidePublicReplies ? posts?.filter((p) => !p.reply_to) : posts),
-    [posts, tab, hidePublicReplies],
-  );
+  // タイムライン内のハッシュタグ候補(出現頻度順・最大 8 件)を抽出する。
+  const recentTags = React.useMemo(() => {
+    if (!posts || posts.length === 0) return [];
+    const counts = new Map<string, number>();
+    const tagRe = /#[\p{L}\p{N}_]+/gu;
+    const digitsOnly = /^#\p{N}+$/u;
+    for (const p of posts) {
+      const seen = new Set<string>();
+      for (const m of p.body.matchAll(tagRe)) {
+        const tag = m[0];
+        if (digitsOnly.test(tag)) continue;
+        const lower = tag.toLowerCase();
+        if (seen.has(lower)) continue;
+        seen.add(lower);
+        counts.set(tag, (counts.get(tag) ?? 0) + 1);
+      }
+    }
+    return [...counts.entries()]
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .slice(0, 8)
+      .map(([tag]) => tag);
+  }, [posts]);
+
+  const trimmedQuery = filterQuery.trim();
+  const shownPosts = React.useMemo(() => {
+    if (!posts) return posts;
+    let list = tab === "public" && hidePublicReplies ? posts.filter((p) => !p.reply_to) : posts;
+    if (trimmedQuery) {
+      const q = trimmedQuery.toLowerCase();
+      list = list.filter(
+        (p) =>
+          p.body.toLowerCase().includes(q) ||
+          p.author_name.toLowerCase().includes(q) ||
+          (p.moderation?.text ? p.moderation.text.toLowerCase().includes(q) : false),
+      );
+    }
+    return list;
+  }, [posts, tab, hidePublicReplies, trimmedQuery]);
   const myName = me?.name || "あなた";
 
   return (
@@ -227,26 +263,46 @@ export function HomeScreen() {
           ) : undefined
         }
       >
-        <button
-          onClick={refresh}
-          disabled={refreshing}
-          aria-label="新着を確認"
-          title="新着を確認"
-          style={{
-            background: "none",
-            border: "none",
-            color: refreshing ? "var(--text-secondary)" : "var(--blue)",
-            cursor: refreshing ? "default" : "pointer",
-            padding: 8,
-            marginRight: -8,
-            borderRadius: "var(--radius-pill)",
-            display: "flex",
-          }}
-        >
-          <span className={refreshing ? "spinning" : undefined} style={{ display: "flex" }}>
-            <Icon name="refresh" size={20} />
-          </span>
-        </button>
+        <div style={{ display: "flex", alignItems: "center", gap: 2 }}>
+          <button
+            type="button"
+            onClick={() => setFilterOpen((o) => !o)}
+            aria-label="タイムライン内を絞り込み"
+            aria-pressed={filterOpen || !!trimmedQuery}
+            title="タイムライン内を絞り込み"
+            style={{
+              background: "none",
+              border: "none",
+              color: filterOpen || trimmedQuery ? "var(--blue)" : "var(--text-secondary)",
+              cursor: "pointer",
+              padding: 8,
+              borderRadius: "var(--radius-pill)",
+              display: "flex",
+            }}
+          >
+            <Icon name="search" size={20} />
+          </button>
+          <button
+            onClick={refresh}
+            disabled={refreshing}
+            aria-label="新着を確認"
+            title="新着を確認"
+            style={{
+              background: "none",
+              border: "none",
+              color: refreshing ? "var(--text-secondary)" : "var(--blue)",
+              cursor: refreshing ? "default" : "pointer",
+              padding: 8,
+              marginRight: -8,
+              borderRadius: "var(--radius-pill)",
+              display: "flex",
+            }}
+          >
+            <span className={refreshing ? "spinning" : undefined} style={{ display: "flex" }}>
+              <Icon name="refresh" size={20} />
+            </span>
+          </button>
+        </div>
       </ScreenHeader>
 
       <div role="tablist" style={{ display: "flex", borderBottom: "1px solid var(--border)" }}>
@@ -314,6 +370,66 @@ export function HomeScreen() {
         </div>
       )}
 
+      {(filterOpen || trimmedQuery) && (
+        <div style={{ padding: "10px 16px", borderBottom: "1px solid var(--border)", display: "grid", gap: 8 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <input
+              type="search"
+              aria-label="タイムライン内を絞り込み"
+              value={filterQuery}
+              onChange={(e) => setFilterQuery(e.target.value)}
+              placeholder="キーワードや #タグ でタイムラインを絞り込み…"
+              style={{
+                flex: 1,
+                padding: "8px 12px",
+                borderRadius: "var(--radius-pill)",
+                border: "1px solid var(--border)",
+                background: "var(--surface)",
+                color: "var(--text-primary)",
+                fontSize: 14,
+                outline: "none",
+              }}
+            />
+            {trimmedQuery && (
+              <button
+                type="button"
+                className="btn-outline"
+                style={{ fontSize: 12, padding: "6px 10px" }}
+                onClick={() => setFilterQuery("")}
+              >
+                クリア
+              </button>
+            )}
+          </div>
+          {recentTags.length > 0 && (
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+              {recentTags.map((tag) => {
+                const active = trimmedQuery.toLowerCase() === tag.toLowerCase();
+                return (
+                  <button
+                    key={tag}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => setFilterQuery(active ? "" : tag)}
+                    style={{
+                      padding: "3px 10px",
+                      borderRadius: "var(--radius-pill)",
+                      border: `1px solid ${active ? "var(--blue)" : "var(--border)"}`,
+                      background: active ? "rgba(29, 155, 240, 0.14)" : "none",
+                      color: active ? "var(--blue)" : "var(--text-secondary)",
+                      fontSize: 12.5,
+                      cursor: "pointer",
+                    }}
+                  >
+                    {tag}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
       {/* インラインコンポーザ(DESIGN.md §5: What's happening?) */}
       <button
         onClick={() => openCompose()}
@@ -375,7 +491,19 @@ export function HomeScreen() {
         )
       ) : (
         <>
-          {shownPosts?.length === 0 && tab === "public" && hidePublicReplies ? (
+          {shownPosts?.length === 0 && trimmedQuery ? (
+            <div className="empty-state">
+              <strong>「{trimmedQuery}」に一致する投稿がありません</strong>
+              <div style={{ display: "flex", gap: 8, justifyContent: "center", marginTop: 12 }}>
+                <Button variant="secondary" onClick={() => setFilterQuery("")}>
+                  絞り込みを解除
+                </Button>
+                <Button onClick={() => navigate(`/explore?q=${encodeURIComponent(trimmedQuery)}`)}>
+                  探索で探す
+                </Button>
+              </div>
+            </div>
+          ) : shownPosts?.length === 0 && tab === "public" && hidePublicReplies ? (
             <div className="empty-state">
               <strong>返信を除くと表示できる投稿がありません</strong>
               「さらに読み込む」で過去の投稿を探せます。

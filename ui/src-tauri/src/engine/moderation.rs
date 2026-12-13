@@ -59,6 +59,9 @@ pub struct ModListSubscriptionInfo {
 pub struct ModerationPolicyInfo {
     pub account_threshold: u8,
     pub sensitive_mode: String,
+    pub image_safety_enabled: bool,
+    pub pdq_enabled: bool,
+    pub pdq_threshold: u8,
 }
 
 /// 自分が発行した有効なフラグ 1 件。
@@ -72,6 +75,17 @@ pub struct OwnModFlagInfo {
 }
 
 fn target_from_input(kind: &str, id_hex: &str) -> Result<ModTarget, String> {
+    let id_hex = id_hex.trim().to_ascii_lowercase();
+    let id = hex_to_32(&id_hex).ok_or("bad target id")?;
+    match kind {
+        "account" => Ok(ModTarget::account(id)),
+        "post" => Ok(ModTarget::post(id)),
+        "pdq" => Ok(ModTarget::pdq(id)),
+        _ => Err("bad target kind".into()),
+    }
+}
+
+fn flag_target_from_input(kind: &str, id_hex: &str) -> Result<ModTarget, String> {
     let id_hex = id_hex.trim().to_ascii_lowercase();
     let id = hex_to_32(&id_hex).ok_or("bad target id")?;
     match kind {
@@ -111,6 +125,9 @@ fn insert_stored_target(out: &mut ModerationTargets, kind: &str, id_hex: &str) {
         }
         "post" => {
             out.posts.insert(id);
+        }
+        "pdq" => {
+            out.pdq_hashes.insert(id);
         }
         _ => {}
     }
@@ -282,8 +299,18 @@ pub fn get_own_mod_list(state: tauri::State<AppState>) -> Result<OwnModListInfo,
                 .iter()
                 .filter_map(|id| target_info_resolved(&d, &self_hex, &ModTarget::post(*id))),
         )
+        .chain(
+            targets
+                .pdq_hashes
+                .iter()
+                .filter_map(|id| target_info_resolved(&d, &self_hex, &ModTarget::pdq(*id))),
+        )
         .collect();
-    items.sort_by(|a, b| a.kind.cmp(&b.kind).then_with(|| a.id.cmp(&b.id)));
+    items.sort_by(|a, b| {
+        mod_target_kind_rank(&a.kind)
+            .cmp(&mod_target_kind_rank(&b.kind))
+            .then_with(|| a.id.cmp(&b.id))
+    });
     Ok(OwnModListInfo {
         seq: list.seq,
         targets: items,
@@ -469,6 +496,25 @@ pub fn mod_list_add_target(
     update_own_mod_list(&state, vec![target], Vec::new(), Some(&app))
 }
 
+/// 複数対象を 1 回の版更新でまとめて追加する(画像添付の PDQ 一括登録用)。
+/// 単発追加を繰り返すと版と配布が件数分増えるため。
+#[tauri::command(async)]
+pub fn mod_list_add_targets(
+    targets: Vec<(String, String)>,
+    app: tauri::AppHandle,
+    state: tauri::State<AppState>,
+) -> Result<bool, String> {
+    let mut parsed = Vec::with_capacity(targets.len());
+    for (kind, id_hex) in &targets {
+        parsed.push(target_from_input(kind, id_hex)?);
+    }
+    if parsed.is_empty() {
+        return Ok(false);
+    }
+    let _ = sync_own_mod_list(&state);
+    update_own_mod_list(&state, parsed, Vec::new(), Some(&app))
+}
+
 #[tauri::command(async)]
 pub fn mod_list_remove_target(
     kind: String,
@@ -612,7 +658,7 @@ pub fn publish_mod_flag_cmd(
     comment: String,
     state: tauri::State<AppState>,
 ) -> Result<(), String> {
-    let target = target_from_input(&target_kind, &target_hex)?;
+    let target = flag_target_from_input(&target_kind, &target_hex)?;
     publish_flag_impl(&state, target, category, comment.trim())
 }
 
@@ -623,7 +669,7 @@ pub fn retract_mod_flag(
     target_hex: String,
     state: tauri::State<AppState>,
 ) -> Result<(), String> {
-    let target = target_from_input(&target_kind, &target_hex)?;
+    let target = flag_target_from_input(&target_kind, &target_hex)?;
     publish_flag_impl(&state, target, MOD_CATEGORY_RETRACT, "")
 }
 
@@ -670,10 +716,16 @@ pub fn get_moderation_policy(state: tauri::State<AppState>) -> ModerationPolicyI
         .map(|d| ModerationPolicyInfo {
             account_threshold: d.mod_flag_threshold.clamp(1, 10),
             sensitive_mode: d.mod_sensitive_mode.clone(),
+            image_safety_enabled: d.mod_image_safety_enabled,
+            pdq_enabled: d.mod_pdq_enabled,
+            pdq_threshold: d.mod_pdq_threshold.min(64),
         })
         .unwrap_or(ModerationPolicyInfo {
             account_threshold: kamelio_client::moderation::ACCOUNT_FLAG_FOLD_THRESHOLD as u8,
             sensitive_mode: "fold".into(),
+            image_safety_enabled: true,
+            pdq_enabled: true,
+            pdq_threshold: 31,
         })
 }
 
@@ -682,6 +734,9 @@ pub fn get_moderation_policy(state: tauri::State<AppState>) -> ModerationPolicyI
 pub fn set_moderation_policy(
     account_threshold: u8,
     sensitive_mode: String,
+    image_safety_enabled: Option<bool>,
+    pdq_enabled: Option<bool>,
+    pdq_threshold: Option<u8>,
     state: tauri::State<AppState>,
 ) -> Result<(), String> {
     let th = account_threshold.clamp(1, 10);
@@ -695,8 +750,97 @@ pub fn set_moderation_policy(
     with_app_data(&state, |d| {
         d.mod_flag_threshold = th;
         d.mod_sensitive_mode = mode;
+        if let Some(v) = image_safety_enabled {
+            d.mod_image_safety_enabled = v;
+        }
+        if let Some(v) = pdq_enabled {
+            d.mod_pdq_enabled = v;
+        }
+        if let Some(v) = pdq_threshold {
+            d.mod_pdq_threshold = v.min(64);
+        }
     })?;
     crate::persist_vault_locked(&state)
+}
+
+pub(crate) fn mod_target_kind_rank(kind: &str) -> u8 {
+    match kind {
+        "account" => 0,
+        "post" => 1,
+        "pdq" => 2,
+        _ => 3,
+    }
+}
+
+/// 購読中 ModList の保持件数を全体上限内に収める。
+/// 1〜2 件の巨大な PDQ リストが他の購読先を 0 件に追い出さないよう、
+/// 小さいリストをそのまま残した上で大きいリストに均等配分する(water-filling)。
+/// 各リスト内は account → post → pdq の優先順で並べる。
+pub(crate) fn enforce_mod_list_states_budget(states: &mut Vec<StoredModListState>) {
+    states.truncate(MAX_MOD_SUBSCRIPTIONS);
+    if states.is_empty() {
+        return;
+    }
+    for l in states.iter_mut() {
+        l.targets
+            .sort_by(|a, b| mod_target_kind_rank(&a.0).cmp(&mod_target_kind_rank(&b.0)).then_with(|| a.1.cmp(&b.1)));
+    }
+    let total: usize = states.iter().map(|l| l.targets.len()).sum();
+    if total <= MAX_STORED_MOD_LIST_TARGETS_TOTAL {
+        return;
+    }
+    let mut lens: Vec<usize> = states.iter().map(|l| l.targets.len()).collect();
+    lens.sort_unstable();
+    let mut remaining = MAX_STORED_MOD_LIST_TARGETS_TOTAL;
+    let mut cap = MAX_STORED_MOD_LIST_TARGETS_TOTAL;
+    for (idx, &len) in lens.iter().enumerate() {
+        let left = lens.len() - idx;
+        let share = remaining / left;
+        if len <= share {
+            remaining = remaining.saturating_sub(len);
+        } else {
+            cap = share;
+            break;
+        }
+    }
+    for l in states.iter_mut() {
+        if l.targets.len() > cap {
+            l.targets.truncate(cap);
+        }
+    }
+}
+
+pub(crate) fn list_blocked_pdq_hashes_core(state: &AppState) -> Vec<String> {
+    let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
+    let mut set = std::collections::BTreeSet::<String>::new();
+    if let Ok(list) = with_same_client(state, gen, |c| Ok(c.own_mod_list().clone())) {
+        let own_targets = ModerationTargets::from_mod_list(&list);
+        for hash in &own_targets.pdq_hashes {
+            set.insert(hex_encode(hash));
+        }
+    }
+    if let Ok(d) = state.app_data.lock() {
+        if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
+            return Vec::new();
+        }
+        for l in &d.mod_list_states {
+            if !d.mod_list_subscriptions.contains(&l.account_hex) {
+                continue;
+            }
+            for (kind, id) in &l.targets {
+                if kind == "pdq" && hex_to_32(id).is_some() {
+                    set.insert(id.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    set.into_iter().collect()
+}
+
+/// 自分の ModList と購読中の ModList に含まれる PDQ 知覚ハッシュ(64 桁 hex)の和集合を返す。
+#[tauri::command(async)]
+pub fn list_blocked_pdq_hashes(state: tauri::State<AppState>) -> Vec<String> {
+    list_blocked_pdq_hashes_core(&state)
 }
 
 /// 自分の ModList と購読中の ModList を今すぐ同期する。
@@ -971,7 +1115,7 @@ pub(crate) fn sync_subscribed_mod_lists(state: &AppState) -> Result<bool, String
     let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
     ensure_generation_locked(state, gen)?;
     let changed = with_app_data(state, |d| {
-        let mut changed = false;
+        let before = d.mod_list_states.clone();
         for (account_hex, seq, targets) in accepted {
             // ネットワーク待ちの間に購読解除されたものは書き戻さない
             // (解除済みの状態を in-flight 同期が復活させない)。
@@ -988,33 +1132,27 @@ pub(crate) fn sync_subscribed_mod_lists(state: &AppState) -> Result<bool, String
                         .iter()
                         .map(|id| ("post".to_string(), hex_encode(id))),
                 )
+                .chain(
+                    targets
+                        .pdq_hashes
+                        .iter()
+                        .map(|id| ("pdq".to_string(), hex_encode(id))),
+                )
                 .collect();
-            flat.sort();
+            flat.sort_by(|a, b| {
+                mod_target_kind_rank(&a.0)
+                    .cmp(&mod_target_kind_rank(&b.0))
+                    .then_with(|| a.1.cmp(&b.1))
+            });
             let pos = d.mod_list_states.iter().position(|x| x.account_hex == account_hex);
             let next = StoredModListState { account_hex, seq, targets: flat };
             match pos {
-                Some(i) if d.mod_list_states[i] != next => {
-                    d.mod_list_states[i] = next;
-                    changed = true;
-                }
-                None => {
-                    d.mod_list_states.push(next);
-                    changed = true;
-                }
-                _ => {}
+                Some(i) => d.mod_list_states[i] = next,
+                None => d.mod_list_states.push(next),
             }
         }
-        d.mod_list_states.truncate(MAX_MOD_SUBSCRIPTIONS);
-        let mut total = 0usize;
-        for l in &mut d.mod_list_states {
-            let room = MAX_STORED_MOD_LIST_TARGETS_TOTAL.saturating_sub(total);
-            if l.targets.len() > room {
-                l.targets.truncate(room);
-                changed = true;
-            }
-            total += l.targets.len();
-        }
-        changed
+        enforce_mod_list_states_budget(&mut d.mod_list_states);
+        d.mod_list_states != before
     })?;
     if had_accepted {
         crate::persist_vault_locked(state)?;
