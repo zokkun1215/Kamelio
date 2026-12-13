@@ -246,6 +246,8 @@ function Lightbox({ url, alt, onClose }: { url: string; alt?: string; onClose: (
           onClick={(e) => e.stopPropagation()}
           style={{
             maxWidth: 640,
+            maxHeight: "25vh",
+            overflowY: "auto",
             padding: "8px 14px",
             borderRadius: 10,
             backgroundColor: "rgba(22, 24, 28, 0.92)",
@@ -293,6 +295,15 @@ function MediaTile({ refStr, alt, height, moderate }: { refStr: string; alt?: st
     setShowAlt(false);
   }, [refStr, verdictKey]);
 
+  React.useEffect(() => {
+    if (!showAlt) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setShowAlt(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [showAlt]);
+
   if (url && isVideo(url)) {
     // 動画はその場で再生する(拡大表示はしない)。
     return (
@@ -325,7 +336,7 @@ function MediaTile({ refStr, alt, height, moderate }: { refStr: string; alt?: st
       >
         <Icon name="shield" size={20} />
         <div>{label}</div>
-        {verdict.action === "fold" && (
+        {verdict.action === "fold" ? (
           <button
             type="button"
             className="btn-outline"
@@ -337,6 +348,8 @@ function MediaTile({ refStr, alt, height, moderate }: { refStr: string; alt?: st
           >
             表示する
           </button>
+        ) : (
+          <div style={{ fontSize: 11.5, opacity: 0.75 }}>モデレーション設定により非表示</div>
         )}
       </div>
     );
@@ -381,7 +394,8 @@ function MediaTile({ refStr, alt, height, moderate }: { refStr: string; alt?: st
         <>
           <button
             type="button"
-            aria-label="画像の説明(ALT)を表示"
+            aria-label={showAlt ? "画像の説明(ALT)を閉じる" : "画像の説明(ALT)を表示"}
+            title={showAlt ? "画像の説明(ALT)を閉じる" : "画像の説明(ALT)を表示"}
             aria-expanded={showAlt}
             onClick={(e) => {
               e.stopPropagation();
@@ -406,24 +420,33 @@ function MediaTile({ refStr, alt, height, moderate }: { refStr: string; alt?: st
           </button>
           {showAlt && (
             <div
-              onClick={(e) => {
-                e.stopPropagation();
-                setShowAlt(false);
-              }}
+              onClick={(e) => e.stopPropagation()}
               style={{
                 position: "absolute",
                 inset: 0,
-                background: "rgba(15, 20, 25, 0.88)",
+                background: "rgba(15, 20, 25, 0.92)",
                 color: "#e7e9ea",
                 padding: 12,
                 fontSize: 13,
                 lineHeight: 1.45,
                 overflowY: "auto",
-                cursor: "pointer",
               }}
             >
-              <div style={{ fontSize: 11, fontWeight: 700, opacity: 0.75, marginBottom: 4 }}>画像の説明 (ALT)</div>
-              {alt}
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, marginBottom: 4 }}>
+                <span style={{ fontSize: 11, fontWeight: 700, opacity: 0.75 }}>画像の説明 (ALT)</span>
+                <button
+                  type="button"
+                  aria-label="画像の説明を閉じる"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setShowAlt(false);
+                  }}
+                  style={{ background: "none", border: "none", color: "#e7e9ea", cursor: "pointer", padding: 2, display: "flex" }}
+                >
+                  <Icon name="close" size={14} />
+                </button>
+              </div>
+              <div style={{ wordBreak: "break-word" }}>{alt}</div>
             </div>
           )}
         </>

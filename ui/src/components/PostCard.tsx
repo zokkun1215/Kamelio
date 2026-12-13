@@ -407,10 +407,18 @@ export function PostCard({
   return <PostBody post={post} onChanged={onChanged} pinned={pinned} threadLine={threadLine} />;
 }
 
-type MenuItem = { label: string; icon: "trash" | "pin" | "mute" | "quote" | "repost" | "shield"; danger?: boolean; onClick: () => void };
+type MenuItem = { label: string; icon: "trash" | "pin" | "mute" | "quote" | "repost" | "shield" | "close"; danger?: boolean; onClick: () => void };
 
 /** 投稿の「…」・リポストのメニュー。 */
-function PopMenu({ items, onClose }: { items: MenuItem[]; onClose: () => void }) {
+function PopMenu({
+  items,
+  onClose,
+  align = "right",
+}: {
+  items: MenuItem[];
+  onClose: () => void;
+  align?: "left" | "right";
+}) {
   const ref = React.useRef<HTMLDivElement>(null);
   React.useEffect(() => {
     const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
@@ -436,10 +444,11 @@ function PopMenu({ items, onClose }: { items: MenuItem[]; onClose: () => void })
         onClick={(e) => e.stopPropagation()}
         style={{
           position: "absolute",
-          right: 0,
+          ...(align === "left" ? { left: 0 } : { right: 0 }),
           top: 28,
           zIndex: 41,
           minWidth: 220,
+          maxWidth: "min(280px, calc(100vw - 32px))",
           backgroundColor: "var(--black)",
           borderRadius: 12,
           boxShadow: "0 0 15px rgba(255,255,255,0.2), 0 0 3px 1px rgba(255,255,255,0.15)",
@@ -469,7 +478,7 @@ function PopMenu({ items, onClose }: { items: MenuItem[]; onClose: () => void })
             }}
           >
             <Icon name={it.icon} size={18} />
-            {it.label}
+            <span className="truncate">{it.label}</span>
           </button>
         ))}
       </div>
@@ -533,6 +542,7 @@ function PostBody({
   const [menu, setMenu] = React.useState<null | "more" | "repost" | "confirm-delete">(null);
   const [opened, setOpened] = React.useState(false);
   const [flagging, setFlagging] = React.useState(false);
+  const [flagBusy, setFlagBusy] = React.useState(false);
   const [flagCategory, setFlagCategory] = React.useState(1);
   const [flagComment, setFlagComment] = React.useState("");
   const [deleted, setDeleted] = React.useState(false);
@@ -564,7 +574,7 @@ function PostBody({
       ]
     : [
         {
-          label: "フラグを付ける",
+          label: "この投稿を報告",
           icon: "shield",
           onClick: () => {
             setMenu(null);
@@ -582,19 +592,19 @@ function PostBody({
           onClick: () => void run(() => muteThread(state.reply_to || state.key, true), "このスレッドをミュートしました"),
         },
         {
-          label: "この投稿を ModList に追加",
+          label: "この投稿を遮断リストに追加",
           icon: "shield",
-          onClick: () => void run(async () => { await modListAddTarget("post", state.id); }, "投稿を自分の ModList に追加しました"),
+          onClick: () => void run(async () => { await modListAddTarget("post", state.id); }, "投稿を自分の遮断リストに追加しました"),
         },
         {
-          label: "投稿者を ModList に追加",
+          label: "投稿者を遮断リストに追加",
           icon: "shield",
-          onClick: () => void run(async () => { await modListAddTarget("account", state.author); }, "アカウントを自分の ModList に追加しました"),
+          onClick: () => void run(async () => { await modListAddTarget("account", state.author); }, "アカウントを自分の遮断リストに追加しました"),
         },
         ...(state.atts.length > 0
           ? [
               {
-                label: "添付画像の PDQ を ModList に追加",
+                label: "添付画像を遮断リストに追加",
                 icon: "shield" as const,
                 onClick: () =>
                   void run(async () => {
@@ -626,18 +636,18 @@ function PostBody({
                     if (hashes.length === 0) {
                       throw new Error(
                         skipped > 0
-                          ? "対象の画像がありません(動画・単色に近い画像・読み込めない画像は登録できません)"
+                          ? "対象の画像がありません（動画・単色に近い画像・読み込めない画像は登録できません）"
                           : "対象の画像がありません",
                       );
                     }
                     const changed = await modListAddTargets(hashes);
                     invalidateAutoModerationCache();
                     if (!changed) {
-                      showToast("画像の PDQ ハッシュはすでに ModList に登録済みです");
+                      showToast("この画像はすでに遮断リストに登録済みです");
                     } else if (skipped > 0) {
-                      showToast(`画像の PDQ ハッシュを ${hashes.length} 件追加しました(${skipped} 件除外)`);
+                      showToast(`画像を ${hashes.length} 件、遮断リストに追加しました（${skipped} 件除外）`);
                     } else {
-                      showToast("画像の PDQ ハッシュを自分の ModList に追加しました");
+                      showToast("画像を自分の遮断リストに追加しました");
                     }
                   }),
               },
@@ -646,7 +656,7 @@ function PostBody({
       ];
   const confirmItems: MenuItem[] = [
     {
-      label: "削除する(取り消せません)",
+      label: "削除する（取り消せません）",
       icon: "trash",
       danger: true,
       onClick: () =>
@@ -657,6 +667,11 @@ function PostBody({
           // 固定していた投稿なら、手元のプロフィールの固定も外れている。
           if (isPinned) await refreshMe();
         }, "投稿を削除しました"),
+    },
+    {
+      label: "キャンセル",
+      icon: "close",
+      onClick: () => setMenu(null),
     },
   ];
   const repostItems: MenuItem[] = [
@@ -730,18 +745,22 @@ function PostBody({
   const foldText = mod?.kind === "cw"
     ? `閲覧注意${mod.text ? `: ${mod.text}` : ""}`
     : mod?.kind === "post_flags"
-      ? `信頼するアカウントがフラグを付けています(${mod.count} 件: ${mod.categories.map(categoryName).join("・")})`
+      ? `信頼するアカウントがこの投稿を報告しています（${mod.count} 件: ${mod.categories.map(categoryName).join("・")}）`
       : mod
-        ? `信頼するアカウントがこの投稿者にフラグを付けています(${mod.count} 件: ${mod.categories.map(categoryName).join("・")})`
+        ? `信頼するアカウントがこの投稿者を報告しています（${mod.count} 件: ${mod.categories.map(categoryName).join("・")}）`
         : "";
   const sendFlag = async () => {
+    if (flagBusy) return;
+    setFlagBusy(true);
     try {
       await publishModFlag("post", state.id, flagCategory, flagComment.trim());
       setFlagging(false);
       setFlagComment("");
-      showToast("フラグを公開しました。反映には少し時間がかかります");
+      showToast("報告を公開しました。反映には少し時間がかかります");
     } catch (e) {
       showToast(friendlyError(e));
+    } finally {
+      setFlagBusy(false);
     }
   };
 
@@ -830,17 +849,17 @@ function PostBody({
         )}
         {flagging && (
           <div onClick={(e) => e.stopPropagation()} style={{ marginTop: 8, padding: 12, border: "1px solid var(--border)", borderRadius: 12 }}>
-            <div style={{ fontWeight: 700, fontSize: 15 }}>この投稿にフラグを付ける</div>
+            <div style={{ fontWeight: 700, fontSize: 15 }}>この投稿を報告する</div>
             <div style={{ color: "var(--text-secondary)", fontSize: 13, marginTop: 4 }}>
-              付けたフラグは公開され、あなたのアカウントからの報告であることが誰でも確認できます。
+              報告内容は公開され、あなたのアカウントからの報告であることが誰でも確認できます。
             </div>
-            <select aria-label="フラグの種類" value={flagCategory} onChange={(e) => setFlagCategory(Number(e.target.value))} style={{ width: "100%", marginTop: 8, padding: 8, background: "var(--black)", color: "var(--text-primary)", border: "1px solid var(--border)", borderRadius: 8 }}>
+            <select aria-label="報告の種類" value={flagCategory} disabled={flagBusy} onChange={(e) => setFlagCategory(Number(e.target.value))} style={{ width: "100%", marginTop: 8, padding: 8, background: "var(--black)", color: "var(--text-primary)", border: "1px solid var(--border)", borderRadius: 8 }}>
               {[1, 2, 3, 4, 5].map((n) => <option key={n} value={n}>{categoryName(n)}</option>)}
             </select>
-            <textarea aria-label="フラグのコメント(任意)" value={flagComment} onChange={(e) => setFlagComment(e.target.value.slice(0, 140))} placeholder="コメント(任意・140 文字まで)" rows={2} style={{ width: "100%", boxSizing: "border-box", marginTop: 8, padding: 8, background: "none", color: "var(--text-primary)", border: "1px solid var(--border)", borderRadius: 8, resize: "none", fontFamily: "inherit" }} />
+            <textarea aria-label="報告のコメント(任意)" value={flagComment} disabled={flagBusy} onChange={(e) => setFlagComment(e.target.value.slice(0, 140))} placeholder="コメント（任意・140 文字まで）" rows={2} style={{ width: "100%", boxSizing: "border-box", marginTop: 8, padding: 8, background: "none", color: "var(--text-primary)", border: "1px solid var(--border)", borderRadius: 8, resize: "none", fontFamily: "inherit" }} />
             <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 8 }}>
-              <button type="button" onClick={() => setFlagging(false)} style={{ background: "none", border: "1px solid var(--border)", color: "var(--text-primary)", borderRadius: 999, padding: "6px 14px", cursor: "pointer" }}>キャンセル</button>
-              <button type="button" onClick={() => void sendFlag()} style={{ background: "var(--blue)", border: "none", color: "#fff", borderRadius: 999, padding: "6px 14px", cursor: "pointer", fontWeight: 700 }}>公開する</button>
+              <button type="button" disabled={flagBusy} onClick={() => setFlagging(false)} style={{ background: "none", border: "1px solid var(--border)", color: "var(--text-primary)", borderRadius: 999, padding: "6px 14px", cursor: "pointer" }}>キャンセル</button>
+              <button type="button" disabled={flagBusy} onClick={() => void sendFlag()} style={{ background: "var(--blue)", border: "none", color: "#fff", borderRadius: 999, padding: "6px 14px", cursor: flagBusy ? "default" : "pointer", fontWeight: 700, opacity: flagBusy ? 0.6 : 1 }}>{flagBusy ? "送信中…" : "公開する"}</button>
             </div>
           </div>
         )}
@@ -875,7 +894,7 @@ function PostBody({
               label="リポスト・引用"
               onClick={() => setMenu(menu === "repost" ? null : "repost")}
             />
-            {menu === "repost" && <PopMenu items={repostItems} onClose={() => setMenu(null)} />}
+            {menu === "repost" && <PopMenu align="left" items={repostItems} onClose={() => setMenu(null)} />}
           </span>
           <ActionButton
             icon={state.liked ? "like-filled" : "like"}

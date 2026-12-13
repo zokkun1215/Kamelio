@@ -173,7 +173,7 @@ export function UpdateNotice() {
             ) : (
               <>
                 <p style={{ color: "var(--text-secondary)", fontSize: 13, margin: "0 0 12px" }}>
-                  Android 版はアプリの中から自動ではインストールされません。ブラウザでダウンロードページを開き、新しい APK を入手してください。
+                  Android 版はアプリの中から自動ではインストールされません。ブラウザでダウンロードページを開き、新しいアプリ（APK）をダウンロードしてインストールしてください。
                 </p>
                 <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
                   <Button variant="secondary" onClick={() => {

@@ -480,8 +480,15 @@ export function HomeScreen() {
         tab === "following" ? (
           <div className="empty-state">
             <strong>まだ投稿がありません</strong>
-            アカウントをフォローすると、ここに投稿が表示されます。相手のアカウント ID か招待リンクを
-            検索欄に貼り付けるか、「みんな」のタブから探してください。
+            アカウントをフォローすると、ここに投稿が表示されます。「検索」画面に相手のアカウント ID や招待リンクを貼り付けるか、「みんな」タブから探してみてください。
+            <div style={{ display: "flex", gap: 8, justifyContent: "center", marginTop: 12, flexWrap: "wrap" }}>
+              <Button variant="secondary" onClick={() => setTab("public")}>
+                「みんな」を見る
+              </Button>
+              <Button onClick={() => navigate("/explore")}>
+                検索画面で探す
+              </Button>
+            </div>
           </div>
         ) : (
           <div className="empty-state">
@@ -499,7 +506,7 @@ export function HomeScreen() {
                   絞り込みを解除
                 </Button>
                 <Button onClick={() => navigate(`/explore?q=${encodeURIComponent(trimmedQuery)}`)}>
-                  探索で探す
+                  検索画面で探す
                 </Button>
               </div>
             </div>

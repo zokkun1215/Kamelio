@@ -412,10 +412,10 @@ async function screenImageInner(
 export function verdictSummaryText(verdict: ImageScreenVerdict): string {
   if (verdict.action === "allow") return "";
   if (verdict.reason === "pdq") {
-    return `PDQ ブラックリストに一致 (距離 ${verdict.distance})`;
+    return "遮断リストに登録された画像と一致しました";
   }
   if (verdict.reason === "nsfl") {
-    return "自動判定: 過激・衝撃的な画像の可能性";
+    return "過激・衝撃的な画像の可能性があります";
   }
-  return "自動判定: センシティブな画像の可能性";
+  return "センシティブな画像の可能性があります";
 }

@@ -54,13 +54,13 @@ function describe(n: NotifInfo): React.ReactNode {
         <>新しいメッセージが届いています{n.text ? `：「${n.text}」` : ""}</>
       );
     case "dm_disappear": {
-      const label = n.text === "86400" ? "24時間" : n.text === "604800" ? "7日" : n.text === "2592000" ? "30日" : "";
-      const what = n.text === "0" ? "オフにしました" : label ? `${label}で消去に設定しました` : "変更しました";
-      return who ? (
-        <>{who}が消えるメッセージのタイマーを{what}</>
-      ) : (
-        <>消えるメッセージのタイマーが{what}</>
-      );
+      const label = n.text === "86400" ? "24 時間" : n.text === "604800" ? "7 日" : n.text === "2592000" ? "30 日" : "";
+      if (who) {
+        const what = n.text === "0" ? "オフにしました" : label ? `${label}で自動消去に設定しました` : "変更しました";
+        return <>{who}が消えるメッセージのタイマーを{what}</>;
+      }
+      const what = n.text === "0" ? "オフになりました" : label ? `${label}で自動消去に設定されました` : "変更されました";
+      return <>消えるメッセージのタイマーが{what}</>;
     }
     case "group_message":
       return who ? (
@@ -111,7 +111,7 @@ export function NotificationsScreen() {
 
   const open = (n: NotifInfo) => {
     if (n.post_key) navigate(postPath(n.post_key));
-    else if (n.kind === "dm" || n.kind === "dm_disappear") navigate("/messages");
+    else if (n.kind === "dm" || n.kind === "dm_disappear") navigate(n.actor ? `/messages/${n.actor}` : "/messages");
     else if (n.kind.startsWith("group")) navigate("/groups");
     else if (n.kind.startsWith("device")) navigate("/settings?tab=security");
     else if (n.actor) navigate(`/u/${n.actor}`);

@@ -35,7 +35,7 @@ export function ExploreScreen() {
   React.useEffect(() => {
     const ml = parseModListLink(query);
     if (ml) {
-      navigate(`/settings?modlist=${ml}`, { replace: true });
+      navigate(`/settings?tab=moderation&modlist=${ml}`, { replace: true });
     }
   }, [query, navigate]);
 

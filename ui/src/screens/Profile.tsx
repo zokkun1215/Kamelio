@@ -167,7 +167,7 @@ export function ProfileScreen() {
           </button>
         </div>
       </div>
-      <div role="tablist" style={{ display: "flex", borderBottom: "1px solid var(--border)" }}>
+      <div role="tablist" style={{ display: "flex", borderBottom: "1px solid var(--border)", overflowX: "auto" }}>
         {(
           [
             ["posts", "投稿"],
@@ -183,15 +183,16 @@ export function ProfileScreen() {
             onClick={() => setTab(key)}
             className="row-hover"
             style={{
-              flex: 1,
+              flex: "1 0 auto",
               background: "none",
               border: "none",
-              padding: "16px 0",
+              padding: "16px 10px",
               fontSize: 15,
               fontWeight: tab === key ? 700 : 500,
               color: tab === key ? "var(--text-primary)" : "var(--text-secondary)",
               cursor: "pointer",
               position: "relative",
+              whiteSpace: "nowrap",
             }}
           >
             {label}
@@ -210,7 +211,7 @@ export function ProfileScreen() {
           {tab === "posts" ? (
             <>
               <strong>まだ投稿がありません</strong>
-              投稿は署名され、誰でも本人のものだと検証できます。
+              投稿には署名が付き、本人の投稿であることを誰でも確認できます。
             </>
           ) : tab === "replies" ? (
             <>

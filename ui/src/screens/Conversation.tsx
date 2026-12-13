@@ -52,6 +52,7 @@ function RealConversation({ account }: { account: string }) {
   const [sending, setSending] = React.useState(false);
   const [sendErr, setSendErr] = React.useState<string | null>(null);
   const [disappearSecs, setDisappearSecs] = React.useState(0);
+  const [showControls, setShowControls] = React.useState(false);
   const bottomRef = React.useRef<HTMLDivElement>(null);
   const fileRef = React.useRef<HTMLInputElement>(null);
   const showToast = useUiStore((s) => s.showToast);
@@ -202,56 +203,102 @@ function RealConversation({ account }: { account: string }) {
     <div style={{ display: "flex", flexDirection: "column", height: "100%", minHeight: "100vh" }}>
       <ScreenHeader
         title={name}
-        subtitle={contact?.verified ? "相互検証済み ・ エンドツーエンド暗号化" : "未検証 ・ 「相互検証」で本人確認できます"}
+        subtitle={contact?.verified ? "相互検証済み · E2E 暗号化" : "未検証 · 右上のメニューから本人確認できます"}
         showBack
         leading={
-          <button type="button" onClick={() => navigate(`/u/${account}`)} aria-label={`${name} のプロフィール`} style={{ background: "none", border: "none", padding: 0, cursor: "pointer", display: "flex" }}>
+          <button type="button" onClick={() => navigate(`/u/${account}`)} aria-label={`${name} のプロフィール`} style={{ background: "none", border: "none", padding: 0, cursor: "pointer", display: "flex", flexShrink: 0 }}>
             <Avatar name={name} seed={account} avatarRef={contact?.avatar} size={32} />
           </button>
         }
       >
-        <select
-          aria-label="消えるメッセージのタイマー"
-          title="消えるメッセージの自動消去タイマー(相手と同期されます)"
-          value={disappearSecs}
-          onChange={(e) => void changeDisappear(Number(e.target.value))}
+        <button
+          type="button"
+          className="nav-item"
+          aria-label="会話の設定・操作"
+          aria-expanded={showControls}
+          title="会話の設定・操作"
+          onClick={() => setShowControls((v) => !v)}
           style={{
-            background: "var(--surface)",
-            color: disappearSecs > 0 ? "var(--blue)" : "var(--text-secondary)",
-            border: "1px solid var(--border)",
-            borderRadius: 999,
-            padding: "4px 8px",
-            fontSize: 12,
+            background: "none",
+            border: "none",
+            color: showControls || disappearSecs > 0 ? "var(--blue)" : "var(--text-secondary)",
             cursor: "pointer",
+            padding: 8,
+            marginRight: -8,
+            borderRadius: "var(--radius-pill)",
+            display: "flex",
             flexShrink: 0,
           }}
         >
-          <option value={0}>消去オフ</option>
-          <option value={86400}>24時間で消去</option>
-          <option value={604800}>7日で消去</option>
-          <option value={2592000}>30日で消去</option>
-        </select>
-        <button
-          type="button"
-          onClick={() => void openVerify()}
-          aria-label="相互検証コードを表示"
-          style={{ background: "none", border: "none", cursor: "pointer", color: contact?.verified ? "var(--green)" : "var(--blue)", display: "flex", alignItems: "center", gap: 4, fontSize: 13, fontWeight: 700, flexShrink: 0, whiteSpace: "nowrap" }}
-        >
-          <Icon name={contact?.verified ? "verified" : "key"} size={16} />
-          相互検証
-        </button>
-        <button
-          type="button"
-          onClick={() => setConfirmBlock(true)}
-          aria-label="この相手をブロック"
-          style={{ background: "none", border: "none", cursor: "pointer", color: "var(--red)", fontSize: 13, fontWeight: 700, flexShrink: 0, whiteSpace: "nowrap" }}
-        >
-          ブロック
+          <Icon name="more" size={20} />
         </button>
       </ScreenHeader>
+      {showControls && (
+        <div
+          style={{
+            padding: "10px 16px",
+            borderBottom: "1px solid var(--border)",
+            backgroundColor: "var(--surface)",
+            display: "flex",
+            flexWrap: "wrap",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 10,
+          }}
+        >
+          <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13, color: "var(--text-secondary)" }}>
+            消えるメッセージ
+            <select
+              aria-label="消えるメッセージのタイマー"
+              title="消えるメッセージの自動消去タイマー（相手と同期されます）"
+              value={disappearSecs}
+              onChange={(e) => void changeDisappear(Number(e.target.value))}
+              style={{
+                background: "var(--elevated)",
+                color: disappearSecs > 0 ? "var(--blue)" : "var(--text-primary)",
+                border: "1px solid var(--border)",
+                borderRadius: 999,
+                padding: "4px 10px",
+                fontSize: 12.5,
+                cursor: "pointer",
+              }}
+            >
+              <option value={0}>オフ</option>
+              <option value={86400}>24 時間</option>
+              <option value={604800}>7 日</option>
+              <option value={2592000}>30 日</option>
+            </select>
+          </label>
+          <div style={{ display: "flex", alignItems: "center", gap: 14 }}>
+            <button
+              type="button"
+              onClick={() => {
+                setShowControls(false);
+                void openVerify();
+              }}
+              aria-label="相互検証コードを表示"
+              style={{ background: "none", border: "none", cursor: "pointer", color: contact?.verified ? "var(--green)" : "var(--blue)", display: "flex", alignItems: "center", gap: 4, fontSize: 13, fontWeight: 700, whiteSpace: "nowrap" }}
+            >
+              <Icon name={contact?.verified ? "verified" : "key"} size={16} />
+              相互検証
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setShowControls(false);
+                setConfirmBlock(true);
+              }}
+              aria-label="この相手をブロック"
+              style={{ background: "none", border: "none", cursor: "pointer", color: "var(--red)", fontSize: 13, fontWeight: 700, whiteSpace: "nowrap" }}
+            >
+              ブロック
+            </button>
+          </div>
+        </div>
+      )}
       {disappearSecs > 0 && (
         <div style={{ padding: "6px 16px", borderBottom: "1px solid var(--border)", backgroundColor: "var(--surface)", color: "var(--text-secondary)", fontSize: 12 }}>
-          この会話のメッセージは {disappearLabel(disappearSecs)} 後に双方の端末から自動消去されます。
+          この会話のメッセージは送信から {disappearLabel(disappearSecs)} 後に双方の端末から自動消去されます（過去のメッセージにも適用されます）。
         </div>
       )}
       {confirmBlock && (

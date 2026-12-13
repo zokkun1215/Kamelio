@@ -235,7 +235,7 @@ export function ComposeModal() {
       bumpFeed();
       showToast(
         undelivered
-          ? "保存しました。ノードにつながらなかったので、つながり次第自動で配布します"
+          ? "保存しました。接続でき次第、自動で投稿します"
           : replyTo
             ? "返信しました"
             : parts.length > 1
@@ -264,11 +264,19 @@ export function ComposeModal() {
   React.useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       // IME の変換取り消しの Esc は、下書きの破棄確認として扱わない。
-      if (e.key === "Escape" && !e.isComposing && e.keyCode !== 229) close();
+      if (e.key === "Escape" && !e.isComposing && e.keyCode !== 229) {
+        if (editingAlt !== null) {
+          setEditingAlt(null);
+        } else if (picking) {
+          setPicking(false);
+        } else {
+          close();
+        }
+      }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [close]);
+  }, [close, editingAlt, picking]);
 
   const myName = me?.name || "あなた";
   const title = replyTo ? "返信を作成" : quote ? "引用を作成" : "投稿を作成";
@@ -444,7 +452,7 @@ export function ComposeModal() {
                                 bottom: 6,
                                 left: 6,
                                 background: mediaAlts[j]?.trim() ? "var(--blue)" : "rgba(15,20,25,0.78)",
-                                border: "none",
+                                border: editingAlt === j ? "2px solid #fff" : "none",
                                 borderRadius: 6,
                                 padding: "3px 8px",
                                 color: "#fff",
@@ -460,30 +468,43 @@ export function ComposeModal() {
                       ))}
                     </div>
                     {editingAlt !== null && editingAlt < media.length && (
-                      <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-                        <input
-                          aria-label={`画像 ${editingAlt + 1} の代替テキスト`}
-                          value={mediaAlts[editingAlt] ?? ""}
-                          disabled={!!posting}
-                          onChange={(e) => {
-                            const val = e.target.value.slice(0, 200);
-                            setMediaAlts((xs) => xs.map((v, k) => (k === editingAlt ? val : v)));
-                          }}
-                          placeholder={`画像 ${editingAlt + 1} の説明文 (ALT・最大 200 文字)`}
-                          style={{
-                            flex: 1,
-                            padding: "8px 10px",
-                            borderRadius: 8,
-                            border: "1px solid var(--border)",
-                            background: "none",
-                            color: "var(--text-primary)",
-                            fontSize: 13,
-                            outline: "none",
-                          }}
-                        />
-                        <Button variant="secondary" style={{ height: 32, fontSize: 12 }} onClick={() => setEditingAlt(null)}>
-                          完了
-                        </Button>
+                      <div style={{ display: "grid", gap: 4 }}>
+                        <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12, color: "var(--text-secondary)" }}>
+                          <span>画像 {editingAlt + 1} の説明 (ALT)</span>
+                          <span>{(mediaAlts[editingAlt] ?? "").length} / 200</span>
+                        </div>
+                        <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                          <input
+                            autoFocus
+                            aria-label={`画像 ${editingAlt + 1} の説明 (ALT)`}
+                            value={mediaAlts[editingAlt] ?? ""}
+                            disabled={!!posting}
+                            onChange={(e) => {
+                              const val = e.target.value.slice(0, 200);
+                              setMediaAlts((xs) => xs.map((v, k) => (k === editingAlt ? val : v)));
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" && !e.nativeEvent.isComposing && e.keyCode !== 229) {
+                                e.preventDefault();
+                                setEditingAlt(null);
+                              }
+                            }}
+                            placeholder="画像の内容を簡潔に説明（最大 200 文字）"
+                            style={{
+                              flex: 1,
+                              padding: "8px 10px",
+                              borderRadius: 8,
+                              border: "1px solid var(--border)",
+                              background: "none",
+                              color: "var(--text-primary)",
+                              fontSize: 13,
+                              outline: "none",
+                            }}
+                          />
+                          <Button variant="secondary" style={{ height: 32, fontSize: 12 }} onClick={() => setEditingAlt(null)}>
+                            完了
+                          </Button>
+                        </div>
                       </div>
                     )}
                   </div>
@@ -504,7 +525,7 @@ export function ComposeModal() {
               value={cwText}
               disabled={!!posting}
               onChange={(e) => setCwText(e.target.value.slice(0, 280))}
-              placeholder="閲覧注意"
+              placeholder="理由や内容のヒント（例: ネタバレなど）"
               style={{ width: "100%", boxSizing: "border-box", marginTop: 8, padding: "8px 10px", borderRadius: 8, border: "1px solid var(--border)", background: "none", color: "var(--text-primary)", outline: "none", fontSize: 14 }}
             />
           )}
@@ -554,7 +575,7 @@ export function ComposeModal() {
         )}
         <div style={{ display: "flex", alignItems: "center", gap: 6, color: "var(--blue)", fontSize: 13, fontWeight: 700, padding: "8px 0 0 52px" }}>
           <Icon name="shield" size={14} />
-          公開投稿として署名され、誰でも検証できます(添付も公開されます)
+          この投稿と添付ファイルは公開されます（署名付きで配信）
         </div>
         {confirmDiscard && (
           <div
@@ -640,7 +661,7 @@ export function ComposeModal() {
             {posting === "upload"
               ? "添付を送信中…"
               : posting === "post"
-                ? "署名して配布中…"
+                ? "投稿中…"
                 : replyTo
                   ? "返信する"
                   : parts.length > 1

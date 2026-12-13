@@ -392,43 +392,65 @@ function GroupConversation({
 
   return (
     <div style={{ display: "flex", flexDirection: "column", height: "100%", minHeight: "100vh" }}>
-      <ScreenHeader title={title} subtitle={`${members.length || memberCount}人のメンバー`}>
-        <select
-          aria-label="消えるメッセージのタイマー"
-          title="消えるメッセージの自動消去タイマー(この端末)"
-          value={disappearSecs}
-          onChange={(e) => void changeDisappear(Number(e.target.value))}
-          style={{
-            background: "var(--surface)",
-            color: disappearSecs > 0 ? "var(--blue)" : "var(--text-secondary)",
-            border: "1px solid var(--border)",
-            borderRadius: 999,
-            padding: "4px 8px",
-            fontSize: 12,
-            cursor: "pointer",
-            flexShrink: 0,
-          }}
-        >
-          <option value={0}>消去オフ</option>
-          <option value={86400}>24時間で消去(この端末)</option>
-          <option value={604800}>7日で消去(この端末)</option>
-          <option value={2592000}>30日で消去(この端末)</option>
-        </select>
-        <Button variant="secondary" style={{ height: 32, fontSize: 14 }} onClick={() => setShowMembers((v) => !v)}>
-          メンバー
-        </Button>
-        <Button variant="secondary" style={{ height: 32, fontSize: 14 }} onClick={onBack}>
-          戻る
+      <ScreenHeader
+        title={title}
+        subtitle={`${members.length || memberCount} 人のメンバー`}
+        leading={
+          <button
+            type="button"
+            className="nav-item"
+            aria-label="グループ一覧に戻る"
+            onClick={onBack}
+            style={{
+              background: "none",
+              border: "none",
+              color: "var(--text-primary)",
+              cursor: "pointer",
+              padding: 8,
+              marginLeft: -8,
+              borderRadius: "var(--radius-pill)",
+              display: "flex",
+              flexShrink: 0,
+            }}
+          >
+            <Icon name="back" size={20} />
+          </button>
+        }
+      >
+        <Button variant="secondary" style={{ height: 32, fontSize: 13, flexShrink: 0 }} onClick={() => setShowMembers((v) => !v)}>
+          メンバー・設定
         </Button>
       </ScreenHeader>
       {disappearSecs > 0 && (
         <div style={{ padding: "6px 16px", borderBottom: "1px solid var(--border)", backgroundColor: "var(--surface)", color: "var(--text-secondary)", fontSize: 12 }}>
-          このグループのメッセージは {disappearLabel(disappearSecs)} 後にこの端末から自動消去されます。
+          このグループのメッセージは送信から {disappearLabel(disappearSecs)} 後にこの端末から自動消去されます（過去のメッセージにも適用されます）。
         </div>
       )}
 
       {showMembers && (
-        <section style={{ borderBottom: "1px solid var(--border)", padding: "8px 16px" }}>
+        <section style={{ borderBottom: "1px solid var(--border)", padding: "10px 16px" }}>
+          <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 8, paddingBottom: 10, marginBottom: 8, borderBottom: "1px solid var(--border)" }}>
+            <span style={{ fontSize: 13, color: "var(--text-secondary)" }}>消えるメッセージ（この端末のみ）</span>
+            <select
+              aria-label="消えるメッセージのタイマー"
+              value={disappearSecs}
+              onChange={(e) => void changeDisappear(Number(e.target.value))}
+              style={{
+                background: "var(--elevated)",
+                color: disappearSecs > 0 ? "var(--blue)" : "var(--text-primary)",
+                border: "1px solid var(--border)",
+                borderRadius: 999,
+                padding: "4px 10px",
+                fontSize: 12.5,
+                cursor: "pointer",
+              }}
+            >
+              <option value={0}>オフ</option>
+              <option value={86400}>24 時間</option>
+              <option value={604800}>7 日</option>
+              <option value={2592000}>30 日</option>
+            </select>
+          </div>
           {members.map((m) => (
             <div key={m.account} style={{ display: "flex", alignItems: "center", gap: 12, padding: "6px 0" }}>
               <Avatar name={m.name} seed={m.account} avatarRef={m.avatar} size={32} />
@@ -442,7 +464,7 @@ function GroupConversation({
                 confirmRemove === m.account ? (
                   <span style={{ display: "flex", gap: 8, fontSize: 13 }}>
                     <button type="button" onClick={() => setConfirmRemove(null)} style={{ background: "none", border: "none", color: "var(--text-secondary)", cursor: "pointer" }}>
-                      やめる
+                      キャンセル
                     </button>
                     <button type="button" disabled={busy} onClick={() => void remove(m.account)} style={{ background: "none", border: "none", color: "var(--red)", fontWeight: 700, cursor: "pointer" }}>
                       外す

@@ -36,6 +36,7 @@ export function ScreenHeader({
       {showBack && (
         <button
           type="button"
+          className="nav-item"
           aria-label="戻る"
           onClick={() => {
             const idx = (window.history.state as { idx?: number } | null)?.idx ?? 0;

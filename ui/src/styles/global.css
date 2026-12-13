@@ -11,6 +11,7 @@
 }
 
 :root {
+  color-scheme: dark;
   /* Primary colors */
   --black: #000000;
   --white: #ffffff;
@@ -100,6 +101,32 @@ button {
   font-family: inherit;
 }
 
+select,
+option {
+  background-color: var(--elevated);
+  color: var(--text-primary);
+}
+
+.btn-outline {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid #536471;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--text-primary);
+  font-weight: 700;
+  cursor: pointer;
+  transition: background-color 0.2s;
+}
+.btn-outline:hover {
+  background-color: rgba(231, 233, 234, 0.1);
+}
+.btn-outline:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
 ::-webkit-scrollbar {
   width: 8px;
 }
@@ -168,7 +195,8 @@ button {
   outline-offset: 2px;
 }
 input:focus-visible,
-textarea:focus-visible {
+textarea:focus-visible,
+select:focus-visible {
   outline: none;
   border-color: var(--blue) !important;
 }
@@ -226,7 +254,7 @@ textarea:focus-visible {
 .update-notice {
   bottom: 24px;
 }
-@media (max-width: 767px) {
+@media (max-width: 687px) {
   .update-notice {
     bottom: 76px;
   }

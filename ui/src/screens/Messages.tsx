@@ -79,10 +79,10 @@ export function MessagesScreen() {
       </div>
       <div style={{ padding: "8px 16px", borderBottom: "1px solid var(--border)" }}>
         {adding ? (
-          <div style={{ display: "flex", gap: 8 }}>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
             <input
               className="text-input"
-              aria-label="相手のアカウント ID"
+              aria-label="相手のアカウント ID または招待リンク"
               placeholder="相手のアカウント ID か招待リンク"
               value={accountInput}
               onChange={(e) => setAccountInput(e.target.value)}
@@ -91,10 +91,10 @@ export function MessagesScreen() {
                 if (e.key === "Enter" && !e.nativeEvent.isComposing && e.keyCode !== 229) void add();
               }}
               autoFocus
-              style={{ flex: 1, minWidth: 0, fontFamily: "ui-monospace, Consolas, monospace", fontSize: 13 }}
+              style={{ flex: "1 1 200px", minWidth: 0, fontFamily: "ui-monospace, Consolas, monospace", fontSize: 13 }}
             />
             <Button variant="secondary" disabled={busy || !valid} onClick={() => void add()}>
-              {busy ? "検証中…" : "追加"}
+              {busy ? "確認中…" : "追加"}
             </Button>
             <Button variant="secondary" onClick={() => setAdding(false)}>
               キャンセル
@@ -102,14 +102,14 @@ export function MessagesScreen() {
           </div>
         ) : (
           <Button variant="secondary" onClick={() => setAdding(true)}>
-            アカウント ID で連絡先を追加
+            連絡先を追加（ID・招待リンク）
           </Button>
         )}
       </div>
       {convs !== null && convs.length === 0 && (
         <div className="empty-state">
           <strong>メッセージはまだありません</strong>
-          アカウント ID で連絡先を追加すると、エンドツーエンド暗号化されたメッセージを送れます。
+          アカウント ID や招待リンクで連絡先を追加すると、エンドツーエンド暗号化されたメッセージを送れます。
         </div>
       )}
       {(convs ?? []).map((c) => (
