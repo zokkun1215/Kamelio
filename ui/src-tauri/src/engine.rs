@@ -2962,6 +2962,13 @@ fn connect_node(state: &AppState, addr: &str) -> Result<BoxedNodeClient, String>
         }
         Decision::AllowTor => {
             apply_mode_delay(mode);
+            // ブラウザ版で配信元ノードが `.onion` 中継に対応している場合は、
+            // ゲートウェイ(`/rpc?to=<onion>`)経由で `.onion` ノードへ接続する
+            // (Standard/Relay のみ。Onion/Strict はブラウザ版では選択不可)。
+            #[cfg(kamelio_web)]
+            if crate::platform::onion_relay_available() && mode.allows_clearnet() {
+                return crate::platform::connect_clearnet(addr);
+            }
             // ランタイムを遅延ブートストラップする。二重起動は mutex で防ぐ。Tor の準備が
             // できないのはノードのせいではないので、ノードの記録には残さない。
             let rt = tor_runtime(state)?;
@@ -6525,6 +6532,10 @@ pub(crate) fn poll_messages_core(state: &AppState) -> Result<PollResult, String>
     // 組み込み/発見 .onion ノードのための 15〜60 秒の Tor ブートストラップで
     // ポーリングを止めない(手動設定された .onion ノード、または直通ノードが全滅した
     // 場合は従来どおり Tor を使う)。
+    #[cfg(kamelio_web)]
+    let defer_auto_onion = matches!(mode, CommMode::Standard | CommMode::Relay)
+        && !crate::platform::onion_relay_available();
+    #[cfg(not(kamelio_web))]
     let defer_auto_onion = matches!(mode, CommMode::Standard | CommMode::Relay)
         && TOR_PHASE.load(std::sync::atomic::Ordering::SeqCst) != 2;
     let (deferred_onion, primary_nodes): (Vec<String>, Vec<String>) = if defer_auto_onion {

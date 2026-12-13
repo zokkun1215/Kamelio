@@ -165,9 +165,13 @@ fn handler() -> tauri::Handler {
 /// `isolated`: 公式シードを使わない(配信元ノードの `--web-isolated`。検証用)。
 /// `seed`: 配信元ノードのアドレス(IP:ポート。分からなければ空)。
 #[wasm_bindgen]
-pub fn kamelio_start(isolated: bool, seed: &str) -> Result<(), JsValue> {
+pub fn kamelio_start(isolated: bool, seed: &str, onion_relay: bool) -> Result<(), JsValue> {
     std::panic::set_hook(Box::new(|info| platform::console_error(&format!("kamelio: {info}"))));
-    platform::configure(isolated, (!seed.is_empty()).then(|| seed.to_owned()));
+    platform::configure(
+        isolated,
+        (!seed.is_empty()).then(|| seed.to_owned()),
+        onion_relay,
+    );
     platform::open_store().map_err(|e| JsValue::from_str(&e))?;
     if !tauri::manage(initial_app_state(PathBuf::from(DATA_DIR), Some(platform::InstanceLock))) {
         return Err(JsValue::from_str("already started"));

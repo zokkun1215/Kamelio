@@ -21,16 +21,20 @@ interface SyncHandle {
 let handles: SyncHandle[] = [];
 let gateway: string | null = null;
 let relay = false;
+let onionRelay = false;
 /** 配信元ノードのアドレス(中継せず直接 /rpc を呼ぶ)。 */
 let selfAddr: string | null = null;
 let dead: string | null = null;
 
 const post = (m: unknown) => (self as unknown as Worker).postMessage(m);
 
-/** ノードのアドレス(IP:ポート)から HTTP の受け口の URL を決める。 */
+/** ノードのアドレス(IP:ポート / .onion:ポート)から HTTP の受け口の URL を決める。 */
 function rpcUrl(addr: string): string | null {
-  // ブラウザは Tor に接続できない。
-  if (/\.onion(:\d+)?$/i.test(addr)) return null;
+  if (/\.onion(:\d+)?$/i.test(addr)) {
+    // 配信元ノードが `.onion` 中継に対応している場合のみゲートウェイ経由で接続する。
+    if (gateway && onionRelay) return `${gateway}rpc?to=${encodeURIComponent(addr)}`;
+    return null;
+  }
   if (gateway) {
     const own = new URL(gateway).host;
     if (own === addr || selfAddr === addr) return `${gateway}rpc`;
@@ -90,7 +94,7 @@ function rpcUrl(addr: string): string | null {
       const x = new XMLHttpRequest();
       x.open("POST", url, false);
       x.responseType = "arraybuffer";
-      x.timeout = 10_000;
+      x.timeout = /\.onion(:\d+)?$/i.test(addr) ? 25_000 : 10_000;
       // Content-Type を付けない(単純リクエストにして事前確認の往復を省く)。
       x.send(body.slice());
       if (x.status !== 200 || !(x.response instanceof ArrayBuffer)) return null;
@@ -159,9 +163,10 @@ self.onmessage = async (e: MessageEvent) => {
     try {
       gateway = typeof m.base === "string" ? m.base : null;
       relay = m.relay === true;
+      onionRelay = m.onionRelay === true;
       selfAddr = typeof m.seed === "string" ? m.seed : null;
       await Promise.all([openStorage(), init()]);
-      kamelio_start(m.isolated === true, selfAddr ?? "");
+      kamelio_start(m.isolated === true, selfAddr ?? "", onionRelay);
       post({ type: "ready" });
     } catch (err) {
       post({ type: "fatal", error: describe(err) });

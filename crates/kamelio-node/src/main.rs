@@ -64,6 +64,9 @@ type Connector = Box<dyn Fn(&str) -> Option<kamelio_net::BoxedNodeClient> + Send
 /// ゴシップ用の Tor 回路分離トークン(クライアント用途の回路と分ける)。
 #[cfg(feature = "onion")]
 const GOSSIP_ISOLATION: [u8; 32] = *b"kamelio-node-gossip-isolation!!!";
+/// ブラウザ版からの `.onion` 中継用の Tor 回路分離トークン(ゴシップ回路と分ける)。
+#[cfg(feature = "onion")]
+const GATEWAY_ISOLATION: [u8; 32] = *b"kamelio-node-gateway-isolation!!";
 
 fn tcp_connector(seeds: Vec<String>) -> Connector {
     Box::new(move |peer: &str| {
@@ -311,6 +314,10 @@ fn main() {
     if http.gateway {
         eprintln!("kamelio-node: relaying browser requests to other nodes (/rpc?to=)");
     }
+    #[cfg(feature = "onion")]
+    let gateway_enabled = http.gateway;
+    #[cfg(feature = "onion")]
+    let onion_forwarder_slot = Arc::clone(&http.onion_forwarder);
     let server = Arc::new(NodeServer::new(mailbox_node).with_http_options(http));
     if let Some(p) = deny_path {
         // 起動時に一度読み、以後は変更を 1 分ごとに確かめて読み直す。
@@ -400,6 +407,36 @@ fn main() {
                         own_onion = Some(onion_addr);
                         // 以後のゴシップはすべて Tor の分離回路で行う(ホストの IP を出さない)。
                         let rt: &'static kamelio_tor::tor::TorRuntime = rt;
+                        if gateway_enabled {
+                            let fwd: kamelio_net::http::OnionForwarder =
+                                Arc::new(move |peer: &str, frame: &[u8]| {
+                                    use std::io::{Read, Write};
+                                    let addr = kamelio_tor::addr::NodeAddr::parse(peer)
+                                        .map_err(|_| ())?;
+                                    if !matches!(addr, kamelio_tor::addr::NodeAddr::Onion { .. }) {
+                                        return Err(());
+                                    }
+                                    let mut stream = rt
+                                        .connect_isolated(&addr, &GATEWAY_ISOLATION)
+                                        .map_err(|_| ())?;
+                                    stream.write_all(frame).map_err(|_| ())?;
+                                    stream.flush().map_err(|_| ())?;
+                                    let mut hdr = [0u8; 4];
+                                    stream.read_exact(&mut hdr).map_err(|_| ())?;
+                                    let len = u32::from_be_bytes(hdr);
+                                    if len > kamelio_net::protocol::MAX_FRAME_LEN {
+                                        return Err(());
+                                    }
+                                    let mut payload = vec![0u8; len as usize];
+                                    stream.read_exact(&mut payload).map_err(|_| ())?;
+                                    Ok(payload)
+                                });
+                            if onion_forwarder_slot.set(fwd).is_ok() {
+                                eprintln!(
+                                    "kamelio-node: relaying browser requests to .onion nodes (/rpc?to=)"
+                                );
+                            }
+                        }
                         connector = Box::new(move |peer: &str| {
                             // ホスト名のピアは Tor の出口で解決する(手元の DNS を使わない)。
                             let stream = match kamelio_tor::addr::NodeAddr::parse(peer) {

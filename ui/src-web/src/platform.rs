@@ -38,13 +38,19 @@ pub const DIR_SYNC_FAILED: &str = "dir sync failed";
 
 thread_local! {
     static ISOLATED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static ONION_RELAY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static SEEDS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
 
-/// 起動時の設定(配信元ノードが宣言した分離モードと、配信元ノード自身のアドレス)。
-pub fn configure(isolated: bool, seed: Option<String>) {
+/// 起動時の設定(配信元ノードが宣言した分離モード・.onion 中継可否・配信元ノード自身のアドレス)。
+pub fn configure(isolated: bool, seed: Option<String>, onion_relay: bool) {
     ISOLATED.with(|c| c.set(isolated));
+    ONION_RELAY.with(|c| c.set(onion_relay));
     SEEDS.with(|s| *s.borrow_mut() = seed.into_iter().collect());
+}
+
+pub fn onion_relay_available() -> bool {
+    ONION_RELAY.with(|c| c.get())
 }
 
 pub fn isolated_mode() -> bool {

@@ -474,6 +474,13 @@ fn discover_nodes_run(state: &AppState, now: u64) {
 
     // Standard/Relay かつ Tor 未接続時は、まず clearnet ノードだけで PEX を行い、
     // 不要な Tor ブートストラップを避ける(clearnet が全滅したときだけ .onion にフォールバック)。
+    #[cfg(kamelio_web)]
+    let defer_tor = {
+        let _ = hosting;
+        matches!(mode, CommMode::Standard | CommMode::Relay)
+            && !crate::platform::onion_relay_available()
+    };
+    #[cfg(not(kamelio_web))]
     let defer_tor = matches!(mode, CommMode::Standard | CommMode::Relay)
         && !hosting
         && TOR_PHASE.load(Ordering::SeqCst) == 0;

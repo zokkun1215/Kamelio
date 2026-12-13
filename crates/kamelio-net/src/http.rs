@@ -24,12 +24,22 @@ use crate::server::{read_frame_body_tcp, write_frame_all_tcp, IoTimeout, NodeSer
 use kamelio_delivery::MailboxNode;
 use std::io::{Read, Write};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use web_time::Instant;
 
+/// ブラウザからの `.onion` 宛て中継要求を Tor 経由で転送するコールバック。
+/// 引数は `(宛先アドレス "<56文字>.onion:<port>", 長さプレフィックス付き要求フレーム)`、
+/// 戻り値は応答フレームの本体(長さプレフィックス無し)。
+pub type OnionForwarder = Arc<dyn Fn(&str, &[u8]) -> Result<Vec<u8>, ()> + Send + Sync>;
+
+/// `.onion` 中継の同時実行上限(遅い Tor 回線でノードのスレッドが枯渇するのを防ぐ)。
+const MAX_ONION_FORWARDS: usize = 16;
+static ACTIVE_ONION_FORWARDS: AtomicUsize = AtomicUsize::new(0);
+
 /// HTTP の受け口の設定。
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct HttpOptions {
     /// ブラウザ版の静的ファイルを置いたディレクトリ(None なら配信しない)。
     pub web_root: Option<PathBuf>,
@@ -41,6 +51,21 @@ pub struct HttpOptions {
     pub isolated: bool,
     /// このノードの公開アドレス(ブラウザ版がシードとして使う)。
     pub advertise: Option<String>,
+    /// `.onion` ノードへの中継手段(Tor が起動した後に差し込めるよう `OnceLock` を共有)。
+    pub onion_forwarder: Arc<OnceLock<OnionForwarder>>,
+}
+
+impl std::fmt::Debug for HttpOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpOptions")
+            .field("web_root", &self.web_root)
+            .field("gateway", &self.gateway)
+            .field("gateway_private", &self.gateway_private)
+            .field("isolated", &self.isolated)
+            .field("advertise", &self.advertise)
+            .field("onion_gateway", &self.onion_forwarder.get().is_some())
+            .finish()
+    }
 }
 
 /// リクエストヘッダーの上限。
@@ -273,12 +298,17 @@ fn node_info_json(opts: &HttpOptions) -> String {
         .advertise
         .as_deref()
         .filter(|a| kamelio_delivery::valid_node_addr(a) && a.bytes().all(|c| c.is_ascii_graphic() && c != b'"' && c != b'\\'));
+    let onion_gw = opts.gateway && opts.onion_forwarder.get().is_some();
+    let onion_field = if onion_gw { ",\"onion_gateway\":true" } else { "" };
     match advertise {
         Some(a) => format!(
-            "{{\"kamelio\":1,\"gateway\":{},\"isolated\":{},\"advertise\":\"{a}\"}}",
+            "{{\"kamelio\":1,\"gateway\":{},\"isolated\":{}{onion_field},\"advertise\":\"{a}\"}}",
             opts.gateway, opts.isolated
         ),
-        None => format!("{{\"kamelio\":1,\"gateway\":{},\"isolated\":{}}}", opts.gateway, opts.isolated),
+        None => format!(
+            "{{\"kamelio\":1,\"gateway\":{},\"isolated\":{}{onion_field}}}",
+            opts.gateway, opts.isolated
+        ),
     }
 }
 
@@ -358,22 +388,82 @@ fn forward_target(to: &str, opts: &HttpOptions) -> Option<std::net::SocketAddr> 
     Some(sa)
 }
 
+/// v3 `.onion:port` の形式かを検査する(56 文字の base32 + `.onion:` + 1..=65535)。
+fn is_valid_onion_target(to: &str) -> bool {
+    let Some((host, port_s)) = to.rsplit_once(':') else {
+        return false;
+    };
+    let Ok(port) = port_s.parse::<u16>() else {
+        return false;
+    };
+    if port == 0 {
+        return false;
+    }
+    let Some(label) = host.strip_suffix(".onion").or_else(|| host.strip_suffix(".ONION")) else {
+        return false;
+    };
+    label.len() == 56
+        && label
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'A'..=b'Z' | b'2'..=b'7'))
+}
+
+struct OnionForwardGuard;
+
+impl OnionForwardGuard {
+    fn try_acquire() -> Option<Self> {
+        let mut cur = ACTIVE_ONION_FORWARDS.load(Ordering::Acquire);
+        loop {
+            if cur >= MAX_ONION_FORWARDS {
+                return None;
+            }
+            match ACTIVE_ONION_FORWARDS.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self),
+                Err(next) => cur = next,
+            }
+        }
+    }
+}
+
+impl Drop for OnionForwardGuard {
+    fn drop(&mut self) {
+        ACTIVE_ONION_FORWARDS.fetch_sub(1, Ordering::Release);
+    }
+}
+
 /// フレームを中継先へ送り、応答フレームの本体を返す(応答も形を確かめる)。
 fn forward(to: &str, frame: &[u8], opts: &HttpOptions) -> Result<Vec<u8>, ForwardError> {
-    let sa = forward_target(to, opts).ok_or(ForwardError::Denied)?;
-    let mut s = std::net::TcpStream::connect_timeout(&sa, FORWARD_CONNECT_TIMEOUT)
-        .map_err(|_| ForwardError::Unreachable)?;
-    s.set_nodelay(true).ok();
-    let deadline = Instant::now() + FRAME_DEADLINE;
-    write_frame_all_tcp(&mut s, frame, deadline).map_err(|_| ForwardError::Unreachable)?;
-    let hdr = read_frame_body_tcp(&mut s, 4, deadline).map_err(|_| ForwardError::Unreachable)?;
-    let len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
-    if len > MAX_FRAME_LEN {
-        return Err(ForwardError::Unreachable);
+    if let Some(sa) = forward_target(to, opts) {
+        let mut s = std::net::TcpStream::connect_timeout(&sa, FORWARD_CONNECT_TIMEOUT)
+            .map_err(|_| ForwardError::Unreachable)?;
+        s.set_nodelay(true).ok();
+        let deadline = Instant::now() + FRAME_DEADLINE;
+        write_frame_all_tcp(&mut s, frame, deadline).map_err(|_| ForwardError::Unreachable)?;
+        let hdr = read_frame_body_tcp(&mut s, 4, deadline).map_err(|_| ForwardError::Unreachable)?;
+        let len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+        if len > MAX_FRAME_LEN {
+            return Err(ForwardError::Unreachable);
+        }
+        let payload = read_frame_body_tcp(&mut s, len as usize, deadline).map_err(|_| ForwardError::Unreachable)?;
+        Response::decode(&payload).map_err(|_| ForwardError::Unreachable)?;
+        return Ok(payload.to_vec());
     }
-    let payload = read_frame_body_tcp(&mut s, len as usize, deadline).map_err(|_| ForwardError::Unreachable)?;
-    Response::decode(&payload).map_err(|_| ForwardError::Unreachable)?;
-    Ok(payload.to_vec())
+    if is_valid_onion_target(to) {
+        let fwd = opts.onion_forwarder.get().ok_or(ForwardError::Denied)?;
+        let _guard = OnionForwardGuard::try_acquire().ok_or(ForwardError::Unreachable)?;
+        let payload = fwd(to, frame).map_err(|_| ForwardError::Unreachable)?;
+        if payload.len() > MAX_FRAME_LEN as usize {
+            return Err(ForwardError::Unreachable);
+        }
+        Response::decode(&payload).map_err(|_| ForwardError::Unreachable)?;
+        return Ok(payload);
+    }
+    Err(ForwardError::Denied)
 }
 
 /// `%XX` を戻す(`+` は空白にしない — アドレスには現れない)。
@@ -568,5 +658,38 @@ mod tests {
         assert_eq!(node_info_json(&adv), r#"{"kamelio":1,"gateway":false,"isolated":true,"advertise":"1.2.3.4:9393"}"#);
         let bad = HttpOptions { advertise: Some("x\"y:1".into()), ..Default::default() };
         assert!(!node_info_json(&bad).contains("advertise"));
+    }
+
+    #[test]
+    fn onion_gateway_validation_and_forwarding() {
+        let valid_v3 = "htglwukw33liftvyseuypeaseutwacxpucgru27n2slxu3z27bu2hrad.onion:9393";
+        assert!(is_valid_onion_target(valid_v3));
+        assert!(!is_valid_onion_target("short.onion:9393"));
+        assert!(!is_valid_onion_target("htglwukw33liftvyseuypeaseutwacxpucgru27n2slxu3z27bu2hrad.onion:0"));
+        assert!(!is_valid_onion_target("htglwukw33liftvyseuypeaseutwacxpucgru27n2slxu3z27bu2hra1.onion:9393"));
+        assert!(!is_valid_onion_target("8.8.8.8:9393"));
+
+        let server = NodeServer::new(MailboxNode::new());
+        let node = server.node();
+        let payload = Request::ListNodes.encode().unwrap();
+        let mut frame = (payload.len() as u32).to_be_bytes().to_vec();
+        frame.extend_from_slice(&payload);
+        let req_line = format!("POST /rpc?to={}%3A9393 HTTP/1.1", valid_v3.strip_suffix(":9393").unwrap());
+        let req = parse_head(req_line.as_bytes()).unwrap();
+
+        // forwarder 未設定時は 403、onion_gateway も出ない。
+        let gw = HttpOptions { gateway: true, ..Default::default() };
+        assert!(!node_info_json(&gw).contains("onion_gateway"));
+        assert_eq!(rpc(&req, &frame, &node, &gw).status, 403);
+
+        // forwarder 設定時は onion_gateway:true を返し、正常な応答フレームを中継できる。
+        let resp_bytes = Response::Nodes { addrs: vec![] }.encode().unwrap().to_vec();
+        gw.onion_forwarder
+            .set(Arc::new(move |_peer, _frame| Ok(resp_bytes.clone())))
+            .ok();
+        assert!(node_info_json(&gw).contains("\"onion_gateway\":true"));
+        let r = rpc(&req, &frame, &node, &gw);
+        assert_eq!(r.status, 200);
+        assert!(matches!(Response::decode(&r.body[4..]).unwrap(), Response::Nodes { .. }));
     }
 }
