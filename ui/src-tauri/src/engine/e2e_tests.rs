@@ -328,9 +328,123 @@ fn e2e_media_batch_multi_round_and_multi_image() {
     assert_eq!(small2_back, small2);
 
     // 2 回目はキャッシュに当たる(種類だけ返り、ネットワークを使わない)。
-    let metas2 = media::fetch_media_into_cache(&b.state, &[r_big.clone()]);
+    let metas2 = media::fetch_media_into_cache(&b.state, std::slice::from_ref(&r_big));
     assert!(metas2[0].ok);
     assert_eq!(metas2[0].mime, "image/png");
+}
+
+#[test]
+fn e2e_media_batch_retry_past_invalid_content() {
+    // 検証落ちの断片だけが応答に載るラウンドでも、「無い」と確定した分は進展と
+    // みなして聞き直しを続けることの回帰。早期に打ち切ると、応答予算の先頭を
+    // 壊れた断片が埋めたとき後ろの有効な断片まで取りこぼす(単一ノードで永久に欠ける)。
+    let (node, handle) = start_node_with_handle();
+    let a = device("mra", &node);
+    let b = device("mrb", &node);
+    let _a_hex = create_account(&a, &node, "Alice");
+    let _b_hex = create_account(&b, &node, "Bob");
+
+    // 悪い画像: 応答予算(1.5 MiB ≈ 200 KiB × 7)を埋められるよう、断片が多いサイズ。
+    let evil_img = big_png(2 * 1024 * 1024);
+    let r_evil = media::upload_media_core(
+        &a.state,
+        format!("data:image/png;base64,{}", media::b64_encode(&evil_img)),
+    )
+    .unwrap();
+    // ノード上の添付オブジェクトの中身を、キーに合わないバイト列にすり替える
+    // (ハッシュ照合に落ちる壊れた配信)。目録だけは正しいまま残す — 目録まで
+    // 壊すと断片が要求されず、この確かめたい状況(壊れた断片だけが応答に載る)にならない。
+    let index_hex = r_evil.split('|').nth(4).unwrap().to_owned();
+    let index_key: Vec<u8> = (0..32)
+        .map(|i| u8::from_str_radix(&index_hex[i * 2..i * 2 + 2], 16).unwrap())
+        .collect();
+    {
+        let mut n = handle.lock().unwrap();
+        let keys: Vec<Vec<u8>> = n
+            .objects
+            .list(kamelio_net::protocol::objkind::ATTACHMENT, &[], now())
+            .iter()
+            .map(|(k, _)| k.clone())
+            .filter(|k| *k != index_key)
+            .collect();
+        assert!(keys.len() >= 8, "予算を埋められるだけの断片がある: {}", keys.len());
+        for k in keys {
+            let (v, obj) = n
+                .objects
+                .get(kamelio_net::protocol::objkind::ATTACHMENT, &k, now())
+                .unwrap();
+            let mut bad = obj;
+            // 内容アドレスの照合に必ず落ちるよう先頭を潰す(長さはそのまま)。
+            bad[0] ^= 0xff;
+            n.objects
+                .put(kamelio_net::protocol::objkind::ATTACHMENT, &k, v + 1, bad, now() + 86400, now())
+                .unwrap();
+        }
+    }
+    // 良い画像: 断片のキー順で後ろに並ぶ(画像ごとに連続するので)。
+    let good_img = png();
+    let r_good = media::upload_media_core(
+        &a.state,
+        format!("data:image/png;base64,{}", media::b64_encode(&good_img)),
+    )
+    .unwrap();
+
+    let metas = media::fetch_media_into_cache(&b.state, &[r_evil.clone(), r_good.clone()]);
+    let by_ref: std::collections::HashMap<_, _> = metas.iter().map(|m| (m.r.clone(), m)).collect();
+    // 悪い画像は壊れた配信なので取れないが、良い画像はその後ろで取りこぼされない。
+    assert!(!by_ref[&r_evil].ok, "壊れた配信は採用しない");
+    assert!(
+        by_ref[&r_good].ok,
+        "検証落ちの先頭に遮られても有効な断片は取れる: {}",
+        by_ref[&r_good].error
+    );
+    let (_, good_back) = media::take_media_blob_core(&b.state, &r_good).expect("good in cache");
+    assert_eq!(good_back, good_img);
+}
+
+#[test]
+fn e2e_posts_raw_batch_budget_truncation_is_incomplete() {
+    // 応答バジェット(1.5 MiB)で省略されたキーは「無い」ではなく確かめられなかった
+    // ものとして incomplete に載ることの回帰。載らないと呼び出し側が従来経路で
+    // 確かめ直さず、大きい投稿の後ろに並んだ正当な投稿が単一ノードで黙って欠ける。
+    let (node, handle) = start_node_with_handle();
+    let a = device("prb", &node);
+    let _a_hex = create_account(&a, &node, "Alice");
+
+    // 200 KiB のオブジェクトを 10 件、POST 種で置く(7 件で予算 1.4 MiB、
+    // 8 件目は 1.6 MiB になり収まらないので応答は 7 件で打ち切られる)。
+    let mut keys: Vec<Vec<u8>> = Vec::new();
+    {
+        let mut n = handle.lock().unwrap();
+        for i in 0..10u8 {
+            let mut key = vec![0x50u8; 56];
+            key[55] = i;
+            key[0] = i; // 内容と対応づけるための印(検証はしないので形だけ)
+            let bytes = vec![i; 200 * 1024];
+            n.objects
+                .put(kamelio_net::protocol::objkind::POST, &key, 1, bytes, now() + 86400, now())
+                .unwrap();
+            keys.push(key);
+        }
+    }
+
+    let nodes = [node.clone()];
+    let mut conns = NodeConns::new(&a.state, &nodes);
+    let (out, incomplete) = conns.fetch_posts_raw_batch(&keys);
+    // 200 KiB × 7 = 1.4 MiB は収まるが 8 件目(1.6 MiB)はバジェット 1.5 MiB を超えるので
+    // 応答は 7 件で打ち切られる(サーバのバジェット計上は本文だけ)。
+    assert_eq!(out.len(), 7, "予算いっぱいまで返り残りは省略");
+    assert!(
+        incomplete,
+        "省略分は incomplete(呼び出し側が従来経路で確かめ直す)"
+    );
+
+    // 予算に収まる少数なら incomplete は立たない。
+    let mut conns = NodeConns::new(&a.state, &nodes);
+    let few: Vec<Vec<u8>> = keys.iter().take(3).cloned().collect();
+    let (out, incomplete) = conns.fetch_posts_raw_batch(&few);
+    assert_eq!(out.len(), 3);
+    assert!(!incomplete, "収まる分は incomplete にならない");
 }
 
 #[test]

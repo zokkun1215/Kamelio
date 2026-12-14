@@ -56,9 +56,10 @@ function hexOf(bytes: ArrayBuffer | Uint8Array): string {
   return out;
 }
 
-async function sha256hex(bytes: Uint8Array): Promise<string> {
-  const copy = new Uint8Array(bytes);
-  return hexOf(await crypto.subtle.digest("SHA-256", copy.buffer as ArrayBuffer));
+// 入力は fetch の arrayBuffer() から作る非共有のものだけ(共有バッファのビューは来ない)。
+async function sha256hex(bytes: Uint8Array<ArrayBuffer>): Promise<string> {
+  // digest は入力を detach も変更もしないので、ビューをそのまま渡せる(写さない)。
+  return hexOf(await crypto.subtle.digest("SHA-256", bytes));
 }
 
 type FetchOutcome =
@@ -99,6 +100,12 @@ async function fetchObject(
 ): Promise<Uint8Array | null> {
   const direct = await fetchOne(`${base}obj/${hexKey}`, hexKey);
   if (direct.kind === "ok") return direct.bytes;
+  // 配信元に届かなかったときは中継も同じ経路なので当たらない
+  // (中継の要求も配信元が捌く。到達不能を断片ごとに繰り返すとバッチ全体が止まる)。
+  if (direct.kind === "unreachable") {
+    for (const n of nodes) deadNodes.add(n);
+    return null;
+  }
   let tried = 0;
   for (const node of nodes) {
     if (deadNodes.has(node)) continue;
@@ -127,12 +134,15 @@ async function mapPool<T, R>(items: T[], n: number, fn: (t: T, i: number) => Pro
   return out;
 }
 
-/** 配信元ノードが GET 配信(`/obj/`)に対応しているか。セッションで 1 回だけ調べる。
- *  未対応(古いノード)ならパイプライン全体を省略してエンジン経路に任せる。 */
-let objSupport: { base: string; ok: boolean } | null = null;
+/** 配信元ノードが GET 配信(`/obj/`)に対応しているか。対応していればセッションでは
+ *  1 回だけ調べる。対応していない・確認できなかった判定は 60 秒でやり直す
+ *  (立ち上がり直後の一時的な失敗やノードの更新で、セッション全体が無効化されないように)。 */
+let objSupport: { base: string; ok: boolean; at: number } | null = null;
 
 export async function objEndpointSupported(base: string): Promise<boolean> {
-  if (objSupport && objSupport.base === base) return objSupport.ok;
+  if (objSupport && objSupport.base === base && (objSupport.ok || Date.now() - objSupport.at < 60_000)) {
+    return objSupport.ok;
+  }
   let ok = false;
   try {
     const res = await fetch(`${base}kamelio-node.json`, { cache: "no-store" });
@@ -143,7 +153,7 @@ export async function objEndpointSupported(base: string): Promise<boolean> {
   } catch {
     ok = false;
   }
-  objSupport = { base, ok };
+  objSupport = { base, ok, at: Date.now() };
   return ok;
 }
 
@@ -216,7 +226,10 @@ export async function fetchMediaParallel(
       // ciphertext は転移する(ここでしか使わない)。
       const plain = await decryptMediaBinary(r, ciphertext);
       if (plain.length > 0) {
-        out[r] = URL.createObjectURL(new Blob([plain.buffer as ArrayBuffer], { type: p.mime }));
+        // Uint8Array をそのまま渡す(.buffer だとビューの裏付け全体が入る。
+        // 現状のワーカーは正確なバッファを返すが、ここで前提にしない)。
+        // ワーカーからの転移なので裏付けは必ず ArrayBuffer(共有ではない)。
+        out[r] = URL.createObjectURL(new Blob([plain as Uint8Array<ArrayBuffer>], { type: p.mime }));
       }
     } catch {
       // 復号・検証に落ちたものは壊れている。ハッシュ照合を通った暗号文が復号に

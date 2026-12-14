@@ -79,6 +79,10 @@ function fail(reason: string) {
   lowQueue.length = 0;
   for (const p of pending.values()) p.reject(reason);
   pending.clear();
+  // 復号の側路も同じ理由で失敗させる。放置すると待っている側が永遠に解決せず、
+  // メディアの取得パイプラインがハングする。
+  for (const d of pendingDecrypts.values()) d.reject(new Error(reason));
+  pendingDecrypts.clear();
   markReady();
 }
 
@@ -106,6 +110,8 @@ let decryptSeq = 0;
  *  ciphertext は転移する(呼び出し側は使い回さない)。 */
 export function decryptMediaBinary(ref: string, ciphertext: Uint8Array): Promise<Uint8Array> {
   return (async () => {
+    // 未起動なら起こす(ready が決まらず待ちっぱなしになるのを防ぐ)。
+    start();
     // wasm の初期化が終わる前に復号を投げるとモジュール未準備で失敗するので待つ。
     // (onmessage の非同期ハンドラは await で譲るため、init の完了をまたいで
     // 後続メッセージが動き出しうる)

@@ -37,6 +37,20 @@ describe("kamelio_decrypt_media(wasm の復号側路)", () => {
     expect(hexOf(new Uint8Array(plain))).toBe(PLAIN_HEX);
   });
 
+  it("目録の連鎖: sha256(平文ハッシュ連結)が参照の目録ハッシュと一致する(並列取得経路の前提)", async () => {
+    // JS の並列取得パイプラインは「目録オブジェクト = 断片ハッシュの平文連結」という
+    // 形式のうえに組み立てを行う。その前提が実際のエンコードとずれると、目録を
+    // 読み違えて何も取れない。実ベクトルで連鎖を固定する(断片は 1 つなので
+    // 目録 = 断片のハッシュ 32 バイト、そのハッシュが参照の目録ハッシュ)。
+    const blob = unhex(BLOB_HEX);
+    const pieceHash = hexOf(new Uint8Array(await crypto.subtle.digest("SHA-256", new Uint8Array(blob).buffer as ArrayBuffer)));
+    const indexHash = hexOf(
+      new Uint8Array(await crypto.subtle.digest("SHA-256", new Uint8Array(unhex(pieceHash)).buffer as ArrayBuffer)),
+    );
+    const refIndex = REF.split("|")[4];
+    expect(indexHash).toBe(refIndex);
+  });
+
   it("断片化して連結し直しても同じ(連結は順序を保つバイト列)", () => {
     const blob = unhex(BLOB_HEX);
     // 200 KiB 未満なので断片は 1 つ — 部分列への分割と連結が無損失であることだけ確かめる。

@@ -10,7 +10,7 @@ vi.mock("kamelio:web-engine", () => ({
   },
 }));
 
-import { fetchMediaParallel, parseMediaRef } from "./mediaFetch";
+import { fetchMediaParallel, objEndpointSupported, parseMediaRef } from "./mediaFetch";
 
 // URL.createObjectURL は node 環境に無いので、作られた Blob を記録するフェイクにする。
 const madeBlobs: Blob[] = [];
@@ -55,6 +55,7 @@ function installFetch(impl: FetchImpl) {
         const b = r.body ?? new Uint8Array();
         return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength);
       },
+      json: async () => JSON.parse(new TextDecoder().decode(r.body ?? new Uint8Array())),
     };
   });
   (globalThis as Record<string, unknown>).fetch = f;
@@ -170,6 +171,20 @@ describe("fetchMediaParallel", () => {
     expect(out[badRef]).toBeUndefined();
   });
 
+  it("配信元に届かないときは中継に当たらない(中継も同じ経路なので)", async () => {
+    const pieceA = new Uint8Array([1, 2, 3, 4]);
+    const pieceB = new Uint8Array([5, 6, 7]);
+    const m = await makeMedia(pieceA, pieceB);
+    const f = installFetch(async () => {
+      throw new Error("network down");
+    });
+    const out = await fetchMediaParallel([m.ref], "https://gw/", ["10.0.0.1:9393", "10.0.0.2:9393"]);
+    expect(out[m.ref]).toBeUndefined();
+    // 中継の URL には一度も出ていない(全部 direct のみ。しかも dead 共有で少数に収まる)。
+    const relayed = f.mock.calls.filter((c) => String(c[0]).includes("?to="));
+    expect(relayed).toHaveLength(0);
+  });
+
   it("同じ画像を指す参照が重なっていても目録・断片は一度だけ取る", async () => {
     const pieceA = new Uint8Array([1, 2, 3, 4]);
     const pieceB = new Uint8Array([5, 6, 7]);
@@ -184,5 +199,56 @@ describe("fetchMediaParallel", () => {
     expect(out[m.ref]).toBeTruthy();
     const indexFetches = f.mock.calls.filter((c) => String(c[0]).includes(`/obj/${m.indexHash}`));
     expect(indexFetches).toHaveLength(1);
+  });
+});
+
+describe("objEndpointSupported", () => {
+  it("objget の告知を見る。確認に失敗しても 60 秒後にはやり直す", async () => {
+    let objget = true;
+    installFetch(async () => ({
+      ok: true,
+      status: 200,
+      body: new TextEncoder().encode(JSON.stringify({ kamelio: 1, objget })),
+    }));
+    // 注: このテストはモジュールのキャッシュに依存するため、base を変えて独立に確かめる。
+    const base = `https://gw-${Math.random().toString(36).slice(2)}/`;
+    expect(await objEndpointSupported(base)).toBe(true);
+    objget = false;
+    // 肯定はキャッシュされる(変えても引き続き true)。
+    expect(await objEndpointSupported(base)).toBe(true);
+  });
+
+  it("json に objget が無ければ未対応(古いノード)", async () => {
+    installFetch(async () => ({
+      ok: true,
+      status: 200,
+      body: new TextEncoder().encode(JSON.stringify({ kamelio: 1 })),
+    }));
+    const base = `https://gw-${Math.random().toString(36).slice(2)}/`;
+    expect(await objEndpointSupported(base)).toBe(false);
+  });
+
+  it("否定の判定は 60 秒でやり直す(一時的な失敗でセッション全体を無効化しない)", async () => {
+    vi.useFakeTimers();
+    try {
+      let reachable = false;
+      const f = installFetch(async () => {
+        if (!reachable) throw new Error("down");
+        return { ok: true, status: 200, body: new TextEncoder().encode(JSON.stringify({ kamelio: 1, objget: true })) };
+      });
+      const base = `https://gw-${Math.random().toString(36).slice(2)}/`;
+      expect(await objEndpointSupported(base)).toBe(false);
+      expect(f).toHaveBeenCalledTimes(1);
+      reachable = true;
+      // 直後はキャッシュで失敗のまま(再取得しない)。
+      expect(await objEndpointSupported(base)).toBe(false);
+      expect(f).toHaveBeenCalledTimes(1);
+      // 60 秒後にはやり直して対応を拾う。
+      vi.setSystemTime(Date.now() + 61_000);
+      expect(await objEndpointSupported(base)).toBe(true);
+      expect(f).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

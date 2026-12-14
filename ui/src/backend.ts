@@ -1341,14 +1341,6 @@ export async function uploadMedia(dataUrl: string): Promise<string> {
   return ref;
 }
 
-/// 参照の画像を取得・復号してデータ URL で返す。
-export async function getMedia(ref: string): Promise<string> {
-  if (inTauri()) return invoke<string>("get_media", { r: ref });
-  const url = mock.media.get(ref);
-  if (!url) throw "media not found";
-  return url;
-}
-
 /// web: GET 配信の並列取得が使えないときは、エンジンのバッチ経路(RPC)で取る。
 async function getMediaBatchEngine(refs: string[]): Promise<Record<string, string | null>> {
   return invoke<Record<string, string | null>>("get_media_batch_meta", { refs });
@@ -1382,15 +1374,28 @@ export async function getMediaBatch(refs: string[]): Promise<Record<string, stri
     if (base) {
       const { objEndpointSupported, fetchMediaParallel } = await import("./web/mediaFetch");
       if (await objEndpointSupported(base)) {
-        const nodes = await mediaNodes();
-        const fast = await fetchMediaParallel(refs, base, nodes);
+        // パイプラインの予期せぬ失敗でフォールバックごと止まらないよう、
+        // 取れた分は必ず活かし、残りだけエンジンの従来経路に任せる。
+        let fast: Record<string, string> = {};
+        try {
+          const nodes = await mediaNodes();
+          fast = await fetchMediaParallel(refs, base, nodes);
+        } catch (e) {
+          reportQuiet("fetchMediaParallel", e);
+        }
         const missing = refs.filter((r) => !(r in fast));
         if (missing.length === 0) {
           const out: Record<string, string | null> = {};
           for (const r of refs) out[r] = fast[r] ?? null;
           return out;
         }
-        const rest = await getMediaBatchEngine(missing);
+        // エンジン経路が失敗しても、並列取得で取れた分は返す。
+        let rest: Record<string, string | null> = {};
+        try {
+          rest = await getMediaBatchEngine(missing);
+        } catch (e) {
+          reportQuiet("getMediaBatch fallback", e);
+        }
         const out: Record<string, string | null> = {};
         for (const r of refs) out[r] = fast[r] ?? rest[r] ?? null;
         return out;

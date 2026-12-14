@@ -7,10 +7,6 @@ declare module "kamelio:web-engine" {
   export function webListen(event: string, cb: (payload: unknown) => void): () => void;
   /** 保存領域(OPFS)を初期化してページを再読み込みする。アカウントのデータはすべて失われる。 */
   export function resetWebStorage(): Promise<void>;
-  /** エンジンの起動に失敗していればその理由(起動前・成功時は null)。 */
-  export function webEngineError(): string | null;
-  /** 起動の完了(または失敗)を待つ。 */
-  export function webEngineReady(): Promise<void>;
   /** 集め終えた暗号文をワーカーで復号・検証する(ciphertext は転移する)。 */
   export function decryptMediaBinary(ref: string, ciphertext: Uint8Array): Promise<Uint8Array>;
   /** 配信元ノードの基底 URL(末尾 /)。静的ホスティング・開発サーバーでは null。 */

@@ -8434,6 +8434,7 @@ impl<'a> NodeConns<'a> {
                                 // 応答に載ったキーの、要求内での最後の位置。
                                 let mut last_pos: Option<usize> = None;
                                 let before = out.len();
+                                let absent_before = absent_here.len();
                                 for (key, _ver, object) in items {
                                     if let Some(pos) = keys_chunk.iter().position(|k| k == &key) {
                                         last_pos = Some(last_pos.map_or(pos, |p: usize| p.max(pos)));
@@ -8461,7 +8462,11 @@ impl<'a> NodeConns<'a> {
                                         absent_here.insert(k.clone());
                                     }
                                 }
-                                if out.len() == before {
+                                // 進展の判定: 取得できたキーが増えたか、「無い」と確定して
+                                // 聞き直し対象が減ったか。検証落ちだけの応答でも後者は進展で、
+                                // 止まると後ろのキーを確かめる次のラウンドに進めない
+                                // (単一ノード環境で取りこぼす)。
+                                if out.len() == before && absent_here.len() == absent_before {
                                     break;
                                 }
                             }
@@ -8538,6 +8543,13 @@ impl<'a> NodeConns<'a> {
             std::collections::HashMap::new();
         let mut answered = false;
         let mut failed = false;
+        // 応答のバイト予算(MAX_BATCH_OBJECT_BYTES)で省略された可能性のあるキー。
+        // サーバは要求の順に処理してバジェット超過で打ち切るので、応答に載った
+        // 最後のキーより後ろで欠けているものは「無い」のでなく確かめられなかった
+        // (大きい投稿が混ざると後続がまとめて落ちる)。取れないまま残れば
+        // incomplete にして、呼び出し側の従来経路での確かめ直しに回す。
+        let mut truncated: std::collections::HashSet<Vec<u8>> =
+            std::collections::HashSet::new();
         for i in 0..self.addrs.len() {
             let missing: Vec<Vec<u8>> = want
                 .iter()
@@ -8565,9 +8577,30 @@ impl<'a> NodeConns<'a> {
                     match c.get_objects(kamelio_net::protocol::objkind::POST, &keys_chunk) {
                         Ok(items) => {
                             answered = true;
+                            // 応答に載ったキーの、要求内での最後の位置。
+                            let mut last_pos: Option<usize> = None;
                             for (key, _ver, object) in items {
+                                if let Some(pos) = keys_chunk.iter().position(|k| k == &key) {
+                                    last_pos = Some(last_pos.map_or(pos, |p: usize| p.max(pos)));
+                                }
                                 if want.contains(&key) {
-                                    out.entry(key).or_default().push(object);
+                                    out.entry(key.clone()).or_default().push(object);
+                                    truncated.remove(&key);
+                                }
+                            }
+                            // 最後に返ったキーより後ろで欠けているものは、バジェットで
+                            // 省略された可能性がある(確かめられなかった)。それ以前の
+                            // 欠けは、このノードで確かめたうえで無かったもの — 前のノードで
+                            // 残っていた省略の疑いもここで解ける(疑いのまま残すと、無いだけの
+                            // キーまで呼び出し側の従来経路での確かめ直しに回り往復が増える)。
+                            for (pos, k) in keys_chunk.iter().enumerate() {
+                                if out.contains_key(k) {
+                                    continue;
+                                }
+                                if last_pos.is_some_and(|lp| pos > lp) {
+                                    truncated.insert(k.clone());
+                                } else {
+                                    truncated.remove(k);
                                 }
                             }
                         }
@@ -8610,7 +8643,10 @@ impl<'a> NodeConns<'a> {
                 }
             }
         }
-        (out, failed || !answered)
+        // バジェット省略の疑いが残ったまま取れなかったキーがあるときは incomplete
+        // (「無い」と確定せず、呼び出し側が従来経路で確かめ直す)。
+        let leftover = truncated.iter().any(|k| !out.contains_key(k));
+        (out, failed || !answered || leftover)
     }
 
     /// `prefix`(著者 ‖ 端末)の投稿キーのうち、連番が `from` 以上のものを昇順で返す。
