@@ -1523,6 +1523,54 @@ advance_profile_version、端末リストは Vault 内で単調増加管理す�
    (前の版は `/opt/kamelio/updates.prev`)。接続情報は deploy.mjs と同じく
    `ui/scripts/deploy.local.json` / `KAMELIO_SSH` / `KAMELIO_SSH_KEY`
 
+### Linux 成果物のビルド(docker)
+
+Linux 版(AppImage/deb/rpm/flatpak)は docker で作る。イメージは
+`deploy/Dockerfile.linux-build` / `Dockerfile.flatpak-build`(`docker build -f ... -t kamelio-linux-build .`
+/ `-t kamelio-flatpak-build .`、一度作れば使い回せる)。Windows ホストの git-bash から実行するときの
+注意: **`export MSYS_NO_PATHCONV=1` を付けないと `/keys/...` などのコンテナ内パスが Windows パスに
+書き換えられて署名に失敗する**(2026-12-14 に 0.2.8 で実発生)。コンテナに渡すシェルスクリプトは
+LF 改行にすること(CRLF だと `set -o pipefail` などが壊れる)。
+
+```
+export MSYS_NO_PATHCONV=1
+docker run --rm -v "O:\Project\Kamelio:/src:ro" -v "C:\Users\<user>\.kamelio:/keys:ro" \
+  -v "<outdir>:/out" \
+  -e TAURI_SIGNING_PRIVATE_KEY=/keys/kamelio.updater.key \
+  -e TAURI_SIGNING_PRIVATE_KEY_PASSWORD=... \
+  kamelio-linux-build bash -c "
+    git clone -q /src /workspace && cd /workspace/ui &&
+    npm ci --no-audit --no-fund &&
+    npx tauri build --bundles appimage,deb,rpm &&
+    mkdir -p /out/bundle &&
+    cp -r src-tauri/target/release/bundle/{appimage,deb,rpm} /out/bundle/"
+```
+
+コンテナはリポジトリを `/workspace` に clone してからビルドする(マウント上で直接ビルドすると
+Windows 側の target/ を壊し、IO も遅い)。署名はコンテナ内で自動だが、失敗した場合はホストの
+`ui` で `node node_modules/@tauri-apps/cli/tauri.js signer sign --private-key-path ~/.kamelio/kamelio.updater.key
+--app-version <ver> <artifact>` で事後署名できる(Windows 側でも署名は作れる)。
+
+flatpak は deb から組み立てる(`deploy/build-flatpak.sh`、コンテナ内で実行):
+
+```
+docker run --rm --privileged -v "O:\Project\Kamelio:/src:ro" -v "<outdir>:/out" \
+  -v "O:\Project\Kamelio\deploy\build-flatpak.sh:/build-flatpak.sh:ro" \
+  -v kamelio-flatpak-cache:/var/lib/flatpak \
+  kamelio-flatpak-build bash /build-flatpak.sh /out/bundle/deb/kamelio_<ver>_amd64.deb <ver> /out
+```
+
+- **`--privileged` が必要**(flatpak-builder は bwrap で namespace を作る。seccomp=unconfined +
+  SYS_ADMIN では RTM_NEWADDR で失敗した)。入力は自分の deb のみ
+- 事前に flathub の org.gnome.Platform/Sdk x86_64/47 を入れる:`flatpak remote-add flathub` の後
+  `flatpak install -y --system flathub org.gnome.Platform/x86_64/47 org.gnome.Sdk/x86_64/47`。
+  名前つきボリューム `kamelio-flatpak-cache`(3.6 GiB 程度)に入れて使い回す
+- extra-libs(GNOME ランタイムに無いトレイ用 .so)の中身は 0.2.7 の配布物と突き合せて検証済み。
+  ビルドスクリプトが収集数を検査する
+- 成果物は `ui/release-input/linux/` に AppImage+sig・deb・rpm・flatpak を置き、release.mjs が
+  同梱・latest.json(linux-x86_64 は AppImage)・ダウンロードページへの掲載まで行う(0.2.8 から。
+  それ以前は手作業でマージしていた)
+
 ### /updates/ の公開設定(サーバーでは初回だけ)
 
 現在の公開 HTTPS は Caddy なので、通常は `/etc/caddy/Caddyfile` を次の形にする
