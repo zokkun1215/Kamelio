@@ -8,7 +8,7 @@
     "dev:web": "node scripts/build-wasm.mjs --dev && vite --mode web",
     "build": "tsc && vite build",
     "build:wasm": "node scripts/build-wasm.mjs",
-    "build:web": "node scripts/build-wasm.mjs && tsc && vite build --mode web",
+    "build:web": "node scripts/build-wasm.mjs && tsc && vite build --mode web && node scripts/stamp-sw.mjs",
     "preview": "vite preview",
     "lint": "eslint --max-warnings 0 src",
     "test": "vitest run",
