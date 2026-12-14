@@ -2,7 +2,7 @@ import React from "react";
 import { useNavigate } from "react-router-dom";
 import { Avatar } from "./Avatar";
 import { Icon } from "./Icon";
-import { isVideo, loadMediaUrl, MediaGrid } from "./Media";
+import { isVideoRef, loadMediaUrl, MediaGrid } from "./Media";
 import { computePdqForImageUrl, invalidateAutoModerationCache, PDQ_MIN_QUALITY } from "../moderation/imageSafety";
 import { RichText } from "./RichText";
 import { useUiStore } from "../store";
@@ -618,7 +618,7 @@ function PostBody({
                     for (const att of state.atts.slice(0, 4)) {
                       try {
                         const url = await loadMediaUrl(att);
-                        if (isVideo(url)) {
+                        if (isVideoRef(att)) {
                           skipped += 1;
                           continue;
                         }

@@ -110,6 +110,9 @@ fn handler() -> tauri::Handler {
             engine::social::search,
             engine::media::upload_media,
             engine::media::get_media,
+            engine::media::get_media_batch,
+            engine::media::get_media_batch_meta,
+            engine::media::get_media_nodes,
             engine::groups::group_members,
             engine::groups::remove_group_member,
             engine::groups::leave_group,
@@ -199,3 +202,25 @@ pub fn kamelio_invoke(cmd: &str, args_json: &str) -> Result<String, JsValue> {
 pub fn kamelio_run_deferred() {
     platform::run_deferred();
 }
+
+/// 復号済みメディアの平文をバイトのまま取り出す(get_media_batch_meta の後に呼ぶ)。
+/// データ URL・JSON を経由せず 1 回の複製でフロントへ渡す。無ければ空。
+#[wasm_bindgen]
+pub fn kamelio_take_media(r: &str) -> Vec<u8> {
+    use tauri::Manager;
+    let state = tauri::AppHandle.state::<AppState>();
+    engine::media::take_media_blob_core(&state, r)
+        .map(|(_, bytes)| bytes)
+        .unwrap_or_default()
+}
+
+/// 復号だけを行う純粋な処理: JS がノードの GET 配信(`/obj/<sha256>`)で並列に集めた
+/// 暗号文を、参照にもとづいて復号・検証する。ネットワーク・状態には触れない。
+/// 検証(長さ・チャンク認証・平文ハッシュ・種類の一致)はエンジンの取得経路と同じ。
+#[wasm_bindgen]
+pub fn kamelio_decrypt_media(r: &str, ciphertext: &[u8]) -> Result<Vec<u8>, JsValue> {
+    engine::media::decrypt_media_ref_core(r, ciphertext)
+        .map(|(_, bytes)| bytes)
+        .map_err(JsValue::from)
+}
+

@@ -1,5 +1,5 @@
 import React from "react";
-import { getMedia, runtime } from "../backend";
+import { getMediaBatch } from "../backend";
 import { reportQuiet } from "../format";
 import {
   invalidateAutoModerationCache,
@@ -10,40 +10,78 @@ import {
 } from "../moderation/imageSafety";
 import { Icon } from "./Icon";
 
-// 暗号化添付(画像)の表示。参照からホストが取得・復号したデータ URL を
-// 画面の寿命の間だけメモリに持つ(ロックで画面ごと破棄される)。
-// 同時取得数を制限してタイムライン描画時の帯域・Worker キュー詰まりを防ぐ。
+// 暗号化添付(画像)の表示。参照からホストが取得・復号した表示用 URL
+// (object URL またはデータ URL)を画面の寿命の間だけメモリに持つ(ロックで画面ごと破棄される)。
+//
+// 取得は単発ではなくバッチ: 画面内に入った参照を短い待機(40ms)で集め、1 回の
+// コマンドでまとめて取る。エンジン側で目録・断片の往復が画像をまたいで束ねられるため、
+// 画像ごとの逐次往復よりはるかに少ない往復で済む(ブラウザ版は特に顕著)。
 
 const cache = new Map<string, string>();
 const inflight = new Map<string, Promise<string>>();
 let cacheGen = 0;
-let activeFetches = 0;
-const fetchQueue: Array<{ run: () => void; cancel: () => void }> = [];
 
-function maxConcurrentMedia(): number {
-  return runtime() === "web" ? 1 : 4;
+/** object URL は参照カウントされないので、キャッシュから外すときに解放する。 */
+function releaseUrl(url: string) {
+  if (url.startsWith("blob:")) URL.revokeObjectURL(url);
 }
 
-function scheduleMedia<T>(fn: () => Promise<T>, gen: number): Promise<T> {
-  if (gen !== cacheGen) return Promise.reject(new Error("media cache cleared"));
-  return new Promise<T>((resolve, reject) => {
-    const run = () => {
-      if (gen !== cacheGen) {
-        reject(new Error("media cache cleared"));
-        return;
-      }
-      activeFetches += 1;
-      fn()
-        .then(resolve, reject)
-        .finally(() => {
-          activeFetches -= 1;
-          const next = fetchQueue.shift();
-          if (next) next.run();
-        });
-    };
-    if (activeFetches < maxConcurrentMedia()) run();
-    else fetchQueue.push({ run, cancel: () => reject(new Error("media cache cleared")) });
-  });
+function evictOverflow() {
+  // 上限を超えたら古いものから捨てる(Map は挿入順)。
+  while (cache.size > 200) {
+    const first = cache.keys().next().value;
+    if (first === undefined) break;
+    releaseUrl(cache.get(first)!);
+    cache.delete(first);
+  }
+}
+
+// バッチ収集: 参照 → 待っている解決側、と未送出の参照の集合。
+const waiters = new Map<string, Array<{ resolve: (url: string) => void; reject: (e: Error) => void }>>();
+const pendingRefs = new Set<string>();
+let flushTimer: ReturnType<typeof setTimeout> | undefined;
+
+/** 1 バッチに載せる参照数の上限(エンジン側の上限 16 より手前で切る)。 */
+const MAX_BATCH_REFS = 12;
+/** 画面内に入ったタイミングのばらつきを束ねる待機時間。 */
+const BATCH_WINDOW_MS = 40;
+
+function scheduleFlush() {
+  if (flushTimer !== undefined) return;
+  flushTimer = setTimeout(() => {
+    flushTimer = undefined;
+    void flushBatch();
+  }, BATCH_WINDOW_MS);
+}
+
+async function flushBatch() {
+  const refs = [...pendingRefs].slice(0, MAX_BATCH_REFS);
+  if (refs.length === 0) return;
+  for (const r of refs) pendingRefs.delete(r);
+  // 残りは次のバッチへ(別コマンドになるので、ワーカーの占有が長引きすぎない)。
+  if (pendingRefs.size > 0) scheduleFlush();
+  const gen = cacheGen;
+  let results: Record<string, string | null>;
+  try {
+    results = await getMediaBatch(refs);
+  } catch (e) {
+    reportQuiet("getMediaBatch", e);
+    results = {};
+  }
+  for (const r of refs) {
+    const ws = waiters.get(r) ?? [];
+    waiters.delete(r);
+    const url = results[r] ?? null;
+    if (url && gen === cacheGen) {
+      cache.set(r, url);
+      evictOverflow();
+      for (const w of ws) w.resolve(url);
+    } else {
+      // キャッシュが切り替わっていたら object URL は使わずに解放する。
+      if (url) releaseUrl(url);
+      for (const w of ws) w.reject(new Error(url ? "media cache cleared" : "media not found"));
+    }
+  }
 }
 
 function load(ref: string): Promise<string> {
@@ -51,22 +89,15 @@ function load(ref: string): Promise<string> {
   if (hit) return Promise.resolve(hit);
   let p = inflight.get(ref);
   if (!p) {
-    const gen = cacheGen;
-    p = scheduleMedia(() => getMedia(ref), gen)
-      .then((url) => {
-        if (gen !== cacheGen) throw new Error("media cache cleared");
-        cache.set(ref, url);
-        // 上限を超えたら古いものから捨てる(Map は挿入順)。
-        while (cache.size > 200) {
-          const first = cache.keys().next().value;
-          if (first === undefined) break;
-          cache.delete(first);
-        }
-        return url;
-      })
-      .finally(() => {
-        if (inflight.get(ref) === p) inflight.delete(ref);
-      });
+    p = new Promise<string>((resolve, reject) => {
+      const arr = waiters.get(ref) ?? [];
+      arr.push({ resolve, reject });
+      waiters.set(ref, arr);
+      pendingRefs.add(ref);
+      scheduleFlush();
+    }).finally(() => {
+      if (inflight.get(ref) === p) inflight.delete(ref);
+    });
     inflight.set(ref, p);
   }
   return p;
@@ -114,10 +145,20 @@ export function loadMediaUrl(ref: string): Promise<string> {
 /** ロック時に復号済みの画像と進行中の取得を捨てる。 */
 export function clearMediaCache() {
   cacheGen += 1;
+  for (const url of cache.values()) releaseUrl(url);
   cache.clear();
   inflight.clear();
-  const pending = fetchQueue.splice(0);
-  for (const job of pending) job.cancel();
+  // 未送出の参照を捨て、待っている側を失敗にする(世代が変わるので送出済みの分は
+  // 解決時に捨てられる)。
+  pendingRefs.clear();
+  if (flushTimer !== undefined) {
+    clearTimeout(flushTimer);
+    flushTimer = undefined;
+  }
+  for (const ws of waiters.values()) {
+    for (const w of ws) w.reject(new Error("media cache cleared"));
+  }
+  waiters.clear();
   invalidateAutoModerationCache();
 }
 
@@ -127,7 +168,7 @@ export function useScreenedImage(
   url: string | null | undefined,
   moderate: boolean,
 ): { checking: boolean; verdict: ImageScreenVerdict } {
-  const shouldCheck = moderate && !!refStr && !!url && !isVideo(url);
+  const shouldCheck = moderate && !!refStr && !!url && !isVideoRef(refStr);
   const [epoch, setEpoch] = React.useState(0);
   const [state, setState] = React.useState<{
     key: string;
@@ -270,6 +311,11 @@ export function isVideo(url: string): boolean {
   return url.startsWith("data:video/");
 }
 
+/** 参照(km1|<mime>|...)の種類が動画か。表示用 URL が blob 化されていても判定できる。 */
+export function isVideoRef(refStr: string): boolean {
+  return refStr.startsWith("km1|video/");
+}
+
 /** 添付の中身(画像・動画)をそのまま出す。 */
 export function MediaPreview({ src, style }: { src: string; style?: React.CSSProperties }) {
   return isVideo(src) ? (
@@ -304,7 +350,7 @@ function MediaTile({ refStr, alt, height, moderate }: { refStr: string; alt?: st
     return () => window.removeEventListener("keydown", onKey);
   }, [showAlt]);
 
-  if (url && isVideo(url)) {
+  if (url && isVideoRef(refStr)) {
     // 動画はその場で再生する(拡大表示はしない)。
     return (
       <div ref={ref} onClick={(e) => e.stopPropagation()} style={{ width: "100%", height, background: "#000" }}>

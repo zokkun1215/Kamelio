@@ -11,3 +11,11 @@ export function webListen(): () => void {
 export function resetWebStorage(): Promise<void> {
   return Promise.reject("web engine is not available in this build");
 }
+
+export function decryptMediaBinary(): Promise<Uint8Array> {
+  return Promise.reject("web engine is not available in this build");
+}
+
+export function gatewayBase(): string | null {
+  return null;
+}

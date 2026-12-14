@@ -8407,62 +8407,79 @@ impl<'a> NodeConns<'a> {
             }
             if !self.legacy[i] {
                 let mut conn_failed = false;
-                for chunk in missing.chunks(kamelio_net::protocol::MAX_BATCH_KEYS) {
-                    let keys_chunk: Vec<Vec<u8>> = chunk
-                        .iter()
-                        .filter(|k| !out.contains_key(*k))
-                        .cloned()
-                        .collect();
-                    if keys_chunk.is_empty() {
-                        continue;
-                    }
-                    let Some(c) = self.get(i) else {
-                        conn_failed = true;
-                        break;
-                    };
-                    match c.get_objects(kind, &keys_chunk) {
-                        Ok(items) => {
-                            answered = true;
-                            // 応答に載ったキーの、要求内での最後の位置。
-                            let mut last_pos: Option<usize> = None;
-                            for (key, _ver, object) in items {
-                                if let Some(pos) = keys_chunk.iter().position(|k| k == &key) {
-                                    last_pos = Some(last_pos.map_or(pos, |p: usize| p.max(pos)));
-                                }
-                                if out.contains_key(&key) || !want_set.contains(key.as_slice()) {
-                                    continue;
-                                }
-                                if let Some(v) = verify(&key, &object) {
-                                    inconclusive.remove(&key);
-                                    out.insert(key, v);
-                                }
-                            }
-                            // 最後に返ったキーより後ろで欠けているものは、バジェットで
-                            // 省略された可能性がある(このノードでは確かめられなかった)。
-                            // それ以前(・応答が空なら全部)は確かめたうえで無かったものなので、
-                            // 前のノードで残っていた未確定の印もここで外す。
-                            for (pos, k) in keys_chunk.iter().enumerate() {
-                                if out.contains_key(k) {
-                                    continue;
-                                }
-                                if last_pos.is_some_and(|lp| pos > lp) {
-                                    inconclusive.insert(k.clone());
-                                } else {
-                                    inconclusive.remove(k);
-                                }
-                            }
-                        }
-                        Err(kamelio_net::client::NetError::NodeError(_)) => {
-                            // バッチを知らない古いノード。1 件ずつに落とす。
-                            self.legacy[i] = true;
+                'chunks: for chunk in missing.chunks(kamelio_net::protocol::MAX_BATCH_KEYS) {
+                    // このノードで「確かめたうえで無かった」と分かったキー(聞き直さない)。
+                    let mut absent_here: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
+                    // 応答のバイト予算で切られた分は、進展がある限り同じノードに聞き直す。
+                    // 1 応答に収まるのは大きいオブジェクトで数件だけ(200 KiB の断片なら
+                    // 6〜7 個)なので、1 回きりでは単一ノード環境で永久に取れないキーが出る。
+                    // 聞き直しはバジェット超過分だけ(無いと分かったキーは外す)で、
+                    // 進展が止まったら終える(全部無い・検証落ちの聞き直しは無駄)。
+                    for _round in 0..32 {
+                        let keys_chunk: Vec<Vec<u8>> = chunk
+                            .iter()
+                            .filter(|k| !out.contains_key(*k) && !absent_here.contains(*k))
+                            .cloned()
+                            .collect();
+                        if keys_chunk.is_empty() {
                             break;
                         }
-                        Err(_) => {
-                            self.mark_failed(i);
-                            failed = true;
+                        let Some(c) = self.get(i) else {
                             conn_failed = true;
                             break;
+                        };
+                        match c.get_objects(kind, &keys_chunk) {
+                            Ok(items) => {
+                                answered = true;
+                                // 応答に載ったキーの、要求内での最後の位置。
+                                let mut last_pos: Option<usize> = None;
+                                let before = out.len();
+                                for (key, _ver, object) in items {
+                                    if let Some(pos) = keys_chunk.iter().position(|k| k == &key) {
+                                        last_pos = Some(last_pos.map_or(pos, |p: usize| p.max(pos)));
+                                    }
+                                    if out.contains_key(&key) || !want_set.contains(key.as_slice()) {
+                                        continue;
+                                    }
+                                    if let Some(v) = verify(&key, &object) {
+                                        inconclusive.remove(&key);
+                                        out.insert(key, v);
+                                    }
+                                }
+                                // 最後に返ったキーより後ろで欠けているものは、バジェットで
+                                // 省略された可能性がある(このノードでは確かめられなかった)。
+                                // それ以前(・応答が空なら全部)は確かめたうえで無かったものなので、
+                                // 前のノードで残っていた未確定の印もここで外す。
+                                for (pos, k) in keys_chunk.iter().enumerate() {
+                                    if out.contains_key(k) {
+                                        continue;
+                                    }
+                                    if last_pos.is_some_and(|lp| pos > lp) {
+                                        inconclusive.insert(k.clone());
+                                    } else {
+                                        inconclusive.remove(k);
+                                        absent_here.insert(k.clone());
+                                    }
+                                }
+                                if out.len() == before {
+                                    break;
+                                }
+                            }
+                            Err(kamelio_net::client::NetError::NodeError(_)) => {
+                                // バッチを知らない古いノード。1 件ずつに落とす。
+                                self.legacy[i] = true;
+                                break 'chunks;
+                            }
+                            Err(_) => {
+                                self.mark_failed(i);
+                                failed = true;
+                                conn_failed = true;
+                                break 'chunks;
+                            }
                         }
+                    }
+                    if conn_failed || self.legacy[i] {
+                        break;
                     }
                 }
                 if conn_failed {

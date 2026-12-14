@@ -69,8 +69,8 @@ struct AppState {
     /// Vault を置くディレクトリ(不変)。インスタンスロック・シード・
     /// アカウントレジストリはここを使う。
     vault_dir: PathBuf,
-    /// 復号済み画像の一時キャッシュ(参照, データ URL)。ロック・切り替えで捨てる。
-    media_cache: Mutex<std::collections::VecDeque<(String, String)>>,
+    /// 復号済み画像の一時キャッシュ(参照, 平文バイトと種類)。ロック・切り替えで捨てる。
+    media_cache: Mutex<std::collections::VecDeque<(String, engine::media::MediaBlob)>>,
     /// ネットワークから直接取った投稿(ユーザーページ・返信先など)の一時キャッシュ。
     foreign_posts: Mutex<std::collections::VecDeque<engine::CachedPost>>,
     /// 端末リンク(新しい端末の側)の進行中の状態。

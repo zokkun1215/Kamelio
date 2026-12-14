@@ -12,6 +12,7 @@ type QueuedCall = { id: number; cmd: string; args: string; low: boolean };
 // 先頭に詰まらないよう、client 側で優先度付きキューにして 1 件ずつ渡す。
 const LOW_PRIORITY_CMDS = new Set([
   "get_media",
+  "get_media_batch_meta",
   "reaction_counts",
   "poll_messages",
   "list_notifications",
@@ -89,6 +90,44 @@ function pumpQueue() {
   worker.postMessage({ type: "call", id: next.id, cmd: next.cmd, args: next.args });
 }
 
+/** 配信元ノードの基底 URL(末尾 /)。静的ホスティング・開発サーバーでは null。 */
+let mediaGatewayBase: string | null = null;
+
+/** 配信元ノードの基底 URL(メディアの GET 配信 `/obj/` の置き場所)。 */
+export function gatewayBase(): string | null {
+  return mediaGatewayBase;
+}
+
+// メディア復号の側路(コマンドキューを通さないバイナリの受け渡し)。
+const pendingDecrypts = new Map<number, Pending>();
+let decryptSeq = 0;
+
+/** 集め終えた暗号文をワーカーで復号する。検証はエンジンの取得経路と同じだけ行われる。
+ *  ciphertext は転移する(呼び出し側は使い回さない)。 */
+export function decryptMediaBinary(ref: string, ciphertext: Uint8Array): Promise<Uint8Array> {
+  return (async () => {
+    // wasm の初期化が終わる前に復号を投げるとモジュール未準備で失敗するので待つ。
+    // (onmessage の非同期ハンドラは await で譲るため、init の完了をまたいで
+    // 後続メッセージが動き出しうる)
+    await ready;
+    if (!worker || fatal) throw new Error(fatal ?? "worker not running");
+    return new Promise<Uint8Array>((resolve, reject) => {
+      const id = (decryptSeq += 1);
+      pendingDecrypts.set(id, { resolve: resolve as (v: unknown) => void, reject });
+      // 転移で複製を省く。ただしビュー(部分的な Uint8Array)の .buffer には
+      // 範囲外のバイトが混ざるので、その場合はぴったりの大きさに写してから渡す。
+      const exact =
+        ciphertext.byteOffset === 0 && ciphertext.byteLength === ciphertext.buffer.byteLength
+          ? ciphertext
+          : ciphertext.slice();
+      worker!.postMessage(
+        { type: "decrypt-media", id, ref, ciphertext: exact.buffer },
+        [exact.buffer],
+      );
+    });
+  })();
+}
+
 function start() {
   if (worker) return;
   worker = new Worker(new URL("./engine.worker.ts", import.meta.url), { type: "module" });
@@ -106,12 +145,39 @@ function start() {
       for (const cb of eventListeners.get(m.event) ?? []) cb(m.payload);
       return;
     }
+    if (m?.type === "decrypt-media-result") {
+      const d = pendingDecrypts.get(m.id);
+      if (d) {
+        pendingDecrypts.delete(m.id);
+        if (m.ok) d.resolve(m.bytes);
+        else d.reject(new Error(String(m.error)));
+      }
+      return;
+    }
     const p = pending.get(m?.id);
     if (!p) return;
     pending.delete(m.id);
     workerBusy = false;
-    if (m.ok) p.resolve(m.value);
-    else p.reject(m.error);
+    if (m.ok) {
+      // メディアのバッチ取得の応答には Blob が添えられる。object URL に変換し、
+      // 参照 → URL の対応表として返す(Blob の中身はコピーされない)。
+      if (m.blobs && typeof m.blobs === "object") {
+        const blobs = m.blobs as Record<string, Blob>;
+        const out: Record<string, string | null> = {};
+        if (Array.isArray(m.value)) {
+          for (const item of m.value) {
+            if (typeof item?.r !== "string") continue;
+            const blob = blobs[item.r];
+            out[item.r] = blob ? URL.createObjectURL(blob) : null;
+          }
+        }
+        p.resolve(out);
+      } else {
+        p.resolve(m.value);
+      }
+    } else {
+      p.reject(m.error);
+    }
     pumpQueue();
   };
   worker.onerror = (e) => {
@@ -123,7 +189,10 @@ function start() {
   } catch {
     // 非対応
   }
-  void gatewayConfig().then((cfg) => worker?.postMessage({ type: "init", ...cfg }));
+  void gatewayConfig().then((cfg) => {
+    mediaGatewayBase = cfg.base;
+    worker?.postMessage({ type: "init", ...cfg });
+  });
 }
 
 export async function webInvoke(cmd: string, args?: Record<string, unknown>): Promise<unknown> {

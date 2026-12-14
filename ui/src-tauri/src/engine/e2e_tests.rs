@@ -258,6 +258,81 @@ fn png() -> Vec<u8> {
     v
 }
 
+/// 大きな「PNG」(マジック + ごみ)を作る。断片が応答のバイト予算(1.5 MiB)に
+/// 収まりきらない大きさにして、同じノードへの聞き直しが起きることを確かめられるようにする。
+fn big_png(bytes: usize) -> Vec<u8> {
+    let mut v = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+    v.extend((0..bytes as u32).map(|i| (i * 7 + 3) as u8));
+    v
+}
+
+#[test]
+fn e2e_media_batch_multi_round_and_multi_image() {
+    let node = start_node();
+    let a = device("mba", &node);
+    let b = device("mbb", &node);
+    let _a_hex = create_account(&a, &node, "Alice");
+    let _b_hex = create_account(&b, &node, "Bob");
+
+    // 2 MiB の画像は 200 KiB の断片で 10 個を超える。応答のバイト予算(1.5 MiB)には
+    // 6〜7 個しか載らないので、単一ノードでは聞き直しなしには全部取れない。
+    let big = big_png(2 * 1024 * 1024);
+    let r_big = media::upload_media_core(
+        &a.state,
+        format!("data:image/png;base64,{}", media::b64_encode(&big)),
+    )
+    .unwrap();
+    // 小さい画像を 2 つ(画像をまたいだバッチ化の確認用)。
+    let small1 = png();
+    let small2 = png();
+    let r1 = media::upload_media_core(
+        &a.state,
+        format!("data:image/png;base64,{}", media::b64_encode(&small1)),
+    )
+    .unwrap();
+    let r2 = media::upload_media_core(
+        &a.state,
+        format!("data:image/png;base64,{}", media::b64_encode(&small2)),
+    )
+    .unwrap();
+
+    // 別端末から 3 枚(+在しない参照 1 つ)をまとめて取る。
+    let bogus = format!(
+        "km1|image/png|10|1|{}|{}|{}",
+        "aa".repeat(32),
+        "bb".repeat(32),
+        "cc".repeat(32)
+    );
+    let refs = vec![
+        r_big.clone(),
+        r1.clone(),
+        r2.clone(),
+        bogus.clone(),
+        r1.clone(), // 重複は 1 件にまとまる
+    ];
+    let metas = media::fetch_media_into_cache(&b.state, &refs);
+    assert_eq!(metas.len(), 4, "重複はまとまる: {metas:?}");
+    let by_ref: std::collections::HashMap<_, _> =
+        metas.iter().map(|m| (m.r.clone(), m)).collect();
+    assert!(by_ref[&r_big].ok, "大きな画像: {}", by_ref[&r_big].error);
+    assert!(by_ref[&r1].ok);
+    assert!(by_ref[&r2].ok);
+    assert!(!by_ref[&bogus].ok);
+
+    // 平文が元と一致する(断片の聞き直しで欠け・順序違いがないこと)。
+    let (_, big_back) = media::take_media_blob_core(&b.state, &r_big).expect("big in cache");
+    assert_eq!(big_back, big);
+    let (_, small1_back) = media::take_media_blob_core(&b.state, &r1).expect("small1 in cache");
+    assert_eq!(small1_back, small1);
+    let (_, small2_back) = media::take_media_blob_core(&b.state, &r2).expect("small2 in cache");
+    assert_eq!(small2_back, small2);
+
+    // 2 回目はキャッシュに当たる(種類だけ返り、ネットワークを使わない)。
+    let metas2 = media::fetch_media_into_cache(&b.state, &[r_big.clone()]);
+    assert!(metas2[0].ok);
+    assert_eq!(metas2[0].mime, "image/png");
+}
+
 #[test]
 fn e2e_social_media_groups_and_device_link() {
     let node = start_node();

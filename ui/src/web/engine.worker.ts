@@ -7,7 +7,7 @@
 // - 通信: ノードの HTTP 受け口へ同期 XHR(Worker 内では許される)。
 // - コマンドは 1 つずつ順に実行し、応答を返した後に後回しの処理を実行する。
 
-import init, { kamelio_invoke, kamelio_run_deferred, kamelio_start } from "kamelio:wasm";
+import init, { kamelio_decrypt_media, kamelio_invoke, kamelio_run_deferred, kamelio_start, kamelio_take_media } from "kamelio:wasm";
 
 interface SyncHandle {
   getSize(): number;
@@ -189,6 +189,22 @@ self.onmessage = async (e: MessageEvent) => {
     post({ type: "reset-done" });
     return;
   }
+  // メディア復号の側路: JS 側でノードの GET 配信から並列に集めた暗号文を復号する。
+  // コマンドのキュー(優先度づけ)を通さないのは、ネットワークを使わない数ミリ秒の
+  // 純粋な計算で、順番を他のコマンドと揃える必要がないため。検証(長さ・チャンク認証・
+  // 平文ハッシュ・種類の一致)はエンジンの取得経路と同じだけ wasm 側で行われる。
+  if (m?.type === "decrypt-media") {
+    try {
+      const bytes = kamelio_decrypt_media(m.ref, new Uint8Array(m.ciphertext));
+      (self as unknown as Worker).postMessage(
+        { type: "decrypt-media-result", id: m.id, ok: true, bytes },
+        { transfer: [bytes.buffer] },
+      );
+    } catch (err) {
+      post({ type: "decrypt-media-result", id: m.id, ok: false, error: String(err) });
+    }
+    return;
+  }
   if (m?.type !== "call") return;
   if (deferredTimer !== undefined) {
     clearTimeout(deferredTimer);
@@ -200,7 +216,25 @@ self.onmessage = async (e: MessageEvent) => {
   }
   try {
     const out = kamelio_invoke(m.cmd, m.args);
-    post({ id: m.id, ok: true, value: JSON.parse(out) });
+    const value = JSON.parse(out);
+    // メディアのバッチ取得: 復号済みの平文は JSON ではなく Blob のまま添える。
+    // base64 の data URL にするとエンコード・巨大文字列の JSON 解析・structured clone で
+    // 何重にもコピーが走るため、バイト列を 1 回だけ複製して Blob に包んで渡す。
+    if (m.cmd === "get_media_batch_meta" && Array.isArray(value)) {
+      const blobs: Record<string, Blob> = {};
+      for (const item of value) {
+        if (item?.ok && typeof item.r === "string") {
+          const bytes = kamelio_take_media(item.r);
+          if (bytes.length > 0) {
+            blobs[item.r] = new Blob([bytes], { type: typeof item.mime === "string" && item.mime ? item.mime : "application/octet-stream" });
+          }
+        }
+      }
+      post({ id: m.id, ok: true, value, blobs });
+      scheduleDeferred();
+      return;
+    }
+    post({ id: m.id, ok: true, value });
   } catch (err) {
     if (crashed(err)) {
       post({ id: m.id, ok: false, error: dead });

@@ -1349,6 +1349,67 @@ export async function getMedia(ref: string): Promise<string> {
   return url;
 }
 
+/// web: GET 配信の並列取得が使えないときは、エンジンのバッチ経路(RPC)で取る。
+async function getMediaBatchEngine(refs: string[]): Promise<Record<string, string | null>> {
+  return invoke<Record<string, string | null>>("get_media_batch_meta", { refs });
+}
+
+/** メディア探索ノードの一覧(30 秒キャッシュ。設定で変わることは稀で、
+ *  古い一覧で取れなかった分はエンジン経路が新しい一覧で拾う)。 */
+let mediaNodesCache: { at: number; nodes: string[] } | null = null;
+
+async function mediaNodes(): Promise<string[]> {
+  if (mediaNodesCache && Date.now() - mediaNodesCache.at < 30_000) return mediaNodesCache.nodes;
+  try {
+    const nodes = await invoke<string[]>("get_media_nodes");
+    mediaNodesCache = { at: Date.now(), nodes };
+    return nodes;
+  } catch {
+    return mediaNodesCache?.nodes ?? [];
+  }
+}
+
+/// 参照群をまとめて取得・復号し、参照 → 表示用 URL(object URL またはデータ URL)の
+/// 対応表で返す。取れなかった参照は null。画像をまたいで往復がバッチ化されるので、
+/// 画面に見える分をまとめて頼むのが最も速い。
+export async function getMediaBatch(refs: string[]): Promise<Record<string, string | null>> {
+  if (runtime() === "web") {
+    // GET 配信に対応したノードから配信されているときは、ブラウザの fetch で直接
+    // 並列に取る(内容アドレスの照合つき。復号・検証はワーカーのエンジン)。
+    // 取れなかった分はエンジンの従来経路(RPC・逐次)で拾う。
+    const { gatewayBase } = await import("kamelio:web-engine");
+    const base = gatewayBase();
+    if (base) {
+      const { objEndpointSupported, fetchMediaParallel } = await import("./web/mediaFetch");
+      if (await objEndpointSupported(base)) {
+        const nodes = await mediaNodes();
+        const fast = await fetchMediaParallel(refs, base, nodes);
+        const missing = refs.filter((r) => !(r in fast));
+        if (missing.length === 0) {
+          const out: Record<string, string | null> = {};
+          for (const r of refs) out[r] = fast[r] ?? null;
+          return out;
+        }
+        const rest = await getMediaBatchEngine(missing);
+        const out: Record<string, string | null> = {};
+        for (const r of refs) out[r] = fast[r] ?? rest[r] ?? null;
+        return out;
+      }
+    }
+    // 配信元が GET 配信に未対応(古いノード・静的ホスティング)のときは従来経路だけ。
+    return getMediaBatchEngine(refs);
+  }
+  if (inTauri()) {
+    const items = await invoke<{ r: string; url?: string | null; error?: string }[]>("get_media_batch", { refs });
+    const out: Record<string, string | null> = {};
+    for (const i of items) out[i.r] = i.url ?? null;
+    return out;
+  }
+  const out: Record<string, string | null> = {};
+  for (const r of refs) out[r] = mock.media.get(r) ?? null;
+  return out;
+}
+
 // ---------------------------------------------------------------------------
 // グループ
 // ---------------------------------------------------------------------------

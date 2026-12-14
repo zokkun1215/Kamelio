@@ -33,7 +33,7 @@ const MP4_BRANDS: &[&[u8]] = &[
 
 /// 受け付ける画像・動画の種類。中身の先頭バイトで判定し、利用者・相手の申告は信用しない
 /// (SVG などスクリプトを含みうる形式は扱わない)。動画は MP4(ftyp)と WebM だけ。
-fn sniff_mime(b: &[u8]) -> Option<&'static str> {
+pub(crate) fn sniff_mime(b: &[u8]) -> Option<&'static str> {
     if b.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]) {
         Some("image/png")
     } else if b.starts_with(&[0xff, 0xd8, 0xff]) {
@@ -381,49 +381,91 @@ fn get_pieces_verified(
     pieces.into_iter().collect::<Option<Vec<_>>>()
 }
 
-/// 参照の画像を取得・復号し、データ URL で返す(手元のメモリにだけ一時保持する)。
-#[tauri::command(async)]
-pub fn get_media(r: String, state: tauri::State<AppState>) -> Result<String, String> {
-    get_media_core(&state, r)
+/// 復号済みのメディア(平文)。データ URL 化は出し手の役割で、キャッシュはバイトのまま持つ
+/// (base64 に膨らませず、ブラウザ版はバイトを直接ワーカーから渡せるように)。
+pub struct MediaBlob {
+    pub mime: String,
+    pub bytes: Vec<u8>,
 }
 
-pub(crate) fn get_media_core(state: &AppState, r: String) -> Result<String, String> {
-    if let Ok(cache) = state.media_cache.lock() {
-        if let Some((_, url)) = cache.iter().find(|(k, _)| *k == r) {
-            return Ok(url.clone());
+/// バッチ取得 1 回に載せる参照数の上限(ワーカーの占有時間とメモリを抑える)。
+const MAX_BATCH_REFS: usize = 16;
+
+/// 参照ごとのバッチ取得結果(メタ情報だけ。平文は media_cache に入る)。
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct BatchMediaMeta {
+    pub r: String,
+    pub ok: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub mime: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub error: String,
+}
+
+fn meta_ok(r: &str, mime: &str) -> BatchMediaMeta {
+    BatchMediaMeta { r: r.to_owned(), ok: true, mime: mime.to_owned(), error: String::new() }
+}
+
+fn meta_err(r: &str, error: &str) -> BatchMediaMeta {
+    BatchMediaMeta { r: r.to_owned(), ok: false, mime: String::new(), error: error.to_owned() }
+}
+
+/// キャッシュにあれば種類を返す(平文の複製はしない)。
+fn cache_mime(state: &AppState, r: &str) -> Option<String> {
+    state
+        .media_cache
+        .lock()
+        .ok()?
+        .iter()
+        .find(|(k, _)| k == r)
+        .map(|(_, b)| b.mime.clone())
+}
+
+/// キャッシュに入れ、バイト上限を超えた分を古いものから捨てる。
+fn cache_insert(state: &AppState, r: String, mime: String, bytes: Vec<u8>) {
+    if let Ok(mut cache) = state.media_cache.lock() {
+        // 同じ参照の古いエントリは外す(再取得で二重に計上しない)。
+        if let Some(pos) = cache.iter().position(|(k, _)| *k == r) {
+            cache.remove(pos);
+        }
+        cache.push_back((r, MediaBlob { mime, bytes }));
+        let mut total: usize = cache.iter().map(|(k, v)| k.len() + v.bytes.len()).sum();
+        while total > MAX_CACHE_BYTES && cache.len() > 1 {
+            let Some((k, v)) = cache.pop_front() else { break };
+            total -= k.len() + v.bytes.len();
         }
     }
-    let m = parse_ref(&r).ok_or("bad media ref")?;
-    let own = own_node_addrs(state);
-    // 世代と探索先を同じ persist_lock の下で確定する。ネットワーク待ちの間に
-    // アカウントが切り替わっていたら、復号結果もキャッシュも新しいアカウントへ持ち越さない。
-    let (gen, nodes) = {
-        let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
-        let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
-        let nodes = state
-            .app_data
-            .lock()
-            .map_err(|_| "lock poisoned")
-            .map(|d| search_nodes(&d, &own))?;
-        (gen, nodes)
-    };
-    let mut conns: Vec<(String, Option<BoxedNodeClient>)> =
-        nodes.into_iter().map(|a| (a, None)).collect();
-    let index = get_verified(&mut conns, state, &m.index).ok_or("media not found")?;
-    if index.is_empty() || index.len() % 32 != 0 || index.len() / 32 > MAX_PIECES {
-        return Err("bad media index".into());
-    }
-    let hashes: Vec<[u8; 32]> = index
-        .chunks(32)
-        .map(|h| <[u8; 32]>::try_from(h).unwrap_or([0u8; 32]))
-        .collect();
-    let pieces = get_pieces_verified(&mut conns, state, &hashes).ok_or("media not found")?;
-    let mut blob = Vec::new();
-    for piece in pieces {
-        if blob.len() + piece.len() > MAX_MEDIA_BYTES * 2 {
-            return Err("bad media".into());
-        }
-        blob.extend_from_slice(&piece);
+}
+
+/// キャッシュから平文を取り出す(複製。ブラウザ版はバイトを直接フロントへ渡す)。
+pub(crate) fn take_media_blob_core(state: &AppState, r: &str) -> Option<(String, Vec<u8>)> {
+    let cache = state.media_cache.lock().ok()?;
+    cache
+        .iter()
+        .find(|(k, _)| k == r)
+        .map(|(_, b)| (b.mime.clone(), b.bytes.clone()))
+}
+
+/// バッチ取得の下準備(参照ごとの解析結果)。
+struct ParsedRef {
+    r: String,
+    m: MediaRef,
+}
+
+/// 参照と集め終えた暗号文から復号だけを行う(ネットワークを使わない純粋な処理)。
+/// ブラウザ版が JS 側で断片を並列取得したあと、復号・検証(長さ・チャンク認証・
+/// 平文ハッシュ・種類の一致)をエンジンに委ねるための経路。検査は fetch の経路と同じ。
+pub(crate) fn decrypt_media_ref_core(r: &str, ciphertext: &[u8]) -> Result<(String, Vec<u8>), String> {
+    let m = parse_ref(r).ok_or("bad media ref")?;
+    // 組み立てた暗号文の上限: 宣言チャンク数からの理論最大(1 チャンクあたり
+    // 64 KiB + 認証タグ等 80、ヘッダ 12)を超えるものは受け付けない(悪意ある参照での
+    // メモリ圧迫を防ぐ)。実際の検証は decrypt_attachment が厳密に行う。
+    let max_blob = (m.chunks as usize)
+        .checked_mul(kamelio_core::attachment::CHUNK_SIZE + 80)
+        .and_then(|v| v.checked_add(12))
+        .ok_or("bad media")?;
+    if ciphertext.len() > max_blob {
+        return Err("bad media".into());
     }
     let manifest = AttachmentManifest {
         key: zeroize::Zeroizing::new(*m.key),
@@ -431,30 +473,242 @@ pub(crate) fn get_media_core(state: &AppState, r: String) -> Result<String, Stri
         plaintext_len: m.len,
         chunk_count: m.chunks,
     };
-    let plain =
-        decrypt_attachment(&blob, &manifest).map_err(|_| "media decrypt failed".to_string())?;
-    // 申告と中身の種類が違うもの(画像に見せかけた別形式)は表示しない。
+    let plain = decrypt_attachment(ciphertext, &manifest).map_err(|_| "media decrypt failed".to_string())?;
     if sniff_mime(&plain) != Some(m.mime) {
         return Err("bad media type".into());
     }
-    let url = format!("data:{};base64,{}", m.mime, b64_encode(&plain));
-    {
-        let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
-        if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
-            return Err(crate::engine::social::ACCOUNT_SWITCHED.into());
+    Ok((m.mime.to_owned(), plain.to_vec()))
+}
+
+/// メディアの探索に使うノードの一覧(ブラウザ版の JS 並列取得が同じ順で当たるように)。
+pub(crate) fn media_search_nodes_core(state: &AppState) -> Vec<String> {
+    let own = own_node_addrs(state);
+    state
+        .app_data
+        .lock()
+        .map(|d| search_nodes(&d, &own))
+        .unwrap_or_default()
+}
+
+/// 参照群をまとめて取得・復号し、平文をキャッシュに入れる。
+///
+/// 目録と断片は画像をまたいでハッシュを集め、バッチの往復(`fetch_objects_verified`)で
+/// 取る — 画像 1 枚ごとの逐次往復に比べて、画面ぶんの取得が 2〜4 往復に収まる。
+/// 世代と探索先は同じ persist_lock の下で確定し、ネットワーク待ちの間にアカウントが
+/// 切り替わっていたら復号結果もキャッシュも新しいアカウントへ持ち越さない。
+pub(crate) fn fetch_media_into_cache(state: &AppState, refs: &[String]) -> Vec<BatchMediaMeta> {
+    // 重複を落として順序を保つ(最初の出現を残す)。
+    let mut uniq: Vec<&str> = Vec::with_capacity(refs.len());
+    for r in refs {
+        let r = r.as_str();
+        if !uniq.contains(&r) {
+            uniq.push(r);
         }
-        if let Ok(mut cache) = state.media_cache.lock() {
-            cache.push_back((r, url.clone()));
-            let mut total: usize = cache.iter().map(|(k, v)| k.len() + v.len()).sum();
-            while total > MAX_CACHE_BYTES {
-                let Some((k, v)) = cache.pop_front() else {
-                    break;
-                };
-                total -= k.len() + v.len();
+    }
+    let mut metas: std::collections::HashMap<String, BatchMediaMeta> = std::collections::HashMap::new();
+    let mut pending: Vec<ParsedRef> = Vec::new();
+    for r in uniq.iter().take(MAX_BATCH_REFS) {
+        if let Some(mime) = cache_mime(state, r) {
+            metas.insert((*r).to_owned(), meta_ok(r, &mime));
+            continue;
+        }
+        match parse_ref(r) {
+            Some(m) => pending.push(ParsedRef { r: (*r).to_owned(), m }),
+            None => {
+                metas.insert((*r).to_owned(), meta_err(r, "bad media ref"));
             }
         }
     }
-    Ok(url)
+    for r in uniq.iter().skip(MAX_BATCH_REFS) {
+        metas.insert((*r).to_owned(), meta_err(r, "batch too large"));
+    }
+    if pending.is_empty() {
+        return uniq.iter().map(|r| metas.remove(*r).unwrap()).collect();
+    }
+
+    let own = own_node_addrs(state);
+    let (gen, nodes) = {
+        let _persist = match state.persist_lock.lock() {
+            Ok(g) => g,
+            Err(_) => return err_all(&uniq, "lock poisoned"),
+        };
+        let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
+        let nodes = match state.app_data.lock() {
+            Ok(d) => search_nodes(&d, &own),
+            Err(_) => return err_all(&uniq, "lock poisoned"),
+        };
+        (gen, nodes)
+    };
+    let mut conns = NodeConns::new(state, &nodes);
+    // 内容アドレスの検証: キー = 内容の SHA-256 に合うものだけを値として採用する。
+    let verify = |k: &[u8], b: &[u8]| -> Option<Vec<u8>> {
+        if k.len() == 32 && kamelio_crypto::hash::sha256(b)[..] == *k {
+            Some(b.to_vec())
+        } else {
+            None
+        }
+    };
+
+    // フェーズ 1: 全画像の目録をまとめて取る。
+    let index_keys: Vec<Vec<u8>> = pending.iter().map(|p| p.m.index.to_vec()).collect();
+    let (indices, _) = conns.fetch_objects_verified(kamelio_net::protocol::objkind::ATTACHMENT, &index_keys, &verify);
+
+    // 目録を解釈し、全画像の断片ハッシュを集める(画像ごとに連続する順 — 同じノードに
+    // まとまって置かれることが多いので、バジェットの切れ目が画像の途中になりにくい)。
+    struct Waiting {
+        r: String,
+        m: MediaRef,
+        hashes: Vec<[u8; 32]>,
+    }
+    let mut waiting: Vec<Waiting> = Vec::new();
+    let mut piece_keys: Vec<Vec<u8>> = Vec::new();
+    for p in pending {
+        let Some(index) = indices.get(p.m.index.as_slice()) else {
+            metas.insert(p.r.clone(), meta_err(&p.r, "media not found"));
+            continue;
+        };
+        if index.is_empty() || index.len() % 32 != 0 || index.len() / 32 > MAX_PIECES {
+            metas.insert(p.r.clone(), meta_err(&p.r, "bad media index"));
+            continue;
+        }
+        let hashes: Vec<[u8; 32]> = index
+            .chunks(32)
+            .map(|h| <[u8; 32]>::try_from(h).unwrap_or([0u8; 32]))
+            .collect();
+        for h in &hashes {
+            piece_keys.push(h.to_vec());
+        }
+        waiting.push(Waiting { r: p.r, m: p.m, hashes });
+    }
+
+    // フェーズ 2: 断片をまとめて取る。
+    if !piece_keys.is_empty() {
+        let (pieces, _) = conns.fetch_objects_verified(kamelio_net::protocol::objkind::ATTACHMENT, &piece_keys, &verify);
+        for w in waiting {
+            let mut blob: Option<Vec<u8>> = Some(Vec::new());
+            for h in &w.hashes {
+                match pieces.get(h.as_slice()) {
+                    Some(piece) => {
+                        if let Some(b) = blob.as_mut() {
+                            if b.len() + piece.len() > MAX_MEDIA_BYTES * 2 {
+                                metas.insert(w.r.clone(), meta_err(&w.r, "bad media"));
+                                blob = None;
+                            } else {
+                                b.extend_from_slice(piece);
+                            }
+                        }
+                    }
+                    None => {
+                        metas.insert(w.r.clone(), meta_err(&w.r, "media not found"));
+                        blob = None;
+                    }
+                }
+                if blob.is_none() {
+                    break;
+                }
+            }
+            let Some(blob) = blob else { continue };
+            // 復号と検証(長さ・チャンク認証・平文ハッシュ・種類の一致)は JS 並列取得の
+            // 経路と同じ純粋な処理に揃える。
+            let plain = match decrypt_media_ref_core(&w.r, &blob) {
+                Ok((_, p)) => p,
+                Err(e) => {
+                    metas.insert(w.r.clone(), meta_err(&w.r, &e));
+                    continue;
+                }
+            };
+            // 世代の照合: 切り替わっていたらキャッシュにも結果にも出さない。
+            {
+                let _persist = match state.persist_lock.lock() {
+                    Ok(g) => g,
+                    Err(_) => {
+                        metas.insert(w.r.clone(), meta_err(&w.r, "lock poisoned"));
+                        continue;
+                    }
+                };
+                if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
+                    return err_all(&uniq, crate::engine::social::ACCOUNT_SWITCHED);
+                }
+                cache_insert(state, w.r.clone(), w.m.mime.to_owned(), plain.to_vec());
+            }
+            metas.insert(w.r.clone(), meta_ok(&w.r, w.m.mime));
+        }
+    }
+
+    uniq.iter()
+        .map(|r| metas.remove(*r).unwrap_or_else(|| meta_err(r, "media not found")))
+        .collect()
+}
+
+fn err_all(uniq: &[&str], error: &str) -> Vec<BatchMediaMeta> {
+    uniq.iter().map(|r| meta_err(r, error)).collect()
+}
+
+/// 参照の画像を取得・復号し、データ URL で返す(手元のメモリにだけ一時保持する)。
+#[tauri::command(async)]
+pub fn get_media(r: String, state: tauri::State<AppState>) -> Result<String, String> {
+    get_media_core(&state, r)
+}
+
+pub(crate) fn get_media_core(state: &AppState, r: String) -> Result<String, String> {
+    if take_media_blob_core(state, &r).is_none() {
+        let metas = fetch_media_into_cache(state, std::slice::from_ref(&r));
+        if let Some(m) = metas.first() {
+            if !m.ok {
+                return Err(m.error.clone());
+            }
+        }
+    }
+    let Some((mime, bytes)) = take_media_blob_core(state, &r) else {
+        return Err("media not found".into());
+    };
+    Ok(format!("data:{};base64,{}", mime, b64_encode(&bytes)))
+}
+
+/// メディアの探索に使うノードの一覧(ブラウザ版の JS 並列取得がエンジンと同じ順で
+/// ノードを当たれるように)。
+#[tauri::command(async)]
+pub fn get_media_nodes(state: tauri::State<AppState>) -> Result<Vec<String>, String> {
+    Ok(media_search_nodes_core(&state))
+}
+
+/// ブラウザ版用: 参照群をまとめて取得・復号し、結果のメタ情報だけを返す。
+/// 平文は `kamelio_take_media` でバイトのまま取り出す(base64・JSON を経由しない)。
+#[tauri::command(async)]
+pub fn get_media_batch_meta(refs: Vec<String>, state: tauri::State<AppState>) -> Result<Vec<BatchMediaMeta>, String> {
+    Ok(fetch_media_into_cache(&state, &refs))
+}
+
+/// デスクトップ/Android 用: 参照群をまとめて取得・復号し、データ URL で返す。
+/// 往復はブラウザ版と同じくバッチ化される(画像ごとの逐次往復ではない)。
+#[derive(Clone, serde::Serialize)]
+pub struct BatchMediaUrl {
+    pub r: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub error: String,
+}
+
+#[tauri::command(async)]
+pub fn get_media_batch(refs: Vec<String>, state: tauri::State<AppState>) -> Result<Vec<BatchMediaUrl>, String> {
+    let metas = fetch_media_into_cache(&state, &refs);
+    Ok(metas
+        .into_iter()
+        .map(|m| {
+            if !m.ok {
+                return BatchMediaUrl { r: m.r, url: None, error: m.error };
+            }
+            match take_media_blob_core(&state, &m.r) {
+                Some((mime, bytes)) => BatchMediaUrl {
+                    r: m.r,
+                    url: Some(format!("data:{};base64,{}", mime, b64_encode(&bytes))),
+                    error: String::new(),
+                },
+                None => BatchMediaUrl { r: m.r, url: None, error: "media not found".into() },
+            }
+        })
+        .collect())
 }
 
 /// 自分が公開した添付(投稿・アバター)の保管期限を延ばす(全ノードに置き直す)。

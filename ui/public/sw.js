@@ -21,9 +21,12 @@ self.addEventListener("fetch", (event) => {
   if (req.method !== "GET") return;
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
-  // Never intercept node RPC endpoints or node metadata.
+  // Never intercept node RPC endpoints, content-addressed object delivery, or node metadata.
+  // (/obj/ responses carry their own immutable Cache-Control; the browser HTTP cache
+  // handles them, so caching them again here would just duplicate encrypted bytes.)
   if (
     url.pathname.startsWith("/rpc") ||
+    url.pathname.startsWith("/obj/") ||
     url.pathname.endsWith("/kamelio-node.json")
   ) {
     return;
