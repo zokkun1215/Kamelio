@@ -290,6 +290,7 @@ fn route(req: &HttpRequest, body: &[u8], node: &Arc<Mutex<MailboxNode>>, opts: &
             ],
         },
         ("POST", "/rpc") => rpc(req, body, node, opts),
+        ("GET" | "HEAD", p) if p.starts_with("/obj/") => serve_object(req, node, opts),
         ("GET" | "HEAD", "/kamelio-node.json") => HttpResponse {
             status: 200,
             reason: "OK",
@@ -311,13 +312,14 @@ fn node_info_json(opts: &HttpOptions) -> String {
         .filter(|a| kamelio_delivery::valid_node_addr(a) && a.bytes().all(|c| c.is_ascii_graphic() && c != b'"' && c != b'\\'));
     let onion_gw = opts.gateway && opts.onion_forwarder.get().is_some();
     let onion_field = if onion_gw { ",\"onion_gateway\":true" } else { "" };
+    // objget: GET /obj/<sha256> で内容アドレスの添付オブジェクトを配信できる。
     match advertise {
         Some(a) => format!(
-            "{{\"kamelio\":1,\"gateway\":{},\"isolated\":{}{onion_field},\"advertise\":\"{a}\"}}",
+            "{{\"kamelio\":1,\"gateway\":{},\"isolated\":{}{onion_field},\"objget\":true,\"advertise\":\"{a}\"}}",
             opts.gateway, opts.isolated
         ),
         None => format!(
-            "{{\"kamelio\":1,\"gateway\":{},\"isolated\":{}{onion_field}}}",
+            "{{\"kamelio\":1,\"gateway\":{},\"isolated\":{}{onion_field},\"objget\":true}}",
             opts.gateway, opts.isolated
         ),
     }
@@ -381,6 +383,125 @@ fn rpc(req: &HttpRequest, body: &[u8], node: &Arc<Mutex<MailboxNode>>, opts: &Ht
         }
     };
     frame_response(payload)
+}
+
+/// 16 進の文字列をバイト列に戻す(大小どちらも受ける)。
+fn hex_decode(s: &str) -> Option<Vec<u8>> {
+    let b = s.as_bytes();
+    if !b.len().is_multiple_of(2) {
+        return None;
+    }
+    let nib = |c: u8| -> Option<u8> {
+        match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            b'A'..=b'F' => Some(c - b'A' + 10),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity(b.len() / 2);
+    for pair in b.chunks(2) {
+        out.push((nib(pair[0])? << 4) | nib(pair[1])?);
+    }
+    Some(out)
+}
+
+fn not_found() -> HttpResponse {
+    let mut r = HttpResponse::text(404, "Not Found", "not found");
+    // あとから届くことがあるので失敗はキャッシュさせない。
+    r.extra.push(("Cache-Control", "no-store".into()));
+    r
+}
+
+/// 内容がキー(内容の SHA-256)と一致するときだけ本文を返す。
+/// 自己証明の照合を配信側でも行うのは、中継先が偽の内容を返して
+/// ブラウザのキャッシュが汚れるのを防ぐため(利用側も照合するが、
+/// キャッシュは URL 単位なので汚れた応答が残ると後の正しい取得まで失敗する)。
+fn object_response(key: &[u8], object: &[u8]) -> HttpResponse {
+    if kamelio_crypto::hash::sha256(object)[..] != *key {
+        return not_found();
+    }
+    HttpResponse {
+        status: 200,
+        reason: "OK",
+        content_type: "application/octet-stream",
+        body: object.to_vec(),
+        body_file: None,
+        // 内容アドレスなので中身は変わらない。ブラウザに長く持たせる。
+        extra: vec![("Cache-Control", "public, max-age=31536000, immutable".into())],
+    }
+}
+
+/// `GET /obj/<sha256 の hex>`: 暗号化添付のオブジェクト(内容アドレスの不変の暗号文)を
+/// そのまま返す。ブラウザ版が並列の通常 HTTP 取得とブラウザキャッシュを使えるようにする
+/// ための受け口で、応答は RPC の GetObject と同じ内容(新たに見えるものは無い)。
+/// `?to=` を付けると `/rpc` と同じ規則で他のノードに問い合わせて取り寄せる
+/// (ゲートウェイが有効なときだけ)。
+fn serve_object(req: &HttpRequest, node: &Arc<Mutex<MailboxNode>>, opts: &HttpOptions) -> HttpResponse {
+    let hexpart = &req.path["/obj/".len()..];
+    let Some(key) = hex_decode(hexpart) else {
+        return not_found();
+    };
+    if key.len() != 32 {
+        return not_found();
+    }
+    let to = req
+        .query
+        .as_deref()
+        .and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("to=")))
+        .and_then(percent_decode);
+    match to {
+        None => {
+            let t = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let object = {
+                let Ok(mut n) = node.lock() else {
+                    return HttpResponse::text(503, "Service Unavailable", "busy");
+                };
+                if n.is_denied(&key) {
+                    None
+                } else {
+                    n.objects.get(crate::protocol::objkind::ATTACHMENT, &key, t).map(|(_, o)| o)
+                }
+            };
+            match object {
+                Some(o) => object_response(&key, &o),
+                None => not_found(),
+            }
+        }
+        Some(to) => {
+            if !opts.gateway {
+                return HttpResponse::text(403, "Forbidden", "gateway disabled");
+            }
+            // 中継する場合も、このノードが配信を拒否したものは取り寄せて配らない。
+            let denied = node.lock().map(|n| n.is_denied(&key)).unwrap_or(false);
+            if denied {
+                return not_found();
+            }
+            let request = crate::protocol::Request::GetObject {
+                kind: crate::protocol::objkind::ATTACHMENT,
+                key: key.clone(),
+            };
+            let Ok(payload) = request.encode() else {
+                return HttpResponse::text(500, "Internal Server Error", "encode");
+            };
+            let mut frame = Vec::with_capacity(payload.len() + 4);
+            frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            frame.extend_from_slice(&payload);
+            let payload = match forward(&to, &frame, opts) {
+                Ok(p) => p,
+                Err(ForwardError::Denied) => return HttpResponse::text(403, "Forbidden", "destination not allowed"),
+                Err(ForwardError::Unreachable) => return HttpResponse::text(502, "Bad Gateway", "node unreachable"),
+            };
+            match crate::protocol::Response::decode(&payload) {
+                Ok(crate::protocol::Response::Object { object, .. }) => object_response(&key, &object),
+                Ok(_) => not_found(),
+                Err(_) => HttpResponse::text(502, "Bad Gateway", "bad response"),
+            }
+        }
+    }
 }
 
 enum ForwardError {
@@ -753,9 +874,9 @@ mod tests {
         let info = parse_head(b"GET /kamelio-node.json HTTP/1.1").unwrap();
         let gw = HttpOptions { gateway: true, ..Default::default() };
         let r = route(&info, &[], &node, &gw);
-        assert_eq!(r.body, br#"{"kamelio":1,"gateway":true,"isolated":false}"#);
+        assert_eq!(r.body, br#"{"kamelio":1,"gateway":true,"isolated":false,"objget":true}"#);
         let adv = HttpOptions { advertise: Some("1.2.3.4:9393".into()), isolated: true, ..Default::default() };
-        assert_eq!(node_info_json(&adv), r#"{"kamelio":1,"gateway":false,"isolated":true,"advertise":"1.2.3.4:9393"}"#);
+        assert_eq!(node_info_json(&adv), r#"{"kamelio":1,"gateway":false,"isolated":true,"objget":true,"advertise":"1.2.3.4:9393"}"#);
         let bad = HttpOptions { advertise: Some("x\"y:1".into()), ..Default::default() };
         assert!(!node_info_json(&bad).contains("advertise"));
     }
@@ -791,5 +912,142 @@ mod tests {
         let r = rpc(&req, &frame, &node, &gw);
         assert_eq!(r.status, 200);
         assert!(matches!(Response::decode(&r.body[4..]).unwrap(), Response::Nodes { .. }));
+    }
+
+    fn hex_encode(b: &[u8]) -> String {
+        b.iter().map(|x| format!("{x:02x}")).collect()
+    }
+
+    /// ノードに添付オブジェクトを直接保管する(サーバの put 検査を通る正しい内容アドレス)。
+    fn store_attachment(node: &Arc<Mutex<MailboxNode>>, object: &[u8]) -> Vec<u8> {
+        let key = kamelio_crypto::hash::sha256(object).to_vec();
+        let t = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        node.lock()
+            .unwrap()
+            .put_object(
+                crate::protocol::objkind::ATTACHMENT,
+                &key,
+                1,
+                object.to_vec(),
+                t + 86400 * 30,
+                t,
+                true,
+            )
+            .unwrap();
+        key
+    }
+
+    #[test]
+    fn obj_endpoint_serves_content_addressed_objects() {
+        let server = NodeServer::new(MailboxNode::new());
+        let node = server.node();
+        let object = b"encrypted-piece-bytes".to_vec();
+        let key = store_attachment(&node, &object);
+        let hex = hex_encode(&key);
+
+        let req = parse_head(format!("GET /obj/{hex} HTTP/1.1").as_bytes()).unwrap();
+        let r = route(&req, &[], &node, &HttpOptions::default());
+        assert_eq!(r.status, 200);
+        assert_eq!(r.body, object);
+        assert_eq!(r.content_type, "application/octet-stream");
+        assert!(
+            r.extra.iter().any(|(k, v)| *k == "Cache-Control" && v.contains("immutable")),
+            "内容アドレスなので immutable で返る: {:?}",
+            r.extra
+        );
+
+        // HEAD も同じ経路を通る(本文の送出は write_response 側で省かれる)。
+        let req = parse_head(format!("HEAD /obj/{hex} HTTP/1.1").as_bytes()).unwrap();
+        assert_eq!(route(&req, &[], &node, &HttpOptions::default()).status, 200);
+
+        // 不在のキー・変な hex・長さの違う hex は 404(キャッシュさせない)。
+        let missing = hex_encode(&[7u8; 32]);
+        for path in [
+            format!("/obj/{missing}"),
+            "/obj/xyz".to_string(),
+            format!("/obj/{hex}aa"),
+            "/obj/".to_string(),
+        ] {
+            let req = parse_head(format!("GET {path} HTTP/1.1").as_bytes()).unwrap();
+            let r = route(&req, &[], &node, &HttpOptions::default());
+            assert_eq!(r.status, 404, "{path}");
+            assert!(
+                r.extra.iter().any(|(k, v)| *k == "Cache-Control" && v == "no-store"),
+                "失敗はキャッシュさせない: {path}"
+            );
+        }
+
+        // 配信拒否したキーは在るとも答えない。
+        let denied_object = b"denied-piece".to_vec();
+        let denied_key = store_attachment(&node, &denied_object);
+        let t = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let _ = node.lock().unwrap().set_denied_prefixes(vec![denied_key.clone()], t);
+        let req = parse_head(format!("GET /obj/{} HTTP/1.1", hex_encode(&denied_key)).as_bytes()).unwrap();
+        assert_eq!(route(&req, &[], &node, &HttpOptions::default()).status, 404);
+    }
+
+    #[test]
+    fn obj_endpoint_relay_verifies_content() {
+        let server = NodeServer::new(MailboxNode::new());
+        let node = server.node();
+        let object = b"relay-piece".to_vec();
+        let key = kamelio_crypto::hash::sha256(&object).to_vec();
+        let hex = hex_encode(&key);
+        let onion = "htglwukw33liftvyseuypeaseutwacxpucgru27n2slxu3z27bu2hrad.onion:9393";
+        let target = format!("{}%3A9393", onion.strip_suffix(":9393").unwrap());
+
+        // ゲートウェイ無効では中継しない。
+        let req = parse_head(format!("GET /obj/{hex}?to={target} HTTP/1.1").as_bytes()).unwrap();
+        assert_eq!(route(&req, &[], &node, &HttpOptions::default()).status, 403);
+
+        // 中継先が正しい内容を返すときは immutable で配る。
+        let gw = HttpOptions { gateway: true, ..Default::default() };
+        let good = object.clone();
+        gw.onion_forwarder
+            .set(Arc::new(move |_peer, frame| {
+                // 要求は正しい形の GetObject のはず(自前で組み立てたもの)。
+                let len = u32::from_be_bytes([frame[0], frame[1], frame[2], frame[3]]) as usize;
+                let req = Request::decode(&frame[4..4 + len]).unwrap();
+                assert!(matches!(req, Request::GetObject { .. }));
+                Ok(Response::Object { version: 1, object: good.clone() }.encode().unwrap().to_vec())
+            }))
+            .ok();
+        let r = route(&req, &[], &node, &gw);
+        assert_eq!(r.status, 200);
+        assert_eq!(r.body, object);
+
+        // 中継先がキーに合わない内容を返しても配らない(ブラウザのキャッシュ汚染を防ぐ)。
+        // forwarder は一度しか set できないので別サーバで確かめる。
+        let server2 = NodeServer::new(MailboxNode::new());
+        let node2 = server2.node();
+        let gw2 = HttpOptions { gateway: true, ..Default::default() };
+        gw2.onion_forwarder
+            .set(Arc::new(move |_peer, _frame| {
+                Ok(Response::Object { version: 1, object: b"forged".to_vec() }.encode().unwrap().to_vec())
+            }))
+            .ok();
+        let r = route(&req, &[], &node2, &gw2);
+        assert_eq!(r.status, 404, "内容がキーに合わないものは配らない");
+        assert!(
+            r.extra.iter().any(|(k, v)| *k == "Cache-Control" && v == "no-store"),
+            "検証落ちもキャッシュさせない"
+        );
+
+        // 中継先が NotFound を返した場合も 404。
+        let server3 = NodeServer::new(MailboxNode::new());
+        let node3 = server3.node();
+        let gw3 = HttpOptions { gateway: true, ..Default::default() };
+        gw3.onion_forwarder
+            .set(Arc::new(move |_peer, _frame| {
+                Ok(Response::NotFound.encode().unwrap().to_vec())
+            }))
+            .ok();
+        assert_eq!(route(&req, &[], &node3, &gw3).status, 404);
     }
 }
