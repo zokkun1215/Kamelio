@@ -70,8 +70,12 @@ impl std::fmt::Debug for HttpOptions {
 
 /// リクエストヘッダーの上限。
 const MAX_HEAD: usize = 16 * 1024;
-/// 静的ファイルの上限(リクエストごとに読み込むので、同時接続数倍のメモリを使いうる)。
-const MAX_STATIC_FILE: u64 = 8 * 1024 * 1024;
+/// 静的ファイルを送信するときの分割読み出しの単位。ファイルはメモリに全読みせず
+/// この単位で読んでは書きするので、大きなファイル(ONNX モデル 約 13 MiB・
+/// ONNX Runtime の wasm 約 15 MiB)を同時接続数倍のメモリで持たなくて済む。
+/// 以前は 8 MiB 上限つきで全読みしており、モデル導入で上限を超えたファイルが
+/// 404 になって判定系が静かに停止していた(2026-12-14 の事故)。
+const STATIC_FILE_CHUNK: usize = 64 * 1024;
 /// 中継先への接続タイムアウト。
 const FORWARD_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -95,6 +99,10 @@ struct HttpResponse {
     reason: &'static str,
     content_type: &'static str,
     body: Vec<u8>,
+    /// 静的ファイル用: 設定時は body の代わりにこのファイルを送信時に分割で読んで送る
+    /// (パス, 長さ)。メモリに全読みしないので大きなファイルを置いても
+    /// 同時接続数に比例したメモリを使わない。body は空で、Content-Length はこの長さ。
+    body_file: Option<(std::path::PathBuf, u64)>,
     extra: Vec<(&'static str, String)>,
 }
 
@@ -105,6 +113,7 @@ impl HttpResponse {
             reason,
             content_type: "text/plain; charset=utf-8",
             body: body.as_bytes().to_vec(),
+            body_file: None,
             extra: Vec::new(),
         }
     }
@@ -273,6 +282,7 @@ fn route(req: &HttpRequest, body: &[u8], node: &Arc<Mutex<MailboxNode>>, opts: &
             reason: "No Content",
             content_type: "text/plain",
             body: Vec::new(),
+            body_file: None,
             extra: vec![
                 ("Access-Control-Allow-Methods", "POST, GET, OPTIONS".into()),
                 ("Access-Control-Allow-Headers", "Content-Type".into()),
@@ -285,6 +295,7 @@ fn route(req: &HttpRequest, body: &[u8], node: &Arc<Mutex<MailboxNode>>, opts: &
             reason: "OK",
             content_type: "application/json",
             body: node_info_json(opts).into_bytes(),
+            body_file: None,
             extra: vec![("Cache-Control", "no-store".into())],
         },
         ("GET" | "HEAD", _) => static_file(&req.path, opts),
@@ -333,6 +344,7 @@ fn frame_response(payload: Vec<u8>) -> HttpResponse {
         reason: "OK",
         content_type: "application/octet-stream",
         body,
+        body_file: None,
         extra: vec![("Cache-Control", "no-store".into())],
     }
 }
@@ -517,12 +529,9 @@ fn static_file(path: &str, opts: &HttpOptions) -> HttpResponse {
         return HttpResponse::text(404, "Not Found", "not found");
     }
     let full = root.join(rel);
-    let data = match std::fs::metadata(&full) {
-        Ok(m) if m.is_file() && m.len() <= MAX_STATIC_FILE => std::fs::read(&full).ok(),
-        _ => None,
-    };
-    let Some(body) = data else {
-        return HttpResponse::text(404, "Not Found", "not found");
+    let len = match std::fs::metadata(&full) {
+        Ok(m) if m.is_file() => m.len(),
+        _ => return HttpResponse::text(404, "Not Found", "not found"),
     };
     let content_type = content_type_of(rel);
     // Vite ビルドの assets/ 配下は内容ハッシュ付きファイル名なので長期キャッシュ可。
@@ -541,7 +550,8 @@ fn static_file(path: &str, opts: &HttpOptions) -> HttpResponse {
         status: 200,
         reason: "OK",
         content_type,
-        body,
+        body: Vec::new(),
+        body_file: Some((full, len)),
         extra,
     }
 }
@@ -553,12 +563,13 @@ fn write_response<S: Read + Write + IoTimeout>(
     keep_alive: bool,
     conn_deadline: Instant,
 ) -> std::io::Result<()> {
+    let content_len = r.body_file.as_ref().map(|(_, len)| *len).unwrap_or(r.body.len() as u64);
     let mut head = format!(
         "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nX-Content-Type-Options: nosniff\r\nConnection: {}\r\n",
         r.status,
         r.reason,
         r.content_type,
-        r.body.len(),
+        content_len,
         if keep_alive { "keep-alive" } else { "close" },
     );
     for (k, v) in &r.extra {
@@ -570,10 +581,49 @@ fn write_response<S: Read + Write + IoTimeout>(
     head.push_str("\r\n");
     let deadline = (Instant::now() + FRAME_DEADLINE).min(conn_deadline);
     write_frame_all_tcp(stream, head.as_bytes(), deadline)?;
-    if !head_only {
-        write_frame_all_tcp(stream, &r.body, deadline)?;
+    if head_only {
+        return stream.flush();
+    }
+    match &r.body_file {
+        Some((path, len)) => write_file_body(stream, path, *len, conn_deadline)?,
+        None => write_frame_all_tcp(stream, &r.body, deadline)?,
     }
     stream.flush()
+}
+
+/// ファイルを分割で読みながら送る。メモリに全読みしないので大きなファイルでも
+/// 1 接続あたりの占有はチャンク 1 つ分で済む。書き出しはチャンクごとに期限を設け、
+/// 全体は接続の寿命(conn_deadline)で抑える。宣言した長さを送り切れなかった
+/// (送信中にファイルが変化した)ときは Err にして接続ごと閉じる — Content-Length と
+/// 食い違ったまま keep-alive を続けると後続の応答の境界が壊れるため。
+fn write_file_body<S: Read + Write + IoTimeout>(
+    stream: &mut S,
+    path: &std::path::Path,
+    len: u64,
+    conn_deadline: Instant,
+) -> std::io::Result<()> {
+    let mut file = std::fs::File::open(path)?;
+    let mut buf = vec![0u8; STATIC_FILE_CHUNK];
+    let mut sent: u64 = 0;
+    while sent < len {
+        let want = usize::try_from(len - sent).unwrap_or(usize::MAX).min(buf.len());
+        let n = match file.read(&mut buf[..want]) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        let deadline = (Instant::now() + FRAME_DEADLINE).min(conn_deadline);
+        write_frame_all_tcp(stream, &buf[..n], deadline)?;
+        sent += n as u64;
+    }
+    if sent != len {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "static file changed while streaming",
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -630,6 +680,56 @@ mod tests {
         for bad in ["/../x", "/assets/../index.html", "/.git/config", "//etc/passwd", "/a%2e%2e"] {
             assert_eq!(static_file(bad, &opts).status, 404, "{bad}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn static_files_stream_without_size_cap() {
+        // ONNX モデル(約 13 MiB)や ONNX Runtime の wasm(約 15 MiB)を配信できることが
+        // ブラウザ版の画像モデレーションの前提。以前は 8 MiB 上限つきで全読みしていたため
+        // 上限を超えたファイルが 404 になり判定系が静かに停止していた(2026-12-14 の事故)。
+        // 分割送信になった今はサイズ上限がなく、同時接続数に比例したメモリも使わない。
+        let dir = std::env::temp_dir().join(format!("kamelio-http-big-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut big = vec![0u8; 9 * 1024 * 1024 + 123];
+        for (i, b) in big.iter_mut().enumerate() {
+            *b = (i % 251) as u8;
+        }
+        std::fs::write(dir.join("big.wasm"), &big).unwrap();
+        let opts = HttpOptions { web_root: Some(dir.clone()), ..Default::default() };
+        let r = static_file("/big.wasm", &opts);
+        assert_eq!(r.status, 200);
+        assert_eq!(r.content_type, "application/wasm");
+        assert!(r.body.is_empty(), "大きなファイルはメモリに載せない");
+        let (_, len) = r.body_file.clone().expect("file-backed body");
+        assert_eq!(len, big.len() as u64);
+
+        // 実際の接続で write_response がヘッダと内容をそのまま流すことを確かめる。
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = std::net::TcpStream::connect(addr).unwrap();
+        let mut server = listener.accept().unwrap().0;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let writer = std::thread::spawn(move || {
+            write_response(&mut server, &r, false, true, deadline).unwrap();
+        });
+        let mut head_buf = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head_buf.ends_with(b"\r\n\r\n") {
+            client.read_exact(&mut byte).unwrap();
+            head_buf.push(byte[0]);
+        }
+        let head = String::from_utf8_lossy(&head_buf).into_owned();
+        let clen: usize = head
+            .lines()
+            .find_map(|l| l.strip_prefix("Content-Length: "))
+            .and_then(|v| v.trim().parse().ok())
+            .expect("content-length header");
+        assert_eq!(clen, big.len());
+        let mut got = vec![0u8; clen];
+        client.read_exact(&mut got).unwrap();
+        writer.join().unwrap();
+        assert_eq!(got, big, "ストリーミングされた内容はファイルと一致する");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
