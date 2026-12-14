@@ -363,11 +363,13 @@ function writeDownloadPage(dir, version, notes, files) {
   ];
   const links = files
     .map((f) => {
-      const kind = kinds.find(([re]) => re.test(f))?.[1];
-      if (!kind) return null;
-      return `<li><a href="./${encodeURIComponent(f)}">${htmlEscape(kind)}: ${htmlEscape(f)}</a></li>`;
+      const idx = kinds.findIndex(([re]) => re.test(f));
+      if (idx < 0) return null;
+      return { idx, html: `<li><a href="./${encodeURIComponent(f)}">${htmlEscape(kinds[idx][1])}: ${htmlEscape(f)}</a></li>` };
     })
     .filter((x) => x !== null)
+    .sort((a, b) => a.idx - b.idx)
+    .map((x) => x.html)
     .join("\n");
   const body = `<!doctype html>
 <html lang="ja">
