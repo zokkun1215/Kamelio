@@ -894,8 +894,13 @@
             </p>
             <div class="hero-actions">
               <a class="btn btn-primary" href="./">ブラウザで始める</a>
-              <a class="btn btn-secondary" href="https://kamelio.top/updates/">
-                デスクトップ版をダウンロード（Win / Linux）
+              <a
+                class="btn btn-secondary"
+                href="https://github.com/zokkun1215/Kamelio"
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                GitHub を見る
               </a>
             </div>
             <div class="hero-meta">
@@ -988,15 +993,16 @@
             <!-- Card 3 (narrow) -->
             <div class="bento-card span-5">
               <div>
-                <span class="tag tag-camellia">Built-in Tor</span>
-                <h3>設定トグル 1 つで、自宅 PC が Tor ノードに</h3>
+                <span class="tag tag-camellia">Run a Node</span>
+                <h3>ノード運用は小さな専用ソフト 1 本で</h3>
                 <p>
-                  常時稼働の VPS がなくてもノード運用に参加できます。デスクトップ版は Tor (Arti) を内蔵しており、ポート開放なし・IP 非公開のまま公開されます。
+                  ノードはアプリとは別の専用ソフト（kamelio-node）で運用します。単一の Rust バイナリで、VPS でも自宅の常時起動マシンでも動きます。
+                  Tor オニオンサービスでの公開に対応しており、ポート開放なし・IP 非公開のままネットワークに参加できます。
                 </p>
               </div>
               <div class="toggle-demo" aria-hidden="true">
                 <div class="toggle-row">
-                  <span>このアプリをノードにする</span>
+                  <span>kamelio-node --onion</span>
                   <span class="switch"></span>
                 </div>
                 <div class="onion-addr">htglwukw33liftvy…bu2hrad.onion:9393</div>
@@ -1009,7 +1015,7 @@
                 <span class="tag tag-sand">Daily Driver</span>
                 <h3>複数端末の QR リンクと、普段使いの SNS 機能</h3>
                 <p>
-                  ブラウザ版（WebAssembly）とデスクトップ版（Windows / Linux）に対応し、QR コードで手元のスマホや PC を安全にリンクできます。
+                  暗号エンジンは Rust 製で、WebAssembly としてブラウザ内で直接動きます。QR コードで手元のスマホや PC を安全にリンクでき、
                   タイムライン・返信・引用・投票・画像添付・グループチャット・モデレーションリスト購読まで揃っています。
                 </p>
               </div>
@@ -1121,7 +1127,7 @@
                   <td>IP 非公開でのノード参加</td>
                   <td>非対応</td>
                   <td>VPS・ドメイン管理が必要</td>
-                  <td class="col-kamelio">アプリ内蔵 Tor で 1 タップ</td>
+                  <td class="col-kamelio">Tor 対応の専用ノードソフトで</td>
                 </tr>
                 <tr>
                   <td>広告・行動トラッキング</td>
@@ -1179,7 +1185,7 @@
             </div>
             <div class="spec-row">
               <span class="spec-k">実装言語・ランタイム</span>
-              <span class="spec-v">Rust / WebAssembly / Tauri</span>
+              <span class="spec-v">Rust / WebAssembly</span>
             </div>
           </div>
         </div>
@@ -1206,10 +1212,11 @@
               </details>
 
               <details class="faq">
-                <summary>ブラウザ版とデスクトップ版（Windows / Linux）の違いは何ですか？</summary>
+                <summary>デスクトップ版（Windows / Linux）はありますか？</summary>
                 <p>
-                  タイムライン・投稿・ポスト量子 E2EE DM・グループチャット・QR 端末リンクといった基本機能は共通です。
-                  デスクトップ版では加えて、内蔵 Tor (Arti) による通信、設定トグル 1 つでのオニオンノード公開、自動アップデートに対応しています。Linux 向けに AppImage・Flatpak・.deb・.rpm を配布しています。
+                  これまで配布していたデスクトップ版は <a class="inline-link" href="https://kamelio.top/updates/">/updates/</a> から引き続き入手でき、プロトコル互換なのでそのまま使えます。
+                  ただし今後の開発はブラウザ版に集中しています。新機能はブラウザ版に入り、デスクトップ版は段階的に縮小していく予定です。
+                  ブラウザ版はインストール不要で、ホーム画面に追加（PWA）すればアプリのように使えます。
                 </p>
               </details>
 
@@ -1217,7 +1224,7 @@
                 <summary>自分でサーバーやノードを用意する必要はありますか？</summary>
                 <p>
                   いいえ。公式ノードのアドレスが最初から組み込まれているため、設定なしでそのまま送受信できます。
-                  後から任意のノードを追加したり、デスクトップアプリの設定からノードとして参加したりすることもできます。
+                  後から任意のノードを追加することもできます。ノードの運用は専用ソフト（kamelio-node）で行え、Tor オニオンサービスでの公開にも対応しています。
                 </p>
               </details>
 
@@ -1232,7 +1239,7 @@
               <details class="faq">
                 <summary>広告や行動トラッキングは入っていますか？</summary>
                 <p>
-                  アプリ本体に広告や行動トラッキング用スクリプトは入っていません。なお、<code>kamelio.top</code> の DNS・配信基盤には Cloudflare を利用しています。より高い匿名性が必要な場合は、Tor（Arti）を内蔵したデスクトップ版をご利用ください。暗号・配送・UI の全ソースコードは GitHub で公開しています。
+                  アプリ本体に広告や行動トラッキング用スクリプトは入っていません。なお、<code>kamelio.top</code> の DNS・配信基盤には Cloudflare を利用しています。より高い匿名性が必要な場合は、Tor Browser からアクセスしてください。ブラウザ版の通信は Tor 越しに運べ、接続先に手元の IP を見せずに利用できます。暗号・配送・UI の全ソースコードは GitHub で公開しています。
                 </p>
               </details>
             </div>
@@ -1251,9 +1258,6 @@
             </p>
             <div class="closing-actions">
               <a class="btn btn-primary" href="./">ブラウザで始める</a>
-              <a class="btn btn-secondary" href="https://kamelio.top/updates/">
-                デスクトップ版をダウンロード（Win / Linux）
-              </a>
               <a
                 class="btn btn-secondary"
                 href="https://github.com/zokkun1215/Kamelio"
@@ -1276,7 +1280,7 @@
         </div>
         <div class="footer-links">
           <a href="./">ブラウザ版</a>
-          <a href="https://kamelio.top/updates/">デスクトップ版ダウンロード</a>
+          <a href="https://kamelio.top/updates/">デスクトップ版（レガシー）</a>
           <a
             href="https://github.com/zokkun1215/Kamelio"
             target="_blank"

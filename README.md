@@ -4,7 +4,7 @@
 
 - ブラウザ版: https://kamelio.top
 - 紹介ページ: https://kamelio.top/lp.html
-- デスクトップ版（Windows / Linux: AppImage・Flatpak・`.deb`・`.rpm`）: https://kamelio.top/updates/
+- デスクトップ版（Windows / Linux、レガシー）: https://kamelio.top/updates/ — 今後の開発はブラウザ版に集中しています。既存のデスクトップ版はプロトコル互換でそのまま使えます
 
 設計の概要は [docs/overview.md](docs/overview.md)、プロトコル仕様は [docs/spec/](docs/spec/)、設計判断の記録は [docs/adr/](docs/adr/) に置いています。
 
@@ -12,7 +12,7 @@
 
 - 投稿・プロフィール・端末リストはすべて利用者の鍵で署名します。受け手側で検証するため、中継ノードによる改ざんや古いデータへの差し替えは通りません。
 - ノードは暗号文の一時保管と受け渡しだけを担います。ノード同士が BitTorrent の PEX に近い方式でアドレスを教え合うため、特定の 1 台が落ちても通信は続きます。
-- デスクトップアプリには Tor（Arti）を内蔵しています。設定で「このアプリをノードにする」を有効にするとオニオンサービスとして立ち上がるため、自宅回線のままポート開放なし・IP 非公開でノード運用に参加できます。
+- ノードは専用ソフト `kamelio-node` で運用します。Tor オニオンサービスとしての公開に対応しているため、自宅回線のままポート開放なし・IP 非公開でノード運用に参加できます。
 
 ## ディレクトリ構成
 
@@ -42,8 +42,10 @@
 ```sh
 cd ui
 npm install
-npm run tauri dev
+npm run dev:web   # ブラウザ版(http://localhost:1420 などに表示)
 ```
+
+デスクトップ(Tauri)版で確認する場合は `npm run tauri dev` です。
 
 手元のローカルノードに繋ぎたい場合は、アプリ内の「設定 → ノード」から `<IP>:9393` または `.onion` アドレスを追加してください。ノードを 2〜3 か所登録しておくと、1 台止まっても使い続けられます。
 
@@ -83,7 +85,7 @@ kamelio read-posts 127.0.0.1:9711 <account-hex> <devvk-hex>
 
 ## 自分でノードを立てる
 
-デスクトップアプリの設定トグルから立てるのが一番簡単です。VPS 等で常時稼働させたい場合は `kamelio-node` を直接動かします。
+`kamelio-node` を直接動かします。レガシーのデスクトップ版にはアプリ内蔵のノード機能も残っていますが、常時稼働には専用ソフトを使ってください。
 
 ```sh
 cargo run -p kamelio-node --release --features onion -- \
