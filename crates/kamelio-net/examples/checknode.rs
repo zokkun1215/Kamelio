@@ -56,7 +56,48 @@ fn main() {
     // 問い合わせごとに接続し直す。
     ok &= report("みんなの投稿の検索", connect(&addr).and_then(|mut c| c.search_recent("a", None)).map(|k| k.len()));
     ok &= report("反応の数", connect(&addr).and_then(|mut c| c.reaction_counts(&sample)).map(|k| k.len()));
+    // GET 配信(2026-12 の版から)。ブラウザ版と同じく node.json の objget を見る。
+    ok &= report_objget(&addr);
     if !ok {
         std::process::exit(1);
+    }
+}
+
+/// HTTP の受け口で `GET /kamelio-node.json` を読み、`"objget":true` があるか確かめる。
+/// (ノードは 1 つのポートでバイナリプロトコルと HTTP を判別して受け付ける。
+/// 依存を増やさないよう素の TCP で 1 回だけ読む)
+fn report_objget(addr: &str) -> bool {
+    use std::io::{Read, Write};
+    let probe = (|| -> Option<String> {
+        let sa: std::net::SocketAddr = addr.parse().ok()?;
+        let mut stream = std::net::TcpStream::connect_timeout(&sa, std::time::Duration::from_secs(10)).ok()?;
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .ok()?;
+        stream
+            .write_all(b"GET /kamelio-node.json HTTP/1.0\r\nHost: x\r\nConnection: close\r\n\r\n")
+            .ok()?;
+        let mut buf = Vec::new();
+        stream.take(64 * 1024).read_to_end(&mut buf).ok()?;
+        String::from_utf8(buf).ok()
+    })();
+    match probe {
+        Some(text) => {
+            let ok200 = text.starts_with("HTTP/1.") && text.split_whitespace().nth(1) == Some("200");
+            if ok200 && text.contains("\"objget\":true") {
+                println!("GET 配信(/obj/): 対応");
+                true
+            } else if ok200 {
+                println!("GET 配信(/obj/): 未対応(古い版です)");
+                false
+            } else {
+                println!("GET 配信(/obj/): 確認できません(HTTP の応答がありません)");
+                false
+            }
+        }
+        None => {
+            println!("GET 配信(/obj/): 確認できません(HTTP で読めませんでした)");
+            false
+        }
     }
 }
