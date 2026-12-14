@@ -356,6 +356,10 @@ function writeDownloadPage(dir, version, notes, files) {
   const kinds = [
     [/-setup\.exe$/, "Windows インストーラ"],
     [/\.apk$/, "Android(APK)"],
+    [/\.AppImage$/, "Linux (AppImage・自動更新対応)"],
+    [/\.flatpak$/, "Linux (Flatpak・Debian 11 以前 / NVIDIA 環境推奨)"],
+    [/\.deb$/, "Linux (Ubuntu / Debian .deb)"],
+    [/\.rpm$/, "Linux (Fedora / RHEL .rpm)"],
   ];
   const links = files
     .map((f) => {
@@ -444,6 +448,31 @@ async function buildAndPackage(version, key, notes) {
     }
   }
 
+  // Linux 成果物(docker の kamelio-linux-build / kamelio-flatpak-build で作ったもの)を
+  // release-input/linux/ から同梱する。AppImage(+署名)は linux-x86_64 の自動更新が
+  // 参照するので、Linux を同梱するなら必須。deb/rpm/flatpak はダウンロードページ用の任意ファイル。
+  const linuxInput = join(ui, "release-input", "linux");
+  let linuxAppImage = null;
+  if (existsSync(linuxInput)) {
+    const files = readdirSync(linuxInput);
+    const pick = (re) => files.find((f) => re.test(f));
+    const appImage = pick(/^kamelio_.+_amd64\.AppImage$/);
+    const appImageSig = appImage && files.includes(`${appImage}.sig`) ? `${appImage}.sig` : null;
+    const extra = [pick(/\.deb$/), pick(/\.rpm$/), pick(/\.flatpak$/)].filter((x) => x);
+    if (appImage || extra.length > 0) {
+      if (!appImage) fail("release-input/linux に AppImage がありません(Linux を同梱するなら自動更新用に必須です)");
+      if (!appImageSig) fail(`release-input/linux に ${appImage}.sig がありません(docker ビルドで署名が付いているか確認してください)`);
+      if (!appImage.includes(version)) fail(`AppImage のファイル名に版 ${version} が含まれていません: ${appImage}`);
+      copyFileSync(join(linuxInput, appImage), join(staging, appImage));
+      copyFileSync(join(linuxInput, appImageSig), join(staging, appImageSig));
+      for (const f of extra) {
+        copyFileSync(join(linuxInput, f), join(staging, f));
+      }
+      linuxAppImage = { name: appImage, sigName: appImageSig };
+      console.log(`Linux 成果物を同梱します: ${[appImage, ...extra].join(", ")}`);
+    }
+  }
+
   const manifest = {
     version,
     notes,
@@ -455,6 +484,12 @@ async function buildAndPackage(version, key, notes) {
       },
     },
   };
+  if (linuxAppImage) {
+    manifest.platforms["linux-x86_64"] = {
+      signature: encodeMinisignBox(readFileSync(join(staging, linuxAppImage.sigName), "utf8"), "署名"),
+      url: `${updateBaseUrl}${encodeURIComponent(linuxAppImage.name)}`,
+    };
+  }
   if (androidUrl) manifest.android_url = androidUrl;
   writeFileSync(join(staging, "latest.json"), `${JSON.stringify(manifest, null, 2)}\n`);
   writeDownloadPage(staging, version, notes, readdirSync(staging));
