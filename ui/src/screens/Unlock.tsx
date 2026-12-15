@@ -1,5 +1,6 @@
 import React from "react";
 import { Button } from "../components/Button";
+import { DesktopDownloadLink } from "../components/DesktopDownload";
 import { PwaInstallHint } from "../components/PwaInstallHint";
 import { Icon } from "../components/Icon";
 import { useUiStore } from "../store";
@@ -248,6 +249,7 @@ export function UnlockScreen() {
           </div>
         )}
         <PwaInstallHint />
+        <DesktopDownloadLink />
       </form>
     </div>
   );

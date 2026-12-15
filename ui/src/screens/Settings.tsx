@@ -75,6 +75,7 @@ import { getMutes, muteAccount, muteThread, setMutedWords,
 } from "../backend";
 import { friendlyError, logFailure, shortDate } from "../format";
 import { Avatar } from "../components/Avatar";
+import { DesktopDownloadLink } from "../components/DesktopDownload";
 import { PwaInstallHint } from "../components/PwaInstallHint";
 import { VerifyDialog } from "./Conversation";
 import { clearMediaCache } from "../components/Media";
@@ -1068,9 +1069,9 @@ export function SettingsScreen() {
         </Section>
       )}
 
-      {/* web 版ではアプリの更新セクションが出ないので、PWA インストールの案内をここに出す
-          (インストール済みなら PwaInstallHint 自身が何も描画しない) */}
+      {/* web 版ではアプリの更新セクションが出ないので、PWA インストールとデスクトップ版の案内を出す */}
       <PwaInstallHint />
+      <DesktopDownloadLink />
       </div>
 
       <div style={{ display: tab === "moderation" ? undefined : "none" }}>

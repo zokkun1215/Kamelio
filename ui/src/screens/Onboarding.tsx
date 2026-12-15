@@ -24,6 +24,7 @@ import {
 import { friendlyError, logFailure } from "../format";
 import { clearMediaCache } from "../components/Media";
 import { clearPostCache } from "../components/PostCard";
+import { DesktopDownloadLink } from "../components/DesktopDownload";
 import { PwaInstallHint } from "../components/PwaInstallHint";
 import { QrCodeSvg } from "../components/QrCode";
 
@@ -798,7 +799,12 @@ export function OnboardingScreen() {
             </Button>
           </form>
         )}
-        {step === "welcome" && <PwaInstallHint />}
+        {step === "welcome" && (
+          <>
+            <PwaInstallHint />
+            <DesktopDownloadLink />
+          </>
+        )}
       </div>
     </div>
   );

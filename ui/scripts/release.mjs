@@ -394,6 +394,7 @@ main{max-width:680px;width:100%}a{color:#1d9bf0}.card{border:1px solid #2f3336;b
 初めてインストールするときは Windows の警告が出ることがありますが、「詳細情報」を押すと「実行」を選べます。</p>
 <ul>
 ${links}
+<li><a href="https://github.com/zokkun1215/Kamelio/releases/tag/v${encodeURIComponent(version)}" target="_blank" rel="noopener noreferrer">macOS (Universal .dmg・GitHub Releases)</a></li>
 </ul>
 <h2>リリースノート</h2>
 <pre>${htmlEscape(notes)}</pre>
