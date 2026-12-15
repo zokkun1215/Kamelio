@@ -384,14 +384,15 @@ main{max-width:680px;width:100%}a{color:#1d9bf0}.card{border:1px solid #2f3336;b
 </head>
 <body><main class="card">
 <h1>kamelio ${htmlEscape(version)}</h1>
-<p>使い続けるならデスクトップ版がおすすめです。</p>
+<p>デスクトップ版（Windows / Linux / macOS）のダウンロードページです。<a href="/">ブラウザ版</a>と同じアカウント・機能で使えます。</p>
 <ul>
-<li>閉じてもメッセージを受け取れ、通知が届きます(ブラウザ版はタブを閉じると止まります)</li>
 <li>データがブラウザの掃除で消えることがありません</li>
 <li>配信サーバーに頼らず各ノードへ直接つながり、応答も速くなります</li>
+<li>ウィンドウを閉じて常駐している間もメッセージの受信やデスクトップ通知ができます</li>
 </ul>
-<p>利用する端末に合うファイルを選んでください。Android は APK を開いて更新をインストールします。<br>
-初めてインストールするときは Windows の警告が出ることがありますが、「詳細情報」を押すと「実行」を選べます。</p>
+<p>利用する端末に合うファイルを選んでください。<br>
+初めてインストールするときは Windows の警告が出ることがありますが、「詳細情報」を押すと「実行」を選べます。<br>
+※ macOS 版は実機での十分なテストが行えていないため試験提供（未署名）となります。</p>
 <ul>
 ${links}
 <li><a href="https://github.com/zokkun1215/Kamelio/releases/tag/v${encodeURIComponent(version)}" target="_blank" rel="noopener noreferrer">macOS (Universal .dmg・GitHub Releases / 試験提供・実機未検証・未署名)</a></li>
