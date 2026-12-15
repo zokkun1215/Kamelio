@@ -89,11 +89,11 @@ export function DesktopDownloadLink() {
             textDecoration: "none",
           }}
         >
-          macOS (.dmg・試験提供)
+          macOS (.dmg・プレビュー版)
         </a>
       </div>
       <p style={{ fontSize: 11, color: "var(--text-secondary)", margin: "8px 0 0", lineHeight: "16px" }}>
-        ※ macOS 版は実機での十分なテストが行えていないため試験提供です（未署名）。
+        ※ macOS 版は実機での十分なテストが行えていないためプレビュー版です（未署名）。
       </p>
     </div>
   );
