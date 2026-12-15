@@ -65,13 +65,16 @@ jobs:
           cat dist-node/kamelio-node-SHA256SUMS.txt
 
       - name: Sign SHA256SUMS with minisign (when signing secret is configured)
-        if: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
         env:
           TAG: ${{ steps.ver.outputs.tag }}
           SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           SIGNING_PW: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           set -euo pipefail
+          if [ -z "$SIGNING_KEY" ]; then
+            echo "TAURI_SIGNING_PRIVATE_KEY is not set; skipping minisign"
+            exit 0
+          fi
           KEY_FILE="$(mktemp)"
           trap 'rm -f "$KEY_FILE"' EXIT
           chmod 600 "$KEY_FILE"
