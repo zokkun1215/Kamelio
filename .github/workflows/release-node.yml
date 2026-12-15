@@ -24,7 +24,11 @@ jobs:
       - name: Install cross-compilation toolchain and minisign
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross minisign
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+          curl -fsSL https://github.com/jedisct1/minisign/releases/download/0.11/minisign-0.11-linux.tar.gz -o /tmp/minisign.tar.gz
+          tar -xzf /tmp/minisign.tar.gz -C /tmp
+          sudo install -m755 /tmp/minisign-linux/x86_64/minisign /usr/local/bin/minisign
+          minisign -v
 
       - name: Setup Rust (x86_64 + aarch64)
         uses: dtolnay/rust-toolchain@stable
