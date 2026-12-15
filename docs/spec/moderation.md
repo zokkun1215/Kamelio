@@ -104,11 +104,13 @@ version mismatch は恒久な negative cache にせずノード固有の不正�
    同じく「利用者自身の明示的な遮断」なので、表示ポリシーが show でも
    折りたたむ(hide なら表示しない)
 2. **ローカル画像分類**: 同梱の ONNX モデル(image-safety-classifier-xs、
-   3 クラス NSFL/NSFW/SFW)を onnxruntime-web(WASM)で実行し、NSFL または
-   NSFW の確率がしきい値を超えた画像をセンシティブとみなす。こちらは統計的な
-   推測なので、表示ポリシー(fold/show/hide)に従う — show ならそのまま表示する
+   3 クラス NSFL/NSFW/SFW)を専用 Web Worker 上の onnxruntime-web(WASM)で実行し、
+   NSFL(グロテスク・衝撃的)または NSFW(性的)の確率がしきい値を超えた画像を
+   センシティブとみなす。既定ではオフで、オン時は NSFL・NSFW を個別に
+   ON/OFF できる。統計的な推測なので、表示ポリシー(fold/show/hide)に従う —
+   show ならそのまま表示する
 
-埋め込みノードの deny 機構には pdq を反映しない。ノードが保管する添付は
+ノードの deny 機構には pdq を反映しない。ノードが保管する添付は
 E2EE の暗号文であり平文の画像を計算できないため、pdq の適用は表示側
 クライアントに限られる。旧クライアントは pdq target を未知 kind として
 読み飛ばす(既存の寛容規則どおり)ため、混在しても互換性の問題は起きない。
