@@ -2,7 +2,7 @@ import React from "react";
 import { useNavigate } from "react-router-dom";
 import { Avatar } from "./Avatar";
 import { Icon } from "./Icon";
-import { isVideoRef, loadMediaUrl, MediaGrid } from "./Media";
+import { isVideoRef, loadMediaUrl, MediaGrid, useInView } from "./Media";
 import { computePdqForImageUrl, invalidateAutoModerationCache, PDQ_MIN_QUALITY } from "../moderation/imageSafety";
 import { RichText } from "./RichText";
 import { useUiStore } from "../store";
@@ -21,33 +21,67 @@ export function postPath(key: string): string {
 }
 
 // リポスト元・返信先の投稿は画面をまたいで使い回す(同じ投稿を何度も取りに行かない)。
-// ただしいいね数・削除状態は変わるので、解決済みの Promise を恒久の正本にはしない。
-// 表示中はキャッシュを先に使いつつ、キーが必要になった場面ごとに取り直して更新する。
+// タイムライン本体で既に取得済みの投稿も seedPostCache で先入れし、30 秒以内の
+// 新鮮なキャッシュがあれば追加の get_post 往復を省く。
+const POST_CACHE_TTL_MS = 30_000;
 type PostCacheEntry = {
   promise: Promise<PostInfo | null>;
   settled: boolean;
+  fetchedAt: number;
   value?: PostInfo | null;
 };
 const postCache = new Map<string, PostCacheEntry>();
+
+function isFreshEntry(entry: PostCacheEntry | undefined): boolean {
+  return !!entry?.settled && Date.now() - entry.fetchedAt < POST_CACHE_TTL_MS;
+}
+
+function hasFreshPost(key: string | null | undefined): boolean {
+  return !!key && isFreshEntry(postCache.get(key));
+}
+
+function trimPostCache() {
+  while (postCache.size > 200) {
+    const first = postCache.keys().next().value;
+    if (first === undefined) break;
+    postCache.delete(first);
+  }
+}
+
+/** タイムライン等で既に取得した投稿をキャッシュに先入れする(引用・リポスト元の不要な再取得を防ぐ)。 */
+export function seedPostCache(posts: readonly PostInfo[]) {
+  const now = Date.now();
+  for (const p of posts) {
+    // 素のリポスト殻自体は埋め込み対象にならないためキャッシュ枠を消費しない。
+    if (p.repost_of && !p.body.trim() && p.atts.length === 0) continue;
+    const entry: PostCacheEntry = {
+      promise: Promise.resolve(p),
+      settled: true,
+      fetchedAt: now,
+      value: p,
+    };
+    postCache.delete(p.key);
+    postCache.set(p.key, entry);
+  }
+  trimPostCache();
+}
 
 function fetchPostEntry(key: string): PostCacheEntry {
   const entry: PostCacheEntry = {
     promise: getPost(key).catch(fallbackOnError("getPost", null)),
     settled: false,
+    fetchedAt: 0,
   };
   entry.promise.then((v) => {
     entry.settled = true;
+    entry.fetchedAt = Date.now();
     entry.value = v;
     // 見つからなかったものは次回取り直す(期限切れでないのに一時的な失敗を残さない)。
     if (v === null && postCache.get(key) === entry) postCache.delete(key);
   });
   postCache.delete(key);
   postCache.set(key, entry);
-  while (postCache.size > 200) {
-    const first = postCache.keys().next().value;
-    if (first === undefined) break;
-    postCache.delete(first);
-  }
+  trimPostCache();
   return entry;
 }
 
@@ -59,24 +93,34 @@ export function forgetPost(key: string) {
 export function clearPostCache() {
   postCache.clear();
 }
-export function usePost(key: string | null | undefined): PostInfo | null | undefined {
-  const [p, setP] = React.useState<PostInfo | null | undefined>(undefined);
+export function usePost(key: string | null | undefined, enabled = true): PostInfo | null | undefined {
+  const [p, setP] = React.useState<PostInfo | null | undefined>(() => {
+    if (!key) return null;
+    const prior = postCache.get(key);
+    return prior?.settled ? prior.value : undefined;
+  });
   React.useEffect(() => {
     if (!key) {
       setP(null);
       return;
     }
-    let alive = true;
     const prior = postCache.get(key);
-    // 進行中でなければ必ず再検証する。以前の値は描画を待たせないためのもので、
-    // 完了時に新しい PostInfo(反応数・削除状態を含む)へ置き換わる。
+    if (prior && isFreshEntry(prior)) {
+      setP(prior.value);
+      return;
+    }
+    if (!enabled) {
+      setP(prior?.settled ? prior.value : undefined);
+      return;
+    }
+    let alive = true;
     setP(prior?.settled ? prior.value : undefined);
     const entry = prior && !prior.settled ? prior : fetchPostEntry(key);
     entry.promise.then((v) => alive && setP(v));
     return () => {
       alive = false;
     };
-  }, [key]);
+  }, [key, enabled]);
   return p;
 }
 
@@ -332,20 +376,22 @@ function PollView({ post, onChanged }: { post: PostInfo; onChanged?: () => void 
 
 /** 引用・リポスト元を小さく出すカード。 */
 function EmbeddedPost({ postKey }: { postKey: string }) {
-  const p = usePost(postKey);
+  const { ref, inView } = useInView(hasFreshPost(postKey));
+  const p = usePost(postKey, inView);
   const navigate = useNavigate();
   if (p === undefined) {
-    return <div className="skeleton" style={{ height: 64, marginTop: 12, borderRadius: 16 }} />;
+    return <div ref={ref} className="skeleton" style={{ height: 64, marginTop: 12, borderRadius: 16 }} />;
   }
   if (p === null) {
     return (
-      <div style={{ marginTop: 12, padding: 12, border: "1px solid var(--border)", borderRadius: 16, color: "var(--text-secondary)", fontSize: 14 }}>
+      <div ref={ref} style={{ marginTop: 12, padding: 12, border: "1px solid var(--border)", borderRadius: 16, color: "var(--text-secondary)", fontSize: 14 }}>
         元の投稿を表示できません(削除されたか、期限切れか、ノードに見つかりません)
       </div>
     );
   }
   return (
     <div
+      ref={ref}
       role="link"
       tabIndex={0}
       onClick={(e) => {
@@ -487,10 +533,11 @@ function PopMenu({
 }
 
 function RepostItem({ post, onChanged }: { post: PostInfo; onChanged?: () => void }) {
-  const original = usePost(post.repost_of);
+  const { ref, inView } = useInView(hasFreshPost(post.repost_of));
+  const original = usePost(post.repost_of, inView);
   const navigate = useNavigate();
   return (
-    <div style={{ borderBottom: "1px solid var(--border)" }}>
+    <div ref={ref} style={{ borderBottom: "1px solid var(--border)" }}>
       <div
         style={{ display: "flex", alignItems: "center", gap: 8, padding: "8px 16px 0 44px", color: "var(--text-secondary)", fontSize: 13, fontWeight: 700 }}
       >

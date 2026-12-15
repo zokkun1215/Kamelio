@@ -700,11 +700,11 @@ pub struct AppData {
     pub mod_flag_threshold: u8,
     /// センシティブ(category 3)のみの投稿の表示方針("fold" / "show" / "hide")。
     pub mod_sensitive_mode: String,
-    /// ローカル ONNX 画像自動モデレーションを有効にするか(既定 true)。
+    /// ローカル ONNX 画像自動モデレーションを有効にするか(既定 false。2026-12 変更)。
     pub mod_image_safety_enabled: bool,
-    /// ローカル AI 判定で性的な画像(NSFW)を隠すか(既定 true)。
+    /// ローカル AI 判定を有効にしたとき、性的な画像(NSFW)を隠すか(既定 true)。
     pub mod_image_nsfw_enabled: bool,
-    /// ローカル AI 判定でグロテスク・衝撃的な画像(NSFL)を隠すか(既定 true)。
+    /// ローカル AI 判定を有効にしたとき、グロテスク・衝撃的な画像(NSFL)を隠すか(既定 true)。
     pub mod_image_nsfl_enabled: bool,
     /// PDQ 知覚ハッシュのブラックリスト照合を有効にするか(既定 true)。
     pub mod_pdq_enabled: bool,
@@ -855,7 +855,7 @@ impl AppData {
             own_mod_flags: Vec::new(),
             mod_flag_threshold: kamelio_client::moderation::ACCOUNT_FLAG_FOLD_THRESHOLD as u8,
             mod_sensitive_mode: "fold".into(),
-            mod_image_safety_enabled: true,
+            mod_image_safety_enabled: false,
             mod_image_nsfw_enabled: true,
             mod_image_nsfl_enabled: true,
             mod_pdq_enabled: true,
@@ -2050,7 +2050,9 @@ pub fn app_data_to_cbor(d: &AppData) -> zeroize::Zeroizing<Vec<u8>> {
         ),
         ("mfth", Value::Uint(d.mod_flag_threshold as u64)),
         ("msmd", Value::text(d.mod_sensitive_mode.clone())),
+        // 旧版とのダウングレード互換のため旧キー "mise" も書き、新版は "mis2" を読む。
         ("mise", Value::Uint(u64::from(d.mod_image_safety_enabled))),
+        ("mis2", Value::Uint(u64::from(d.mod_image_safety_enabled))),
         ("minw", Value::Uint(u64::from(d.mod_image_nsfw_enabled))),
         ("minl", Value::Uint(u64::from(d.mod_image_nsfl_enabled))),
         ("mpdq", Value::Uint(u64::from(d.mod_pdq_enabled))),
@@ -2692,7 +2694,10 @@ pub fn app_data_from_cbor(bytes: &[u8]) -> AppData {
         Some("hide") => "hide".into(),
         _ => "fold".into(),
     };
-    out.mod_image_safety_enabled = v.get_uint("mise").map(|n| n != 0).unwrap_or(true);
+    // AI 画像モデレーションは既定オフ。旧キー "mise" は旧版が既定オンを利用者の操作
+    // なしに書き込んでいたため、明示的な選択と区別できない(公開フォロー設定の pfg/pfr と
+    // 同じ扱い)。新キー "mis2" だけを見て、無ければオフとする。
+    out.mod_image_safety_enabled = v.get_uint("mis2").map(|n| n != 0).unwrap_or(false);
     out.mod_image_nsfw_enabled = v.get_uint("minw").map(|n| n != 0).unwrap_or(true);
     out.mod_image_nsfl_enabled = v.get_uint("minl").map(|n| n != 0).unwrap_or(true);
     out.mod_pdq_enabled = v.get_uint("mpdq").map(|n| n != 0).unwrap_or(true);
@@ -2857,7 +2862,9 @@ fn connect_node(state: &AppState, addr: &str) -> Result<BoxedNodeClient, String>
 
 const ROOT_VK_CACHE_CAP: usize = 512;
 const DEVICE_LIST_CACHE_CAP: usize = 256;
-const DEVICE_LIST_CACHE_TTL_SECS: u64 = 30;
+// 定期同期(30〜60 秒間隔)のたびに全著者の端末リストを取り直さないよう 5 分間保持する。
+// キャッシュに無い新端末からの投稿が来た場合は個別に取り直すため追随性は落ちない。
+const DEVICE_LIST_CACHE_TTL_SECS: u64 = 300;
 
 /// ルート検証鍵を取得する(セッション内キャッシュつき)。
 /// アカウント ID = SHA-256(ルート検証鍵) の自己証明なので、一度検証できた鍵は不変。
@@ -9363,6 +9370,19 @@ mod tests {
             .any(|a| is_own_node(a, &own)));
         // 自分のノードでなくても onion は実効ノードに入らない(手動 1 + 公式シード + 発見 1)。
         assert_eq!(effective_nodes(&d, &[]).len(), 2 + builtin_seeds().len());
+    }
+
+    #[test]
+    fn legacy_image_safety_default_true_migrates_to_off() {
+        use kamelio_cbor::Value;
+        // 旧版は既定オンを明示操作なしで "mise" に書いていたため、旧キーは無視して
+        // 新キー "mis2" が無ければオフにする。
+        let legacy = kamelio_cbor::encode(&Value::map(vec![("mise", Value::Uint(1))])).unwrap();
+        assert!(!app_data_from_cbor(&legacy).mod_image_safety_enabled);
+        let on = kamelio_cbor::encode(&Value::map(vec![("mis2", Value::Uint(1))])).unwrap();
+        assert!(app_data_from_cbor(&on).mod_image_safety_enabled);
+        let off = kamelio_cbor::encode(&Value::map(vec![("mis2", Value::Uint(0))])).unwrap();
+        assert!(!app_data_from_cbor(&off).mod_image_safety_enabled);
     }
 
     #[test]

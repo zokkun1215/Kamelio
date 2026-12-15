@@ -104,7 +104,7 @@ async function getPolicyState(): Promise<CachedPolicyState> {
       getModerationPolicy().catch((): ModerationPolicyInfo => ({
         account_threshold: 2,
         sensitive_mode: "fold",
-        image_safety_enabled: true,
+        image_safety_enabled: false,
         image_nsfw_enabled: true,
         image_nsfl_enabled: true,
         pdq_enabled: true,

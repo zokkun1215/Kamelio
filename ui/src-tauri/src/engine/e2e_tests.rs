@@ -920,6 +920,7 @@ fn e2e_public_timeline() {
         .expect("連絡先でなくても見える");
     assert_eq!(seen.body, "みんなに見せる投稿");
     assert_eq!(seen.key, first_key);
+    assert_eq!(seen.author_name, "Alice", "バッチ取得したプロフィールの表示名が入る");
     // 詳細画面から引ける(一時保持に入っている)。
     assert!(b
         .state
@@ -4261,17 +4262,17 @@ fn e2e_pdq_mod_list_subscription_and_policy_persistence() {
     let hashes2 = moderation::list_blocked_pdq_hashes_core(&viewer.state);
     assert_eq!(hashes2, vec![pdq_b_hex]);
 
-    // 画像自動モデレーションのポリシー設定が CBOR 往復で保持される。
+    // 画像自動モデレーションのポリシー設定が CBOR 往復で保持される(既定はオフ)。
     let mut d = AppData::new();
-    assert!(d.mod_image_safety_enabled);
+    assert!(!d.mod_image_safety_enabled);
     assert!(d.mod_pdq_enabled);
     assert_eq!(d.mod_pdq_threshold, 31);
-    d.mod_image_safety_enabled = false;
+    d.mod_image_safety_enabled = true;
     d.mod_pdq_enabled = true;
     d.mod_pdq_threshold = 24;
     let raw = app_data_to_cbor(&d);
     let decoded = app_data_from_cbor(&raw);
-    assert!(!decoded.mod_image_safety_enabled);
+    assert!(decoded.mod_image_safety_enabled);
     assert!(decoded.mod_pdq_enabled);
     assert_eq!(decoded.mod_pdq_threshold, 24);
 }
@@ -4491,7 +4492,7 @@ fn e2e_device_link_transfers_full_dm_history_settings_and_modlists_chunked() {
             seq: 5,
             targets: vec![("pdq".into(), sub_pdq_hex.clone())],
         });
-        d.mod_image_safety_enabled = false;
+        d.mod_image_safety_enabled = true;
         d.mod_pdq_enabled = true;
         d.mod_pdq_threshold = 24;
         d.muted_words.push("spoiler".into());
@@ -4538,7 +4539,7 @@ fn e2e_device_link_transfers_full_dm_history_settings_and_modlists_chunked() {
         assert_eq!(d.contacts.len(), 1);
         assert_eq!(d.contacts[0].account_hex, peer_hex);
         assert_eq!(d.mod_list_subscriptions, vec![curator_hex]);
-        assert!(!d.mod_image_safety_enabled);
+        assert!(d.mod_image_safety_enabled);
         assert!(d.mod_pdq_enabled);
         assert_eq!(d.mod_pdq_threshold, 24);
         assert_eq!(d.muted_words, vec!["spoiler".to_string()]);

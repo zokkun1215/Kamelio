@@ -58,6 +58,9 @@ struct AppState {
     media_cache: Mutex<std::collections::VecDeque<(String, engine::media::MediaBlob)>>,
     /// ネットワークから直接取った投稿(ユーザーページ・返信先など)の一時キャッシュ。
     foreign_posts: Mutex<std::collections::VecDeque<engine::CachedPost>>,
+    /// 「みんなの投稿」で署名検証済み(LISTED_VISIBILITY)の投稿キャッシュ(56 バイトキー → (挿入順, CachedPost))。
+    /// 投稿オブジェクトは不変なので、再取得・ML-DSA 署名検証を繰り返さない(引退端末の連番制限は毎回照合)。
+    listed_post_cache: Mutex<std::collections::HashMap<[u8; 56], (u64, engine::CachedPost)>>,
     /// 端末リンク(新しい端末の側)の進行中の状態。
     link_join: Mutex<Option<engine::devices::JoinState>>,
     /// 端末リンク(既存の端末の側)の進行中の状態。
@@ -109,6 +112,7 @@ impl AppState {
             vault_dir,
             media_cache: Mutex::new(std::collections::VecDeque::new()),
             foreign_posts: Mutex::new(std::collections::VecDeque::new()),
+            listed_post_cache: Mutex::new(std::collections::HashMap::new()),
             link_join: Mutex::new(None),
             link_accept: Mutex::new(None),
             root_vk_cache: Mutex::new(std::collections::HashMap::new()),
@@ -143,6 +147,9 @@ fn clear_session_caches(state: &AppState) {
     }
     if let Ok(mut f) = state.foreign_posts.lock() {
         f.clear();
+    }
+    if let Ok(mut l) = state.listed_post_cache.lock() {
+        l.clear();
     }
     if let Ok(mut a) = state.link_accept.lock() {
         *a = None;

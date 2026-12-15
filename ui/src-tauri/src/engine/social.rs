@@ -4967,36 +4967,94 @@ fn recent_page_core(
                 .map(|(k, t)| format!("{t}.{}@{src_addr}", hex_encode(k)))
         })
         .flatten();
-    let mut lists: HashMap<[u8; 32], Option<kamelio_core::objects::DeviceList>> = HashMap::new();
+    const LISTED_POST_CACHE_CAP: usize = 512;
+    static LISTED_POST_CACHE_SEQ: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(1);
     let mut posts: Vec<CachedPost> = Vec::new();
     let t_now = now();
-    // 投稿オブジェクトはまとめて取る(1 件ずつではページの件数だけ往復が増える)。
+    // すでにこのセッション内で署名検証済み(LISTED_VISIBILITY)の投稿は再取得・再検証しない。
+    // (端末リストの有効期限・引退端末の連番制限だけは毎回照合する)
+    let cached_listed: HashMap<[u8; 56], CachedPost> = state
+        .listed_post_cache
+        .lock()
+        .map(|cache| {
+            keys.iter()
+                .filter_map(|(k, _)| {
+                    let arr: [u8; 56] = k.as_slice().try_into().ok()?;
+                    cache.get(&arr).map(|(_, p)| (arr, p.clone()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    // 未キャッシュの投稿オブジェクトだけをまとめて取る(1 件ずつではページの件数だけ往復が増える)。
     // 検証は取ってからローカルで行うので、まとめ取りでも担保は変わらない。
     let post_keys: Vec<Vec<u8>> = keys
         .iter()
-        .filter(|(k, _)| k.len() == 56 && !blocked.contains(&hex_encode(&k[..32])))
+        .filter(|(k, _)| {
+            k.len() == 56
+                && !blocked.contains(&hex_encode(&k[..32]))
+                && !cached_listed.contains_key(k.as_slice())
+        })
         .map(|(k, _)| k.clone())
         .collect();
-    let (raw, incomplete) = conns.fetch_posts_raw_batch(&post_keys);
+    // 投稿者の端末リストもまとめて取る(以前は著者ごとに 2 往復ずつ直列に取っていた)。
+    let author_hexes: Vec<String> = {
+        let mut seen = HashSet::new();
+        keys.iter()
+            .filter_map(|(k, _)| {
+                if k.len() != 56 {
+                    return None;
+                }
+                let author_hex = hex_encode(&k[..32]);
+                (!blocked.contains(&author_hex) && seen.insert(author_hex.clone())).then_some(author_hex)
+            })
+            .collect()
+    };
+    let prefetched_lists = super::timeline::prefetch_device_lists_batch(
+        state,
+        &mut conns,
+        &author_hexes,
+        t_now,
+    );
+    let (raw, incomplete) = if post_keys.is_empty() {
+        (HashMap::new(), false)
+    } else {
+        conns.fetch_posts_raw_batch(&post_keys)
+    };
+    let mut newly_verified: Vec<([u8; 56], CachedPost)> = Vec::new();
     for (key, _) in &keys {
-        if key.len() != 56 {
+        let Ok(key_arr) = <[u8; 56]>::try_from(key.as_slice()) else {
             continue;
-        }
+        };
         let mut author = [0u8; 32];
-        author.copy_from_slice(&key[..32]);
+        author.copy_from_slice(&key_arr[0..32]);
         let mut device = [0u8; 16];
-        device.copy_from_slice(&key[32..48]);
+        device.copy_from_slice(&key_arr[32..48]);
         let mut seq = [0u8; 8];
-        seq.copy_from_slice(&key[48..]);
+        seq.copy_from_slice(&key_arr[48..]);
         let seq = u64::from_be_bytes(seq);
-        if blocked.contains(&hex_encode(&author)) {
+        let author_hex = hex_encode(&author);
+        if blocked.contains(&author_hex) {
             continue;
         }
-        let list = lists
-            .entry(author)
-            .or_insert_with(|| device_vk_for(state, &mut conns, &author, Some(&device)));
-        let Some(list) = list.as_ref().filter(|l| t_now < l.expires_at) else {
+        let Some(list) = prefetched_lists
+            .get(&author_hex)
+            .filter(|l| t_now < l.expires_at)
+            .cloned()
+        else {
             continue;
+        };
+        // キャッシュ済みの端末リストがこの端末を知らない場合(短期キャッシュの間に
+        // 端末が追加された)だけ、その著者を個別に取り直す。
+        let list = if list.devices.iter().any(|d| d.device_id == device)
+            || list.retired_devices.iter().any(|r| r.device_id == device)
+        {
+            list
+        } else {
+            match device_vk_for(state, &mut conns, &author, Some(&device)) {
+                Some(l) if t_now < l.expires_at => l,
+                _ => continue,
+            }
         };
         let (vk_bytes, max_seq) = if let Some(entry) = list.devices.iter().find(|d| d.device_id == device) {
             (&entry.verify_key, None)
@@ -5005,38 +5063,47 @@ fn recent_page_core(
         } else {
             continue;
         };
-        let Ok(vk) = HybridVerifyingKey::from_bytes(vk_bytes) else {
-            continue;
+        let p = if let Some(cached) = cached_listed.get(&key_arr) {
+            if max_seq.is_some_and(|m| cached.device_sequence >= m) {
+                continue;
+            }
+            cached.clone()
+        } else {
+            let Ok(vk) = HybridVerifyingKey::from_bytes(vk_bytes) else {
+                continue;
+            };
+            // 投稿者自身が掲載を選んだものだけを表示する(ノードが他の投稿を混ぜても出さない)。
+            // 引退済み端末は解除前の許可連番未満のみ表示する。
+            let check = |b: &[u8]| -> Option<SignedObject<PublicPost>> {
+                let obj = SignedObject::<PublicPost>::decode_envelope(b).ok()?;
+                obj.verify(&vk).ok()?;
+                (obj.payload.author_id == author
+                    && obj.payload.device_id == device
+                    && obj.payload.visibility == kamelio_delivery::recent::LISTED_VISIBILITY
+                    && max_seq.is_none_or(|m| obj.payload.device_sequence < m))
+                    .then_some(obj)
+            };
+            // まとめ取りした候補を順に検証する。全部検証に落ちた(どこかのノードに
+            // ごみを置かれている)ときだけ、従来の 1 件ずつの経路で他のノードも当たる。
+            let mut obj = raw
+                .get(key)
+                .and_then(|cands| cands.iter().find_map(|b| check(b)));
+            // 候補が全部ごみだったときに加え、まとめ取りが incomplete(ノードの途切れ・
+            // バジェット省略)でそもそも候補が無かったときも、従来の経路で確かめる
+            // (このページに限られるので往復は有界)。
+            if obj.is_none() && (raw.contains_key(key) || incomplete) {
+                obj = conns.fetch_post(key, &check).ok().flatten();
+            }
+            let Some(obj) = obj else {
+                continue;
+            };
+            if !key_matches(seq, &obj.payload) {
+                continue;
+            }
+            let p = to_cached(seq, &obj.payload);
+            newly_verified.push((key_arr, p.clone()));
+            p
         };
-        // 投稿者自身が掲載を選んだものだけを表示する(ノードが他の投稿を混ぜても出さない)。
-        // 引退済み端末は解除前の許可連番未満のみ表示する。
-        let check = |b: &[u8]| -> Option<SignedObject<PublicPost>> {
-            let obj = SignedObject::<PublicPost>::decode_envelope(b).ok()?;
-            obj.verify(&vk).ok()?;
-            (obj.payload.author_id == author
-                && obj.payload.device_id == device
-                && obj.payload.visibility == kamelio_delivery::recent::LISTED_VISIBILITY
-                && max_seq.is_none_or(|m| obj.payload.device_sequence < m))
-                .then_some(obj)
-        };
-        // まとめ取りした候補を順に検証する。全部検証に落ちた(どこかのノードに
-        // ごみを置かれている)ときだけ、従来の 1 件ずつの経路で他のノードも当たる。
-        let mut obj = raw
-            .get(key)
-            .and_then(|cands| cands.iter().find_map(|b| check(b)));
-        // 候補が全部ごみだったときに加え、まとめ取りが incomplete(ノードの途切れ・
-        // バジェット省略)でそもそも候補が無かったときも、従来の経路で確かめる
-        // (このページに限られるので往復は有界)。
-        if obj.is_none() && (raw.contains_key(key) || incomplete) {
-            obj = conns.fetch_post(key, &check).ok().flatten();
-        }
-        let Some(obj) = obj else {
-            continue;
-        };
-        if !key_matches(seq, &obj.payload) {
-            continue;
-        }
-        let p = to_cached(seq, &obj.payload);
         if !is_reaction_only(&p)
             && !posts
                 .iter()
@@ -5045,15 +5112,36 @@ fn recent_page_core(
             posts.push(p);
         }
     }
+    if !newly_verified.is_empty() {
+        if let Ok(mut cache) = state.listed_post_cache.lock() {
+            // ロック・アカウント切替と競合して前セッションの投稿を残さないよう、ロック内で再確認する。
+            if scope.is_current(state) {
+                for (k, p) in newly_verified {
+                    if cache.len() >= LISTED_POST_CACHE_CAP && !cache.contains_key(&k) {
+                        // 著者由来の時刻(v.at)ではなく単調増加する挿入順で追い出す(未来時刻による占拠を防ぐ)。
+                        if let Some(oldest) =
+                            cache.iter().min_by_key(|(_, (seq, _))| *seq).map(|(ok, _)| *ok)
+                        {
+                            cache.remove(&oldest);
+                        }
+                    }
+                    let seq =
+                        LISTED_POST_CACHE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    cache.insert(k, (seq, p));
+                }
+            }
+        }
+    }
     // 連絡先でない投稿者の表示名(ルート鍵で検証したプロフィール。1 ページで上限つき)。
     let contacts: HashSet<String> = state
         .app_data
         .lock()
         .map(|d| d.contacts.iter().map(|c| c.account_hex.clone()).collect())
         .unwrap_or_default();
+    let mut lookup_targets: Vec<(String, AccountId)> = Vec::new();
     let mut looked: HashSet<String> = HashSet::new();
     for p in &posts {
-        if looked.len() >= MAX_NAME_LOOKUPS {
+        if lookup_targets.len() >= MAX_NAME_LOOKUPS {
             break;
         }
         if p.author_hex == self_hex
@@ -5064,7 +5152,45 @@ fn recent_page_core(
             continue;
         }
         if let Some(acc) = hex_to_account(&p.author_hex) {
-            let _ = fetch_display(state, &mut conns, &acc, &scope);
+            lookup_targets.push((p.author_hex.clone(), acc));
+        }
+    }
+    if !lookup_targets.is_empty() {
+        let accounts: Vec<AccountId> = lookup_targets.iter().map(|(_, a)| *a).collect();
+        let roots = super::timeline::fetch_root_keys_batch(state, &mut conns, &accounts);
+        let profile_keys: Vec<Vec<u8>> = accounts.iter().map(|a| a.to_vec()).collect();
+        let (profiles, profiles_incomplete) = conns.fetch_objects_verified(
+            kamelio_net::protocol::objkind::PROFILE,
+            &profile_keys,
+            &|key, bytes| {
+                let account = <[u8; 32]>::try_from(key).ok()?;
+                let root_vk = roots.get(&account)?;
+                let signed: SignedObject<kamelio_core::objects::Profile> =
+                    SignedObject::decode_envelope(bytes).ok()?;
+                signed.verify(root_vk).ok()?;
+                if signed.payload.account != account {
+                    return None;
+                }
+                Some(signed.payload)
+            },
+        );
+        for (author_hex, account) in lookup_targets {
+            match profiles.get(account.as_slice()) {
+                Some(p) => {
+                    let name: String = p.display_name.chars().take(MAX_PROFILE_CHARS).collect();
+                    let avatar = p
+                        .avatar_ref
+                        .clone()
+                        .filter(|r| media::is_image_ref(r))
+                        .unwrap_or_default();
+                    remember_display_for_viewer(state, &scope, &author_hex, &name, &avatar);
+                }
+                // 一時障害や予算省略(profiles_incomplete)、またはルート鍵未取得時は空名を負キャッシュしない。
+                None if !profiles_incomplete && roots.contains_key(&account) => {
+                    remember_display_for_viewer(state, &scope, &author_hex, "", "");
+                }
+                None => {}
+            }
         }
     }
     // ネットワーク待ちの間に世代が変わっていたら結果を捨てる。書くときは世代確認・

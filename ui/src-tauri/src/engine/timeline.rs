@@ -383,6 +383,122 @@ fn mod_flag_verify_failure_is_permanent(
     )
 }
 
+/// ある著者について、既に検証済み・不正確定として取り直さない ModFlag キー。
+fn mod_flag_skip_keys(state: &AppState, author_hex: &str, list_version: u64) -> HashSet<Vec<u8>> {
+    let mut skip_keys: HashSet<Vec<u8>> = HashSet::new();
+    if let Ok(d) = state.app_data.lock() {
+        for f in d.mod_flags.iter().filter(|f| f.author_hex == author_hex) {
+            if let Some(key) = hex_decode(&f.key) {
+                if key.len() == kamelio_client::moderation::MOD_FLAG_KEY_LEN {
+                    skip_keys.insert(key);
+                }
+            }
+        }
+    }
+    if let Ok(bad) = state.mod_flag_bad_keys.lock() {
+        skip_keys.extend(bad.iter().cloned());
+    }
+    // 端末リスト文脈の失敗は、この端末リスト版の間だけ再検証しない。
+    // 端末が追加・失効されて版が進めば skip 対象から外れ、1 回だけ確かめ直す。
+    if let Ok(bad) = state.mod_flag_context_bad_keys.lock() {
+        skip_keys.extend(
+            bad.iter()
+                .filter(|(_, version)| **version == list_version)
+                .map(|(key, _)| key.clone()),
+        );
+    }
+    skip_keys
+}
+
+/// 全著者分の ModFlag キー一覧を `list_objects_multi` でまとめて確認し、
+/// 新しいキーがあり得る著者だけを返す。0 件の著者が多い通常時は、著者ごとに
+/// 1 往復していた問い合わせをノードあたり 1 回にまとめる。
+/// 古いノード(`NodeError`)や形の合わない応答では None を返し、従来の経路に任せる。
+fn batch_mod_flag_authors(
+    state: &AppState,
+    conns: &mut NodeConns,
+    authors: &[String],
+    setups: &HashMap<String, AuthorSetup>,
+    skips: &HashMap<String, HashSet<Vec<u8>>>,
+) -> Option<HashSet<String>> {
+    use kamelio_net::protocol::{MAX_MULTI_PER_PREFIX, MAX_MULTI_PREFIXES};
+    let eligible: Vec<(&String, &AuthorSetup)> = authors
+        .iter()
+        .filter_map(|a| setups.get(a).map(|s| (a, s)))
+        .collect();
+    if eligible.is_empty() {
+        return Some(HashSet::new());
+    }
+    let mut need: HashSet<String> = HashSet::new();
+    let mut answered_nodes = 0usize;
+    for i in 0..conns.addrs.len() {
+        if answered_nodes >= 2 {
+            break;
+        }
+        let addr = conns.addrs[i].clone();
+        let node_bad: Option<HashSet<Vec<u8>>> = state
+            .mod_flag_node_bad_keys
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&addr).cloned());
+        let mut node_answered = false;
+        let mut node_failed = false;
+        for chunk in eligible.chunks(MAX_MULTI_PREFIXES) {
+            let Some(c) = conns.get(i) else {
+                node_failed = true;
+                break;
+            };
+            let items: Vec<(Vec<u8>, Option<Vec<u8>>)> = chunk
+                .iter()
+                .map(|(_, setup)| (setup.account.to_vec(), None))
+                .collect();
+            let results = match c.list_objects_multi(kamelio_net::protocol::objkind::MOD_FLAG, &items) {
+                Ok(r) => r,
+                Err(kamelio_net::client::NetError::NodeError(_)) => return None,
+                Err(_) => {
+                    conns.mark_failed(i);
+                    node_failed = true;
+                    break;
+                }
+            };
+            if results.len() != chunk.len() {
+                return None;
+            }
+            node_answered = true;
+            for ((author_hex, _), keys) in chunk.iter().zip(results) {
+                if keys.is_empty() {
+                    continue;
+                }
+                // 上限いっぱい返った著者は続きがあるかもしれないので従来経路で確かめる。
+                if keys.len() >= MAX_MULTI_PER_PREFIX {
+                    need.insert((*author_hex).to_string());
+                    continue;
+                }
+                let skip = skips.get(*author_hex);
+                let has_new = keys.iter().any(|(k, _)| {
+                    !skip.is_some_and(|s| s.contains(k))
+                        && !node_bad.as_ref().is_some_and(|b| b.contains(k))
+                });
+                if has_new {
+                    need.insert((*author_hex).to_string());
+                }
+            }
+        }
+        if node_failed {
+            if node_answered {
+                // 一部チャンクだけ確認して残りを落とすとフラグを取りこぼす。従来経路に任せる。
+                return None;
+            }
+            // 最初のチャンクで繋がらなかっただけのノードはスキップして次のノードを当たる。
+            continue;
+        }
+        if node_answered {
+            answered_nodes += 1;
+        }
+    }
+    (answered_nodes > 0).then_some(need)
+}
+
 /// フェーズ C2: 直接フォロー中の著者が公開した ModFlag を取り、端末リストで署名検証する。
 /// フラグ自体は不変なので、ここで確かめたものは以後の表示判定に使える。
 ///
@@ -402,38 +518,29 @@ fn prefetch_mod_flags(
 
     let mut out: HashMap<String, Vec<StoredModFlag>> = HashMap::new();
     let mut round_budget = kamelio_client::moderation::ModFlagFetchBudget::for_round();
+    let mut skips: HashMap<String, HashSet<Vec<u8>>> = HashMap::new();
+    for author_hex in authors {
+        if let Some(setup) = setups.get(author_hex) {
+            skips.insert(
+                author_hex.clone(),
+                mod_flag_skip_keys(state, author_hex, setup.list.version),
+            );
+        }
+    }
+    let batch_need = batch_mod_flag_authors(state, conns, authors, setups, &skips);
     for author_hex in authors {
         if round_budget.exhausted() {
             break;
         }
+        if let Some(need) = &batch_need {
+            if !need.contains(author_hex) {
+                continue;
+            }
+        }
         let Some(setup) = setups.get(author_hex) else {
             continue;
         };
-
-        // 既に検証して保持している鍵と、内容から一意に不正と確定した鍵は取り直さない。
-        // 端末リスト文脈の失敗はここに入れない(更新後に再検証する)。
-        let mut skip_keys: HashSet<Vec<u8>> = HashSet::new();
-        if let Ok(d) = state.app_data.lock() {
-            for f in d.mod_flags.iter().filter(|f| f.author_hex == *author_hex) {
-                if let Some(key) = hex_decode(&f.key) {
-                    if key.len() == kamelio_client::moderation::MOD_FLAG_KEY_LEN {
-                        skip_keys.insert(key);
-                    }
-                }
-            }
-        }
-        if let Ok(bad) = state.mod_flag_bad_keys.lock() {
-            skip_keys.extend(bad.iter().cloned());
-        }
-        // 端末リスト文脈の失敗は、この端末リスト版の間だけ再検証しない。
-        // 端末が追加・失効されて版が進めば skip 対象から外れ、1 回だけ確かめ直す。
-        if let Ok(bad) = state.mod_flag_context_bad_keys.lock() {
-            skip_keys.extend(
-                bad.iter()
-                    .filter(|(_, version)| **version == setup.list.version)
-                    .map(|(key, _)| key.clone()),
-            );
-        }
+        let mut skip_keys: HashSet<Vec<u8>> = skips.get(author_hex).cloned().unwrap_or_default();
 
         let mut account_budget = kamelio_client::moderation::ModFlagFetchBudget::for_account();
         let mut objects: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
@@ -613,6 +720,58 @@ fn prefetch_mod_flags(
     out
 }
 
+/// ルート鍵(自己証明: key_id がアカウント ID に一致するものだけ)をバッチ取得する。
+/// 既にキャッシュ済みの分はネットワークに出ない。返り値は要求した全アカウントのうち
+/// 検証できたもの(キャッシュ済みを含む)。
+pub(super) fn fetch_root_keys_batch(
+    state: &AppState,
+    conns: &mut NodeConns,
+    accounts: &[AccountId],
+) -> HashMap<AccountId, HybridVerifyingKey> {
+    let mut out: HashMap<AccountId, HybridVerifyingKey> = HashMap::new();
+    let mut missing: Vec<AccountId> = Vec::new();
+    for account in accounts {
+        let cached = state.root_vk_cache.lock().ok().and_then(|c| c.get(account).cloned());
+        if let Some(vk) = cached {
+            out.insert(*account, vk);
+        } else if !missing.contains(account) {
+            missing.push(*account);
+        }
+    }
+    if missing.is_empty() {
+        return out;
+    }
+    let keys: Vec<Vec<u8>> = missing.iter().map(|a| a.to_vec()).collect();
+    let (roots, _inc) = conns.fetch_objects_verified(
+        kamelio_net::protocol::objkind::ROOT_KEY,
+        &keys,
+        &|key, bytes| {
+            let account = <[u8; 32]>::try_from(key).ok()?;
+            match HybridVerifyingKey::from_bytes(bytes) {
+                Ok(vk) if vk.key_id() == account => Some(vk),
+                _ => None,
+            }
+        },
+    );
+    if let Ok(mut cache) = state.root_vk_cache.lock() {
+        for (k, vk) in &roots {
+            let Ok(acc) = <[u8; 32]>::try_from(k.as_slice()) else {
+                continue;
+            };
+            if cache.len() >= ROOT_VK_CACHE_CAP && !cache.contains_key(&acc) {
+                cache.clear();
+            }
+            cache.insert(acc, vk.clone());
+        }
+    }
+    for (k, vk) in roots {
+        if let Ok(acc) = <[u8; 32]>::try_from(k.as_slice()) {
+            out.insert(acc, vk);
+        }
+    }
+    out
+}
+
 /// フェーズ A: 端末リストの一括取得。
 ///
 /// キャッシュに載っていない著者について、ルート鍵・端末リストをバッチ取得し、
@@ -641,37 +800,16 @@ fn prefetch_device_lists(
     if missing.is_empty() {
         return out;
     }
+    let accounts: Vec<AccountId> = missing.iter().map(|(_, a)| *a).collect();
+    // ルート鍵は端末リストより長生きする自己証明キャッシュ。足りない分だけ取りに行く。
+    let roots = fetch_root_keys_batch(state, conns, &accounts);
     let keys: Vec<Vec<u8>> = missing.iter().map(|(_, a)| a.to_vec()).collect();
-    // ルート鍵(自己証明: key_id がアカウント ID に一致するものだけ)。
-    let (roots, _inc) = conns.fetch_objects_verified(
-        kamelio_net::protocol::objkind::ROOT_KEY,
-        &keys,
-        &|key, bytes| {
-            let account = <[u8; 32]>::try_from(key).ok()?;
-            match HybridVerifyingKey::from_bytes(bytes) {
-                Ok(vk) if vk.key_id() == account => Some(vk),
-                _ => None,
-            }
-        },
-    );
-    // キャッシュにも入れておく(端末リスト以外の経路でも使う)。
-    if let Ok(mut cache) = state.root_vk_cache.lock() {
-        for (k, vk) in &roots {
-            let Ok(acc) = <[u8; 32]>::try_from(k.as_slice()) else {
-                continue;
-            };
-            if cache.len() >= ROOT_VK_CACHE_CAP && !cache.contains_key(&acc) {
-                cache.clear();
-            }
-            cache.insert(acc, vk.clone());
-        }
-    }
     // 端末リスト(ルート鍵で署名検証)。
     let root_of = |key: &[u8]| -> Option<HybridVerifyingKey> {
-        if let Some(vk) = roots.get(key) {
+        let acc = <[u8; 32]>::try_from(key).ok()?;
+        if let Some(vk) = roots.get(&acc) {
             return Some(vk.clone());
         }
-        let acc = <[u8; 32]>::try_from(key).ok()?;
         state.root_vk_cache.lock().ok()?.get(&acc).cloned()
     };
     let (lists, _inc2) = conns.fetch_objects_verified(
@@ -703,7 +841,7 @@ fn prefetch_device_lists(
         {
             continue;
         }
-        let Some(root_vk) = roots.get(&key).cloned().or_else(|| root_of(&key)) else {
+        let Some(root_vk) = roots.get(account).cloned().or_else(|| root_of(&key)) else {
             continue;
         };
         // 期限切れの端末リストの端末の新しい投稿は受け付けない(FeedVerifier と同じ方針。
@@ -727,6 +865,20 @@ fn prefetch_device_lists(
         insert_setup(&mut out, author_hex, *account, list.clone(), root_vk);
     }
     out
+}
+
+/// 端末リストのバッチ取得(タイムライン以外の「みんなの投稿」などから使う)。
+/// 検証・キャッシュ・巻き戻しゲートは `prefetch_device_lists` と同じ。
+pub(super) fn prefetch_device_lists_batch(
+    state: &AppState,
+    conns: &mut NodeConns,
+    authors: &[String],
+    now: u64,
+) -> HashMap<String, DeviceList> {
+    prefetch_device_lists(state, conns, authors, now)
+        .into_iter()
+        .map(|(author, setup)| (author, setup.list))
+        .collect()
 }
 
 fn insert_setup(

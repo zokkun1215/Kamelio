@@ -146,7 +146,7 @@ function ModerationSettings() {
   const [policy, setPolicy] = React.useState<ModerationPolicyInfo>({
     account_threshold: 2,
     sensitive_mode: "fold",
-    image_safety_enabled: true,
+    image_safety_enabled: false,
     image_nsfw_enabled: true,
     image_nsfl_enabled: true,
     pdq_enabled: true,
@@ -279,7 +279,7 @@ function ModerationSettings() {
           <span>
             AI による不適切画像の自動判定
             <span style={{ display: "block", fontSize: 12, color: "var(--text-secondary)" }}>
-              端末内の AI で性的・グロテスクな画像を検出し、上の表示設定に従って扱います
+              既定ではオフです。オンにすると端末内の AI で性的・グロテスクな画像を検出し、上の表示設定に従って扱います
             </span>
           </span>
           <Toggle

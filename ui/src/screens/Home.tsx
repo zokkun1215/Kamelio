@@ -1,6 +1,6 @@
 import React from "react";
 import { ScreenHeader } from "../components/ScreenHeader";
-import { PostCard } from "../components/PostCard";
+import { PostCard, seedPostCache } from "../components/PostCard";
 import { Avatar } from "../components/Avatar";
 import { Icon } from "../components/Icon";
 import { Button } from "../components/Button";
@@ -72,6 +72,7 @@ export function HomeScreen() {
     return req
       .then((r) => {
         if (!isLatest()) return;
+        seedPostCache(r.posts);
         if (want === "public" && extendedRef.current) {
           setPosts((p) => {
             const have = new Set((p ?? []).map((x) => x.key));
@@ -173,6 +174,7 @@ export function HomeScreen() {
     try {
       const r = await fetchPublicTimeline(next);
       if (!stillActive()) return;
+      seedPostCache(r.posts);
       extendedRef.current = true;
       setPosts((p) => {
         const have = new Set((p ?? []).map((x) => x.key));

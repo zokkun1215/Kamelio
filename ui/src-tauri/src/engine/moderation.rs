@@ -727,7 +727,7 @@ pub fn get_moderation_policy(state: tauri::State<AppState>) -> ModerationPolicyI
         .unwrap_or(ModerationPolicyInfo {
             account_threshold: kamelio_client::moderation::ACCOUNT_FLAG_FOLD_THRESHOLD as u8,
             sensitive_mode: "fold".into(),
-            image_safety_enabled: true,
+            image_safety_enabled: false,
             image_nsfw_enabled: true,
             image_nsfl_enabled: true,
             pdq_enabled: true,
