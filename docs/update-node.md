@@ -10,6 +10,37 @@
 
 ---
 
+## 署名済みビルド済みバイナリで更新する（コミュニティノード・高速更新向け）
+
+`v*` タグのリリース時に GitHub Actions（`.github/workflows/release-node.yml`）が
+Linux `x86_64` / `aarch64` のビルド済みバイナリと `minisign` 署名付きチェックサムを
+GitHub Releases へ公開します。サーバー側で Rust をビルドする必要がなく、数秒で安全に更新できます。
+
+### 1 コマンドで手動更新
+```sh
+sudo bash deploy/update-node-bin.sh          # 最新リリースを検証して更新（最新なら何もしない）
+sudo bash deploy/update-node-bin.sh --check  # 更新があるか確認するだけ
+```
+
+- `kamelio-node --verify-minisig` が内蔵の公式公開鍵で `kamelio-node-SHA256SUMS.txt.minisig` を検証し、さらに `sha256sum` でバイナリの改ざんが無いことを確かめます。
+- 署名が無い・不正な場合は即座に中止し、入れ替え後にサービスが起動しなかった場合は自動で `.prev` へロールバックします。
+
+### 定期自動更新（systemd timer・任意）
+プロトコル更新時に放置で追従させたい場合は、6 時間ごと（最大 30 分のランダム遅延付き）に自動確認・更新するタイマーを有効にできます：
+
+```sh
+sudo install -m755 deploy/update-node-bin.sh /usr/local/bin/kamelio-node-update
+sudo cp deploy/kamelio-node-update.service deploy/kamelio-node-update.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now kamelio-node-update.timer
+```
+
+> **リリース担当者向け**: GitHub Actions で自動署名を有効にするには、リポジトリの Secrets に
+> `TAURI_SIGNING_PRIVATE_KEY`（`~/.kamelio/kamelio.updater.key` の中身）と
+> `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` を登録してください（デスクトップ自動更新と同じ鍵を使えます）。
+
+---
+
 ## 手元のスクリプトで更新する(おすすめ)
 
 手元のマシンの `ui` フォルダーで、次のどれか 1 つを実行します。SSH でサーバーに入る必要は

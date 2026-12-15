@@ -77,6 +77,24 @@ export async function getAccountId(): Promise<string | null> {
   return mock.me.account;
 }
 
+/** OS 起動時の自動スタート(最小化起動)が有効かどうか(デスクトップ版のみ)。 */
+export async function getAutostart(): Promise<boolean> {
+  if (runtime() === "desktop") return invoke<boolean>("get_autostart");
+  return false;
+}
+
+/** OS 起動時の自動スタート(最小化起動)を切り替える(デスクトップ版のみ)。 */
+export async function setAutostart(enabled: boolean): Promise<boolean> {
+  if (runtime() === "desktop") return invoke<boolean>("set_autostart", { enabled });
+  return false;
+}
+
+/** 起動時またはロック中に届いた `kamelio://` ディープリンクを取り出す。 */
+export async function takePendingDeepLink(): Promise<string | null> {
+  if (runtime() === "desktop") return invoke<string | null>("take_pending_deep_link");
+  return null;
+}
+
 /// リカバリーフレーズをテキストファイルに書き出す。作成中以外はパスワードが必要。
 export async function exportRecoveryPhrase(path: string, password?: string): Promise<void> {
   if (inTauri()) await invoke("export_recovery_phrase", { path, password: password ?? null });
@@ -1277,11 +1295,14 @@ export interface Badges {
   /** 未読のある DM・グループ会話の数。 */
   dm: number;
   groups: number;
+  /** ウィンドウタイトル用の重複を除いた未読合計。 */
+  total: number;
 }
 
 export async function getBadges(): Promise<Badges> {
   if (inTauri()) return invoke<Badges>("get_badges");
-  return { notifications: mock.notifications.filter((n) => n.unread).length, dm: 0, groups: 0 };
+  const notifications = mock.notifications.filter((n) => n.unread).length;
+  return { notifications, dm: 0, groups: 0, total: notifications };
 }
 
 // ---------------------------------------------------------------------------

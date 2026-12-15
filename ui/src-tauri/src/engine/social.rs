@@ -1357,7 +1357,7 @@ fn publish_post_with_impl(
         device,
         seq,
         bytes: post_bytes.clone(),
-        expires: now + 30 * 86400,
+        expires: now + 60 * 86400,
     };
     let (via_tor, direct): (Vec<String>, Vec<String>) =
         nodes.into_iter().partition(|a| routes_via_tor(state, a));
@@ -1532,7 +1532,7 @@ pub(crate) fn flush_pending_posts(state: &AppState) {
                 device: k.device,
                 seq: k.key_seq,
                 bytes: p.bytes.clone(),
-                expires: now + 30 * 86400,
+                expires: now + 60 * 86400,
             };
             let mut placed = distribute_to(state, &direct, &job);
             if placed == 0 {
@@ -4612,6 +4612,34 @@ pub struct Badges {
     /// 未読のある DM・グループ会話の数。
     pub dm: usize,
     pub groups: usize,
+    /// ウィンドウタイトル・バッジ合計用の重複を除いた未読数。
+    /// `notifications` は DM・グループ発言の通知も含むため、それらを除いて
+    /// 会話の未読数(`dm` / `groups`)と足し直した値。
+    pub total: usize,
+}
+
+fn count_badges(
+    d: &AppData,
+    self_hex: &str,
+    group_ids: &[String],
+) -> (usize, usize, usize, usize) {
+    let unread: Vec<&Notif> = d
+        .notifications
+        .iter()
+        .filter(|n| n.at > d.notif_seen_at && notif_visible(d, n))
+        .collect();
+    let notifications = unread.len();
+    let non_message = unread
+        .iter()
+        .filter(|n| !matches!(n.kind.as_str(), "dm" | "group_message"))
+        .count();
+    let dm = unread_dm_count(d);
+    let groups = group_ids
+        .iter()
+        .filter(|g| !d.pending_group_invites.iter().any(|p| p.group_hex == **g))
+        .filter(|g| group_has_unread(d, g, self_hex))
+        .count();
+    (notifications, dm, groups, non_message + dm + groups)
 }
 
 #[tauri::command]
@@ -4626,28 +4654,16 @@ pub fn get_badges(state: tauri::State<AppState>) -> Badges {
         ))
     });
     let (self_hex, group_ids) = ids.unwrap_or_default();
-    let (notifications, dm, groups) = state
+    let (notifications, dm, groups, total) = state
         .app_data
         .lock()
-        .map(|d| {
-            let notifications = d
-                .notifications
-                .iter()
-                .filter(|n| n.at > d.notif_seen_at && notif_visible(&d, n))
-                .count();
-            let dm = unread_dm_count(&d);
-            let groups = group_ids
-                .iter()
-                .filter(|g| !d.pending_group_invites.iter().any(|p| p.group_hex == **g))
-                .filter(|g| group_has_unread(&d, g, &self_hex))
-                .count();
-            (notifications, dm, groups)
-        })
-        .unwrap_or((0, 0, 0));
+        .map(|d| count_badges(&d, &self_hex, &group_ids))
+        .unwrap_or((0, 0, 0, 0));
     Badges {
         notifications,
         dm,
         groups,
+        total,
     }
 }
 
@@ -6534,4 +6550,28 @@ mod tests {
         );
     }
 
+    /// タイトル用の合計は DM/グループ発言の通知を二重に数えない。
+    #[test]
+    fn badge_total_excludes_message_notifications_from_general_count() {
+        let mut d = AppData::new();
+        d.notif_seen_at = 50;
+        let n = |id: &str, kind: &str, at: u64| Notif {
+            id: id.into(),
+            kind: kind.into(),
+            actor_hex: "aa".repeat(32),
+            post_key: String::new(),
+            text: String::new(),
+            at,
+            event_at: 0,
+        };
+        d.notifications.push(n("like:1", "like", 100));
+        d.notifications.push(n("follow:aa", "follow", 100));
+        d.notifications.push(n("dm:bb", "dm", 100));
+        d.notifications.push(n("gmsg:cc", "group_message", 100));
+        d.notifications.push(n("old", "like", 10));
+        let (notifications, dm, groups, total) =
+            count_badges(&d, &"11".repeat(32), &[]);
+        assert_eq!((notifications, dm, groups), (4, 0, 0));
+        assert_eq!(total, 2, "メッセージ通知は会話の未読数と重複させない");
+    }
 }

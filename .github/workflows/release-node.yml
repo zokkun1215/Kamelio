@@ -1,0 +1,111 @@
+name: Build kamelio-node Binaries
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "GitHub Release tag (e.g. v0.2.10; leave empty to only upload workflow artifacts)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build-node:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install cross-compilation toolchain and minisign
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross minisign
+
+      - name: Setup Rust (x86_64 + aarch64)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu,aarch64-unknown-linux-gnu
+
+      - name: Cache Cargo dependencies
+        uses: swatinem/rust-cache@v2
+
+      - name: Determine release version
+        id: ver
+        run: |
+          if [ -n "${{ inputs.tag }}" ]; then
+            TAG="${{ inputs.tag }}"
+          elif [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            TAG="${{ github.ref_name }}"
+          else
+            TAG="dev-${GITHUB_SHA::7}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Build kamelio-node (linux x86_64 & aarch64)
+        env:
+          KAMELIO_BUILD_VERSION: ${{ steps.ver.outputs.tag }}
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: |
+          cargo build --release -p kamelio-node --target x86_64-unknown-linux-gnu
+          cargo build --release -p kamelio-node --target aarch64-unknown-linux-gnu
+
+      - name: Package tarballs and generate SHA256SUMS
+        env:
+          TAG: ${{ steps.ver.outputs.tag }}
+        run: |
+          mkdir -p dist-node
+          tar -C target/x86_64-unknown-linux-gnu/release -czf "dist-node/kamelio-node-${TAG}-linux-x86_64.tar.gz" kamelio-node
+          tar -C target/aarch64-unknown-linux-gnu/release -czf "dist-node/kamelio-node-${TAG}-linux-aarch64.tar.gz" kamelio-node
+          (cd dist-node && sha256sum kamelio-node-*.tar.gz > kamelio-node-SHA256SUMS.txt)
+          cat dist-node/kamelio-node-SHA256SUMS.txt
+
+      - name: Sign SHA256SUMS with minisign (when signing secret is configured)
+        if: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+        env:
+          TAG: ${{ steps.ver.outputs.tag }}
+          SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          SIGNING_PW: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          KEY_FILE="$(mktemp)"
+          trap 'rm -f "$KEY_FILE"' EXIT
+          chmod 600 "$KEY_FILE"
+          # Tauri の秘密鍵は平文の minisign 鍵またはそれを base64 化したもの。どちらも受け付ける。
+          if printf '%s' "$SIGNING_KEY" | grep -q "untrusted comment:"; then
+            printf '%s\n' "$SIGNING_KEY" > "$KEY_FILE"
+          else
+            printf '%s' "$SIGNING_KEY" | tr -d '\r\n' | base64 -d > "$KEY_FILE"
+          fi
+          printf '%s\n' "$SIGNING_PW" | minisign -S -s "$KEY_FILE" \
+            -m dist-node/kamelio-node-SHA256SUMS.txt \
+            -x dist-node/kamelio-node-SHA256SUMS.txt.minisig \
+            -t "release:${TAG}"
+          # 生成した署名を今ビルドしたバイナリ自身で自己検証する。
+          ./target/x86_64-unknown-linux-gnu/release/kamelio-node \
+            --verify-minisig dist-node/kamelio-node-SHA256SUMS.txt dist-node/kamelio-node-SHA256SUMS.txt.minisig
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: kamelio-node-binaries
+          path: dist-node/*
+          if-no-files-found: error
+
+      - name: Attach to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.ver.outputs.tag }}
+        run: |
+          shopt -s nullglob
+          FILES=(dist-node/*)
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "${FILES[@]}" --clobber
+          else
+            gh release create "$RELEASE_TAG" "${FILES[@]}" --title "kamelio $RELEASE_TAG" --generate-notes
+          fi

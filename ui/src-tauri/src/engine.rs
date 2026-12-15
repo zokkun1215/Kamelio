@@ -3441,7 +3441,7 @@ pub(crate) fn publish_identity_with(
         )
     };
 
-    let expires = now + 30 * 86400;
+    let expires = now + 60 * 86400;
     // 署名済みオブジェクトとメールボックス登録情報をクライアントロック下で 1 回だけ作成し、
     // ネットワーク送信中は client ロックを持たない(他コマンドをブロックせず署名も重複させない)。
     let avatar_ref = (!avatar.is_empty()).then(|| avatar.clone());
@@ -3657,16 +3657,16 @@ pub fn get_publish_status(state: tauri::State<AppState>) -> PublishStatus {
         })
 }
 
-/// 端末リストの署名上の有効期限。ノードの保管期限(30 日)と同じにする。
-/// プロフィール・バンドルもノード上で 30 日で消えるので、これより短くすると
+/// 端末リストの署名上の有効期限。ノードの保管期限(60 日)と同じにする。
+/// プロフィール・バンドルもノード上で 60 日で消えるので、これより短くすると
 /// 「しばらくアプリを開いていない相手に DM できない」期間が無意味に延びる。
 /// 公開中は 3 日ごとに出し直すので、失効(削除済み端末)の反映もこの周期で進む。
-const DEVICE_LIST_TTL_SECS: u64 = 30 * 86400;
+const DEVICE_LIST_TTL_SECS: u64 = 60 * 86400;
 
-/// 識別情報の再公開間隔。端末リストの署名有効期限・ノードの保管期限(30 日)より
+/// 識別情報の再公開間隔。端末リストの署名有効期限・ノードの保管期限(60 日)より
 /// 十分短くし、数日アプリを開かなくても切れないようにする。
 const IDENTITY_REFRESH_SECS: u64 = 3 * 86400;
-/// 自分の投稿の期限延長の間隔(ノードの保管期限 30 日に対して)。
+/// 自分の投稿の期限延長の間隔(ノードの保管期限 60 日に対して)。
 const POST_REFRESH_SECS: u64 = 7 * 86400;
 /// 自動再公開の失敗時に、次に試すまでの最短間隔(ポーリングごとの再試行を防ぐ)。
 const REPUBLISH_RETRY_SECS: u64 = 600;
@@ -4003,7 +4003,7 @@ fn refresh_own_posts_impl(
         cursor
     };
     let lowest = top.saturating_sub(MAX_REFRESH_POSTS.saturating_sub(1));
-    let expires = now() + 30 * 86400;
+    let expires = now() + 60 * 86400;
     // 削除した投稿のキー連番(投稿は置き直さない。代わりに削除の印を置き直す — 削除の
     // 時点でつながらなかったノードにも、元の投稿の代わりに印が届くように)。
     let deleted_seqs: std::collections::HashSet<u64> = deleted
@@ -5475,6 +5475,11 @@ pub(crate) const OS_NOTIF_MAX_EVENT_AGE_SECS: u64 = 24 * 3600;
 /// 追いつき同期やバーストで OS の通知が連発するのを防ぐ。
 pub(crate) const OS_NOTIF_DIGEST_THRESHOLD: usize = 4;
 
+/// Vault アンロック直後の追いつき同期中は OS 通知を出さない猶予時間(秒)。
+/// 起動直後はアプリが目の前で開いており、過去の未読・反応が複数回のポーリングに分かれて
+/// 滝のように OS 通知へ流れ出るのを防ぐ(アプリ内の通知一覧・未読バッジには通常どおり入る)。
+pub(crate) const OS_NOTIF_STARTUP_QUIET_SECS: u64 = 45;
+
 /// まとめて届いた通知を種類ごとの件数で 1 件に集約する。
 fn digest_os_notification(d: &AppData, items: &[Notif]) -> OsNotification {
     let label = |kind: &str| match kind {
@@ -5552,6 +5557,10 @@ pub(crate) fn drain_os_notifications(state: &AppState) -> Vec<OsNotification> {
         return Vec::new();
     }
     let now_ts = now();
+    let unlocked_at = state.unlocked_at.load(std::sync::atomic::Ordering::Relaxed);
+    if unlocked_at > 0 && now_ts.saturating_sub(unlocked_at) < OS_NOTIF_STARTUP_QUIET_SECS {
+        return Vec::new();
+    }
     let visible: Vec<Notif> = queued
         .iter()
         .filter(|n| social::notif_visible(&d, n))
@@ -7241,7 +7250,7 @@ fn refresh_bundle_if_consumed(state: &AppState) -> Result<(), String> {
         (gen, nodes, epoch)
     };
     let now = now();
-    let expires = now + 30 * 86400;
+    let expires = now + 60 * 86400;
     let (bundle_key, bundle_bytes) = with_same_client(state, gen, |c| {
         let b = c
             .issue_bundle(epoch, now, expires)
@@ -7929,7 +7938,7 @@ fn advance_feed(
                 // 新しいうちに欠落を越えると、遅れて置かれた間の投稿は二度と読めず
                 // (カーソルは戻らない)、反応の端末間収束がそこで永久に失われる。
                 // 新しいうちは欠落を配布途中とみなし、この端末の取り込みをここで止めて
-                // 次回に回す。期限切れ(30 日)や配布断念(7 日)で確実に永久な欠落だけを
+                // 次回に回す。期限切れ(60 日)や配布断念(7 日)で確実に永久な欠落だけを
                 // 越える。永久の欠落でも停滞はこの時間で頭打ちになり、他の端末の
                 // 取り込みは止まらない。
                 //

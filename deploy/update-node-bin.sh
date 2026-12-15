@@ -1,0 +1,147 @@
+#!/usr/bin/env bash
+# kamelio-node を GitHub Releases の署名済みビルド済みバイナリで素早く更新する。
+# Rust ビルド不要・数秒で完了し、minisign 署名＋SHA-256 検証＋起動失敗時の自動ロールバック付き。
+#
+# 使い方:
+#   sudo bash deploy/update-node-bin.sh                  # 最新版を確認し、新しければ更新
+#   sudo bash deploy/update-node-bin.sh --check          # 更新があるか確認するだけ
+#   sudo bash deploy/update-node-bin.sh --version v0.2.10 # 指定バージョンへ更新
+#
+# 自動更新(systemd timer)を有効にする場合:
+#   sudo install -m755 deploy/update-node-bin.sh /usr/local/bin/kamelio-node-update
+#   sudo cp deploy/kamelio-node-update.service deploy/kamelio-node-update.timer /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now kamelio-node-update.timer
+set -euo pipefail
+
+BIN="${KAMELIO_NODE_BIN:-/usr/local/bin/kamelio-node}"
+SERVICE="${KAMELIO_NODE_SERVICE:-kamelio-node}"
+REPO="${KAMELIO_NODE_REPO:-zokkun1215/Kamelio}"
+PUBKEY="${KAMELIO_NODE_PUBKEY:-}"
+CHECK_ONLY=0
+TARGET_TAG=""
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --check) CHECK_ONLY=1; shift ;;
+    --version) TARGET_TAG="${2:?--version requires a tag (e.g. v0.2.10)}"; shift 2 ;;
+    --pubkey) PUBKEY="${2:?--pubkey requires a minisign public key}"; shift 2 ;;
+    --repo) REPO="${2:?--repo requires owner/repo}"; shift 2 ;;
+    -h|--help)
+      sed -n '2,15p' "$0"
+      exit 0
+      ;;
+    *)
+      echo "update-node-bin: unknown option: $1" >&2
+      exit 2
+      ;;
+  esac
+done
+
+case "$(uname -m)" in
+  x86_64|amd64) ARCH="x86_64" ;;
+  aarch64|arm64) ARCH="aarch64" ;;
+  *)
+    echo "update-node-bin: unsupported architecture: $(uname -m)" >&2
+    exit 1
+    ;;
+esac
+
+if [[ -z "$TARGET_TAG" ]]; then
+  API_URL="https://api.github.com/repos/${REPO}/releases/latest"
+  TARGET_TAG="$(curl -fsSL --connect-timeout 10 --max-time 30 "$API_URL" \
+    | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)"
+  if [[ -z "$TARGET_TAG" ]]; then
+    echo "update-node-bin: could not determine latest release tag from $API_URL" >&2
+    exit 1
+  fi
+fi
+
+if ! [[ "$TARGET_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+  echo "update-node-bin: invalid release tag: $TARGET_TAG" >&2
+  exit 1
+fi
+
+CURRENT_VER="none"
+if [[ -x "$BIN" ]]; then
+  CURRENT_VER="$("$BIN" --version 2>/dev/null | awk '{print $2}' || echo "unknown")"
+fi
+
+if [[ "$CURRENT_VER" == "$TARGET_TAG" ]]; then
+  echo "kamelio-node is already up to date ($CURRENT_VER)"
+  exit 0
+fi
+
+echo "kamelio-node update available: ${CURRENT_VER} -> ${TARGET_TAG} (${ARCH})"
+if [[ "$CHECK_ONLY" -eq 1 ]]; then
+  exit 0
+fi
+
+if [[ $EUID -ne 0 ]]; then
+  echo "update-node-bin: please run with sudo (needed to install $BIN and restart $SERVICE)" >&2
+  exit 1
+fi
+
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+
+BASE_URL="https://github.com/${REPO}/releases/download/${TARGET_TAG}"
+TARBALL="kamelio-node-${TARGET_TAG}-linux-${ARCH}.tar.gz"
+SUMS="kamelio-node-SHA256SUMS.txt"
+SIG="${SUMS}.minisig"
+
+echo "== 1. ダウンロード (${TARGET_TAG}, ${ARCH})"
+curl -fsSL --connect-timeout 15 --max-time 120 -o "$TMP/$TARBALL" "${BASE_URL}/${TARBALL}"
+curl -fsSL --connect-timeout 15 --max-time 30  -o "$TMP/$SUMS"    "${BASE_URL}/${SUMS}"
+curl -fsSL --connect-timeout 15 --max-time 30  -o "$TMP/$SIG"     "${BASE_URL}/${SIG}"
+
+echo "== 2. minisign 署名の検証"
+# 既存の kamelio-node に内蔵された検証器(公式公開鍵内蔵)を優先使用し、
+# 旧バイナリで未対応の場合のみシステムの minisign コマンドにフォールバックする。
+VERIFY_ARGS=(--verify-minisig "$TMP/$SUMS" "$TMP/$SIG")
+if [[ -n "$PUBKEY" ]]; then
+  VERIFY_ARGS+=(--pubkey "$PUBKEY")
+fi
+if [[ -x "$BIN" ]] && "$BIN" "${VERIFY_ARGS[@]}"; then
+  :
+elif command -v minisign >/dev/null 2>&1; then
+  PUB="${PUBKEY:-RWQ/ciu+PVjooVPy1WwApKXwIlDm9wX2cZ+2h8aJ78LCWkhTjWcmuPHm}"
+  minisign -V -P "$PUB" -m "$TMP/$SUMS" -x "$TMP/$SIG"
+else
+  echo "update-node-bin: cannot verify minisign signature (upgrade once from source or install minisign)" >&2
+  exit 1
+fi
+
+echo "== 3. SHA-256 チェックサムの検証"
+(cd "$TMP" && grep -F "  ${TARBALL}" "$SUMS" | sha256sum -c -)
+
+echo "== 4. 展開と入れ替え"
+tar -xzf "$TMP/$TARBALL" -C "$TMP" kamelio-node
+chmod 755 "$TMP/kamelio-node"
+# 新バイナリ自身のバージョンと署名検証が通ることも念のため確認
+"$TMP/kamelio-node" --version
+"$TMP/kamelio-node" "${VERIFY_ARGS[@]}"
+
+if [[ -f "$BIN" ]]; then
+  cp -p "$BIN" "${BIN}.prev"
+fi
+install -m755 "$TMP/kamelio-node" "$BIN"
+
+if systemctl list-unit-files "${SERVICE}.service" >/dev/null 2>&1; then
+  echo "== 5. サービス再起動と稼働確認(10 秒)"
+  systemctl restart "$SERVICE"
+  sleep 10
+  if systemctl is-active --quiet "$SERVICE"; then
+    echo "kamelio-node updated successfully: ${CURRENT_VER} -> ${TARGET_TAG}"
+  else
+    echo "update-node-bin: $SERVICE failed to stay active; rolling back" >&2
+    journalctl -u "$SERVICE" -n 30 --no-pager >&2 || true
+    if [[ -f "${BIN}.prev" ]]; then
+      install -m755 "${BIN}.prev" "$BIN"
+      systemctl restart "$SERVICE" || true
+    fi
+    exit 1
+  fi
+else
+  echo "kamelio-node binary updated: ${CURRENT_VER} -> ${TARGET_TAG} (no systemd service found)"
+fi

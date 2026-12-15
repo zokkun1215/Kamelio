@@ -35,6 +35,8 @@
 //! 注意: これは v1 の clearnet TCP トランスポート実装であり、ネットワーク層の
 //! メタデータ(IP アドレス)は保護されない。onion(Tor)公開は廃止した(2026-12)。
 
+mod minisig;
+
 use kamelio_delivery::MailboxNode;
 use kamelio_net::{NodeClient, NodeServer};
 use std::sync::{Arc, Mutex};
@@ -189,6 +191,50 @@ fn main() {
     let mut positional_taken = false;
     while let Some(a) = args.next() {
         match a.as_str() {
+            "--version" | "-V" => {
+                let ver = option_env!("KAMELIO_BUILD_VERSION")
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(env!("CARGO_PKG_VERSION"));
+                println!("kamelio-node {ver}");
+                return;
+            }
+            "--verify-minisig" => {
+                let file_path = required_value("--verify-minisig", "<file> <sig-file>", &mut args);
+                let sig_path = required_value("--verify-minisig", "<sig-file>", &mut args);
+                let mut pubkey = minisig::OFFICIAL_MINISIGN_PUBKEY.to_string();
+                while let Some(opt) = args.next() {
+                    if opt == "--pubkey" {
+                        pubkey = required_value("--pubkey", "a minisign public key", &mut args);
+                    } else {
+                        eprintln!("kamelio-node: unknown option for --verify-minisig: {opt}");
+                        std::process::exit(2);
+                    }
+                }
+                let msg = match std::fs::read(&file_path) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        eprintln!("kamelio-node: cannot read {file_path}: {e}");
+                        std::process::exit(1);
+                    }
+                };
+                let sig = match std::fs::read_to_string(&sig_path) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("kamelio-node: cannot read {sig_path}: {e}");
+                        std::process::exit(1);
+                    }
+                };
+                match minisig::verify_minisig(&pubkey, &msg, &sig) {
+                    Ok(comment) => {
+                        println!("OK: {comment}");
+                        return;
+                    }
+                    Err(e) => {
+                        eprintln!("kamelio-node: minisign verification FAILED: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
             "--seed" => {
                 let v = required_value("--seed", "a host:port", &mut args);
                 seeds.push(v);

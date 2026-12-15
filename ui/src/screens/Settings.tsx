@@ -53,6 +53,7 @@ import { getMutes, muteAccount, muteThread, setMutedWords,
   switchAccount,
   unblockAccount,
   verificationCode,
+  getAutostart,
   getOwnModList,
   getModerationPolicy,
   listModListSubscriptions,
@@ -60,6 +61,7 @@ import { getMutes, muteAccount, muteThread, setMutedWords,
   modListAddTarget,
   modListRemoveTarget,
   retractModFlag,
+  setAutostart,
   setModerationPolicy,
   subscribeModList,
   syncModListsNow,
@@ -643,9 +645,25 @@ export function SettingsScreen() {
   // OS レベルの通知(既定でオン)と本文の露出。
   const [notifyOs, setNotifyOsState] = React.useState(true);
   const [notifyBody, setNotifyBodyState] = React.useState(true);
+  const [autostart, setAutostartState] = React.useState(false);
+  const [autostartBusy, setAutostartBusy] = React.useState(false);
+  const [autostartReady, setAutostartReady] = React.useState(false);
   React.useEffect(() => {
     getNotifyOs().then(setNotifyOsState).catch(logFailure("getNotifyOs"));
     getNotifyBody().then(setNotifyBodyState).catch(logFailure("getNotifyBody"));
+    if (runtime() !== "desktop") return;
+    let alive = true;
+    getAutostart()
+      .then((v) => {
+        if (alive) setAutostartState(v);
+      })
+      .catch(logFailure("getAutostart"))
+      .finally(() => {
+        if (alive) setAutostartReady(true);
+      });
+    return () => {
+      alive = false;
+    };
   }, []);
   const toggleNotifyOs = async (next: boolean) => {
     setNotifyOsState(next);
@@ -1029,6 +1047,34 @@ export function SettingsScreen() {
         </Button>
       </Section>
 
+      {runtime() === "desktop" && (
+        <Section icon="devices" title="デスクトップ起動">
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
+            <div>
+              <div style={{ fontSize: 15, fontWeight: 700 }}>OS 起動時に自動で起動する</div>
+              <div style={muted}>
+                PC にログインしたとき、トレイに最小化した状態で kamelio を自動起動します。
+              </div>
+            </div>
+            <Toggle
+              checked={autostart}
+              disabled={autostartBusy || !autostartReady}
+              label="OS 起動時に自動で起動する"
+              onChange={(next) => {
+                setAutostartBusy(true);
+                void setAutostart(next)
+                  .then((actual) => {
+                    setAutostartState(actual);
+                    showToast(actual ? "OS 起動時の自動起動を有効にしました" : "OS 起動時の自動起動をオフにしました");
+                  })
+                  .catch((e) => showToast(friendlyError(e)))
+                  .finally(() => setAutostartBusy(false));
+              }}
+            />
+          </div>
+        </Section>
+      )}
+
       {(runtime() === "desktop" || runtime() === "android") && (
         <Section icon="refresh" title="アプリの更新">
           <p style={muted}>
@@ -1204,7 +1250,7 @@ export function SettingsScreen() {
           <p style={muted}>
             オンにすると、これからの投稿と返信が、ホームの「みんな」のタブで、あなたをフォローしていない人にも
             表示されます(いいね・リポストは載りません)。切り替えはこれからの投稿にだけ効き、すでに載った
-            投稿は期限(30 日)まで残ります。オフにしても、アカウント ID を知っている人は投稿を読めます。
+            投稿は期限(60 日)まで残ります。オフにしても、アカウント ID を知っている人は投稿を読めます。
           </p>
         </div>
         <div style={{ marginTop: 20, borderTop: "1px solid var(--border)", paddingTop: 16 }}>

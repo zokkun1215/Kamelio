@@ -21,8 +21,8 @@ pub(crate) const MAX_MEDIA_BYTES: usize = 12 * 1024 * 1024;
 const MAX_PIECES: usize = MAX_MEDIA_BYTES / PIECE_LEN + 4;
 /// アップロード先のノード数の上限。
 const MAX_UPLOAD_NODES: usize = 4;
-/// 断片の保管期限(ノードの上限 90 日より短く、投稿と同じ 30 日)。
-const MEDIA_TTL_SECS: u64 = 30 * 86400;
+/// 断片の保管期限(ノードの上限 90 日より短く、投稿と同じ 60 日)。
+const MEDIA_TTL_SECS: u64 = 60 * 86400;
 /// 復号済み画像の手元キャッシュの上限(バイト、data URL の文字数)。
 const MAX_CACHE_BYTES: usize = 48 * 1024 * 1024;
 

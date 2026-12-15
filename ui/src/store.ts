@@ -68,6 +68,8 @@ interface UiState {
   /** 未読のある DM・グループ会話の数。 */
   unreadDm: number;
   unreadGroups: number;
+  /** ウィンドウタイトル用の重複を除いた未読合計。 */
+  unreadTotal: number;
 
   /** 画面遷移の初回表示を即座に出すためのメモリ内キャッシュ(ロック時に破棄)。 */
   cachedTimeline: PostInfo[] | null;
@@ -133,7 +135,12 @@ export const useUiStore = create<UiState>((set) => ({
     try {
       const b = await getBadges();
       if (gen === sessionGen) {
-        set({ unreadNotifications: b.notifications, unreadDm: b.dm, unreadGroups: b.groups });
+        set({
+          unreadNotifications: b.notifications,
+          unreadDm: b.dm,
+          unreadGroups: b.groups,
+          unreadTotal: b.total,
+        });
       }
     } catch (e) {
       // 取得できなければ前の値のまま。
@@ -151,6 +158,7 @@ export const useUiStore = create<UiState>((set) => ({
   setHomeTab: (tab) => set({ homeTab: tab }),
   unreadDm: 0,
   unreadGroups: 0,
+  unreadTotal: 0,
 
   cachedTimeline: null,
   setCachedTimeline: (posts) => set({ cachedTimeline: posts }),
@@ -185,6 +193,7 @@ export const useUiStore = create<UiState>((set) => ({
       homeTab: "following",
       unreadDm: 0,
       unreadGroups: 0,
+      unreadTotal: 0,
       me: null,
       unreadNotifications: 0,
       cachedTimeline: null,

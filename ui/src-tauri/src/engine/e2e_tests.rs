@@ -2414,6 +2414,26 @@ fn e2e_os_notifications_suppress_stale_and_coalesce_bursts() {
         "kind ごとの件数を載せる: {}",
         digested[0].body
     );
+
+    // アンロック直後の猶予中は OS 通知を出さない(取り出したキューも残さない)。
+    a.state
+        .unlocked_at
+        .store(now_ts, std::sync::atomic::Ordering::Relaxed);
+    queue(&a.state, vec![notif("quiet", "follow", now_ts)]);
+    assert!(drain_os_notifications(&a.state).is_empty());
+    a.state.unlocked_at.store(
+        now_ts.saturating_sub(crate::engine::OS_NOTIF_STARTUP_QUIET_SECS + 1),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    assert!(
+        drain_os_notifications(&a.state).is_empty(),
+        "猶予中に捨てた通知は後から出ない"
+    );
+    queue(&a.state, vec![notif("after-quiet", "follow", now_ts)]);
+    assert_eq!(drain_os_notifications(&a.state).len(), 1);
+    a.state
+        .unlocked_at
+        .store(0, std::sync::atomic::Ordering::Relaxed);
 }
 
 

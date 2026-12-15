@@ -85,6 +85,10 @@ struct AppState {
     os_notifs: Mutex<Vec<engine::Notif>>,
     /// OS 通知化済みのアプリ内通知(同じ通知の更新は id・時刻・本文の組で区別する)。
     os_notif_seen: Mutex<Vec<(String, u64, String)>>,
+    /// 最後に Vault をアンロックした UNIX 秒(起動直後の追いつき同期で OS 通知が連発するのを抑止する)。
+    unlocked_at: std::sync::atomic::AtomicU64,
+    /// 起動時またはロック中に受け取った `kamelio://` ディープリンク(アンロック後にフロントが取得して遷移する)。
+    pending_deep_link: Mutex<Option<String>>,
 }
 
 /// 検証用の分離モード(デスクトップ: 環境変数 `KAMELIO_DATA_DIR`、ブラウザ版: 配信元
@@ -123,6 +127,8 @@ impl AppState {
             mod_flag_context_bad_keys: Mutex::new(std::collections::HashMap::new()),
             os_notifs: Mutex::new(Vec::new()),
             os_notif_seen: Mutex::new(Vec::new()),
+            unlocked_at: std::sync::atomic::AtomicU64::new(0),
+            pending_deep_link: Mutex::new(None),
         }
     }
 }
@@ -192,6 +198,17 @@ fn clear_session_caches(state: &AppState) {
         engine::extras::forget_identities(&viewer_hex);
         engine::clear_pending_reads_for_viewer(&viewer_hex);
     }
+    // OS 通知の待ち行列と表示済み記録には復号済み本文の抜粋が残りうる。
+    // ロック・アカウント切り替えで破棄し、起動猶予タイマーも戻す。
+    if let Ok(mut q) = state.os_notifs.lock() {
+        q.clear();
+    }
+    if let Ok(mut seen) = state.os_notif_seen.lock() {
+        seen.clear();
+    }
+    state
+        .unlocked_at
+        .store(0, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// アクティブな Vault のパスを返す。
@@ -592,6 +609,44 @@ fn abandon_onboarding(state: tauri::State<AppState>) {
     }
 }
 
+/// OS 起動時の自動スタート(最小化起動)が有効かどうか。
+#[tauri::command]
+fn get_autostart() -> bool {
+    #[cfg(all(not(kamelio_web), not(any(target_os = "android", target_os = "ios"))))]
+    {
+        crate::desktop_os::get_autostart()
+    }
+    #[cfg(any(kamelio_web, target_os = "android", target_os = "ios"))]
+    {
+        false
+    }
+}
+
+/// OS 起動時の自動スタート(最小化起動)を切り替える。
+#[tauri::command]
+fn set_autostart(enabled: bool) -> Result<bool, String> {
+    #[cfg(all(not(kamelio_web), not(any(target_os = "android", target_os = "ios"))))]
+    {
+        crate::desktop_os::set_autostart(enabled)?;
+        Ok(crate::desktop_os::get_autostart())
+    }
+    #[cfg(any(kamelio_web, target_os = "android", target_os = "ios"))]
+    {
+        let _ = enabled;
+        Err("autostart not supported".into())
+    }
+}
+
+/// 保留中の `kamelio://` ディープリンクを取り出す(1 回だけ返す)。
+#[tauri::command]
+fn take_pending_deep_link(state: tauri::State<AppState>) -> Option<String> {
+    state
+        .pending_deep_link
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.take())
+}
+
 /// 自分のアカウント ID(16 進)。ロック中はエラー。
 #[tauri::command(async)]
 fn get_account_id(state: tauri::State<AppState>) -> Result<String, String> {
@@ -773,7 +828,24 @@ fn open_and_install_locked(
     *state.entropy.lock().map_err(|_| "lock poisoned")? = Some(entropy);
     *state.password.lock().map_err(|_| "lock poisoned")? = Some(password);
     *state.vault_key.lock().map_err(|_| "lock poisoned")? = Some(vault_key);
+    // アンロック時点で既に Vault に保存されている通知は OS 通知済みとしてマークし、
+    // 起動直後の追いつき同期で OS 通知が滝のように連発するのを防ぐ。
+    let initial_seen: Vec<(String, u64, String)> = app_data
+        .notifications
+        .iter()
+        .skip(app_data.notifications.len().saturating_sub(512))
+        .map(|n| (n.id.clone(), n.at, n.text.clone()))
+        .collect();
     *state.app_data.lock().map_err(|_| "lock poisoned")? = app_data;
+    if let Ok(mut q) = state.os_notifs.lock() {
+        q.clear();
+    }
+    if let Ok(mut seen) = state.os_notif_seen.lock() {
+        *seen = initial_seen;
+    }
+    state
+        .unlocked_at
+        .store(now(), std::sync::atomic::Ordering::Relaxed);
     Ok(())
 }
 

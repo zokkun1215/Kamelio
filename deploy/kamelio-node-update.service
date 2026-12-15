@@ -1,0 +1,10 @@
+[Unit]
+Description=Update kamelio-node from signed GitHub Release binaries
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/kamelio-node-update
+Nice=10
+IOSchedulingClass=best-effort

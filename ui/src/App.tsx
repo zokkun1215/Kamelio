@@ -1,8 +1,8 @@
 import React from "react";
-import { Routes, Route, Navigate } from "react-router-dom";
+import { Routes, Route, Navigate, useNavigate } from "react-router-dom";
 import { AppLayout } from "./components/AppLayout";
 import { useUiStore } from "./store";
-import { getLockMins, getNotifyOs, getStatus, lockApp, runtime } from "./backend";
+import { getLockMins, getNotifyOs, getStatus, isInviteLink, lockApp, runtime, takePendingDeepLink } from "./backend";
 import { listenEngineEvent, resetWebAppStorage } from "./transport";
 import { friendlyError, logFailure } from "./format";
 import { clearMediaCache } from "./components/Media";
@@ -47,12 +47,49 @@ async function desktopNotifyAllowed(): Promise<boolean> {
   return desktopNotifyPermission;
 }
 
+const OS_NOTIF_BURST_WINDOW_MS = 15_000;
+const OS_NOTIF_BURST_MAX = 2;
+const osNotifSentTimes: number[] = [];
+
 async function showOsNotifications(items: OsNotification[]): Promise<void> {
+  // アプリのウィンドウが手前でアクティブなときは OS 通知を出さない
+  // (起動直後や閲覧中に画面上で通知が連発するのを防ぐ)。
+  if (document.visibilityState === "visible" && document.hasFocus()) {
+    return;
+  }
   const nowMs = Date.now();
+  while (osNotifSentTimes.length > 0 && nowMs - osNotifSentTimes[0] > OS_NOTIF_BURST_WINDOW_MS) {
+    osNotifSentTimes.shift();
+  }
+  const fresh: OsNotification[] = [];
   for (const n of items) {
     const last = osNotificationShownAt.get(n.id) ?? 0;
     if (nowMs - last < 5000) continue;
     osNotificationShownAt.set(n.id, nowMs);
+    fresh.push(n);
+  }
+  if (fresh.length === 0) return;
+
+  // 短時間にまとまって届いた場合は最大 2 件までに抑え、それ以上は 1 件の要約へ集約する。
+  const remaining = Math.max(0, OS_NOTIF_BURST_MAX - osNotifSentTimes.length);
+  let toShow: OsNotification[];
+  if (remaining === 0) {
+    return;
+  } else if (fresh.length > remaining) {
+    toShow = [
+      {
+        id: "digest",
+        kind: "digest",
+        title: "新しい通知",
+        body: `${fresh.length} 件の新しい通知があります`,
+        at: Math.floor(nowMs / 1000),
+      },
+    ];
+  } else {
+    toShow = fresh;
+  }
+
+  for (const n of toShow) {
     try {
       if (runtime() === "web") {
         if (!("Notification" in window) || Notification.permission !== "granted") continue;
@@ -63,6 +100,7 @@ async function showOsNotifications(items: OsNotification[]): Promise<void> {
         const nmod = await import("@tauri-apps/plugin-notification");
         nmod.sendNotification({ title: n.title, body: n.body });
       }
+      osNotifSentTimes.push(Date.now());
     } catch (e) {
       logFailure("os notification")(e);
     }
@@ -83,6 +121,8 @@ export default function App() {
   const sessionEpoch = useUiStore((s) => s.sessionEpoch);
   const resetSession = useUiStore((s) => s.resetSession);
   const setLockMinsState = useUiStore((s) => s.setLockMinsState);
+  const unreadTotal = useUiStore((s) => s.unreadTotal);
+  const navigate = useNavigate();
   const [phase, setPhase] = React.useState<"loading" | "ready" | "error">("loading");
   const [loadError, setLoadError] = React.useState("");
   const [confirmReset, setConfirmReset] = React.useState(false);
@@ -213,6 +253,66 @@ export default function App() {
       window.removeEventListener("online", onWake);
     };
   }, []);
+
+  // ウィンドウタイトル(ブラウザタブ・OS タスクバー)に未読件数を反映する。
+  React.useEffect(() => {
+    const total = unlocked && onboarded ? unreadTotal : 0;
+    const title = total > 0 ? `(${total}) kamelio` : "kamelio";
+    document.title = title;
+    if (runtime() === "desktop") {
+      void import("@tauri-apps/api/window")
+        .then(({ getCurrentWindow }) => getCurrentWindow().setTitle(title))
+        .catch(() => {});
+    }
+  }, [onboarded, unlocked, unreadTotal]);
+
+  // 外部から開かれた `kamelio://` ディープリンクを適切な画面へルーティングする。
+  React.useEffect(() => {
+    if (runtime() !== "desktop" || !onboarded || !unlocked) return;
+    const handleDeepLink = (raw: string) => {
+      const trimmed = raw.trim();
+      if (!trimmed) return;
+      if (isInviteLink(trimmed)) {
+        navigate(`/u/${encodeURIComponent(trimmed)}`);
+        return;
+      }
+      const ml = trimmed.match(/^kamelio:\/\/modlist\/?\?(?:.*&)?a=([0-9a-f]{64})(?:&|$)/i);
+      if (ml) {
+        navigate(`/settings?tab=moderation&modlist=${ml[1].toLowerCase()}`);
+      }
+    };
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+    const consumePending = () => {
+      void takePendingDeepLink()
+        .then((url) => {
+          if (!cancelled && url) handleDeepLink(url);
+        })
+        .catch(() => {});
+    };
+    // 必ずリスナーを登録してから保留分を取り出す(登録前に届いたイベントを取りこぼさない)。
+    // イベント受信時は payload を直接使わず pending を取り出して消す(同じリンクが
+    // ロック解除やアカウント切り替え後に再実行されるのを防ぐ)。
+    listenEngineEvent<string>("deep_link", () => {
+      if (!cancelled) consumePending();
+    })
+      .then((u) => {
+        if (cancelled) {
+          u();
+          return;
+        }
+        unlisten = u;
+        consumePending();
+      })
+      .catch((e) => {
+        logFailure("listen deep_link")(e);
+        if (!cancelled) consumePending();
+      });
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [onboarded, unlocked, sessionEpoch, navigate]);
 
   // エンジンが集めた新着通知を OS 通知にする(App で 1 箇所)。
   React.useEffect(() => {

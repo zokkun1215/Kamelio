@@ -10,5 +10,7 @@ name = "kamelio-node"
 path = "src/main.rs"
 
 [dependencies]
+blake2 = "0.11.0"
+ed25519-dalek = "3.0.0"
 kamelio-delivery = { path = "../kamelio-delivery" }
 kamelio-net = { path = "../kamelio-net" }

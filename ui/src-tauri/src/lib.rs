@@ -6,6 +6,8 @@
 //
 // アプリの状態とコマンドの本体は app.rs と engine/(ブラウザ版と共有)。
 
+#[cfg(not(mobile))]
+mod desktop_os;
 mod engine;
 mod platform;
 
@@ -101,11 +103,21 @@ pub fn run() {
     #[allow(unused_mut)]
     let builder = tauri::Builder::default();
     // 2 つ目の起動は新しい窓を作らず、隠れている既存の窓を開き直す
-    // (閉じるボタンでトレイに隠れるので、アイコンからの起動がこれにあたる)。
+    // (閉じるボタンでトレイに隠れるので、アイコンからの起動や kamelio:// リンクがこれにあたる)。
     #[cfg(not(mobile))]
-    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
         cancel_autolock();
+        if let Some(url) = desktop_os::extract_deep_link(&args) {
+            if let Some(state) = app.try_state::<AppState>() {
+                if let Ok(mut slot) = state.pending_deep_link.lock() {
+                    *slot = Some(url.clone());
+                }
+            }
+            use tauri::Emitter;
+            let _ = app.emit("deep_link", url);
+        }
         if let Some(w) = app.get_webview_window("main") {
+            let _ = w.unminimize();
             let _ = w.show();
             let _ = w.set_focus();
         }
@@ -132,28 +144,65 @@ pub fn run() {
                 platform::remove_stale_temp_files(&dir, std::time::Duration::from_secs(600));
             }
             // アクティブな Vault の初期値: 前回のアクティブ → レジストリ先頭 → 既定名。
-            app.manage(initial_app_state(dir, instance_lock));
+            let state = initial_app_state(dir, instance_lock);
+            #[cfg(not(mobile))]
+            let launch_args: Vec<String> = std::env::args().collect();
+            #[cfg(not(mobile))]
+            let initial_deep_link = desktop_os::extract_deep_link(&launch_args);
+            #[cfg(not(mobile))]
+            if let Some(ref url) = initial_deep_link {
+                if let Ok(mut slot) = state.pending_deep_link.lock() {
+                    *slot = Some(url.clone());
+                }
+            }
+            app.manage(state);
             // 閉じるボタンは終了ではなくトレイに隠す(バックグラウンドで通知・同期を続けるため)。
             // 終了はトレイのメニューから行う。
             #[cfg(not(mobile))]
             {
+                desktop_os::register_url_scheme();
                 use tauri::menu::{MenuBuilder, MenuItemBuilder};
-                use tauri::tray::TrayIconBuilder;
+                use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
                 let open = MenuItemBuilder::with_id("open", "開く").build(app)?;
                 let quit = MenuItemBuilder::with_id("quit", "終了").build(app)?;
                 let menu = MenuBuilder::new(app).items(&[&open, &quit]).build()?;
                 let mut tray = TrayIconBuilder::new()
                     .menu(&menu)
                     .tooltip("kamelio")
-                    .on_menu_event(|app, ev| match ev.id().as_ref() {
-                        "open" => {
+                    // 左クリックはウィンドウを開く。メニューは右クリックから出す
+                    // (既定のままだと左クリックでメニューも開いてしまう)。
+                    .show_menu_on_left_click(false)
+                    .on_tray_icon_event(|tray, event| {
+                        if let TrayIconEvent::Click {
+                            button: MouseButton::Left,
+                            button_state: MouseButtonState::Up,
+                            ..
+                        } = event
+                        {
                             cancel_autolock();
-                            if let Some(w) = app.get_webview_window("main") {
+                            if let Some(w) = tray.app_handle().get_webview_window("main") {
+                                let _ = w.unminimize();
                                 let _ = w.show();
                                 let _ = w.set_focus();
                             }
                         }
-                        "quit" => app.exit(0),
+                    })
+                    .on_menu_event(|app, ev| match ev.id().as_ref() {
+                        "open" => {
+                            cancel_autolock();
+                            if let Some(w) = app.get_webview_window("main") {
+                                let _ = w.unminimize();
+                                let _ = w.show();
+                                let _ = w.set_focus();
+                            }
+                        }
+                        "quit" => {
+                            if let Some(w) = app.get_webview_window("main") {
+                                let st = app.state::<AppState>();
+                                desktop_os::save_current_window_state(&w, &st.vault_dir);
+                            }
+                            app.exit(0);
+                        }
                         _ => {}
                     });
                 if let Some(icon) = app.default_window_icon() {
@@ -161,12 +210,20 @@ pub fn run() {
                 }
                 let _tray = tray.build(app)?;
                 if let Some(w) = app.get_webview_window("main") {
+                    {
+                        let st = app.state::<AppState>();
+                        desktop_os::restore_window_state(&w, &st.vault_dir);
+                    }
+                    if desktop_os::launched_minimized(&launch_args) && initial_deep_link.is_none() {
+                        let _ = w.hide();
+                    }
                     let win = w.clone();
                     w.on_window_event(move |event| {
                         if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                             api.prevent_close();
-                            let _ = win.hide();
                             let state = win.state::<AppState>();
+                            desktop_os::save_current_window_state(&win, &state.vault_dir);
+                            let _ = win.hide();
                             if state
                                 .app_data
                                 .lock()
@@ -204,6 +261,9 @@ pub fn run() {
             export_recovery_phrase,
             reveal_recovery_phrase,
             get_account_id,
+            get_autostart,
+            set_autostart,
+            take_pending_deep_link,
             reset_device,
             engine::get_nodes,
             engine::get_discovered_nodes,
@@ -331,8 +391,61 @@ pub fn run() {
             engine::moderation::list_blocked_pdq_hashes,
             engine::moderation::sync_mod_lists_now,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running kamelio");
+        .build(tauri::generate_context!())
+        .expect("error while building kamelio")
+        .run(|app, event| {
+            #[cfg(not(mobile))]
+            let save_on_exit = |app: &tauri::AppHandle| {
+                if let Some(w) = app.get_webview_window("main") {
+                    if let Some(st) = app.try_state::<AppState>() {
+                        desktop_os::save_current_window_state(&w, &st.vault_dir);
+                    }
+                }
+            };
+            #[cfg(target_os = "macos")]
+            match event {
+                tauri::RunEvent::Opened { urls } => {
+                    let args: Vec<String> = urls.into_iter().map(|u| u.to_string()).collect();
+                    if let Some(url) = desktop_os::extract_deep_link(&args) {
+                        cancel_autolock();
+                        let state = app.state::<AppState>();
+                        if let Ok(mut slot) = state.pending_deep_link.lock() {
+                            *slot = Some(url.clone());
+                        }
+                        use tauri::Emitter;
+                        let _ = app.emit("deep_link", url);
+                        if let Some(w) = app.get_webview_window("main") {
+                            let _ = w.unminimize();
+                            let _ = w.show();
+                            let _ = w.set_focus();
+                        }
+                    }
+                }
+                // Dock アイコンからの再起動(Dock クリック)で隠れたウィンドウを開き直す。
+                tauri::RunEvent::Reopen {
+                    has_visible_windows: false,
+                    ..
+                } => {
+                    cancel_autolock();
+                    if let Some(w) = app.get_webview_window("main") {
+                        let _ = w.unminimize();
+                        let _ = w.show();
+                        let _ = w.set_focus();
+                    }
+                }
+                // Cmd+Q などメニューからの終了でもウィンドウ状態を保存する。
+                tauri::RunEvent::ExitRequested { .. } => save_on_exit(app),
+                _ => {}
+            }
+            #[cfg(all(not(target_os = "macos"), not(mobile)))]
+            {
+                if let tauri::RunEvent::ExitRequested { .. } = event {
+                    save_on_exit(app);
+                }
+            }
+            #[cfg(all(not(target_os = "macos"), mobile))]
+            let _ = (app, event);
+        });
 }
 
 #[cfg(test)]
