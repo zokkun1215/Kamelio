@@ -120,7 +120,6 @@ sudo systemctl edit --full kamelio-node
 ```
 ExecStart=/usr/local/bin/kamelio-node 0.0.0.0:9393 \
     --advertise 168.138.222.165:9393 \
-    --onion kamelio-official \
     --state /var/lib/kamelio/node-journal.bin \
     --register-pow 20 \
     --deny-list /etc/kamelio/deny-list.txt \
@@ -189,6 +188,7 @@ curl https://kamelio.example.com/kamelio-node.json
 - **配信元への信頼**: ブラウザ版は配信元のサーバーが JS を差し替えられます(Web で
   E2EE を配る一般的な限界)。サーバーの管理(SSH 鍵・OS の自動更新
   `unattended-upgrades`)が、ブラウザ版の利用者の安全にも直結します。
-- **Tor は使えません**: ブラウザ版はオニオン・ストリクトモードを選べず、.onion の
-  ノードにも接続しません。IP アドレスを隠したい利用者にはデスクトップ版か
-  Android 版を案内してください。
+- **Tor/onion は 2026-12 に廃止しました**: ブラウザ版・デスクトップ版とも .onion の
+  ノードには接続せず、通信モードは Standard / Relay のみです。通信ノードは clearnet で
+  運用し、IP アドレスを隠したい利用者は Tor Browser や VPN などの利用者側の対策を
+  案内してください。

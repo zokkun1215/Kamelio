@@ -148,8 +148,6 @@ export function friendlyError(e: unknown, fallback = "問題が発生しまし�
     "bad media index": "添付ファイルの読み込みに失敗しました",
     "bad attachment": "添付ファイルを読み込めませんでした",
     "media not found": "画像が見つかりませんでした",
-    "tor bootstrap failed": "Tor に接続できませんでした。しばらく待ってからもう一度お試しください",
-    "tor unavailable": "Tor が利用できません。設定を確認してください",
     "peer profile not found": "相手のプロフィールが見つかりませんでした",
     "empty message": "メッセージを入力してください",
     "password required": "パスワードを入力してください",

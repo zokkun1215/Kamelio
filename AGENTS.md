@@ -9,11 +9,31 @@ ADR: `docs/adr/`、セキュリティレビュー: `docs/reviews/`。
 
 - **web 版(kamelio.top)へのデプロイは自動で行わない**。
   デプロイが必要そうな場合も、実行前に必ず確認すること。インストーラのビルドも同様に確認を取る。
+- **onion(Tor)は廃止した**(2026-12 決定・完了。サーバー志向への転換)。
+  ブラウザ版は Tor を話せず onion にはゲートウェイ中継でしか届かず(1 往復 2 秒級)、
+  直列化された通信の停滞の主因になっていた。ネットワークの実態もサーバー 1+
+  おうち onion 1 で、onion が全利用者の実効ノードに必ず入る構造だった。実施内容:
+  1. 実効ノードから .onion を外した(nodes.rs order_effective は手動・シード・発見の
+     いずれの .onion も実効ノードに入れない。接続経路自体が無いため)
+  2. ノード CLI の `--onion` を廃止(指定すると exit 2)。ノードは .onion を
+     ゴシップで配らない・育てない(delivery: announce/add_trusted/reachable/list/gossip
+     から除外、`routable_discovered_addr` も拒否、`set_list_unverified_onions` は削除)。
+     ブラウザ版ゲートウェイの `.onion` 中継と node.json の onion_gateway も削除
+  3. kamelio-tor の Arti 依存・Tor トランスポートを削除(クレートは addr 分類と
+     mode だけの依存なしクレートになった)。CommMode は Standard / Relay のみ。
+     旧 Onion / Strict は読み込み時に Standard へ読み替え、set_comm_mode は明示的に
+     拒否する。公式シードの .onion も削除。アプリ埋め込みノード(オニオンサービス
+     ホスティング)と get/set_node_hosting・get_tor_status は削除した。
+  移行の前提: 利用者のコンテンツは複数ノードに複製されて乗る(投稿の公開は実効
+  ノード全部、メールボックスも登録したノード全部に書く)ので、onion を読まなく
+  なっても届く。onion にしかないコンテンツだけが読めなくなるが、それこそが
+  廃止したい依存そのもの。ノードは `kamelio-node` CLI をサーバーで運用する
 - **開発の主軸は web 版に統合する**(2026-12 決定。開発コストの集中)。
   ノード運営はアプリ埋め込みではなく別ソフト(`kamelio-node` CLI)で行う方向。
   デスクトップ/Android の Tauri 版は即座には消さないが新規投資はせず、
   プロトコル互換で動き続けるうちに段階的にサンセットする。web 版で失われるものと緩和策:
-  - 内蔵 Tor(接続先への IP 秘匿)→ Tor Browser や .onion のノードからのアクセス利用を案内する
+  - 内蔵 Tor(接続先への IP 秘匿)→ onion 廃止に伴い系統だった代替は無い。利用者の
+    IP は Tor Browser や VPN 経由ならノードからは隠せるが、それは利用者個人の対策として案内する
   - 閉じていても届く通知 → Web Push は将来の投資課題
   - アプリ埋め込みノード(NAT 内の利用者がノードになれる道)→ ノードはサーバーを
     立てられる人が CLI で運用する形に寄る。CLI 側の運用の簡易化で補う
@@ -25,7 +45,7 @@ ADR: `docs/adr/`、セキュリティレビュー: `docs/reviews/`。
 
 ```
 cargo check --workspace
-cargo check --workspace --all-features   # Tor(arti) 含む
+cargo check --workspace --all-features
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace                    # ベースライン 250+ 件
 cargo audit                               # 依存変更時(install: cargo install cargo-audit --locked)
@@ -73,9 +93,8 @@ cargo audit                               # 依存変更時(install: cargo insta
   信頼できる経路(QR・カード)で得ること。ルート鍵ローテーション後のアカウントは対象外
 - プレキー補充: `PrekeySecrets::replenish`(next_id は永続化済み)と
   `Client::ensure_prekey_stock` を使う。補充後は publish 前に永続化すること
-- cargo audit の既知 3 件(rsa/crypto-bigint/libsqlite3-sys)はすべて
-  arti-client 0.48(最新)の推移的依存。上流修正を追跡。詳細と露出評価は
-  docs/reviews/2026-12-01-security-audit.md の追記参照
+- cargo audit の既知 3 件(rsa/crypto-bigint/libsqlite3-sys)はすべて arti の
+  推移的依存だった。onion 廃止に伴い Arti 依存を削除したので解消済み(2026-12)
 - npm audit の react-router 6 系 advisory(2026-12-09 時点で v6 に修正版なし、
   v7 への破壊的アップグレードが必要)は受容。根拠: open redirect 系は入力を検証しない
   navigate/Link が前提だが、kamelio のナビゲーション入力はすべて hex 検証
@@ -89,59 +108,27 @@ cargo audit                               # 依存変更時(install: cargo insta
   (ヒントの手動受け渡しは取り違えリスク)
 
 
-## オニオンサービスによるノード公開
+## onion(Tor)・アプリ埋め込みノードの廃止(2026-12)
 
-- `kamelio-node --onion <nick>`(feature `onion`)で Tor オニオンサービスとして
-  公開。NAT 内・ポート開放なしで運用でき、概要書 §5/§10 の要件に適合
-- arti-client 0.48 の `launch_onion_service` を使用。**必要な feature は
-  `onion-service-service`(ホスト側)と `onion-service-client`(接続側)の両方**
-  — 後者がないとクライアントが .onion に接続できない(アプリ側も依存)
-- **RunningOnionService はドロップするとサービス停止する契約**(tor-hsservice の
-  #[must_use])。受付ループのタスク内で保持し続けること。ドロップ漏れは
-  「publish は成功するが接続時に Onion Service not found」という症状になる
-- accept は 2 段階: RendRequest::accept() → StreamRequest の stream →
-  StreamRequest::accept(Connected::new_empty()) → DataStream
-- サービス鍵は arti キーストア(プラットフォームのデータディレクトリ)に
-  ニックネーム単位で永続化され、再起動後もアドレスが維持される
-- ディスクリプタ浸透には数十秒〜数分かかりうる。検証は
-  `cargo run -p kamelio-tor --features arti --example onion_echo`
-  (実 Tor 網でのホスト→接続→エコー往復。リトライあり)
-- kamelio-net の `handle_conn` は `S: Read+Write+IoTimeout` にジェネリック化
-  済み。Tor ストリームは `NoTimeout` ラッパーで渡す(Tor 側が独自タイムアウトを持つ)
-- オニオン経路の同時ストリーム数は `kamelio_tor::tor::MAX_ONION_STREAMS`(256)で
-  制限し、超過分は accept せず RESOURCELIMIT で拒否する。公開アドレスは PEX で
-  誰にでも伝わるため、上限がないとスレッド・メモリ枯渇でホストのプロセス
-  (アプリ埋め込みノードでは利用者のアプリ)を落とせる。ストリーム処理スレッドは
-  `thread::Builder::spawn` で作る(`thread::spawn` は生成失敗で panic し、
-  panic=abort のリリースビルドではプロセスごと落ちる)
-
-### アプリ埋め込みノード(GUI ホスティング)
-
-設定の「このアプリをノードにする」で、GUI アプリ自体がオニオンサービス
-ノードになる(一般利用者の NAT 内ノード化)。設計判断:
-
-- ホスティングはアカウントではなくマシン/インストールの属性。サブアカウント間で共有
-- **告知は必ず Tor 分離回路で行う**(固定トークン `HOSTING_ISOLATION`)。
-  clearnet で告知するとホスト IP と onion アドレスが結びつき匿名性が崩れる。
-  CLI ノードも `--onion` 時はゴシップ全体を Tor 分離回路(`GOSSIP_ISOLATION`)で行い、
-  自分の .onion は自分のピア表に入れない(clearnet の ListNodes で返ると IP と結びつく)
-- ピア交換で得たアドレスは `kamelio_delivery::routable_discovered_addr` で検査し、
-  ループバック・プライベート・リンクローカル・`localhost` には接続しない(悪意ある
-  ノードに利用者の手元のネットワークを探らせない)。手動設定・シードは対象外
-- 起動は discover_nodes サイクル内(および有効化時に別スレッド)で冪等に行い、
-  受付は共有 TorRuntime 内のタスクが駆動。起動状況は `HostingStatus`
-  (Tor 接続の進捗 %・公開中・失敗の分類)で UI に出す
-- 停止は `launch_onion_service_stoppable` が返す `OnionService::stop()`。
-  受付ループを抜けて RunningOnionService を破棄し、受付済みの接続も次の
-  読み書きで終える。**ハンドルのドロップでは止まらない**(保持漏れで
-  「公開されたのに繋がらない」事故を防ぐため、停止は明示呼び出しのみ)。
-  トグル off で即停止、起動途中の off は起動完了時に検出して止める
-- ニックネームは固定 `kamelio-app-node`(arti キーストアに鍵が残りアドレスは安定)
-- **自分のノードは自分の実効ノード・配送先に入れない**(`own_node_addrs` /
-  `effective_nodes(d, own)`)。入ると公開プロフィールの配送先にアカウントと
-  onion が並び、ノードの稼働時間=利用者のオンライン時間が誰でも観測できる。
-  自ノードのアドレスは `own-node.txt`(Vault と同じディレクトリ)に記録し、
-  サービス起動前でも除外する。PEX で戻ってきた自アドレスはプローブしない
+- onion サービス公開・Tor 経由接続・アプリ埋め込みノードはすべて削除した。
+  `kamelio-node --onion` は引数を読んだうえで exit 2(廃止の案内)。`.onion` を
+  `--advertise`/`--seed` に指定しても exit 2。ノードは clearnet の TCP のみ
+- `kamelio-tor` クレートは Arti 依存をすべて削除し、`addr::NodeAddr`(分類のみ)と
+  `mode::CommMode`(Standard / Relay)だけになった(`policy` / `tor` モジュールは削除)。
+  `ui/src-tauri` と `ui/src-web` に Tor ランタイム・Tor ステータス・ホスティングは無い
+- 通信モード: 旧 Vault の `"onion"` / `"strict"` は読み込み時に Standard へ。新規の
+  `set_comm_mode` はその 2 値を拒否する。`.onion` ノードは `effective_nodes` で
+  除外され、`connect_node` も明示的なエラーを返す(接続経路なし)
+- PEX: delivery の announce/add_trusted_peers/peer_reachable/list_peers/gossip_targets は
+  `.onion` を保存・返却せず、`routable_discovered_addr` も `.onion` を拒否する。
+  ゲートウェイの中継は IP リテラル(clearnet)のみで、`.onion` 宛ては 403。
+  ブラウザ版 HTTP クライアントは `.onion` を即失敗させる
+- クライアントの公式シードは clearnet の 1 件のみ。自分自身のノード除外
+  (`own_node_addrs` / `own-node.txt` / `effective_nodes(d, own)`)は旧埋め込みノードの
+  名残として残しているが、過去の `.onion` アドレスはいずれにせよ実効ノードに入らない
+- ノードの `--seed`/`--advertise`/入力された .onion は UI でも拒否する。
+  `ui/src-tauri/src/engine/hosting.rs` と `get_node_hosting`/`set_node_hosting`/
+  `get_tor_status` コマンドは削除済み(ネイティブ・ブラウザ両方の handler からも除去)
 
 
 ## ノードの起動引数は厳格
@@ -149,11 +136,12 @@ cargo audit                               # 依存変更時(install: cargo insta
 - 未知の引数は起動を拒否する(exit 2)。以前は黙って無視していたため、--register-pow 等の
   タイプミスが安全弁の外れた稼働に繋がりえた。本番ノード(kamelio.top)は --register-pow 20 で
   稼働中(2026-12-06 から。deploy/kamelio-node.service に記録。journal の起動ログで強制を確認済み)
-- 値を取るフラグ(`--seed`・`--advertise`・`--onion`・`--gossip-interval`・`--state`・
+- 値を取るフラグ(`--seed`・`--advertise`・`--gossip-interval`・`--state`・
   `--deny-list`・`--web-root`・`--register-pow`)は共通の `required_value` で読み、値が無いときと
   次のトークンが `--` で始まるときの両方を exit 2 で拒否する。`--advertise --register-pow` のように
   次のフラグを値として食い違え、安全設定を黙って外さない。負数など `--` 始まりの正当な値は
-  この用途にない。clap 等の依存は増やさない
+  この用途にない。clap 等の依存は増やさない。廃止した `--onion` は値を読んだうえで
+  exit 2(黙って無視しない)。`.onion` の `--seed`/`--advertise` も exit 2
 
 
 ## ノード状態の永続化(journal)
@@ -206,11 +194,11 @@ cargo audit                               # 依存変更時(install: cargo insta
   `cargo run -p kamelio-net --example checknode -- <ノード>`(読み取りだけ)で対応機能を確かめる。連鎖の健全性(削除の印による欠落・フォーク)は
   `example scanchains` で全投稿を走査できる(これも読み取りだけ)
 - Oracle Cloud での公式ノード: `docs/deploy-oracle.md`・`deploy/`。**アプリのシードは
-  IP リテラルか .onion のみ**(`NodeAddr::parse` が DNS 名を受け付けない)
-- **稼働中の公式ノード(2026-12-06 起動)**: `168.138.222.165:9393` /
-  `htglwukw33liftvyseuypeaseutwacxpucgru27n2slxu3z27bu2hrad.onion:9393`
+  IP リテラルのみ**(`.onion` は廃止、DNS 名も `NodeAddr::parse` が受け付けない)
+- **稼働中の公式ノード(2026-12-06 起動)**: `168.138.222.165:9393`
   — Oracle Always Free、`BUILTIN_SEEDS` 焼き込み済み、PoW 20 有効(PoW 非対応の
-  古いアプリは登録不可)。台帳は docs/official-node.md「稼働中の公式ノード」
+  古いアプリは登録不可)。onion 廃止に伴いクライアントの公式シードから `.onion` は削除済み。
+  台帳は docs/official-node.md「稼働中の公式ノード」
 
 
 ## タイムライン連鎖・招待・PoW/deny-list の基礎設計
@@ -347,9 +335,8 @@ cargo audit                               # 依存変更時(install: cargo insta
   永久に読めなかった。受信側は消費を検知したら `refresh_bundle_if_consumed`(poll の末尾)で
   補充してバンドルだけを出し直す。在庫は `PREKEY_STOCK`(20)
 - **投稿の配布**(`social::publish_post_with`)は直通のノードへ並行して置き、1 つでも置けたら
-  返す。Tor 経由のノードは裏で続ける(以前は全ノードを順に待ち、.onion の公式シードのせいで
-  投稿に数十秒〜数分かかった)。Tor ランタイムは `engine::tor_runtime` で `Arc` を得て、
-  **接続中に `state.tor` のロックを持たない**(持つと受信処理の Tor 接続が他の処理を待たせる)
+  返す。onion(Tor)は 2026-12 に廃止したので、実効ノードはすべて clearnet の直通。
+  `.onion` は `effective_nodes` で除外される
 - **フォローの通知**: 新しくフォロー(連絡先追加)したら、相手の全端末へ本文の無い E2EE メッセージ
   (`AppMeta.follow` = 自分のアカウント)を裏で送る(`social::follow_and_notify`)。受信側は名乗りを
   信用せず、送信端末がそのアカウントの期限内の端末リストに載っているかを確かめてから
@@ -1084,22 +1071,20 @@ GUI 自動化なしで行える。ネイティブダイアログだけは CDP �
   偽のアドレスを流し続けるだけでクライアントの探索を偽物で使い切らせられた)。外から到達できない
   アドレスは受け付けない。1 回の告知で新しく保留に入るのは 16 件、保留は 256 件まで(溢れたら
   無作為に追い出す — 古い順だと流し続けるだけで本物を押し出せる)。ゴシップは確認済みを確かめた
-  時刻の古い順に 8 件巡回し(自分自身・Tor を使えないノードの .onion など接続しないものは件数に数える前に除く —
+  時刻の古い順に 8 件巡回し(自分自身など接続しないものは件数に数える前に除く —
   確かめ直されない古い記録が毎回の枠を占めないように)、未確認を無作為に 16 件並行して確かめる。外したアドレスは 6 時間、告知されても受け付けない(告知し直すだけで任意のホストへ接続を繰り返させない)。未確認は 2 回、確認済みは
   続けて 6 回つながらなければ外す。シードと自分の公開アドレス(`add_trusted_peers`)は確かめずに
-  載せ、外さない。Tor を使えないノードは .onion を確かめられないので、未確認の .onion を一覧の
-  後ろに無作為に 32 件まで載せる(告知の新しい順だと告知し続けるだけで枠を占められる。未確認は最初の告知から 24 時間で外し、告知されれば入り直す)(`set_list_unverified_onions`)。送信元ごとの告知の上限は入れていない
-  (Tor 経由の接続には送信元が無く、一覧に載るのは確かめたものだけなので効果が薄い)。
-  アプリ埋め込みノードはゴシップしないので、発見の回ごとに全利用者に共通の公式シードだけを一覧に載せる
-  (`hosting::vouch_hosted_peers`。**利用者ごとの発見ノードは載せない** — clearnet の告知の一覧と .onion の一覧を
-  照合されるとホストの IP と onion が結びつく。ノードを作っていなければ何もしない)
+  載せ、外さない。onion は廃止したので告知・保存・一覧・ゴシップ対象から除外する(旧
+  `set_list_unverified_onions` の仕組みは削除)。送信元ごとの告知の上限は入れていない
+  (一覧に載るのは確かめたものだけなので効果が薄い)。
+  アプリ埋め込みノードは削除したので、この回避策も無い
 - **アプリ**(`engine/nodes.rs`): ノードごとに接続の成否・最後につながった時刻・所要時間(移動平均)を
   `AppData.node_health`(Vault の `nh`、64 件。利用者の設定・公式・発見・探索専用のノードだけを記録し、
   候補のプローブは記録しない)に持つ。続けて 2 回以上つながらなかったノードは 1 分から倍々・上限 1 時間の
   間隔が明けるまで `connect_node` がすぐ断る(並べ替え・満杯時の入れ替えで「続けてつながらない」扱いにするのも
   同じ 2 回以上 — 1 回のタイムアウトで配送先から外さない)。失敗を数えるのは直近 2 分以内にどこかへつながっていた
   ときだけ(オフラインの間に全ノードの間隔が伸び、復帰後もつながらなくなるのを防ぐ)。`set_nodes` は
-  設定したノードの失敗回数を戻してすぐ試す。Tor の準備ができないのはノードの失敗に数えない
+  設定したノードの失敗回数を戻してすぐ試す。`.onion` への接続は廃止済みのため行わない
 - 実効ノードは手動(利用者の順)→ 公式・発見を健康な順(同じ区分なら公式を先、速い順)。**上限 16 で
   残す顔ぶれは接続の記録で変えない**(実効ノードは登録先・受信先・配送先なので、具合の揺れで入れ替わると
   外れたノードに届いたメッセージを取りに行かなくなる)。発見ノードはつながらない状態が 7 日続き(`fail_since`)、その間に
@@ -1141,8 +1126,8 @@ advance_profile_version、端末リストは Vault 内で単調増加管理す�
 投稿の再 put はノード側 `put_immutable`(POST も同一内容なら期限延長)に依存し、
 ノードから集めた投稿は自端末鍵で検証してから置き直す。DM 経路(連絡先追加・
 送信)は期限切れの端末リストを拒否する(削除済み端末への暗号化の防止)。
-通信モード(§5)は CommPolicy で判定し、Tor 失敗時の clearnet
-フォールバックはしない(フェイルクローズ)。
+通信モード(§5)は Standard / Relay のみ(onion 廃止に伴い旧 CommPolicy は削除。
+`Relay` は接続前に最大 0.5 秒のランダム遅延をかける)。
 実機(Tauri)ではモックデータを一切表示しない方針。ブラウザ開発のみモック駆動。
 未実装の機能があれば、空状態または「準備中」表示で正直に示す
 (2026-12-06 時点で「準備中」表示は無い)。
@@ -1157,9 +1142,7 @@ advance_profile_version、端末リストは Vault 内で単調増加管理す�
 - **Android**: 同じ `lib.rs`(`#[cfg_attr(mobile, tauri::mobile_entry_point)]`)。
   `ui/src-tauri/gen/android` は `npx tauri android init` の生成物。ビルドは
   `npx tauri android build --apk --target aarch64 --target x86_64`(環境変数 ANDROID_HOME・
-  NDK_HOME・JAVA_HOME が必要)。Tor の保存先は Android に既定が無いので
-  `kamelio_tor::tor::set_storage_root(<データ>/tor)` を `cfg(mobile)` で設定する
-  (デスクトップで呼ぶと既存のオニオンサービスの鍵の場所が変わりアドレスが変わる)
+  NDK_HOME・JAVA_HOME が必要)。Tor 廃止に伴い Tor 保存先の設定は削除済み
 - **ブラウザ版**: `ui/src-web`(独立ワークスペース、wasm32)が `#[path]` で engine.rs を、
   `include!` で app.rs を取り込み、WebAssembly にして Web Worker で動かす
   (`npm run build:web` → `ui/dist-web`)。共有コードの `tauri::{State, AppHandle, Manager,
@@ -1195,7 +1178,9 @@ advance_profile_version、端末リストは Vault 内で単調増加管理す�
   (`/rpc?to=IP:ポート`。中継先は公開 IP のみ、本文は Request として検査してから送る)。
   `GET /kamelio-node.json` で中継の可否・分離モード・`--advertise` のアドレスを知らせ、
   ブラウザ版は配信元ノードをシードにする
-- **Tor は使えない**(onion/strict は選べない。.onion のノードには接続しない)。ノードにもなれない
+- **Tor/onion は廃止済み**: ブラウザ版・ネイティブとも .onion ノードには接続せず、
+  通信モードは Standard / Relay のみ(旧 Vault の onion/strict は Standard に読み替え)。
+  アプリ埋め込みノード機能も削除した
 - 配信: `kamelio-node <addr> --web-root ui/dist-web [--gateway]`。本番は HTTPS の
   リバースプロキシの後ろに置く(OPFS と混在コンテンツの制約)。プロキシは同じホストに置く
   (送信元ごとの同時接続上限 16 はループバックだけ対象外。別ホストのプロキシだと全利用者が
@@ -1278,10 +1263,8 @@ advance_profile_version、端末リストは Vault 内で単調増加管理す�
   設定は隠れるたびに getLockMins で読み直す。desktop では Rust 側タイマーと併存する
   (どちらも冪等。最小化もカバーできる)。web/Android ではこれが唯一の経路。
   web ではタブを閉じれば Worker ごと鍵が消えるため、対象は「開いたまま放置」の露出
-- **Tor ステータス**: `get_tor_status` コマンド。段階(0=未使用/1=接続中/2=接続済み/3=失敗)と
-  進捗 % はプロセス全体の static(ランタイムが 1 つなので)。`bootstrap_with_progress` で
-  arti のイベントを購読。web shim にも同名メソッドを足すこと(engine が共通のため)。
-  設定の通信モード欄に 2 秒周期で表示(ブラウザ版では非表示)
+- **Tor ステータス**: Tor 廃止に伴い `get_tor_status` コマンドと表示は削除済み
+  (ネイティブ・ブラウザ両方の handler から除去)
 - **コマンド登録は ui/src-tauri/src/lib.rs と ui/src-web/src/lib.rs の両方に要る**
   (忘れると wasm ビルドの dead_code 警告で気づくが、ブラウザ版では呼び出し時に失敗する)
 
@@ -1376,9 +1359,8 @@ advance_profile_version、端末リストは Vault 内で単調増加管理す�
   巻き戻しゲート(accept_device_list_gate)はキャッシュ投入前に必ず通す。
   `require_device` がキャッシュになければ新規端末の可能性があるため取り直す。
   失効の反映は最大 30 秒遅れる(ポーリング間隔以下で受容)
-- **Standard/Relay の Tor 遅延回避**: 直通ノードが 1 つでも応答すれば自動発見の
-  .onion ノードへの接続(=Tor ブートストラップ待ち)を行わない。手動設定の
-  .onion・直通全滅時・Onion/Strict モードでは従来どおり Tor を使う
+- **onion の遅延回避は廃止で不要になった**: .onion ノードは実効ノードから除外され、
+  接続経路も無い。通信モードは Standard / Relay のみ(Relay の遅延は従来どおり)
 - **web worker**: コマンドごとの同期 run_deferred を 50ms のデバウンス化、
   XHR タイムアウト 60s→10s、openStorage/init 並列化、assets/ は内容ハッシュ付きなので
   immutable 長期キャッシュ(index.html は no-cache のまま)
@@ -1921,8 +1903,8 @@ release.mjs の公開確認が失敗する場合は、ファイルのアップ�
   ただし Android パッケージマネージャーの署名連続性強制により、別署名の APK で既存アプリを
   サイレント置換することはできない。案内のみの仕様として受容し、利用者が署名元を確認すべき旨を
   ダウンロードページに記載する方針とする
-- 更新チェックは通信モード(Standard/Relay/Onion/Strict)に関わらず kamelio.top へ直接接続し、
-  Tor を通さない。更新確認通信はメッセージングとは別経路で、kamelio.top と経路途中には
+- 更新チェックは通信モード(Standard/Relay)に関わらず kamelio.top へ直接接続する
+  (Tor は廃止済み)。更新確認通信はメッセージングとは別経路で、kamelio.top と経路途中には
   その時刻・IP アドレスから利用者の更新確認が見えることをプライバシー上の注意として受容する
 
 - 招待を「断る」とトゥームストーンで以後の再招待も受け付けない(嫌がらせの再招待を
@@ -1946,7 +1928,8 @@ release.mjs の公開確認が失敗する場合は、ファイルのアップ�
 
 - 依存の更新: serde_json 1.0.154 → 1.0.157(RUSTSEC-2026-0649/0650。
   信頼できない JSON のパースでスタックオーバーフローしうる)、pin-project-lite
-  (yanked 版を解消)。cargo audit は既知の arti 推移的 3 件のみに戻った
+  (yanked 版を解消)。さらに 2026-12 の onion 廃止で Arti 依存を削除し、
+  arti 推移的だった audit 3 件も解消した
 - kamelio-net/tests/group_system.rs のコンパイル破損を修正
   (GroupEvent::Invited の inviter フィールド追加に追従していなかった。
   cargo test --workspace が通らない状態だった)

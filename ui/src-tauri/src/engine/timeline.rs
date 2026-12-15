@@ -842,18 +842,13 @@ fn prefetch_listings(
     // 端末ごとの和集合(キーの重複はここで潰れる)。
     let mut merged: HashMap<(String, String), BTreeSet<u64>> = HashMap::new();
     let mut answered = 0usize;
-    let prefer_direct = state
-        .app_data
-        .lock()
-        .map(|d| matches!(d.comm_mode, CommMode::Standard | CommMode::Relay))
-        .unwrap_or(true);
     for i in 0..conns.addrs.len() {
         if answered >= 2 {
             break;
         }
-        // Standard/Relay で既に直通ノードから応答を得ているときは、2 軒目のために
-        // .onion 接続(Tor ブートストラップ)を待たない(従来と同じ)。
-        if answered >= 1 && prefer_direct && routes_via_tor(state, &conns.addrs[i]) {
+        // 既に clearnet ノードから応答を得ているときは、2 軒目のために
+        // 廃止済みの .onion 接続を待たない。
+        if answered >= 1 && routes_via_tor(state, &conns.addrs[i]) {
             break;
         }
         let mut node_answered = false;

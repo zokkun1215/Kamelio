@@ -213,38 +213,6 @@ export async function setNodes(nodes: string[]): Promise<void> {
   if (inTauri()) await invoke("set_nodes", { nodes });
 }
 
-export interface HostingStatus {
-  phase: "idle" | "bootstrapping" | "launching" | "running" | "failed";
-  progress: number;
-  error: string | null;
-  persistent: boolean;
-}
-
-export interface NodeHostingInfo {
-  enabled: boolean;
-  onion_addr: string | null;
-  status: HostingStatus;
-  /** この版でノードになれるか(ブラウザ版は false)。 */
-  supported?: boolean;
-}
-
-export const IDLE_HOSTING: NodeHostingInfo = {
-  enabled: false,
-  onion_addr: null,
-  status: { phase: "idle", progress: 0, error: null, persistent: true },
-  supported: false,
-};
-
-export async function getNodeHosting(): Promise<NodeHostingInfo> {
-  if (!inTauri()) return { ...IDLE_HOSTING, supported: runtime() !== "web" };
-  return invoke<NodeHostingInfo>("get_node_hosting");
-}
-
-export async function setNodeHosting(enabled: boolean): Promise<void> {
-  if (!inTauri()) return;
-  return invoke<void>("set_node_hosting", { enabled });
-}
-
 export async function getCommMode(): Promise<string> {
   if (inTauri()) return invoke<string>("get_comm_mode");
   return "standard";
@@ -597,19 +565,6 @@ export async function getNotifyBody(): Promise<boolean> {
 
 export async function setNotifyBody(enabled: boolean): Promise<void> {
   if (inTauri()) await invoke("set_notify_body", { enabled });
-}
-
-export interface TorStatus {
-  /** 0=まだ使っていない / 1=接続中 / 2=接続済み / 3=失敗。 */
-  phase: number;
-  /** ブートストラップの進捗(0〜100)。 */
-  progress: number;
-}
-
-/** Tor の接続状況。 */
-export async function getTorStatus(): Promise<TorStatus> {
-  if (inTauri()) return invoke<TorStatus>("get_tor_status");
-  return { phase: 0, progress: 0 };
 }
 
 /** 自動ロックまでの分数(0=ロックしない)。 */

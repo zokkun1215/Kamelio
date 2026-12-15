@@ -224,9 +224,6 @@ pub struct MailboxNode {
     /// 保留し、このノード自身がつながることを確かめてから一覧(`list_peers`)に載せる
     /// (偽のアドレスを流し続けて、クライアントの探索を偽物で使い切らせない)。
     peers: std::collections::HashMap<String, PeerInfo>,
-    /// 未確認の .onion アドレスも一覧の後ろに載せるか(Tor を使えず自分では確かめられない
-    /// ノード。載せないと .onion のノードがこのノードを通って広まらない)。
-    list_unverified_onions: bool,
 
     /// 永続化ジャーナル(`journal::open_node` で開いた場合のみ)。
     journal: Option<crate::journal::Journal>,
@@ -322,14 +319,12 @@ pub const MAX_NEW_PER_ANNOUNCE: usize = 16;
 /// 未確認(保留中)のアドレスの上限。溢れたら無作為に追い出す(古い順だと、偽のアドレスを
 /// 流し続けるだけで確かめる前の本物を必ず押し出せる)。
 pub const MAX_UNVERIFIED_PEERS: usize = 256;
-/// 自分で確かめられない未確認の .onion を一覧に載せる上限。
-pub const MAX_UNVERIFIED_LISTED: usize = 32;
 /// 未確認のアドレスを諦めるまでの失敗回数。
 const PEER_FAILS_UNVERIFIED: u8 = 2;
 /// 確認済みのアドレスを外すまでの連続失敗回数(一時的な障害では外さない)。
 const PEER_FAILS_VERIFIED: u8 = 6;
-/// 未確認のアドレスを保留しておく期間(最初に告知されてから)。Tor を使えないノードは .onion を
-/// 確かめられず、失敗でも外れないので、期間で入れ替える(本物は告知し直されて戻る)。
+/// 未確認のアドレスを保留しておく期間(最初に告知されてから)。確かめられないまま
+/// 居座らせないため、期間で入れ替える(本物は告知し直されて戻る)。
 const UNVERIFIED_TTL_SECS: u64 = 24 * 3600;
 /// 確かめられずに外したアドレスを、告知されても受け付けない期間(告知し直すだけで任意の
 /// ホストへ接続を繰り返させない)。
@@ -371,6 +366,10 @@ fn is_onion_addr(addr: &str) -> bool {
 /// 名前解決の結果がプライベートになる名前までは防げない(DNS 側の問題)。
 pub fn routable_discovered_addr(addr: &str) -> bool {
     if !valid_node_addr(addr) {
+        return false;
+    }
+    // onion(Tor)は廃止した(サーバー志向への転換)。PEX は clearnet だけを広める。
+    if is_onion_addr(addr) {
         return false;
     }
     let host = match addr.rsplit_once(':') {
@@ -437,7 +436,7 @@ pub fn routable_discovered_addr(addr: &str) -> bool {
                     v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified()
                 }))
         }
-        Err(_) => true, // ホスト名・.onion
+        Err(_) => true, // ホスト名(.onion は先頭で拒否済み)
     }
 }
 
@@ -500,7 +499,6 @@ impl MailboxNode {
             last_consumed_sweep: None,
             objects: crate::objects::ObjectStore::new(),
             peers: HashMap::new(),
-            list_unverified_onions: false,
             journal: None,
             sync_ticket: None,
             excluded_peers: std::collections::HashSet::new(),
@@ -589,8 +587,8 @@ impl MailboxNode {
     /// 使用済み記録で強制する。ワイヤ上は従来どおり 32 バイトの不透明値。
     /// ピアアドレスの告知を取り込む。形式を検査し、時刻を更新する。
     /// 上限を超える場合は最終確認の古いものから追い出す。
-    /// ピア表に入れない・一覧で返さないアドレスを登録する(自分の .onion アドレス
-    /// など。clearnet の ListNodes で返すと、接続先 IP とアドレスが結びつく)。
+    /// ピア表に入れない・一覧で返さないアドレスを登録する(運用者が除外したい
+    /// アドレスなど)。
     pub fn exclude_peer(&mut self, addr: &str) {
         self.peers.remove(addr);
         self.excluded_peers.insert(addr.to_ascii_lowercase());
@@ -608,6 +606,7 @@ impl MailboxNode {
         for a in addrs.into_iter().take(MAX_ANNOUNCE_BATCH) {
             let lower = a.to_ascii_lowercase();
             if !routable_discovered_addr(&a)
+                || is_onion_addr(&a)
                 || self.excluded_peers.contains(&lower)
                 || self.rejected_peers.contains_key(&lower)
             {
@@ -636,7 +635,10 @@ impl MailboxNode {
     /// 運用者が指定したアドレス(シード・自分の公開アドレス)を確認済みとして載せる。
     pub fn add_trusted_peers<I: IntoIterator<Item = String>>(&mut self, addrs: I, now: u64) {
         for a in addrs {
-            if !valid_node_addr(&a) || self.excluded_peers.contains(&a.to_ascii_lowercase()) {
+            if !valid_node_addr(&a)
+                || is_onion_addr(&a)
+                || self.excluded_peers.contains(&a.to_ascii_lowercase())
+            {
                 continue;
             }
             self.rejected_peers.remove(&a.to_ascii_lowercase());
@@ -650,7 +652,10 @@ impl MailboxNode {
 
     /// このノードがつながることを確かめた(一覧に載せる)。
     pub fn peer_reachable(&mut self, addr: &str, now: u64) {
-        if !valid_node_addr(addr) || self.excluded_peers.contains(&addr.to_ascii_lowercase()) {
+        if !valid_node_addr(addr)
+            || is_onion_addr(addr)
+            || self.excluded_peers.contains(&addr.to_ascii_lowercase())
+        {
             return;
         }
         self.rejected_peers.remove(&addr.to_ascii_lowercase());
@@ -686,11 +691,6 @@ impl MailboxNode {
                 now.saturating_add(REJECTED_PEER_TTL_SECS),
             );
         }
-    }
-
-    /// 自分では確かめられない未確認の .onion も一覧に載せるか(Tor を使えないノード)。
-    pub fn set_list_unverified_onions(&mut self, on: bool) {
-        self.list_unverified_onions = on;
     }
 
     /// 件数の上限を保つ。未確認のものは無作為に、全体は確かめた時刻の古いものから外す
@@ -733,44 +733,22 @@ impl MailboxNode {
     }
 
     /// クライアントに返すピアアドレスの一覧: 確かめたもの(確かめた時刻の新しい順)。
-    /// Tor を使えないノードは、その後ろに未確認の .onion を少しだけ足す。
+    /// onion(Tor)は配らない(廃止済み。旧バージョンで入った分も除外する)。
     pub fn list_peers(&self) -> Vec<String> {
         let mut v: Vec<(u64, &String)> = self
             .peers
             .iter()
-            .filter(|(_, p)| p.listed())
+            .filter(|(a, p)| p.listed() && !is_onion_addr(a))
             .map(|(a, p)| (p.verified_at, a))
             .collect();
         v.sort_by(|a, b| b.cmp(a));
-        let mut out: Vec<String> = v.into_iter().map(|(_, a)| a.clone()).collect();
-        if self.list_unverified_onions {
-            // 無作為に選ぶ(告知の新しい順だと、偽のアドレスを告知し続けるだけで枠を占められる)。
-            let mut onions: Vec<(u64, &String)> = self
-                .peers
-                .iter()
-                .filter(|(a, p)| !p.listed() && is_onion_addr(a))
-                .map(|(a, _)| {
-                    (
-                        u64::from_le_bytes(kamelio_crypto::rng::random_bytes::<8>()),
-                        a,
-                    )
-                })
-                .collect();
-            onions.sort_unstable();
-            out.extend(
-                onions
-                    .into_iter()
-                    .take(MAX_UNVERIFIED_LISTED)
-                    .map(|(_, a)| a.clone()),
-            );
-        }
-        out
+        v.into_iter().map(|(_, a)| a.clone()).collect()
     }
 
     /// ゴシップの相手: 確かめたものを確かめた時刻の古い順に `verified` 件(順に巡回する)と、
-    /// 未確認のものを無作為に `unverified` 件。`usable` で接続しないもの(自分自身・Tor を
-    /// 使えないノードの .onion など)を件数に数える前に除く(除かないと、確かめ直されずに
-    /// 古いままのそれらが毎回の枠を占め続ける)。
+    /// 未確認のものを無作為に `unverified` 件。`usable` で接続しないもの(自分自身など)を
+    /// 件数に数える前に除く(除かないと、確かめ直されずに古いままのそれらが毎回の枠を
+    /// 占め続ける)。onion は対象にしない。
     pub fn gossip_targets(
         &self,
         verified: usize,
@@ -780,14 +758,14 @@ impl MailboxNode {
         let mut v: Vec<(u64, &String)> = self
             .peers
             .iter()
-            .filter(|(a, p)| p.listed() && usable(a))
+            .filter(|(a, p)| p.listed() && !is_onion_addr(a) && usable(a))
             .map(|(a, p)| (p.verified_at, a))
             .collect();
         v.sort();
         let mut u: Vec<(u64, &String)> = self
             .peers
             .iter()
-            .filter(|(a, p)| !p.listed() && usable(a))
+            .filter(|(a, p)| !p.listed() && !is_onion_addr(a) && usable(a))
             .map(|(a, _)| {
                 (
                     u64::from_le_bytes(kamelio_crypto::rng::random_bytes::<8>()),
@@ -2323,7 +2301,6 @@ mod tests {
         for ok in [
             "8.8.8.8:9393",
             "node.example.com:9393",
-            "abcdefghijklmnopqrstuvwxyz234567abcdefghijklmnopqrstuvw.onion:9393",
             "[2001:4860::1]:9393",
             "cafe.be:9393",
             "deadbeef.example:9393",
@@ -2350,15 +2327,15 @@ mod tests {
         };
         assert!(node.register(b"m", other, None, 1002).is_err());
         // 除外したアドレスは、他から告知されてもピア表に入らない。
-        node.exclude_peer("abc.onion:9393");
+        node.exclude_peer("abc.example:9393");
         node.announce_peers(
-            vec!["ABC.onion:9393".to_string(), "x.example:1".to_string()],
+            vec!["ABC.example:9393".to_string(), "x.example:1".to_string()],
             5,
         );
         assert!(!node
             .list_peers()
             .iter()
-            .any(|a| a.eq_ignore_ascii_case("abc.onion:9393")));
+            .any(|a| a.eq_ignore_ascii_case("abc.example:9393")));
     }
 
     #[test]
@@ -2436,6 +2413,7 @@ mod tests {
         assert!(valid_node_addr("node1.example.com:9000"));
         assert!(valid_node_addr("[::1]:9393"));
         assert!(valid_node_addr("x.onion:9393"));
+        assert!(!routable_discovered_addr("x.onion:9393"));
         assert!(!valid_node_addr("no-port"));
         assert!(!valid_node_addr("has space:9000"));
         assert!(!valid_node_addr("a:notaport"));
@@ -2527,7 +2505,7 @@ mod tests {
     }
 
     #[test]
-    fn unverified_onions_are_listed_only_when_the_node_cannot_check_them() {
+    fn onion_peers_are_not_stored_listed_or_gossiped() {
         let mut node = MailboxNode::new();
         node.announce_peers(
             vec![
@@ -2536,38 +2514,15 @@ mod tests {
             ],
             10,
         );
-        assert!(node.list_peers().is_empty());
-        node.set_list_unverified_onions(true);
-        assert_eq!(node.list_peers(), vec!["abcdef.onion:9393".to_string()]);
+        // 告知で onion は保留にも入れない。
+        assert!(!node.gossip_targets(0, 100, |_| true).1.iter().any(|a| a.contains(".onion:")));
+        // 運用者の指定や確認済みとして登録しても、一覧とゴシップ対象からは外す。
+        node.add_trusted_peers(vec!["trusted.onion:9393".to_string()], 10);
+        node.peer_reachable("reachable.onion:9393", 11);
         node.peer_reachable("c.example.com:1", 11);
-        assert_eq!(
-            node.list_peers(),
-            vec![
-                "c.example.com:1".to_string(),
-                "abcdef.onion:9393".to_string()
-            ]
-        );
-        // 告知し直しても保留の期間は延びない(期間を過ぎたら外れ、告知されれば入り直す)。
-        node.announce_peers(
-            vec!["abcdef.onion:9393".to_string()],
-            10 + UNVERIFIED_TTL_SECS - 1,
-        );
-        assert!(node.list_peers().contains(&"abcdef.onion:9393".to_string()));
-        node.announce_peers(
-            vec!["other.onion:9393".to_string()],
-            10 + UNVERIFIED_TTL_SECS,
-        );
-        assert!(!node.list_peers().contains(&"abcdef.onion:9393".to_string()));
-        assert!(node.list_peers().contains(&"other.onion:9393".to_string()));
-        // 一覧に載せる未確認の .onion は上限まで。
-        let many: Vec<String> = (0..MAX_NEW_PER_ANNOUNCE)
-            .map(|i| format!("o{i}.onion:9393"))
-            .collect();
-        for t in 0..4u64 {
-            let batch: Vec<String> = many.iter().map(|a| format!("{t}{a}")).collect();
-            node.announce_peers(batch, 10 + UNVERIFIED_TTL_SECS + t);
-        }
-        assert_eq!(node.list_peers().len(), 1 + MAX_UNVERIFIED_LISTED);
+        assert_eq!(node.list_peers(), vec!["c.example.com:1".to_string()]);
+        assert!(node.gossip_targets(100, 100, |_| true).0.iter().all(|a| !a.contains(".onion:")));
+        assert!(node.gossip_targets(100, 100, |_| true).1.iter().all(|a| !a.contains(".onion:")));
     }
 
     use super::*;

@@ -468,10 +468,6 @@ dependencies = [
 [[package]]
 name = "kamelio-tor"
 version = "0.1.0"
-dependencies = [
- "kamelio-cbor",
- "zeroize",
-]
 
 [[package]]
 name = "kamelio-web"

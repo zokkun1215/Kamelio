@@ -126,9 +126,6 @@ pub fn run() {
             };
             std::fs::create_dir_all(&dir).ok();
             install_crash_log(dir.join("crash.log"));
-            // Android には Tor の既定の保存場所が無いので、アプリのデータ領域に置く。
-            #[cfg(mobile)]
-            kamelio_tor::tor::set_storage_root(dir.join("tor"));
             // 専有と一時ファイルの掃除は ensure_single_instance がまとめて行う。
             let instance_lock = platform::acquire_instance_lock(&dir).ok();
             if instance_lock.is_some() {
@@ -136,7 +133,7 @@ pub fn run() {
             }
             // アクティブな Vault の初期値: 前回のアクティブ → レジストリ先頭 → 既定名。
             app.manage(initial_app_state(dir, instance_lock));
-            // 閉じるボタンは終了ではなくトレイに隠す(ノードのホスティングを維持するため)。
+            // 閉じるボタンは終了ではなくトレイに隠す(バックグラウンドで通知・同期を続けるため)。
             // 終了はトレイのメニューから行う。
             #[cfg(not(mobile))]
             {
@@ -238,7 +235,6 @@ pub fn run() {
             engine::social::set_notify_os,
             engine::social::get_notify_body,
             engine::social::set_notify_body,
-            engine::get_tor_status,
             engine::social::get_lock_mins,
             engine::social::set_lock_mins,
             engine::social::get_lock_on_close,
@@ -334,8 +330,6 @@ pub fn run() {
             engine::moderation::set_moderation_policy,
             engine::moderation::list_blocked_pdq_hashes,
             engine::moderation::sync_mod_lists_now,
-            engine::hosting::set_node_hosting,
-            engine::hosting::get_node_hosting,
         ])
         .run(tauri::generate_context!())
         .expect("error while running kamelio");

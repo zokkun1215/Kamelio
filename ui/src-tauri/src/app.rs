@@ -36,20 +36,12 @@ struct AppState {
     /// Vault 書き出しの直列化。export から rename までを保持し、古いスナップショット
     /// が後から rename されて新しい状態を上書きする(ラチェット巻き戻し)のを防ぐ。
     persist_lock: Mutex<()>,
-    /// 内蔵 Tor(arti)ランタイム。必要になってから遅延ブートストラップする。
-    /// 接続はロックの外で行う(`engine::tor_runtime` で共有を得る)。
-    tor: Mutex<Option<std::sync::Arc<platform::TorRuntime>>>,
     /// 単一インスタンスの保証。Vault と同じディレクトリのロックファイルに対する
     /// OS の排他ロック(プロセス終了で自動解放)。取れなかった(別インスタンスが
     /// 起動中)場合は None で、Vault に触れるコマンドはすべて拒否する。
     /// 2 つのプロセスが同じ Vault を読み書きすると、後から保存した側が他方の
     /// 新しいラチェット状態を上書きし、メッセージ鍵・ノンスが再利用される。
     instance_lock: Mutex<Option<platform::InstanceLock>>,
-    /// ノードホスティング(オニオンサービス)のアドレス。起動済みなら Some。
-    hosting_onion: Mutex<Option<String>>,
-    /// ノードホスティングの起動状況(UI 表示用)。
-    #[cfg_attr(kamelio_web, allow(dead_code))]
-    hosting_status: Mutex<engine::HostingStatus>,
     /// アカウント状態(client / app_data)を差し替えるたびに増える世代番号。
     /// 差し替えは persist_lock の下で、client を書き換える前に増やす。長い処理
     /// (識別情報の公開など)は開始時の値と照合し、途中で別アカウントに
@@ -57,13 +49,6 @@ struct AppState {
     session_gen: std::sync::atomic::AtomicU64,
     /// 識別情報の公開を直列化する(手動と自動再公開の競合で古い内容が勝たないように)。
     publish_lock: Mutex<()>,
-    /// 起動中のオニオンサービス(停止用ハンドル)。
-    #[cfg_attr(kamelio_web, allow(dead_code))]
-    hosting_service: Mutex<Option<platform::OnionService>>,
-    /// ホスティング用のノード本体。停止・再開をまたいで使い回す(同じジャーナルを
-    /// 二重に開かないため。保管内容は Vault と同じディレクトリに永続化される)。
-    #[cfg_attr(kamelio_web, allow(dead_code))]
-    hosting_server: Mutex<Option<std::sync::Arc<kamelio_net::server::NodeServer>>>,
     /// アクティブなアカウントの Vault パス。切り替えで変わる。
     vault_path: Mutex<PathBuf>,
     /// Vault を置くディレクトリ(不変)。インスタンスロック・シード・
@@ -92,9 +77,6 @@ struct AppState {
     /// 現在の端末リスト文脈では検証できない ModFlag(鍵, 端末リスト版)。
     /// 端末リストが更新されれば版が変わるため、そのときだけ再検証する。
     mod_flag_context_bad_keys: Mutex<std::collections::HashMap<Vec<u8>, u64>>,
-    /// 起動後の拒否ルール reconcile を済ませた埋め込みノード(サーバ本体の識別子)。
-    #[cfg(not(kamelio_web))]
-    embedded_node_deny_reconciled: Mutex<std::collections::HashSet<usize>>,
     /// まだフロントへ渡していない OS 通知の元になるアプリ内通知。
     /// 表示文は取り出す時点の設定で組み立てる。
     os_notifs: Mutex<Vec<engine::Notif>>,
@@ -119,15 +101,10 @@ impl AppState {
             vault_key: Mutex::new(None),
             pending: Mutex::new(None),
             persist_lock: Mutex::new(()),
-            tor: Mutex::new(None),
             app_data: Mutex::new(engine::AppData::new()),
             instance_lock: Mutex::new(instance_lock),
-            hosting_onion: Mutex::new(None),
-            hosting_status: Mutex::new(engine::HostingStatus::default()),
             session_gen: std::sync::atomic::AtomicU64::new(0),
             publish_lock: Mutex::new(()),
-            hosting_service: Mutex::new(None),
-            hosting_server: Mutex::new(None),
             vault_path: Mutex::new(vault_path),
             vault_dir,
             media_cache: Mutex::new(std::collections::VecDeque::new()),
@@ -140,8 +117,6 @@ impl AppState {
             mod_flag_bad_keys: Mutex::new(std::collections::HashSet::new()),
             mod_flag_node_bad_keys: Mutex::new(std::collections::HashMap::new()),
             mod_flag_context_bad_keys: Mutex::new(std::collections::HashMap::new()),
-            #[cfg(not(kamelio_web))]
-            embedded_node_deny_reconciled: Mutex::new(std::collections::HashSet::new()),
             os_notifs: Mutex::new(Vec::new()),
             os_notif_seen: Mutex::new(Vec::new()),
         }

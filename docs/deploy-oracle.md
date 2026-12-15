@@ -5,8 +5,8 @@ Oracle Cloud Infrastructure(OCI)の Always Free 枠で、kamelio の公式ノー
 
 ## 0. 先に知っておくこと
 
-- **アプリのシードは IP アドレスか .onion アドレスでしか指定できません**
-  (アプリは DNS 名のノードに接続しない設計 — Tor モードで手元の DNS を使わないため)。
+- **アプリのシードは IP アドレスでしか指定できません**
+  (アプリは DNS 名のノードに接続しない設計。`.onion` は 2026-12 に廃止)。
   インスタンスには **予約済みパブリック IP** を付けて、IP が変わらないようにします。
   IP が変わるとシードを焼き込んだアプリから到達できなくなり、メールボックス ID
   (ノードのアドレスから導出)も変わります
@@ -60,7 +60,7 @@ sudo bash deploy/setup-ubuntu.sh 203.0.113.10
 - Rust を入れて `kamelio-node` をその場でビルド(Arm 向けのネイティブビルド)
 - 専用ユーザー `kamelio`、状態ディレクトリ `/var/lib/kamelio`(権限 0700)
 - systemd ユニット([deploy/kamelio-node.service](../deploy/kamelio-node.service))
-  - clearnet(`0.0.0.0:9393`)とオニオンサービスの両方で公開
+  - clearnet(`0.0.0.0:9393`)で公開(オニオンサービスは 2026-12 に廃止)
   - 保管内容の永続化(`--state`、再起動しても期限内のものは残る)
   - 配信拒否リスト(`--deny-list /etc/kamelio/deny-list.txt`)
   - 新規登録の計算証明(`--register-pow 20`。偽登録で上限を埋める攻撃のコストを
@@ -73,7 +73,7 @@ sudo bash deploy/setup-ubuntu.sh 203.0.113.10
 ```sh
 # サーバー上
 systemctl status kamelio-node
-journalctl -u kamelio-node -f      # "onion service at xxxx.onion:9393" が出る(初回は数分)
+journalctl -u kamelio-node -f      # "listening on ..." などの起動ログを確認
 
 # 手元のマシンから(リポジトリ内で)
 cargo run -p kamelio-net --example listnodes -- 203.0.113.10:9393
@@ -81,19 +81,14 @@ cargo run -p kamelio-net --example listnodes -- 203.0.113.10:9393
 
 ## 5. アプリに組み込む
 
-`ui/src-tauri/src/engine.rs` の `BUILTIN_SEEDS` に、IP とオニオンの両方を足します
-(オニオン/ストリクトモードの利用者は .onion にしか接続しないため)。
+`ui/src-tauri/src/engine.rs` の `BUILTIN_SEEDS` に、clearnet の IP アドレスを足します
+(onion は 2026-12 に廃止したので使わない)。
 
 ```rust
-const BUILTIN_SEEDS: &[&str] = &[
-    "203.0.113.10:9393",
-    "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.onion:9393",
-];
+const BUILTIN_SEEDS: &[&str] = &["203.0.113.10:9393"];
 ```
 
-公式ノードなので、IP とオニオンアドレスが結びつくこと自体は問題ありません
-(運用者の匿名性は求めない)。インストーラを作り直すと、利用者は設定なしで
-公式ノードにつながります。
+インストーラを作り直すと、利用者は設定なしで公式ノードにつながります。
 
 ## 6. 運用
 
@@ -102,7 +97,7 @@ const BUILTIN_SEEDS: &[&str] = &[
 | 更新 | `bash deploy/update-node.sh`(手順・確かめ方・失敗時の対処は [update-node.md](update-node.md))。サーバーのソースは `git pull` だけで更新し、ファイルを直接上書きしない |
 | ログ | `journalctl -u kamelio-node` |
 | 公開物の削除要請への対応 | `/etc/kamelio/deny-list.txt` にアカウント ID(64 桁)か投稿キー(112 桁)を追記。1 分以内に反映、再起動不要 |
-| バックアップ | `/var/lib/kamelio` を停止中にコピー。**中身は秘密として扱う**(メールボックスの鍵と、オニオンアドレスの鍵を含む)。失うと預かり物とオニオンアドレスが失われる |
+| バックアップ | `/var/lib/kamelio` を停止中にコピー。**中身は秘密として扱う**(メールボックスの鍵を含む)。失うと預かり物が失われる |
 | 容量 | 預かり物は最大約 1.3 GB。ジャーナルは自動で書き直される |
 
 ### セキュリティ上の注意

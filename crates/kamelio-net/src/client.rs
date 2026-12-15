@@ -81,8 +81,8 @@ impl<T> Metered<T> {
 
 /// `Read + Write` をトレイトオブジェクト化するためのトレイト。
 ///
-/// TCP 直通と Tor 経由でストリーム型が異なるため、ポリシー判定後の
-/// 接続を統一的に扱う(§6.2 通信の一元管理)。
+/// TCP 直通とブラウザ版の HTTP ストリームなどで型が異なるため、
+/// 接続を統一的に扱う。
 pub trait IoStream: Read + Write {}
 impl<T: Read + Write> IoStream for T {}
 
@@ -103,8 +103,8 @@ pub type BoxedNodeClient = NodeClient<Box<dyn IoStream>>;
 /// ノードへの接続。
 ///
 /// ストリームに対してジェネリック。TCP 直通(`connect`)のほか、
-/// Tor 経由など任意の `Read + Write` ストリーム上で動作する
-/// (`over_stream`、§5/§6 の通信モード対応)。
+/// 任意の `Read + Write` ストリーム上で動作する(ブラウザ版の
+/// HTTP 中継など。`over_stream`)。
 pub struct NodeClient<S: Read + Write = TcpStream> {
     stream: S,
     /// 未読の応答本文を残して切断判断をしたなど、次の応答境界が分からない。
@@ -152,8 +152,7 @@ impl NodeClient<TcpStream> {
 impl<S: Read + Write> NodeClient<S> {
     /// 任意の確立済みストリーム上でノードプロトコルを話す。
     ///
-    /// Tor 経由の場合は TorTransport が作ったストリームを渡す。
-    /// ポリシー判定(kamelio-tor)は接続前に済ませること。
+    /// ブラウザ版では HTTP 中継ストリームを渡す。
     pub fn over_stream(stream: S) -> Self {
         NodeClient {
             stream,

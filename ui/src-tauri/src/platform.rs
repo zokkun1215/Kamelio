@@ -7,8 +7,6 @@
 use kamelio_net::BoxedNodeClient;
 use std::path::Path;
 
-pub use kamelio_tor::tor::{OnionService, TorRuntime};
-
 /// 単一インスタンスの保証に使うロック(保持している間有効)。
 pub type InstanceLock = std::fs::File;
 

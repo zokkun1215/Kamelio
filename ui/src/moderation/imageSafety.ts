@@ -5,6 +5,7 @@
 // 外部通信は一切行わず、すべて端末内の WASM + Canvas で完結する。
 
 import type * as OrtModule from "onnxruntime-web/wasm";
+import modelOnnxUrl from "../assets/models/image-safety-classifier-xs.onnx?url";
 import {
   getModerationPolicy,
   listBlockedPdqHashes,
@@ -148,12 +149,11 @@ let ortRuntimePromise: Promise<{
 let sessionFailedAt = 0;
 let inferQueue: Promise<void> = Promise.resolve();
 
-function resolveAssetUrl(relativePath: string): string {
-  const base = (import.meta.env.BASE_URL || "/").replace(/\/?$/, "/");
-  if (base.startsWith("/")) {
-    return new URL(base + relativePath, window.location.origin).href;
-  }
-  return new URL(base + relativePath, window.location.href).href;
+/** 同梱 ONNX モデルの URL。vite が内容ハッシュつきの assets/ に出力するので、
+ *  ノードは immutable で配りブラウザは二度目以降ネットワークに出ない
+ *  (public/ 配下の素のパスだと no-cache で毎回 13 MiB を取り直していた)。 */
+function modelAssetUrl(): string {
+  return new URL(modelOnnxUrl, document.baseURI).href;
 }
 
 function getSession(): Promise<{
@@ -168,9 +168,7 @@ function getSession(): Promise<{
     const ort = await import("onnxruntime-web/wasm");
     ort.env.wasm.numThreads = 1;
     ort.env.wasm.proxy = false;
-    const modelUrl = resolveAssetUrl(
-      "models/image-safety-classifier-xs/image-safety-classifier-xs.onnx",
-    );
+    const modelUrl = modelAssetUrl();
     const session = await ort.InferenceSession.create(modelUrl, {
       executionProviders: ["wasm"],
       graphOptimizationLevel: "all",
@@ -317,9 +315,7 @@ async function classifyImageElement(img: HTMLImageElement): Promise<SafetyScores
   if (w) {
     let result: SafetyScores = { nsfl: 0, nsfw: 0, sfw: 1 };
     const run = inferQueue.then(async () => {
-      const modelUrl = resolveAssetUrl(
-        "models/image-safety-classifier-xs/image-safety-classifier-xs.onnx",
-      );
+      const modelUrl = modelAssetUrl();
       result = await callSafetyWorker<SafetyScores>(
         { type: "classify", modelUrl, inputData },
         [inputData.buffer],
@@ -377,6 +373,28 @@ function putVerdictCache(key: string, stateVersion: number, verdict: ImageScreen
     if (oldest !== undefined) verdictCache.delete(oldest);
   }
   verdictCache.set(key, verdict);
+}
+
+let warmStarted = false;
+
+/** 判定系(ワーカー・ONNX ランタイム・モデル)を先に立てる。
+ *  初めて画像を表示するときに 1〜2 秒の初期化が直列で挟まるのを防ぐ。
+ *  ポリシーが ONNX を走らせない設定なら何もしない(通信量を無駄にしない)。 */
+export function warmUpImageSafety(): void {
+  if (warmStarted) return;
+  warmStarted = true;
+  void (async () => {
+    const state = await getPolicyState().catch(() => null);
+    if (!state) return;
+    const { policy } = state;
+    const runOnnx =
+      policy.image_safety_enabled &&
+      policy.sensitive_mode !== "show" &&
+      ((policy.image_nsfl_enabled ?? true) || (policy.image_nsfw_enabled ?? true));
+    if (!runOnnx) return;
+    if (!getSafetyWorker()) return;
+    await callSafetyWorker({ type: "init", modelUrl: modelAssetUrl() }, []).catch(() => {});
+  })();
 }
 
 /**

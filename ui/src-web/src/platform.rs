@@ -8,7 +8,7 @@
 //! - 通信: ノードの HTTP 受け口(`POST /rpc`)へ同期 XHR(Worker 内なので許される)。
 //! - スレッド: 作れないので、`spawn` は後回しのキューに積み、コマンドの応答を返した
 //!   後に `run_deferred` が順に実行する。
-//! - Tor: 使えない(Onion/Strict モードでは接続しない — フェイルクローズ)。
+//! - Tor/onion: 廃止した(接続先は clearnet のみ)。
 
 use kamelio_net::BoxedNodeClient;
 use std::cell::RefCell;
@@ -38,19 +38,13 @@ pub const DIR_SYNC_FAILED: &str = "dir sync failed";
 
 thread_local! {
     static ISOLATED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static ONION_RELAY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static SEEDS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
 
-/// 起動時の設定(配信元ノードが宣言した分離モード・.onion 中継可否・配信元ノード自身のアドレス)。
-pub fn configure(isolated: bool, seed: Option<String>, onion_relay: bool) {
+/// 起動時の設定(配信元ノードが宣言した分離モード・配信元ノード自身のアドレス)。
+pub fn configure(isolated: bool, seed: Option<String>) {
     ISOLATED.with(|c| c.set(isolated));
-    ONION_RELAY.with(|c| c.set(onion_relay));
     SEEDS.with(|s| *s.borrow_mut() = seed.into_iter().collect());
-}
-
-pub fn onion_relay_available() -> bool {
-    ONION_RELAY.with(|c| c.get())
 }
 
 pub fn isolated_mode() -> bool {
@@ -481,39 +475,6 @@ pub fn connect_clearnet(addr: &str) -> Result<BoxedNodeClient, String> {
     };
     Ok(kamelio_net::NodeClient::over_stream(stream).boxed())
 }
-
-/// Tor は使えない(ブラウザは Tor 回線を張れない)。
-pub struct TorRuntime;
-
-/// 読み書きできないストリーム(Tor の代わり。作られることはない)。
-pub struct NoStream;
-
-impl Read for NoStream {
-    fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
-        Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "tor unavailable"))
-    }
-}
-
-impl Write for NoStream {
-    fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
-        Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "tor unavailable"))
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl TorRuntime {
-    pub fn bootstrap_with_progress<F: Fn(u8) + Send + 'static>(_on_progress: F) -> Result<Self, &'static str> {
-        Err("ブラウザ版では Tor を使えません")
-    }
-    pub fn connect(&self, _addr: &kamelio_tor::addr::NodeAddr) -> Result<NoStream, &'static str> {
-        Err("ブラウザ版では Tor を使えません")
-    }
-}
-
-/// オニオンサービス(ブラウザ版では作られない)。
-pub struct OnionService;
 
 #[cfg(test)]
 mod tests {

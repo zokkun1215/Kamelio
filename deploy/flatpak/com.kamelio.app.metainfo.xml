@@ -8,8 +8,7 @@
   <description>
     <p>
       kamelio is a decentralized peer-to-peer social network with post-quantum hybrid
-      end-to-end encryption (Camellia-256/GCM, X25519 + ML-KEM-1024, Ed25519 + ML-DSA-65)
-      and built-in Tor (Arti) support.
+      end-to-end encryption (Camellia-256/GCM, X25519 + ML-KEM-1024, Ed25519 + ML-DSA-65).
     </p>
   </description>
   <launchable type="desktop-id">com.kamelio.app.desktop</launchable>

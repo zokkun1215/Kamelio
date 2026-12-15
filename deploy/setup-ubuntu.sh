@@ -15,7 +15,7 @@ if [[ $EUID -ne 0 ]]; then
   echo "root で実行してください (sudo)" >&2
   exit 1
 fi
-# アプリのシードは IP リテラルか .onion しか受け付けない(DNS 名は不可)。
+# アプリのシードは clearnet の IP リテラルのみ受け付ける(DNS 名・.onion は不可)。
 if ! [[ "$PUBLIC_IP" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
   echo "パブリック IP は IPv4 リテラルで指定してください: $PUBLIC_IP" >&2
   exit 1

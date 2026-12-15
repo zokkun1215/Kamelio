@@ -19,8 +19,6 @@ use kamelio_core::vault::Vault;
 use kamelio_net::protocol::mailbox_id_for;
 use kamelio_net::{BoxedNodeClient, NodeClient};
 use kamelio_tor::addr::NodeAddr;
-use kamelio_tor::mode::CommMode;
-use kamelio_tor::policy::{CommPolicy, Decision};
 
 fn now() -> u64 {
     std::time::SystemTime::now()
@@ -214,59 +212,21 @@ fn caps(
         .unwrap_or_else(|_| die("capability derivation failed"))
 }
 
-/// 通信モード(§5)を環境変数から読む。既定はスタンダード。
-/// `KAMELIO_MODE`: standard / relay / onion / strict
-/// `KAMELIO_ALLOWLIST`: ストリクト用の許可 .onion(カンマ区切り)
-fn comm_policy() -> CommPolicy {
-    let mode = match std::env::var("KAMELIO_MODE").as_deref() {
-        Ok("relay") => CommMode::Relay,
-        Ok("onion") => CommMode::Onion,
-        Ok("strict") => CommMode::Strict,
-        _ => CommMode::Standard,
-    };
-    if mode == CommMode::Strict {
-        let list = std::env::var("KAMELIO_ALLOWLIST").unwrap_or_default();
-        CommPolicy::strict_with_allowlist(list.split(',').filter(|s| !s.is_empty()))
-    } else {
-        CommPolicy::new(mode)
-    }
-}
-
-/// ポリシー判定(§5/§6.2)を経てノードに接続する。
-///
-/// Tor が必要な場合はここでブートストラップする(初回は数十秒)。
-/// TorRuntime はプロセス終了まで生きる必要があるためリークする —
-/// CLI はコマンドごとに終了する短命プロセスなので実害はない。
+/// ノードに接続する(clearnet のみ。onion/Tor は廃止した)。
 fn connect_node(addr_str: &str) -> BoxedNodeClient {
     let addr = NodeAddr::parse(addr_str).unwrap_or_else(|e| die(&format!("address: {e}")));
-    let policy = comm_policy();
-    match policy.decide(&addr) {
-        Decision::AllowClearnet => {
-            NodeClient::connect(addr_str)
-                .unwrap_or_else(|_| die("node: connect failed"))
-                .boxed()
-        }
-        Decision::AllowTor => {
-            eprintln!("tor: bootstrapping embedded arti (first run takes ~30-60s)...");
-            let rt = kamelio_tor::tor::TorRuntime::bootstrap()
-                .unwrap_or_else(|e| die(&format!("tor: bootstrap failed: {e}")));
-            // ランタイムをプロセス寿命まで生かす(短命 CLI 前提)。
-            let rt: &'static kamelio_tor::tor::TorRuntime = Box::leak(Box::new(rt));
-            let stream = rt
-                .connect(&addr)
-                .unwrap_or_else(|e| die(&format!("tor: connect failed: {e}")));
-            eprintln!("tor: connected");
-            NodeClient::over_stream(stream).boxed()
-        }
-        Decision::Deny(reason) => die(&format!("policy: connection denied: {reason}")),
+    if addr.is_onion() {
+        die("policy: .onion nodes are no longer supported (Tor transport was removed)");
     }
+    NodeClient::connect(addr_str)
+        .unwrap_or_else(|_| die("node: connect failed"))
+        .boxed()
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
         eprintln!("kamelio demo CLI");
-        eprintln!("  env: KAMELIO_MODE=standard|relay|onion|strict  KAMELIO_ALLOWLIST=a.onion,b.onion");
         eprintln!("  init <vault> <pass>                     create account");
         eprintln!("  card <vault> <pass> <node-addr> <out>   export contact card");
         eprintln!("  id <vault> <pass>                       show account id");

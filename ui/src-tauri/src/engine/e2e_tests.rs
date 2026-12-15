@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::AppState;
+use kamelio_net::NodeClient;
 use zeroize::Zeroizing;
 
 const PASSWORD: &str = "password123";
@@ -3304,7 +3305,6 @@ fn e2e_moderation_cw_flags_modlist_and_generation_boundary() {
     // CW の無い投稿への信頼集合内フラグは、閾値 1 で post_flags 折りたたみになる。
     let plain_published = social::publish_post_with_cw(&a.state, "通常の投稿", Vec::new(), None, None, None).unwrap();
     let plain = plain_published.cached.clone();
-    let plain_bytes = plain_published.bytes.clone();
     let plain_key = social::cached_key(&plain);
     let tl = fetch_timeline_core(&b.state).unwrap();
     let plain = tl.iter().find(|p| p.key == plain_key).expect("通常投稿").clone();
@@ -3349,40 +3349,6 @@ fn e2e_moderation_cw_flags_modlist_and_generation_boundary() {
     assert!(moderation::sync_subscribed_mod_lists(&b.state).unwrap());
     let tl = fetch_timeline_core(&b.state).unwrap();
     assert!(tl.iter().any(|p| p.author == a_hex), "del 後は再表示される");
-
-    // 埋め込みノードの deny: ModList の post 対象は、保管済みでも post_id で除去され、
-    // 以後の put も拒否される(投稿キーから post_id を導けないためノード側で本文を見る)。
-    moderation::mod_list_update_core(&c.state, vec![ModTarget::post(post_id)], Vec::new()).unwrap();
-    assert!(moderation::sync_subscribed_mod_lists(&b.state).unwrap());
-    let server = std::sync::Arc::new(kamelio_net::server::NodeServer::new(kamelio_delivery::MailboxNode::new()));
-    *b.state.hosting_server.lock().unwrap() = Some(std::sync::Arc::clone(&server));
-    b.state.app_data.lock().unwrap().node_hosting = true;
-    let node = server.node();
-    let k = social::parse_post_key(&plain_key).unwrap();
-    let object_key = kamelio_client::social::post_key(&k.author, &k.device, k.key_seq);
-    node.lock()
-        .unwrap()
-        .put_object(kamelio_net::protocol::objkind::POST, &object_key, 1, plain_bytes.clone(), now() + 30 * 86400, now(), true)
-        .unwrap();
-    moderation::apply_embedded_node_deny(&b.state);
-    assert!(node.lock().unwrap().objects.get(kamelio_net::protocol::objkind::POST, &object_key, now()).is_none());
-    assert!(node
-        .lock()
-        .unwrap()
-        .put_object(kamelio_net::protocol::objkind::POST, &object_key, 1, plain_bytes.clone(), now() + 30 * 86400, now(), true)
-        .is_err());
-    // ModList から外れれば deny は解除され、TTL 内に隔離されていた投稿は配信へ戻る。
-    moderation::mod_list_update_core(&c.state, Vec::new(), vec![ModTarget::post(post_id)]).unwrap();
-    assert!(moderation::sync_subscribed_mod_lists(&b.state).unwrap());
-    moderation::apply_embedded_node_deny(&b.state);
-    assert_eq!(
-        node.lock()
-            .unwrap()
-            .objects
-            .get(kamelio_net::protocol::objkind::POST, &object_key, now())
-            .map(|(_, bytes)| bytes),
-        Some(plain_bytes)
-    );
 
     // 世代境界: 永続化のあと最初の put の前に世代が進むと、公開操作は拒否される。
     let before = gen_of(&c.state);
@@ -3880,54 +3846,6 @@ fn group_removal_clears_pending_on_success() {
             .iter()
             .all(|p| p.group_hex != ghex),
         "全部届いたら pending はクリアされる"
-    );
-}
-
-#[test]
-fn embedded_node_deny_reconcile_runs_once_even_without_diff() {
-    // ジャーナルには隔離状態が残っているが、実行時の拒否ルールは空(再起動後)の
-    // 状態では、購読 ModList から計算した空ルールとの差分は無い。それでも初回の
-    // reconcile が走り、保管済みオブジェクトが配信へ戻ることを確かめる。
-    let node_addr = start_node();
-    let d = device("deny-reconcile", &node_addr);
-    let journal = d.dir.join("embedded-node-journal.bin");
-    let t = now();
-    let account = [7u8; 32];
-    let mut post_key = account.to_vec();
-    post_key.extend_from_slice(&[1u8; 24]);
-    {
-        let mut node = kamelio_delivery::journal::open_node(&journal, t).unwrap();
-        node.put_object(
-            kamelio_net::protocol::objkind::POST,
-            &post_key,
-            1,
-            b"restored".to_vec(),
-            t + 86400,
-            t,
-            true,
-        )
-        .unwrap();
-        let restored = node.set_denied_prefixes(vec![account.to_vec()], t);
-        assert!(restored.is_empty());
-    }
-    let mut node = kamelio_delivery::journal::open_node(&journal, t + 1).unwrap();
-    assert!(node
-        .objects
-        .get(kamelio_net::protocol::objkind::POST, &post_key, t + 1)
-        .is_none());
-    let server = std::sync::Arc::new(kamelio_net::server::NodeServer::new(node));
-    *d.state.hosting_server.lock().unwrap() = Some(std::sync::Arc::clone(&server));
-    d.state.app_data.lock().unwrap().node_hosting = true;
-
-    moderation::apply_embedded_node_deny(&d.state);
-    let node = server.node();
-    assert_eq!(
-        node.lock()
-            .unwrap()
-            .objects
-            .get(kamelio_net::protocol::objkind::POST, &post_key, t + 2)
-            .map(|(_, bytes)| bytes),
-        Some(b"restored".to_vec())
     );
 }
 

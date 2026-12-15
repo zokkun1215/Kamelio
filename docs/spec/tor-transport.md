@@ -1,5 +1,10 @@
 # kamelio Tor トランスポート仕様(kamelio-tor)
 
+> **廃止済み(2026-12)**: onion(Tor)はサーバー志向への転換に伴い廃止しました。
+> `tor.rs` / `policy.rs` と Arti 依存は削除済みで、`kamelio-tor` には
+> `addr`(アドレス分類)と `mode`(Standard / Relay のみ)が残っています。
+> 本書は当時の設計記録です。
+
 概要書 §5 / §6 / §10 の実装仕様。
 
 ## 1. 構成

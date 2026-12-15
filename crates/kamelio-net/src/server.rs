@@ -36,7 +36,7 @@ const MAX_CONN_LIFETIME: Duration = Duration::from_secs(600);
 const READ_CHUNK: usize = 16 * 1024;
 
 /// 送信元ごとの同時接続数の上限(1 送信元による全枠の占有対策)。
-/// ループバック(Tor オニオンサービス経由の接続はすべてここから来る)は
+/// ループバック(手元の検証や HTTP 中継経由の接続)は
 /// 送信元を区別できないため対象外。
 pub const MAX_CONNECTIONS_PER_SOURCE: usize = 16;
 
@@ -206,7 +206,7 @@ impl NodeServer {
     }
 
     /// 内部ノードへの参照(テスト・登録用)。
-    /// 任意の Read+Write ストリーム上で 1 接続を処理する(Tor オニオン
+    /// 任意の Read+Write ストリーム上で 1 接続を処理する(旧 Tor オニオン
     /// サービス等の TCP 以外のトランスポート用)。ブロッキングなので
     /// 呼び出し側のスレッドで駆動すること。`set_timeout` はトランスポート
     /// 固有のタイムアウト設定(内部で op タイムアウトを持つストリームは

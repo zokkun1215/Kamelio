@@ -17,7 +17,6 @@ import { getMutes, muteAccount, muteThread, setMutedWords,
   getNotifyOs,
   getReadReceipts,
   getLockOnClose,
-  getTorStatus,
   getListPublicly,
   setDmOpen,
   setPublishFollows,
@@ -28,10 +27,8 @@ import { getMutes, muteAccount, muteThread, setMutedWords,
   setLockOnClose,
   setListPublicly,
   getDiscoveredNodes,
-  getNodeHosting,
   getNodes,
   getPublishStatus,
-  IDLE_HOSTING,
   canSavePhraseFile,
   downloadText,
   recoveryPhraseFileBody,
@@ -52,7 +49,6 @@ import { getMutes, muteAccount, muteThread, setMutedWords,
   revokeDevice,
   setCommMode,
   setContactVerified,
-  setNodeHosting,
   setNodes,
   switchAccount,
   unblockAccount,
@@ -76,7 +72,6 @@ import { getMutes, muteAccount, muteThread, setMutedWords,
   type ContactInfo,
   type DevicesView,
   type LinkStatus,
-  type NodeHostingInfo,
 } from "../backend";
 import { friendlyError, logFailure, shortDate } from "../format";
 import { Avatar } from "../components/Avatar";
@@ -95,28 +90,18 @@ import {
 } from "../updates";
 
 // kamelio 固有の設定: 通信モード(§5)・相互検証(§14)・端末リンク(§18)
-type TorMode = "standard" | "relay" | "onion" | "strict";
+type CommModeOption = "standard" | "relay";
 
-const TOR_MODES: { id: TorMode; label: string; desc: string }[] = [
+const COMM_MODES: { id: CommModeOption; label: string; desc: string }[] = [
   {
     id: "standard",
     label: "スタンダード",
-    desc: "ノードに直接接続し、通信に遅延をかけません。最も速く動きます。.onion のノードには Tor で接続します。内容は常にエンドツーエンドで暗号化されます。",
+    desc: "ノードに直接接続し、通信に遅延をかけません。最も速く動きます。内容は常にエンドツーエンドで暗号化されます。",
   },
   {
     id: "relay",
     label: "リレー(推奨)",
-    desc: "通信に短いランダムの遅延(最大 0.5 秒)をかけ、あなたの操作と通信のタイミングを観測者が結びつけにくくします。少し遅くなります。.onion のノードには Tor で接続します。",
-  },
-  {
-    id: "onion",
-    label: "オニオン",
-    desc: ".onion のノードにだけ接続します。ノードの所在地も隠されます。",
-  },
-  {
-    id: "strict",
-    label: "ストリクト",
-    desc: "許可した .onion のノードにだけ接続します。Tor が使えないときは通信を止め、直接接続には切り替えません。",
+    desc: "通信に短いランダムの遅延(最大 0.5 秒)をかけ、あなたの操作と通信のタイミングを観測者が結びつけにくくします。少し遅くなります。",
   },
 ];
 
@@ -148,30 +133,6 @@ const muted: React.CSSProperties = {
   lineHeight: "18px",
   margin: "0 0 12px",
 };
-
-// ノード(オニオンサービス)の起動状況の表示文。
-function hostingStatusText(h: NodeHostingInfo): string {
-  if (h.onion_addr) {
-    return h.status.persistent
-      ? `公開中: ${h.onion_addr}`
-      : `公開中: ${h.onion_addr}(保存先を使えないため、預かった暗号文はアプリを閉じると消えます)`;
-  }
-  switch (h.status.phase) {
-    case "bootstrapping":
-      return h.status.progress > 0
-        ? `Tor に接続しています… ${h.status.progress}%`
-        : "Tor に接続しています…";
-    case "launching":
-      return "オニオンサービスを公開しています…(Tor 網に行き渡るまで数分かかることがあります)";
-    case "failed":
-      return h.status.error === "launch"
-        ? "ノードを公開できませんでした。10 分ごとに自動で再試行します"
-        : "Tor に接続できませんでした。ネットワークを確認してください。10 分ごとに自動で再試行します";
-    default:
-      return "まもなく起動します…";
-  }
-}
-
 
 // 分散モデレーションの設定。自分の ModList・購読先・表示ポリシー・自分のフラグを管理する。
 function ModerationSettings() {
@@ -571,7 +532,7 @@ export function SettingsScreen() {
   const resetSession = useUiStore((s) => s.resetSession);
   const showToast = useUiStore((s) => s.showToast);
 
-  // ノード設定(実配線)。host:port または .onion アドレス。
+  // ノード設定(実配線)。clearnet の host:port。
   const [nodes, setNodesState] = React.useState<string[]>([]);
   // ピア交換で自動発見されたノード(読み取り専用)。
   const [discovered, setDiscovered] = React.useState<string[]>([]);
@@ -598,10 +559,8 @@ export function SettingsScreen() {
         ? "moderation"
         : "general";
 
-  const [commMode, setCommModeState] = React.useState<TorMode>("standard");
+  const [commMode, setCommModeState] = React.useState<CommModeOption>("standard");
 
-  // ノードホスティング(オニオンサービスとしての公開)。
-  const [hosting, setHostingInfo] = React.useState<NodeHostingInfo>(IDLE_HOSTING);
   // 公開情報が期限切れで、自動では出し直せない(手動の再公開が必要)。
   const [needsRepublish, setNeedsRepublish] = React.useState(false);
   React.useEffect(() => {
@@ -609,7 +568,6 @@ export function SettingsScreen() {
       .then((s) => setNeedsRepublish(s.needs_manual_publish))
       .catch(logFailure("getPublishStatus"));
   }, []);
-  const [hostingBusy, setHostingBusy] = React.useState(false);
   // 自分の投稿を「みんなの投稿」に載せるか(既定でオン)。
   const [listPublicly, setListPubliclyState] = React.useState(true);
   React.useEffect(() => {
@@ -759,46 +717,19 @@ export function SettingsScreen() {
       showToast(friendlyError(e));
     }
   };
-  // Tor の接続状況(通信モードの欄に出す。ブラウザ版は Tor 非対応なので問い合わせない)。
-  const [torStatus, setTorStatus] = React.useState<{ phase: number; progress: number } | null>(null);
-  React.useEffect(() => {
-    if (runtime() === "web") return;
-    let stop = false;
-    const tick = () => {
-      getTorStatus()
-        .then((s) => {
-          if (!stop) setTorStatus(s);
-        })
-        .catch(logFailure("getTorStatus"));
-    };
-    tick();
-    const t = setInterval(tick, 2000);
-    return () => {
-      stop = true;
-      clearInterval(t);
-    };
-  }, []);
-
   React.useEffect(() => {
     let alive = true;
-    const isWeb = runtime() === "web";
     getNodes().then((xs) => alive && setNodesState(xs)).catch(logFailure("getNodes"));
     getDiscoveredNodes().then((xs) => alive && setDiscovered(xs)).catch(logFailure("getDiscoveredNodes"));
-    if (!isWeb) {
-      getNodeHosting().then((h) => alive && setHostingInfo(h)).catch(logFailure("getNodeHosting"));
-    }
     listAccounts().then((xs) => alive && setAccounts(xs)).catch(logFailure("listAccounts"));
     getCommMode().then((m) => {
-      if (alive && (m === "standard" || m === "relay" || m === "onion" || m === "strict")) {
+      if (alive && (m === "standard" || m === "relay")) {
         setCommModeState(m);
       }
     }).catch(logFailure("getCommMode"));
     // 発見はバックグラウンドで進むため、定期的に再取得する。
     const t = setInterval(() => {
       getDiscoveredNodes().then((xs) => alive && setDiscovered(xs)).catch(logFailure("getDiscoveredNodes"));
-      if (!isWeb) {
-        getNodeHosting().then((h) => alive && setHostingInfo(h)).catch(logFailure("getNodeHosting"));
-      }
     }, 15000);
     return () => {
       alive = false;
@@ -806,52 +737,14 @@ export function SettingsScreen() {
     };
   }, []);
 
-  // ノードの起動中は進捗を見せるため、短い間隔で状態を取り直す。
-  // オンにした直後は起動スレッドがまだ状態を更新していない(idle のまま)ことがあるので、
-  // アドレスが出るまでは起動中として扱う。
-  const hostingStarting =
-    hosting.enabled &&
-    !hosting.onion_addr &&
-    (hosting.status.phase === "idle" ||
-      hosting.status.phase === "bootstrapping" ||
-      hosting.status.phase === "launching");
-  React.useEffect(() => {
-    if (!hostingStarting) return;
-    const t = setInterval(() => {
-      getNodeHosting().then(setHostingInfo).catch(logFailure("getNodeHosting"));
-    }, 1500);
-    return () => clearInterval(t);
-  }, [hostingStarting]);
-
-  const changeMode = async (m: TorMode) => {
+  const changeMode = async (m: CommModeOption) => {
     const prev = commMode;
     setCommModeState(m);
     try {
       await setCommMode(m);
-      if (m === "onion" || m === "strict") {
-        showToast("Tor への切り替え後は、初回接続に数十秒かかることがあります");
-      }
     } catch (e) {
       setCommModeState(prev);
       showToast(friendlyError(e));
-    }
-  };
-
-  const toggleHosting = async (next: boolean) => {
-    setHostingBusy(true);
-    try {
-      await setNodeHosting(next);
-      const info = await getNodeHosting();
-      setHostingInfo(info);
-      if (next) {
-        showToast("ノードを起動しています。Tor の準備に数十秒かかることがあります");
-      } else {
-        showToast("ノードを停止しました");
-      }
-    } catch (e) {
-      showToast(friendlyError(e));
-    } finally {
-      setHostingBusy(false);
     }
   };
 
@@ -873,6 +766,10 @@ export function SettingsScreen() {
   const addNode = () => {
     const v = nodeInput.trim();
     if (!v || nodes.includes(v) || nodes.length >= 8) return;
+    if (/\.onion(:\d+)?$/i.test(v)) {
+      showToast("オニオン(.onion)ノードは廃止されました。クリアネットのノードを追加してください");
+      return;
+    }
     setNodeInput("");
     void saveNodes([...nodes, v]);
   };
@@ -1183,7 +1080,7 @@ export function SettingsScreen() {
       <div style={{ display: tab === "network" ? undefined : "none" }}>
       <Section icon="devices" title="ノード">
         <p style={muted}>
-          メッセージの預け入れ・受け取りに使うノードです（IPアドレス:ポート または .onion アドレス）。
+          メッセージの預け入れ・受け取りに使うノードです（IPアドレス:ポート）。
           接続できるノードが 1 つでもあれば、ノード同士の情報交換で他のノードが自動的に見つかります。
         </p>
         {nodes.map((n) => (
@@ -1217,7 +1114,7 @@ export function SettingsScreen() {
           <input
             className="text-input"
             aria-label="ノードのアドレス"
-            placeholder="例: 192.0.2.1:9393 または xxxxx.onion:9393"
+            placeholder="例: 192.0.2.1:9393"
             value={nodeInput}
             onChange={(e) => setNodeInput(e.target.value)}
             onKeyDown={(e) => {
@@ -1253,45 +1150,10 @@ export function SettingsScreen() {
             ))}
           </div>
         )}
-        {hosting.supported === false ? (
-          <p style={{ ...muted, marginTop: 20 }}>
-            ブラウザ版はノードになれません(Tor のオニオンサービスを動かせないため)。ノードを提供するには
-            デスクトップ版か Android 版を使ってください。
-          </p>
-        ) : (
-        <div style={{ marginTop: 20, borderTop: "1px solid var(--border)", paddingTop: 16 }}>
-          <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 8 }}>
-            <strong style={{ fontSize: 14 }}>このアプリをノードにする</strong>
-            <Toggle
-              checked={hosting.enabled}
-              busy={hostingBusy}
-              label="ノードホスティングの切り替え"
-              onChange={(next) => toggleHosting(next)}
-            />
-          </div>
-          <p style={muted}>
-            Tor オニオンサービスとして公開されるため、ポート開放は不要で、あなたの IP アドレスは
-            公開されません。メッセージの保管と受け渡しを仲介するだけで、内容を読むことは
-            できません(すべてエンドツーエンドで暗号化されています)。
-            オフにするとすぐに停止します。預かっている暗号文はこの端末に保存され、期限(最長 30 日)が来るまでは、再びオンにしたときに受け渡しを再開します。
-          </p>
-          {hosting.enabled && (
-            <div
-              style={{
-                backgroundColor: "var(--surface)",
-                borderRadius: 12,
-                padding: "8px 12px",
-                fontSize: 13,
-                fontFamily: "ui-monospace, Consolas, monospace",
-                color: "var(--text-secondary)",
-                overflowWrap: "anywhere",
-              }}
-            >
-              {hostingStatusText(hosting)}
-            </div>
-          )}
-        </div>
-        )}
+        <p style={{ ...muted, marginTop: 20 }}>
+          このアプリをノードにする機能は廃止されました。ノードを運用するには、別ソフトの
+          kamelio-node CLI を使ってサーバーで立ててください。
+        </p>
       </Section>
 
       </div>
@@ -1434,72 +1296,31 @@ export function SettingsScreen() {
       <div style={{ display: tab === "network" ? undefined : "none" }}>
       <Section icon="shield" title="通信モード">
         <div role="radiogroup" aria-label="通信モード">
-          {runtime() === "web" && (
-            <p style={muted}>
-              ブラウザ版は Tor に接続できないため、.onion のノードは使えず、オニオン・ストリクトは選べません。
-              IP アドレスを隠したいときはデスクトップ版か Android 版を使ってください。
-            </p>
-          )}
-          {TOR_MODES.map((m) => {
-            const unavailable = runtime() === "web" && (m.id === "onion" || m.id === "strict");
-            return (
-              <label
-                key={m.id}
-                style={{
-                  display: "flex",
-                  gap: 12,
-                  padding: "10px 0",
-                  cursor: unavailable ? "not-allowed" : "pointer",
-                  alignItems: "flex-start",
-                  opacity: unavailable ? 0.5 : 1,
-                }}
-              >
-                <input
-                  type="radio"
-                  name="tormode"
-                  checked={commMode === m.id}
-                  disabled={unavailable}
-                  onChange={() => void changeMode(m.id)}
-                  style={{ marginTop: 3, accentColor: "var(--blue)", flexShrink: 0 }}
-                />
-                <div>
-                  <div style={{ fontWeight: 700, fontSize: 15 }}>{m.label}</div>
-                  <div style={{ color: "var(--text-secondary)", fontSize: 13, lineHeight: "18px" }}>{m.desc}</div>
-                </div>
-              </label>
-            );
-          })}
-        </div>
-        {runtime() !== "web" && torStatus && torStatus.phase !== 0 && (
-          <div
-            role="status"
-            style={{
-              marginTop: 12,
-              padding: "10px 12px",
-              borderRadius: "var(--radius-card)",
-              backgroundColor: "var(--surface)",
-              fontSize: 13,
-              display: "flex",
-              alignItems: "center",
-              gap: 8,
-            }}
-          >
-            <span
-              aria-hidden
+          {COMM_MODES.map((m) => (
+            <label
+              key={m.id}
               style={{
-                width: 8,
-                height: 8,
-                borderRadius: "50%",
-                flexShrink: 0,
-                backgroundColor:
-                  torStatus.phase === 2 ? "var(--green)" : torStatus.phase === 3 ? "var(--red)" : "var(--blue)",
+                display: "flex",
+                gap: 12,
+                padding: "10px 0",
+                cursor: "pointer",
+                alignItems: "flex-start",
               }}
-            />
-            {torStatus.phase === 1 && `Tor に接続しています… ${torStatus.progress}%`}
-            {torStatus.phase === 2 && "Tor に接続済みです"}
-            {torStatus.phase === 3 && "Tor に接続できませんでした。通信モードやネットワークを確かめてください"}
-          </div>
-        )}
+            >
+              <input
+                type="radio"
+                name="commmode"
+                checked={commMode === m.id}
+                onChange={() => void changeMode(m.id)}
+                style={{ marginTop: 3, accentColor: "var(--blue)", flexShrink: 0 }}
+              />
+              <div>
+                <div style={{ fontWeight: 700, fontSize: 15 }}>{m.label}</div>
+                <div style={{ color: "var(--text-secondary)", fontSize: 13, lineHeight: "18px" }}>{m.desc}</div>
+              </div>
+            </label>
+          ))}
+        </div>
       </Section>
 
       </div>

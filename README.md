@@ -12,7 +12,7 @@
 
 - 投稿・プロフィール・端末リストはすべて利用者の鍵で署名します。受け手側で検証するため、中継ノードによる改ざんや古いデータへの差し替えは通りません。
 - ノードは暗号文の一時保管と受け渡しだけを担います。ノード同士が BitTorrent の PEX に近い方式でアドレスを教え合うため、特定の 1 台が落ちても通信は続きます。
-- ノードは専用ソフト `kamelio-node` で運用します。Tor オニオンサービスとしての公開に対応しているため、自宅回線のままポート開放なし・IP 非公開でノード運用に参加できます。
+- ノードは専用ソフト `kamelio-node` で運用します。常時稼働できるサーバー（VPS など）の clearnet アドレスで公開してください。Tor（.onion）経由の接続・公開は 2026-12 に廃止しました。
 
 ## ディレクトリ構成
 
@@ -25,7 +25,7 @@
 | `crates/kamelio-group` | Sender Keys ベースのグループ暗号 |
 | `crates/kamelio-delivery` | メールボックスノードの保管・認証・ジャーナル永続化 |
 | `crates/kamelio-net` | TCP トランスポートとワイヤプロトコル |
-| `crates/kamelio-tor` | 内蔵 Arti を使った Tor 接続・オニオンサービス |
+| `crates/kamelio-tor` | アドレス分類と通信モード（旧 Tor トランスポート。Arti 依存は削除済み） |
 | `crates/kamelio-client` | クライアント状態機械（セッション、送受信、タイムライン検証、モデレーション） |
 | `crates/kamelio-node` | スタンドアロンのノードサーバー |
 | `crates/kamelio-cli` | 動作確認用の CLI クライアント |
@@ -47,7 +47,7 @@ npm run dev:web   # ブラウザ版(http://localhost:1420 などに表示)
 
 デスクトップ(Tauri)版で確認する場合は `npm run tauri dev` です。
 
-手元のローカルノードに繋ぎたい場合は、アプリ内の「設定 → ノード」から `<IP>:9393` または `.onion` アドレスを追加してください。ノードを 2〜3 か所登録しておくと、1 台止まっても使い続けられます。
+手元のローカルノードに繋ぎたい場合は、アプリ内の「設定 → ノード」から `<IP>:9393` を追加してください。ノードを 2〜3 か所登録しておくと、1 台止まっても使い続けられます。
 
 ### CLI で E2EE 送受信を試す
 
@@ -85,19 +85,18 @@ kamelio read-posts 127.0.0.1:9711 <account-hex> <devvk-hex>
 
 ## 自分でノードを立てる
 
-`kamelio-node` を直接動かします。レガシーのデスクトップ版にはアプリ内蔵のノード機能も残っていますが、常時稼働には専用ソフトを使ってください。
+`kamelio-node` を直接動かします。アプリ内蔵のノード機能および Tor（.onion）公開は 2026-12 に廃止したため、ノードはサーバー上の clearnet アドレスで運用してください。
 
 ```sh
-cargo run -p kamelio-node --release --features onion -- \
+cargo run -p kamelio-node --release -- \
   0.0.0.0:9393 \
-  --onion mynode \
   --advertise <外部から到達できるIP>:9393 \
   --state /var/lib/kamelio/node-journal.bin
 ```
 
-- `--onion`: Tor オニオンサービスとしても公開します（ポート開放不要・IP 非公開）。
 - `--state`: 預かった暗号文や公開オブジェクトを保存し、再起動後に引き継ぎます。メールボックスの認証鍵を含むため、アクセス権を絞った場所に置いてください。
-- `--seed <ノード>`: 既存ピア網への参加を早めます。
+- `--seed <ノード>`: 既存ピア網への参加を早めます（clearnet の IP:port のみ）。
+- `--onion` と `.onion` アドレスは廃止しました（指定するとエラーで終了します）。
 
 VPS での詳しい運用手順は [docs/official-node.md](docs/official-node.md) にまとめています。
 

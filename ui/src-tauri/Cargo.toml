@@ -29,7 +29,7 @@ kamelio-crypto = { path = "../../crates/kamelio-crypto" }
 kamelio-client = { path = "../../crates/kamelio-client" }
 kamelio-net = { path = "../../crates/kamelio-net" }
 kamelio-delivery = { path = "../../crates/kamelio-delivery" }
-kamelio-tor = { path = "../../crates/kamelio-tor", features = ["arti"] }
+kamelio-tor = { path = "../../crates/kamelio-tor" }
 zeroize = { version = "1", features = ["derive", "serde"] }
 unicode-segmentation = "=1.13.3"
 tauri-plugin-notification = "=2.3.3"

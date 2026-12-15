@@ -17,6 +17,7 @@ import {
   type PostInfo,
 } from "../backend";
 import { friendlyError, logFailure } from "../format";
+import { warmUpImageSafety } from "../moderation/imageSafety";
 
 // kamelio には中央のおすすめアルゴリズムがないため、「フォロー中」はフォロー中の
 // アカウントと自分の署名済み投稿だけを時系列で表示する。「みんな」はつながっている
@@ -151,6 +152,9 @@ export function HomeScreen() {
 
   React.useEffect(() => {
     void load();
+    // 判定系の初期化(ワーカー起動・モデルとランタイムの取得)をタイムラインの
+    // 読み込みと並行して進め、最初の画像が出るときには走査できる状態にする。
+    warmUpImageSafety();
     // 公開投稿はポーリングで追随する(フォロー中は 30 秒、みんなは 60 秒間隔)。
     const t = setInterval(() => void load(), tab === "following" ? 30000 : 60000);
     return () => {

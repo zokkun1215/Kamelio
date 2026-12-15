@@ -457,7 +457,7 @@
         text-align: right;
       }
 
-      /* Realistic Tor toggle micro-UI */
+      /* Node micro-UI */
       .toggle-demo {
         background: var(--surface-muted);
         border: 1px solid var(--border);
@@ -498,7 +498,7 @@
         background: #ffffff;
       }
 
-      .onion-addr {
+      .node-addr {
         font-family: var(--font-mono);
         font-size: 11.5px;
         color: var(--muted);
@@ -996,16 +996,16 @@
                 <span class="tag tag-camellia">Run a Node</span>
                 <h3>ノード運用は小さな専用ソフト 1 本で</h3>
                 <p>
-                  ノードはアプリとは別の専用ソフト（kamelio-node）で運用します。単一の Rust バイナリで、VPS でも自宅の常時起動マシンでも動きます。
-                  Tor オニオンサービスでの公開に対応しており、ポート開放なし・IP 非公開のままネットワークに参加できます。
+                  ノードはアプリとは別の専用ソフト（kamelio-node）で運用します。単一の Rust バイナリで、VPS などの常時起動サーバーで動かします。
+                  利用者どうしがノードを自動発見し、複数ノードで冗長化できます。
                 </p>
               </div>
               <div class="toggle-demo" aria-hidden="true">
                 <div class="toggle-row">
-                  <span>kamelio-node --onion</span>
+                  <span>kamelio-node</span>
                   <span class="switch"></span>
                 </div>
-                <div class="onion-addr">htglwukw33liftvy…bu2hrad.onion:9393</div>
+                <div class="node-addr">0.0.0.0:9393</div>
               </div>
             </div>
 
@@ -1124,10 +1124,10 @@
                   <td class="col-kamelio">複数ノード冗長 + P2P 発見</td>
                 </tr>
                 <tr>
-                  <td>IP 非公開でのノード参加</td>
+                  <td>ノードの自前運用</td>
                   <td>非対応</td>
                   <td>VPS・ドメイン管理が必要</td>
-                  <td class="col-kamelio">Tor 対応の専用ノードソフトで</td>
+                  <td class="col-kamelio">専用ノードソフト（kamelio-node）で</td>
                 </tr>
                 <tr>
                   <td>広告・行動トラッキング</td>
@@ -1176,8 +1176,8 @@
               <span class="spec-v">Sender Keys + Camellia-256/GCM</span>
             </div>
             <div class="spec-row">
-              <span class="spec-k">匿名トランスポート</span>
-              <span class="spec-v">Arti (Tor Onion Service)</span>
+              <span class="spec-k">トランスポート</span>
+              <span class="spec-v">TCP（HTTPS は配信プロキシ）</span>
             </div>
             <div class="spec-row">
               <span class="spec-k">データ正規化</span>
@@ -1224,7 +1224,7 @@
                 <summary>自分でサーバーやノードを用意する必要はありますか？</summary>
                 <p>
                   いいえ。公式ノードのアドレスが最初から組み込まれているため、設定なしでそのまま送受信できます。
-                  後から任意のノードを追加することもできます。ノードの運用は専用ソフト（kamelio-node）で行え、Tor オニオンサービスでの公開にも対応しています。
+                  後から任意のノードを追加することもできます。ノードの運用は専用ソフト（kamelio-node）で行えます。
                 </p>
               </details>
 

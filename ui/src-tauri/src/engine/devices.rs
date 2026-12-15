@@ -595,13 +595,10 @@ fn link_nodes(state: &AppState) -> Vec<String> {
         .map(|d| effective_nodes(&d, &own))
         .unwrap_or_default();
     for n in builtin_seeds().into_iter().chain(read_seed_file(state)) {
-        if !out.contains(&n) && !is_own_node(&n, &own) {
+        if !out.contains(&n) && !is_own_node(&n, &own) && !is_onion_node_addr(&n) {
             out.push(n);
         }
     }
-    // ブラウザ版は .onion に接続できないため、クリアネットのノードを先に試す
-    // (Tor 専用モード時は connect_node がクリアネットを拒否し自動で .onion へ進む)。
-    out.sort_by_key(|a| a.to_ascii_lowercase().contains(".onion:"));
     out
 }
 
@@ -975,9 +972,9 @@ pub fn link_accept_start(code: String, state: tauri::State<AppState>) -> Result<
 
 pub(crate) fn link_accept_start_core(state: &AppState, code: String) -> Result<(), String> {
     let (node, k) = parse_link_code(&code).ok_or("bad link code")?;
-    if cfg!(kamelio_web) && node.to_ascii_lowercase().contains(".onion:") {
+    if is_onion_node_addr(&node) {
         return Err(
-            "このリンクコードは Tor(.onion)アドレスのためブラウザ版では接続できません。新しい端末で Tor 専用モードをオフにしてコードを再発行するか、デスクトップ版どうしでリンクしてください"
+            "このリンクコードは廃止された .onion アドレスのため接続できません。新しい端末でクリアネットのノードを指定してコードを再発行してください"
                 .into(),
         );
     }

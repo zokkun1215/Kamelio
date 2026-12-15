@@ -15,10 +15,9 @@ use kamelio_core::mailbox::{self, MailboxOp};
 use kamelio_core::objects::{Destination, Poll};
 use kamelio_crypto::x25519::X25519PublicKey;
 use kamelio_net::protocol::mailbox_id_for;
-use kamelio_net::{BoxedNodeClient, NodeClient};
+use kamelio_net::BoxedNodeClient;
 use kamelio_tor::addr::NodeAddr;
 use kamelio_tor::mode::CommMode;
-use kamelio_tor::policy::{CommPolicy, Decision};
 use serde::Serialize;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -43,12 +42,6 @@ pub(crate) mod nodes;
 pub(crate) mod timeline;
 #[path = "engine/moderation.rs"]
 pub(crate) mod moderation;
-// ネイティブのコマンドは engine::hosting::{get,set}_node_hosting(ブラウザ版は engine 直下の代替)。
-#[cfg(not(kamelio_web))]
-#[path = "engine/hosting.rs"]
-pub(crate) mod hosting;
-#[cfg(not(kamelio_web))]
-use hosting::{gossip_own_node, start_node_hosting_in_background, vouch_hosted_peers};
 #[cfg(all(test, not(kamelio_web)))]
 #[path = "engine/e2e_tests.rs"]
 mod e2e_tests;
@@ -561,8 +554,6 @@ pub struct AppData {
     pub discovered_nodes: Vec<String>,
     /// ノードごとの接続の記録(順番の決定・落ちたノードを避けるため。`nodes.rs`)。
     pub node_health: Vec<nodes::NodeHealth>,
-    /// このアプリをノードとして公開するか(オニオンサービス)。
-    pub node_hosting: bool,
     /// 最後に公開した表示名・自己紹介(自動再公開に使う)。空なら未公開。
     pub profile_name: String,
     pub profile_bio: String,
@@ -796,7 +787,6 @@ impl AppData {
             bundle_epoch: 0,
             discovered_nodes: Vec::new(),
             node_health: Vec::new(),
-            node_hosting: false,
             profile_name: String::new(),
             profile_bio: String::new(),
             last_identity_publish: 0,
@@ -1071,6 +1061,22 @@ pub(crate) const MAX_STORED_MOD_LIST_TARGETS_TOTAL: usize = 8192;
 
 /// ノードアドレスの形式検査(kamelio-delivery::valid_node_addr と同じ規則)。
 /// 到達性は別途プローブで確認する。
+/// onion(Tor)は廃止した。`.onion:port` を接続先・シード・リンクに使わない
+/// (形式としては残っていても、実効ノード・接続・追加のいずれでも拒否する)。
+fn is_onion_node_addr(addr: &str) -> bool {
+    addr.to_ascii_lowercase().contains(".onion:")
+}
+
+/// 利用者が追加・保存しようとしているノードに廃止済みの `.onion` が含まれていないか。
+fn reject_onion_nodes(nodes: &[String]) -> Result<(), String> {
+    match nodes.iter().find(|n| is_onion_node_addr(n)) {
+        Some(bad) => Err(format!(
+            "オニオン(.onion)ノードは廃止されました。クリアネットのノードを指定してください: {bad}"
+        )),
+        None => Ok(()),
+    }
+}
+
 fn valid_node_addr(addr: &str) -> bool {
     if addr.len() < 5 || addr.len() > 320 {
         return false;
@@ -1088,21 +1094,14 @@ fn valid_node_addr(addr: &str) -> bool {
     !addr.split(':').next().unwrap_or("").is_empty()
 }
 
-/// このアプリがホストしているノードのアドレスを記録するファイル(Vault と同じ
-/// ディレクトリ。ホスティングはマシン単位の属性なので、アカウントをまたいで共有)。
-/// onion アドレスは arti キーストアの鍵から決まり再起動後も変わらないので、
-/// 記録しておけばサービスの起動前(Tor のブートストラップ中)でも除外できる。
-/// 中身は公開アドレスで秘密ではない(鍵自体は既に同じマシンのキーストアにある)。
+/// 以前の版のアプリ埋め込みノードが自分のアドレスを記録していたファイル(Vault と同じ
+/// ディレクトリ)。アプリ埋め込みノードは廃止した(2026-12)が、残っていれば
+/// 自分のノードを接続先に使わないよう読み続ける。
 const OWN_NODE_FILE: &str = "own-node.txt";
 
-/// 自分がホストしている(または過去にホストした)ノードのアドレス一覧。
+/// 以前にホストしていたノードのアドレス一覧(廃止済み埋め込みノードとの互換)。
 fn own_node_addrs(state: &AppState) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    if let Ok(h) = state.hosting_onion.lock() {
-        if let Some(a) = h.as_ref() {
-            out.push(a.clone());
-        }
-    }
     let from_file: Vec<String> = if let Ok(mut cache) = state.own_node_cache.lock() {
         if let Some(cached) = cache.as_ref() {
             cached.clone()
@@ -1135,44 +1134,12 @@ fn is_own_node(addr: &str, own: &[String]) -> bool {
     own.iter().any(|o| o.eq_ignore_ascii_case(addr.trim()))
 }
 
-/// 自分のノードのアドレスを記録し、現在のアカウントの発見済み一覧から取り除く。
-#[cfg(not(kamelio_web))]
-fn remember_own_node(state: &AppState, addr: &str) {
-    let path = state.vault_dir.join(OWN_NODE_FILE);
-    let mut known: Vec<String> = crate::platform::read_to_string(&path)
-        .map(|b| {
-            b.lines()
-                .map(str::trim)
-                .filter(|l| !l.is_empty())
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default();
-    if !is_own_node(addr, &known) {
-        known.push(addr.to_owned());
-        // 失敗しても動作には影響しない(実行中は hosting_onion で除外される)。
-        let _ = crate::platform::write(&path, (known.join("\n") + "\n").as_bytes());
-    }
-    if let Ok(mut cache) = state.own_node_cache.lock() {
-        *cache = Some(known);
-    }
-    let own = vec![addr.to_owned()];
-    let changed = with_app_data(state, |d| {
-        let before = d.discovered_nodes.len();
-        d.discovered_nodes.retain(|a| !is_own_node(a, &own));
-        d.discovered_nodes.len() != before
-    });
-    if let Ok(true) = changed {
-        let _ = crate::persist_vault(state);
-    }
-}
-
 /// 相手を探すときに当たるノード: 実効ノードの後ろに探索専用のノードを足したもの。
 /// 自分の接続先・登録先・配送先には `effective_nodes` を使うこと。
 fn search_nodes(d: &AppData, own: &[String]) -> Vec<String> {
     let mut out = effective_nodes(d, own);
     for n in &d.lookup_nodes {
-        if !out.contains(n) && !is_own_node(n, own) {
+        if !out.contains(n) && !is_own_node(n, own) && !is_onion_node_addr(n) {
             out.push(n.clone());
         }
     }
@@ -1592,8 +1559,6 @@ pub fn app_data_to_cbor(d: &AppData) -> zeroize::Zeroizing<Vec<u8>> {
     let mode_text = match d.comm_mode {
         CommMode::Standard => "standard",
         CommMode::Relay => "relay",
-        CommMode::Onion => "onion",
-        CommMode::Strict => "strict",
     };
     let mut fields: Vec<(&str, Value)> = extras::encode(d);
     fields.extend(vec![
@@ -1612,7 +1577,6 @@ pub fn app_data_to_cbor(d: &AppData) -> zeroize::Zeroizing<Vec<u8>> {
         ("mode", Value::text(mode_text)),
         ("dlver", Value::Uint(d.device_list_version)),
         ("bepoch", Value::Uint(d.bundle_epoch)),
-        ("nhost", Value::Uint(d.node_hosting as u64)),
         (
             "gmsgs",
             Value::Array(
@@ -2162,7 +2126,6 @@ pub fn app_data_from_cbor(bytes: &[u8]) -> AppData {
     out.nodes = ad_texts(&v, "nodes");
     out.nodes.truncate(MAX_NODES);
     out.discovered_nodes = ad_texts(&v, "dnodes");
-    out.node_hosting = v.get_uint("nhost").unwrap_or(0) != 0;
     if let Some(kamelio_cbor::Value::Array(items)) = v.get("psg") {
         for i in items.iter().take(64) {
             if let Some(g) = i.get("g").and_then(|x| x.as_text()).and_then(hex_to_32) {
@@ -2332,10 +2295,9 @@ pub fn app_data_from_cbor(bytes: &[u8]) -> AppData {
     out.discovered_nodes.truncate(MAX_DISCOVERED);
     out.device_list_version = v.get_uint("dlver").unwrap_or(0);
     out.bundle_epoch = v.get_uint("bepoch").unwrap_or(0);
+    // onion(Tor)は廃止した。旧 Onion / Strict(および未知の値)は Standard に読み替える。
     out.comm_mode = match v.get_text("mode") {
         Some("relay") => CommMode::Relay,
-        Some("onion") => CommMode::Onion,
-        Some("strict") => CommMode::Strict,
         _ => CommMode::Standard,
     };
     if let Some(Value::Array(items)) = v.get("contacts") {
@@ -2810,71 +2772,9 @@ pub fn unwrap_envelope(payload: &[u8]) -> Result<(zeroize::Zeroizing<Vec<u8>>, A
 // ノード接続ヘルパー
 // ---------------------------------------------------------------------------
 
-/// このアドレスへの接続が Tor 経由になるか(今の通信モードで)。
-fn routes_via_tor(state: &AppState, addr: &str) -> bool {
-    let Ok(parsed) = NodeAddr::parse(addr) else {
-        return false;
-    };
-    let mode = state
-        .app_data
-        .lock()
-        .map(|d| d.comm_mode)
-        .unwrap_or(CommMode::Standard);
-    matches!(CommPolicy::new(mode).decide(&parsed), Decision::AllowTor)
-}
-
-/// Tor ランタイムを(必要なら起動して)共有で得る。ロックは起動の間だけ持ち、接続中は
-/// 持たない(以前は接続の間ずっと持っていたため、受信処理の Tor 接続が投稿などを
-/// 最大 60 秒ずつ待たせていた)。
-/// Tor ブートストラップの段階(0=まだ使っていない 1=接続中 2=接続済み 3=失敗)。
-/// ランタイムはプロセスに 1 つなので、状態もプロセス全体で共有する。
-static TOR_PHASE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-/// Tor ブートストラップの進捗(0〜100)。
-static TOR_PROGRESS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-
-pub(crate) fn tor_runtime(
-    state: &AppState,
-) -> Result<std::sync::Arc<crate::platform::TorRuntime>, String> {
-    use std::sync::atomic::Ordering::SeqCst;
-    let mut guard = state.tor.lock().map_err(|_| "lock poisoned")?;
-    if guard.is_none() {
-        TOR_PROGRESS.store(0, SeqCst);
-        TOR_PHASE.store(1, SeqCst);
-        match crate::platform::TorRuntime::bootstrap_with_progress(|pct| {
-            TOR_PROGRESS.store(pct.min(100), SeqCst);
-        }) {
-            Ok(rt) => {
-                TOR_PROGRESS.store(100, SeqCst);
-                TOR_PHASE.store(2, SeqCst);
-                *guard = Some(std::sync::Arc::new(rt));
-            }
-            Err(_) => {
-                TOR_PHASE.store(3, SeqCst);
-                return Err("tor bootstrap failed".to_string());
-            }
-        }
-    }
-    guard.clone().ok_or_else(|| "tor unavailable".to_string())
-}
-
-/// Tor の接続状況(UI 表示用)。
-#[derive(Serialize)]
-pub struct TorStatus {
-    /// 0=まだ使っていない / 1=接続中 / 2=接続済み / 3=失敗。
-    pub phase: u8,
-    /// ブートストラップの進捗(0〜100)。
-    pub progress: u8,
-}
-
-/// Tor の接続状況を返す(ブートストラップは最初の .onion 接続やオニオン系の
-/// 通信モード・ノードホスティングで始まる)。
-#[tauri::command(async)]
-pub fn get_tor_status() -> TorStatus {
-    use std::sync::atomic::Ordering::SeqCst;
-    TorStatus {
-        phase: TOR_PHASE.load(SeqCst),
-        progress: TOR_PROGRESS.load(SeqCst),
-    }
+/// このアドレスが .onion か(onion/Tor は廃止した。旧設定との互換のため分類だけ残す)。
+fn routes_via_tor(_state: &AppState, addr: &str) -> bool {
+    NodeAddr::parse(addr).map(|a| a.is_onion()).unwrap_or(false)
 }
 
 /// 通信モードの送信遅延(§5/§10)を接続の前にかける。
@@ -2920,18 +2820,15 @@ fn apply_mode_delay(mode: CommMode) {
     }
 }
 
-/// ポリシー判定(§5/§6.2)を経てノードに接続する。
-///
-/// - clearnet アドレス: モードが許せば直接接続
-/// - .onion アドレス、または Onion/Strict モード: 内蔵 arti 経由。
-///   Tor ランタイムのブートストラップは初回だけ数十秒かかるため、
-///   AppState に保持して使い回す。Tor 接続に失敗しても clearnet に
-///   フォールバックしない(§5.3 のフェイルクローズ)。
+/// ノードに接続する(clearnet TCP のみ。onion/Tor は廃止した)。
 ///
 /// 続けてつながらなかったノードは、間隔が明けるまで接続せずにすぐ断る(`nodes.rs`。
 /// 落ちたノードで受信・投稿を毎回待たせない)。結果はノードの記録に残す。
 fn connect_node(state: &AppState, addr: &str) -> Result<BoxedNodeClient, String> {
-    let parsed = NodeAddr::parse(addr).map_err(|_| "invalid node address".to_string())?;
+    if is_onion_node_addr(addr) {
+        return Err("オニオン(.onion)ノードは廃止されました".into());
+    }
+    NodeAddr::parse(addr).map_err(|_| "invalid node address".to_string())?;
     let (mode, backed_off) = state
         .app_data
         .lock()
@@ -2940,58 +2837,22 @@ fn connect_node(state: &AppState, addr: &str) -> Result<BoxedNodeClient, String>
     if backed_off {
         return Err("node unreachable".into());
     }
-    let policy = CommPolicy::new(mode);
-    match policy.decide(&parsed) {
-        Decision::AllowClearnet => {
-            apply_mode_delay(mode);
-            let started = crate::platform::monotonic_ms();
-            let r = crate::platform::connect_clearnet(addr);
-            let elapsed = crate::platform::monotonic_ms()
-                .saturating_sub(started)
-                .max(1);
-            // ブラウザ版の接続は最初の要求まで通信しないので、成功は要求が通ったときに記録する
-            // (ここで記録すると、つながらないノードの失敗の数が毎回 0 に戻る)。
-            match &r {
-                Ok(_) if !crate::platform::CONNECT_IS_LAZY => {
-                    nodes::record(state, addr, nodes::Event::Connected(elapsed))
-                }
-                Ok(_) => {}
-                Err(_) => nodes::record(state, addr, nodes::Event::ConnectFailed),
-            }
-            r
+    apply_mode_delay(mode);
+    let started = crate::platform::monotonic_ms();
+    let r = crate::platform::connect_clearnet(addr);
+    let elapsed = crate::platform::monotonic_ms()
+        .saturating_sub(started)
+        .max(1);
+    // ブラウザ版の接続は最初の要求まで通信しないので、成功は要求が通ったときに記録する
+    // (ここで記録すると、つながらないノードの失敗の数が毎回 0 に戻る)。
+    match &r {
+        Ok(_) if !crate::platform::CONNECT_IS_LAZY => {
+            nodes::record(state, addr, nodes::Event::Connected(elapsed))
         }
-        Decision::AllowTor => {
-            apply_mode_delay(mode);
-            // ブラウザ版で配信元ノードが `.onion` 中継に対応している場合は、
-            // ゲートウェイ(`/rpc?to=<onion>`)経由で `.onion` ノードへ接続する
-            // (Standard/Relay のみ。Onion/Strict はブラウザ版では選択不可)。
-            #[cfg(kamelio_web)]
-            if crate::platform::onion_relay_available() && mode.allows_clearnet() {
-                return crate::platform::connect_clearnet(addr);
-            }
-            // ランタイムを遅延ブートストラップする。二重起動は mutex で防ぐ。Tor の準備が
-            // できないのはノードのせいではないので、ノードの記録には残さない。
-            let rt = tor_runtime(state)?;
-            let started = crate::platform::monotonic_ms();
-            let r = rt
-                .connect(&parsed)
-                .map_err(|_| "tor connect failed".to_string());
-            let ms = crate::platform::monotonic_ms()
-                .saturating_sub(started)
-                .max(1);
-            nodes::record(
-                state,
-                addr,
-                if r.is_ok() {
-                    nodes::Event::Connected(ms)
-                } else {
-                    nodes::Event::ConnectFailed
-                },
-            );
-            Ok(NodeClient::over_stream(r?).boxed())
-        }
-        Decision::Deny(_) => Err("この通信モードでは接続できません".into()),
+        Ok(_) => {}
+        Err(_) => nodes::record(state, addr, nodes::Event::ConnectFailed),
     }
+    r
 }
 
 const ROOT_VK_CACHE_CAP: usize = 512;
@@ -3189,28 +3050,22 @@ pub fn get_comm_mode(state: tauri::State<AppState>) -> String {
     match mode {
         CommMode::Standard => "standard",
         CommMode::Relay => "relay",
-        CommMode::Onion => "onion",
-        CommMode::Strict => "strict",
     }
     .to_string()
 }
 
-/// 通信モードを変更する(§5)。Onion/Strict では clearnet 接続をやめ、
-/// Tor 以外へのフォールバックは行わない。
+/// 通信モードを変更する(§5)。onion(Tor)は廃止したため Standard / Relay のみ。
+/// 旧 Onion / Strict の値は明示的に拒否する(黙って Standard に落とさない)。
 #[tauri::command(async)]
 pub fn set_comm_mode(mode: String, state: tauri::State<AppState>) -> Result<(), String> {
     let parsed = match mode.as_str() {
         "standard" => CommMode::Standard,
         "relay" => CommMode::Relay,
-        "onion" => CommMode::Onion,
-        "strict" => CommMode::Strict,
+        "onion" | "strict" => {
+            return Err("オニオン・ストリクトモードは廃止されました。スタンダードかリレーを使ってください".into());
+        }
         _ => return Err("unknown mode".into()),
     };
-    // ブラウザ版は Tor を使えない。選べてしまうとどのノードにも接続できなくなる。
-    #[cfg(kamelio_web)]
-    if matches!(parsed, CommMode::Onion | CommMode::Strict) {
-        return Err("ブラウザ版ではオニオン・ストリクトモードを使えません".into());
-    }
     with_app_data(&state, |d| d.comm_mode = parsed)?;
     persist_vault(&state)
 }
@@ -3243,6 +3098,7 @@ pub fn set_nodes(nodes: Vec<String>, state: tauri::State<AppState>) -> Result<()
         .filter(|n| !n.is_empty())
         .take(MAX_NODES)
         .collect();
+    reject_onion_nodes(&nodes)?;
     // メールボックス登録はクライアントの読み取りだけでできる。登録値はロック下で
     // 導き、ネットワーク処理はロックを手放してから行う(受信・送信を止めない)。
     let mut first_err: Option<String> = None;
@@ -3278,11 +3134,8 @@ pub fn set_nodes(nodes: Vec<String>, state: tauri::State<AppState>) -> Result<()
 /// 真正性に紐づく — 利用者が自分で足す seeds.txt より強い根拠になる。
 ///
 /// 運用者のサーバーが決まったらここにアドレスを追加する。
-/// 形式は host:port または xxxx.onion:port。
-const BUILTIN_SEEDS: &[&str] = &[
-    "168.138.222.165:9393",
-    "htglwukw33liftvyseuypeaseutwacxpucgru27n2slxu3z27bu2hrad.onion:9393",
-];
+/// 形式は host:port(IP リテラル。.onion は廃止したので使わない)。
+const BUILTIN_SEEDS: &[&str] = &["168.138.222.165:9393"];
 
 /// 公式シードのアドレス一覧(有効な形式のものだけ)。
 /// 検証用の分離モード(`KAMELIO_DATA_DIR`)とテストでは使わない(公式ノードを汚さない)。
@@ -3293,7 +3146,6 @@ fn builtin_seeds() -> Vec<String> {
     BUILTIN_SEEDS
         .iter()
         .filter(|a| valid_node_addr(a))
-        .filter(|a| !cfg!(kamelio_web) || !a.to_ascii_lowercase().contains(".onion:"))
         .map(|s| s.to_string())
         .collect()
 }
@@ -3308,97 +3160,18 @@ fn read_seed_file(state: &AppState) -> Vec<String> {
             body.lines()
                 .map(|l| l.trim())
                 .filter(|l| !l.is_empty() && !l.starts_with('#'))
-                .filter(|l| valid_node_addr(l))
+                .filter(|l| valid_node_addr(l) && !is_onion_node_addr(l))
                 .map(str::to_owned)
                 .collect()
         })
         .unwrap_or_default();
     // ブラウザ版は配信元のノードもシードにする(そこから到達確認して採用する)。
     for s in crate::platform::extra_seeds() {
-        if valid_node_addr(&s) && !out.contains(&s) {
+        if valid_node_addr(&s) && !is_onion_node_addr(&s) && !out.contains(&s) {
             out.push(s);
         }
     }
     out
-}
-
-// ---------------------------------------------------------------------------
-// ノードホスティング(デスクトップ・Android のみ。ブラウザ版はノードになれない)
-// ---------------------------------------------------------------------------
-
-/// ノードホスティングの起動段階(UI 表示用)。
-#[derive(Clone, Copy, PartialEq, Eq, Default, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-#[cfg_attr(kamelio_web, allow(dead_code))]
-pub enum HostingPhase {
-    /// 未起動(無効、または次の巡回で起動する)。
-    #[default]
-    Idle,
-    /// Tor に接続中(progress に進捗 %)。
-    Bootstrapping,
-    /// オニオンサービスを公開中。
-    Launching,
-    /// 公開済み。
-    Running,
-    /// 失敗(error に分類。巡回ごとに自動で再試行する)。
-    Failed,
-}
-
-#[derive(Clone, Default, serde::Serialize)]
-pub struct HostingStatus {
-    pub phase: HostingPhase,
-    /// Tor ブートストラップの進捗(0〜100)。
-    pub progress: u8,
-    /// 失敗の分類("tor_bootstrap" / "launch")。詳細は外部に出さない。
-    pub error: Option<String>,
-    /// 預かった暗号文を端末に保存できているか(false ならメモリのみ)。
-    pub persistent: bool,
-}
-
-#[derive(serde::Serialize)]
-pub struct NodeHostingInfo {
-    pub enabled: bool,
-    /// 起動済みなら onion アドレス(ポートつき)。未起動なら None。
-    pub onion_addr: Option<String>,
-    /// 起動状況。
-    pub status: HostingStatus,
-    /// この版でノードになれるか(ブラウザ版は false)。
-    pub supported: bool,
-}
-
-#[cfg(kamelio_web)]
-fn start_node_hosting_in_background(_app: &tauri::AppHandle, _state: &AppState) {}
-
-#[cfg(kamelio_web)]
-fn gossip_own_node(_state: &AppState, _targets: &[String]) {}
-
-#[cfg(kamelio_web)]
-fn vouch_hosted_peers(_state: &AppState, _own: &[String]) {}
-
-#[cfg(kamelio_web)]
-#[tauri::command]
-pub fn get_node_hosting(_state: tauri::State<AppState>) -> NodeHostingInfo {
-    NodeHostingInfo {
-        enabled: false,
-        onion_addr: None,
-        status: HostingStatus::default(),
-        supported: false,
-    }
-}
-
-#[cfg(kamelio_web)]
-#[tauri::command]
-pub fn set_node_hosting(
-    enabled: bool,
-    _app: tauri::AppHandle,
-    _state: tauri::State<AppState>,
-) -> Result<(), String> {
-    if enabled {
-        return Err(
-            "ブラウザ版はノードになれません(デスクトップ版・Android 版を使ってください)".into(),
-        );
-    }
-    Ok(())
 }
 
 /// 自分の識別情報(ルート鍵・端末リスト・プロフィール・バンドル)を全ノードに公開する。
@@ -6515,11 +6288,11 @@ pub fn poll_messages(
 
 pub(crate) fn poll_messages_core(state: &AppState) -> Result<PollResult, String> {
     let own = own_node_addrs(state);
-    let (nodes, mode, manual_nodes) = state
+    let nodes = state
         .app_data
         .lock()
         .map_err(|_| "lock poisoned")
-        .map(|d| (effective_nodes(&d, &own), d.comm_mode, d.nodes.clone()))?;
+        .map(|d| effective_nodes(&d, &own))?;
     if nodes.is_empty() {
         return Ok(PollResult {
             received: 0,
@@ -6527,30 +6300,7 @@ pub(crate) fn poll_messages_core(state: &AppState) -> Result<PollResult, String>
             read_receipts_advanced: false,
         });
     }
-
-    // Standard/Relay モードで Tor がまだ起動していない間、直通ノードが存在すれば
-    // 組み込み/発見 .onion ノードのための 15〜60 秒の Tor ブートストラップで
-    // ポーリングを止めない(手動設定された .onion ノード、または直通ノードが全滅した
-    // 場合は従来どおり Tor を使う)。
-    #[cfg(kamelio_web)]
-    let defer_auto_onion = matches!(mode, CommMode::Standard | CommMode::Relay)
-        && !crate::platform::onion_relay_available();
-    #[cfg(not(kamelio_web))]
-    let defer_auto_onion = matches!(mode, CommMode::Standard | CommMode::Relay)
-        && TOR_PHASE.load(std::sync::atomic::Ordering::SeqCst) != 2;
-    let (deferred_onion, primary_nodes): (Vec<String>, Vec<String>) = if defer_auto_onion {
-        nodes
-            .iter()
-            .cloned()
-            .partition(|a| routes_via_tor(state, a) && !manual_nodes.contains(a))
-    } else {
-        (Vec::new(), nodes.clone())
-    };
-    let active_nodes = if primary_nodes.is_empty() {
-        nodes
-    } else {
-        primary_nodes
-    };
+    let active_nodes = nodes;
 
     // 1. 全ノードからエンベロープを取得する(ack はまだしない)。
     struct Fetched {
@@ -6633,17 +6383,8 @@ pub(crate) fn poll_messages_core(state: &AppState) -> Result<PollResult, String>
         .flatten()
         .collect()
     };
-    let mut fetched = fetch_batch(&targets);
+    let fetched = fetch_batch(&targets);
     drop(targets);
-    // 直通ノードが 1 つも応答せず、後回しにした .onion ノードがあるときだけフォールバックする。
-    if fetched.is_empty() && !deferred_onion.is_empty() && same_session() {
-        let mut fallback_gen = gen;
-        if let Ok(fb_targets) = make_targets(&deferred_onion, &mut fallback_gen) {
-            if fallback_gen == gen {
-                fetched = fetch_batch(&fb_targets);
-            }
-        }
-    }
     // 2 + 3. 復号・状態更新・永続化を persist_lock 下で一括して行い、
     //        セッション切り替えと競合して別アカウントのクライアントに混ぜない。
     let now = now();
@@ -6655,7 +6396,7 @@ pub(crate) fn poll_messages_core(state: &AppState) -> Result<PollResult, String>
     let has_envelopes = fetched.iter().any(|f| !f.blobs.is_empty());
     {
         let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
-        // 取得の間(Tor 経由では長くかかる)にアカウントが切り替わったら、前のアカウントの
+        // 取得の間にアカウントが切り替わったら、前のアカウントの
         // エンベロープを次のアカウントで復号・処理・ack しない(ack していないので、前の
         // アカウントに戻ったときにまた取得できる)。
         if !same_session() {
@@ -7973,7 +7714,6 @@ pub(crate) fn fetch_timeline_core(state: &AppState) -> Result<Vec<PostInfo>, Str
         }
     }
     moderation::sync_subscribed_mod_lists_maybe(state);
-    moderation::apply_embedded_node_deny(state);
     social::timeline_view(state, &self_hex)
 }
 
@@ -8656,19 +8396,13 @@ impl<'a> NodeConns<'a> {
     fn list_seqs(&mut self, prefix: &[u8], from: u64, max_pages: usize) -> Option<Vec<u64>> {
         let mut seqs: Vec<u64> = Vec::new();
         let mut answered = 0usize;
-        let prefer_direct = self
-            .state
-            .app_data
-            .lock()
-            .map(|d| matches!(d.comm_mode, CommMode::Standard | CommMode::Relay))
-            .unwrap_or(true);
         for i in 0..self.addrs.len() {
             if answered >= 2 {
                 break;
             }
-            // Standard/Relay で既に直通ノードから応答を得ているときは、2 軒目のために
-            // .onion 接続(Tor ブートストラップ)を待たない。
-            if answered >= 1 && prefer_direct && routes_via_tor(self.state, &self.addrs[i]) {
+            // 既に clearnet ノードから応答を得ているときは、2 軒目のために
+            // 廃止済みの .onion アドレスを待たない。
+            if answered >= 1 && routes_via_tor(self.state, &self.addrs[i]) {
                 break;
             }
             // ページは生のキーで進める(正しい形でないキー — 第三者のごみ — ばかりの
@@ -9300,13 +9034,15 @@ mod tests {
     fn invite_links_parse_and_reject_local_nodes() {
         let id = "ab".repeat(32);
         assert_eq!(parse_invite(&id.to_uppercase()), Some((id.clone(), vec![])));
-        let link = format!("kamelio://add?a={id}&n=8.8.4.4:9393&n=192.168.1.5:9393&n=x.onion:9393");
+        let link = format!(
+            "kamelio://add?a={id}&n=8.8.4.4:9393&n=192.168.1.5:9393&n=x.onion:9393&n=1.1.1.1:9393"
+        );
         let (a, nodes) = parse_invite(&link).unwrap();
         assert_eq!(a, id);
-        // 手元のネットワークを指すものは捨てる(上限 2 件)。
+        // 手元のネットワークと廃止した .onion は捨てる(上限 2 件)。
         assert_eq!(
             nodes,
-            vec!["8.8.4.4:9393".to_string(), "x.onion:9393".to_string()]
+            vec!["8.8.4.4:9393".to_string(), "1.1.1.1:9393".to_string()]
         );
         assert!(parse_invite("kamelio://add?n=8.8.4.4:9393").is_none());
         assert!(parse_invite("not an id").is_none());
@@ -9610,23 +9346,32 @@ mod tests {
         let own_addr = "abcdefghijklmnopqrstuvwxyz234567abcdefghijklmnopqrstuvw.onion:9393";
         d.nodes = vec!["127.0.0.1:9393".to_string()];
         d.discovered_nodes = vec![
-            own_addr.to_uppercase(), // 大文字小文字の違いでもすり抜けない
-            "peer.onion:9393".to_string(),
+            own_addr.to_uppercase(), // 大文字小文字の違いでもすり抜けない(しかも onion は除外)
+            "192.0.2.1:9393".to_string(),
         ];
         let own = vec![own_addr.to_string()];
         let eff = effective_nodes(&d, &own);
-        // 順序は 手動 → 公式シード → 自動発見。
+        // 順序は 手動 → 公式シード → 自動発見。onion は実効ノードに入らない。
         let mut expected = vec!["127.0.0.1:9393".to_string()];
         expected.extend(builtin_seeds());
-        expected.push("peer.onion:9393".to_string());
+        expected.push("192.0.2.1:9393".to_string());
         assert_eq!(eff, expected);
         // 手動設定に入れても除外される(配送先として公開させない)。
         d.nodes.push(own_addr.to_string());
         assert!(!effective_nodes(&d, &own)
             .iter()
             .any(|a| is_own_node(a, &own)));
-        // 自分のノードがなければ従来どおり(手動 2 + 公式シード + 発見 2)。
-        assert_eq!(effective_nodes(&d, &[]).len(), 4 + builtin_seeds().len());
+        // 自分のノードでなくても onion は実効ノードに入らない(手動 1 + 公式シード + 発見 1)。
+        assert_eq!(effective_nodes(&d, &[]).len(), 2 + builtin_seeds().len());
+    }
+
+    #[test]
+    fn onion_nodes_are_rejected_in_settings() {
+        assert!(is_onion_node_addr("x.onion:9393"));
+        assert!(is_onion_node_addr("X.ONION:9393"));
+        assert!(!is_onion_node_addr("1.2.3.4:9393"));
+        assert!(reject_onion_nodes(&["1.2.3.4:9393".to_string()]).is_ok());
+        assert!(reject_onion_nodes(&["1.2.3.4:9393".to_string(), "x.onion:9393".to_string()]).is_err());
     }
 
     #[test]
@@ -9726,15 +9471,25 @@ mod tests {
     #[test]
     fn comm_mode_roundtrip() {
         let mut d = AppData::new();
-        d.comm_mode = CommMode::Strict;
+        d.comm_mode = CommMode::Relay;
         let bytes = app_data_to_cbor(&d);
         let back = app_data_from_cbor(&bytes);
-        assert_eq!(back.comm_mode, CommMode::Strict);
+        assert_eq!(back.comm_mode, CommMode::Relay);
         // モード情報がない古いデータは standard に落ちる。
         let d2 = AppData::new();
         let bytes2 = app_data_to_cbor(&d2);
         let back2 = app_data_from_cbor(&bytes2);
         assert_eq!(back2.comm_mode, CommMode::Standard);
+        // 廃止した Onion / Strict は読み込み時に Standard へ読み替える。
+        for legacy in ["onion", "strict"] {
+            use kamelio_cbor::Value;
+            let payload = kamelio_cbor::encode(&Value::map(vec![(
+                "mode",
+                Value::text(legacy),
+            )]))
+            .unwrap();
+            assert_eq!(app_data_from_cbor(&payload).comm_mode, CommMode::Standard, "{legacy}");
+        }
     }
 
     #[test]

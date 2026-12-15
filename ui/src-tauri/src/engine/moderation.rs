@@ -863,7 +863,6 @@ pub fn list_blocked_pdq_hashes(state: tauri::State<AppState>) -> Vec<String> {
 pub fn sync_mod_lists_now(state: tauri::State<AppState>) -> Result<bool, String> {
     let own_changed = sync_own_mod_list(&state).unwrap_or(false);
     let sub_changed = sync_subscribed_mod_lists(&state)?;
-    apply_embedded_node_deny(&state);
     Ok(own_changed || sub_changed)
 }
 
@@ -887,81 +886,6 @@ pub(crate) fn publish_mod_flag_core_with_hook(
 ) -> Result<(), String> {
     publish_flag_impl_with_hook(state, target, category, comment, before_network)
 }
-
-/// 購読中 ModList の現状態の和集合を、ホスティング中の埋め込みノードの
-/// deny リストに反映する。account はオブジェクトキー接頭辞、post は
-/// 署名済み投稿の post_id という別名空間で解釈する(post_id は投稿者が
-/// 選べる値なので、アカウント ID の接頭辞と混ぜない)。
-#[cfg(not(kamelio_web))]
-pub(crate) fn apply_embedded_node_deny(state: &AppState) {
-    let enabled = state.app_data.lock().map(|d| d.node_hosting).unwrap_or(false);
-    if !enabled {
-        return;
-    }
-    let Some(server) = state
-        .hosting_server
-        .lock()
-        .ok()
-        .and_then(|g| g.as_ref().map(std::sync::Arc::clone))
-    else {
-        return;
-    };
-    let mut accounts = std::collections::BTreeSet::<Vec<u8>>::new();
-    let mut posts = std::collections::BTreeSet::<[u8; 32]>::new();
-    if let Ok(d) = state.app_data.lock() {
-        for l in &d.mod_list_states {
-            if !d.mod_list_subscriptions.contains(&l.account_hex) {
-                continue;
-            }
-            for (kind, id) in &l.targets {
-                if let Some(bytes) = hex_decode(id) {
-                    if kind == "account" {
-                        accounts.insert(bytes);
-                    } else if kind == "post" {
-                        if let Ok(id) = <[u8; 32]>::try_from(bytes.as_slice()) {
-                            posts.insert(id);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    let prefixes: Vec<Vec<u8>> = accounts.into_iter().collect();
-    let post_ids: Vec<[u8; 32]> = posts.into_iter().collect();
-    let node = server.node();
-    // ノードごとに起動後 1 回は差分がなくても reconcile する。クラッシュで解除の
-    // 追記だけが失われると、ジャーナル上は隔離のままだがメモリ上の拒否ルールは
-    // 空に見え、差分なし最適化で永久に配信へ戻らないため。
-    let server_id = std::sync::Arc::as_ptr(&server) as usize;
-    let force_reconcile = state
-        .embedded_node_deny_reconciled
-        .lock()
-        .map(|done| !done.contains(&server_id))
-        .unwrap_or(false);
-    let mut restored = Vec::new();
-    let mut applied = false;
-    if let Ok(mut n) = node.lock() {
-        let current_posts: std::collections::BTreeSet<[u8; 32]> = n.denied_post_ids().copied().collect();
-        let wanted_posts: std::collections::BTreeSet<[u8; 32]> = post_ids.iter().copied().collect();
-        // 通常は差分があるときだけ置き直す(del は購読状態から外れるので自然に解除される)。
-        if force_reconcile || n.denied_prefixes() != prefixes.as_slice() || current_posts != wanted_posts {
-            restored = n.set_denied_objects(prefixes, post_ids, now());
-            applied = true;
-        }
-    }
-    if applied {
-        if let Ok(mut done) = state.embedded_node_deny_reconciled.lock() {
-            done.insert(server_id);
-        }
-    }
-    // 署名検証はノードのロックの外で行い、件数はヘルパー側で区切る。
-    if !restored.is_empty() {
-        kamelio_net::reindex_restored_posts(&node, &restored);
-    }
-}
-
-#[cfg(kamelio_web)]
-pub(crate) fn apply_embedded_node_deny(_state: &AppState) {}
 
 /// 購読を追加する。
 #[tauri::command(async)]
@@ -1011,7 +935,6 @@ pub fn unsubscribe_mod_list(account_hex: String, state: tauri::State<AppState>) 
     })?;
     if changed {
         crate::persist_vault_locked(&state)?;
-        apply_embedded_node_deny(&state);
     }
     Ok(())
 }
@@ -1171,9 +1094,6 @@ pub(crate) fn sync_subscribed_mod_lists(state: &AppState) -> Result<bool, String
     })?;
     if had_accepted {
         crate::persist_vault_locked(state)?;
-    }
-    if changed {
-        apply_embedded_node_deny(state);
     }
     Ok(changed)
 }

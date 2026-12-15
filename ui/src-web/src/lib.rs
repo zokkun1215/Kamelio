@@ -62,7 +62,6 @@ fn handler() -> tauri::Handler {
             engine::social::set_notify_os,
             engine::social::get_notify_body,
             engine::social::set_notify_body,
-            engine::get_tor_status,
             engine::social::get_lock_mins,
             engine::social::set_lock_mins,
             engine::social::get_lock_on_close,
@@ -158,8 +157,6 @@ fn handler() -> tauri::Handler {
             engine::moderation::set_moderation_policy,
             engine::moderation::list_blocked_pdq_hashes,
             engine::moderation::sync_mod_lists_now,
-            engine::set_node_hosting,
-            engine::get_node_hosting,
         ]
 }
 
@@ -168,13 +165,9 @@ fn handler() -> tauri::Handler {
 /// `isolated`: 公式シードを使わない(配信元ノードの `--web-isolated`。検証用)。
 /// `seed`: 配信元ノードのアドレス(IP:ポート。分からなければ空)。
 #[wasm_bindgen]
-pub fn kamelio_start(isolated: bool, seed: &str, onion_relay: bool) -> Result<(), JsValue> {
+pub fn kamelio_start(isolated: bool, seed: &str) -> Result<(), JsValue> {
     std::panic::set_hook(Box::new(|info| platform::console_error(&format!("kamelio: {info}"))));
-    platform::configure(
-        isolated,
-        (!seed.is_empty()).then(|| seed.to_owned()),
-        onion_relay,
-    );
+    platform::configure(isolated, (!seed.is_empty()).then(|| seed.to_owned()));
     platform::open_store().map_err(|e| JsValue::from_str(&e))?;
     if !tauri::manage(initial_app_state(PathBuf::from(DATA_DIR), Some(platform::InstanceLock))) {
         return Err(JsValue::from_str("already started"));

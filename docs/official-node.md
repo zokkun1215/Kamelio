@@ -10,17 +10,16 @@
 | 項目 | 値 |
 |---|---|
 | clearnet | `168.138.222.165:9393` |
-| onion | `htglwukw33liftvyseuypeaseutwacxpucgru27n2slxu3z27bu2hrad.onion:9393` |
 | 環境 | Oracle Cloud(Always Free)— [deploy-oracle.md](deploy-oracle.md) の手順で構築 |
 | 有効な機能 | `--state` 永続化・`--deny-list`・`--register-pow 20` |
 
-- アプリの `BUILTIN_SEEDS` に両アドレスを焼き込み済み(2026-12-06)。
+- アプリの `BUILTIN_SEEDS` に clearnet アドレスを焼き込み済み(2026-12-06。onion は
+  2026-12 の廃止に伴い削除)。
   疎通確認済み(`cargo run -p kamelio-net --example listnodes -- 168.138.222.165:9393` で応答あり)
 - **`--register-pow 20` が有効なため、PoW 非対応の古いアプリはこのノードに
   メールボックスを登録できません**。配布するアプリは PoW 対応版(2026-12-05 以降)であること
-- バックアップ対象: `/var/lib/kamelio`(ジャーナルとオニオン鍵を含む。**秘密として扱う**。
-  失うと預かり物とオニオンアドレスが失われ、オニオンアドレスが変わるとシードを
-  焼き込んだアプリの Tor 経路が切れる)
+- バックアップ対象: `/var/lib/kamelio`(ジャーナルを含む。**秘密として扱う**。
+  失うと預かり物が失われる)
 - 2 台目以降を立てる場合は `sudo bash deploy/setup-ubuntu.sh <予約IP> 168.138.222.165:9393` で
   ピア網に参加する
 - 運用上の注意(削除要請・更新手順など)は [deploy-oracle.md](deploy-oracle.md) §6
@@ -28,9 +27,9 @@
 > **Oracle Cloud(Always Free)で立てる場合は [deploy-oracle.md](deploy-oracle.md) の
 > 手順とスクリプト(`deploy/`)を使ってください。** 以下は一般的な説明です。
 >
-> 注意: アプリのシード(`BUILTIN_SEEDS`)は **IP アドレスか .onion アドレスのみ**
-> 有効です(DNS 名には接続しない設計)。また現在のノードは `--state` で保管内容を
-> 永続化でき、`--deny-list` で公開物の配信を拒否できます。
+> 注意: アプリのシード(`BUILTIN_SEEDS`)は **IP アドレスのみ** 有効です
+> (DNS 名には接続しない設計。`.onion` は 2026-12 に廃止)。また現在のノードは
+> `--state` で保管内容を永続化でき、`--deny-list` で公開物の配信を拒否できます。
 
 ## 必要なもの
 
@@ -101,5 +100,5 @@ const BUILTIN_SEEDS: &[&str] = &[
   偽造はできません。公式ノードの役割は可用性と初期発見だけです
 - 複数台を運用する場合、互いに `--seed` で指し合わせると、一方が落ちても
   ピアテーブルが育ち、利用者は自動的に他ノードを発見します
-- よりプライバシーを高めたい場合、Tor オニオンサービスとして公開する
-  運用もプロトコル上は可能です(アプリは .onion アドレスに接続できます)
+- Tor オニオンサービスとしての公開は 2026-12 に廃止しました(`--onion` は拒否され、
+  アプリも .onion アドレスには接続しません)

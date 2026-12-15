@@ -201,17 +201,17 @@ pub(crate) fn forgive(d: &mut AppData, addr: &str) {
 /// 間隔を空けて当たる(`backed_off`)だけにし、長く死んでいるものは発見の一覧から外す
 /// (`adopt_discovered`)。
 pub(crate) fn order_effective(d: &AppData, manual: Vec<String>, seeds: Vec<String>, discovered: Vec<String>, max: usize) -> Vec<String> {
-    let mut out: Vec<String> = manual;
+    // onion(Tor)は廃止した(サーバー志向への転換)。手動設定・シード・発見のいずれに
+    // 残っていても実効ノードには入れない(.onion には接続経路が無い)。
+    let mut out: Vec<String> = manual.into_iter().filter(|a| !is_onion_node_addr(a)).collect();
     let m = out.len().min(max);
-    out.extend(seeds);
-    out.extend(discovered);
+    out.extend(seeds.into_iter().filter(|a| !is_onion_node_addr(a)));
+    out.extend(discovered.into_iter().filter(|a| !is_onion_node_addr(a)));
     out.truncate(max);
     let seed_set = builtin_seeds();
-    let prefer_direct = matches!(d.comm_mode, CommMode::Standard | CommMode::Relay);
     out[m..].sort_by_key(|a| {
         let (class, rtt) = rank(d, a);
-        let onion_penalty = prefer_direct && a.to_ascii_lowercase().contains(".onion:");
-        (class, onion_penalty, !seed_set.contains(a), rtt)
+        (class, !seed_set.contains(a), rtt)
     });
     out
 }
@@ -408,7 +408,7 @@ pub(crate) fn adopt_discovered(d: &mut AppData, live: &[String], now: u64) -> bo
 /// 設計上の注意: 内容はベストエフォート(可用性レベル)。悪意あるノードが嘘のアドレスを
 /// 教えることはできるが、オブジェクトの検証はすべてクライアント側の暗号検証で閉じるため、
 /// 真正性には影響しない。
-pub(crate) fn discover_nodes_maybe(app: &tauri::AppHandle, state: &AppState) {
+pub(crate) fn discover_nodes_maybe(app: &tauri::AppHandle, _state: &AppState) {
     let now = now();
     let last = LAST_DISCOVERY.load(Ordering::Relaxed);
     if now.saturating_sub(last) < DISCOVERY_INTERVAL {
@@ -419,8 +419,6 @@ pub(crate) fn discover_nodes_maybe(app: &tauri::AppHandle, state: &AppState) {
     }
     // 同時走行を防ぐため先に時刻を進める(失敗しても次は間隔後)。
     LAST_DISCOVERY.store(now, Ordering::Relaxed);
-    // ホスティング起動は軽量判定なので先に裏で開始しておく。
-    start_node_hosting_in_background(app, state);
     let app_bg = app.clone();
     let spawned = crate::platform::spawn("kamelio-discover-nodes", move || {
         use tauri::Manager;
@@ -441,7 +439,7 @@ pub(crate) fn discover_nodes_maybe(app: &tauri::AppHandle, state: &AppState) {
 
 fn discover_nodes_run(state: &AppState, now: u64) {
     let own = own_node_addrs(state);
-    let Some((gen, known, announce, all_known, mode, hosting)) = (|| {
+    let Some((gen, known, announce, all_known)) = (|| {
         let _persist = state.persist_lock.lock().ok()?;
         if !state.client.lock().map(|c| c.is_some()).unwrap_or(false) {
             return None;
@@ -461,32 +459,13 @@ fn discover_nodes_run(state: &AppState, now: u64) {
         all.extend(d.discovered_nodes.iter().cloned());
         all.extend(d.lookup_nodes.iter().cloned());
         all.extend(known.iter().cloned());
-        Some((gen, known, announce, all, d.comm_mode, d.node_hosting))
+        Some((gen, known, announce, all))
     })() else {
         return;
     };
     let same_session = || state.session_gen.load(Ordering::SeqCst) == gen;
-    vouch_hosted_peers(state, &own);
-    gossip_own_node(state, &known);
-    if !same_session() {
-        return;
-    }
 
-    // Standard/Relay かつ Tor 未接続時は、まず clearnet ノードだけで PEX を行い、
-    // 不要な Tor ブートストラップを避ける(clearnet が全滅したときだけ .onion にフォールバック)。
-    #[cfg(kamelio_web)]
-    let defer_tor = {
-        let _ = hosting;
-        matches!(mode, CommMode::Standard | CommMode::Relay)
-            && !crate::platform::onion_relay_available()
-    };
-    #[cfg(not(kamelio_web))]
-    let defer_tor = matches!(mode, CommMode::Standard | CommMode::Relay)
-        && !hosting
-        && TOR_PHASE.load(Ordering::SeqCst) == 0;
-    let fanout_all: Vec<String> = known.iter().take(DISCOVERY_FANOUT).cloned().collect();
-    let (tor_fanout, direct_fanout): (Vec<String>, Vec<String>) =
-        fanout_all.into_iter().partition(|a| routes_via_tor(state, a));
+    let fanout: Vec<String> = known.iter().take(DISCOVERY_FANOUT).cloned().collect();
     let query = |targets: &[String]| -> Vec<Vec<String>> {
         par_map(targets, |addr| {
             if !same_session() {
@@ -499,21 +478,7 @@ fn discover_nodes_run(state: &AppState, now: u64) {
             conn.list_nodes().unwrap_or_default()
         })
     };
-    let (mut lists, direct_answered) = if defer_tor && !direct_fanout.is_empty() {
-        let l = query(&direct_fanout);
-        if l.iter().all(|v| v.is_empty()) && !tor_fanout.is_empty() {
-            if !same_session() {
-                return;
-            }
-            (query(&tor_fanout), false)
-        } else {
-            let answered = l.iter().any(|v| !v.is_empty());
-            (l, answered)
-        }
-    } else {
-        let all: Vec<String> = direct_fanout.into_iter().chain(tor_fanout).collect();
-        (query(&all), false)
-    };
+    let mut lists = query(&fanout);
     if !same_session() {
         return;
     }
@@ -528,7 +493,6 @@ fn discover_nodes_run(state: &AppState, now: u64) {
             all_known.iter().any(|k| k == a)
                 || is_own_node(a, &own)
                 || recently_failed(a, now)
-                || (defer_tor && direct_answered && routes_via_tor(state, a))
         },
         DISCOVERY_PROBES,
     );
@@ -675,6 +639,22 @@ mod tests {
         update(&mut d, "5.5.5.3:1", Event::ConnectFailed, now, true);
         assert!(adopt_discovered(&mut d, &["6.6.6.6:1".to_string()], now));
         assert_eq!(d.discovered_nodes[3], "6.6.6.6:1");
+    }
+
+    #[test]
+    fn onion_is_dropped_from_effective_nodes() {
+        let mut d = data();
+        let manual_onion = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.onion:9393";
+        d.nodes.push(manual_onion.into());
+        d.discovered_nodes.push("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.onion:9393".into());
+        let seeds = vec!["eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee.onion:9393".to_string()];
+        let out = order_effective(&d, d.nodes.clone(), seeds, d.discovered_nodes.clone(), 16);
+        assert!(!out.iter().any(|a| a.contains(".onion:")), "onion は実効に入れない");
+        assert_eq!(out.len(), 4);
+        // clearnet が 1 つも無くても onion には接続できないので実効ノードは空。
+        d.nodes = Vec::new();
+        d.discovered_nodes = vec!["dddddddddddddddddddddddddddddddddddddddddddddddddddddd.onion:9393".into()];
+        assert!(order_effective(&d, d.nodes.clone(), Vec::new(), d.discovered_nodes.clone(), 16).is_empty());
     }
 
     #[test]

@@ -27,7 +27,13 @@ interface ClassifyReq {
   inputData: Float32Array;
 }
 
-type WorkerReq = PdqReq | ClassifyReq;
+interface InitReq {
+  type: "init";
+  id: number;
+  modelUrl: string;
+}
+
+type WorkerReq = PdqReq | ClassifyReq | InitReq;
 
 let ortRuntimePromise: Promise<{
   ort: typeof OrtModule;
@@ -67,6 +73,12 @@ self.onmessage = async (e: MessageEvent<WorkerReq>) => {
   const req = e.data;
   if (!req) return;
   try {
+    if (req.type === "init") {
+      // 事前にランタイムとモデルだけ読んでおく(利用者の初回表示を待たせない)。
+      await getSession(req.modelUrl);
+      post({ id: req.id, ok: true, value: null });
+      return;
+    }
     if (req.type === "pdq") {
       const pdq = computePdqFromImageData({
         data: req.rgba,

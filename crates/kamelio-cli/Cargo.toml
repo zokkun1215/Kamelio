@@ -16,7 +16,7 @@ kamelio-core = { path = "../kamelio-core" }
 kamelio-session = { path = "../kamelio-session" }
 kamelio-client = { path = "../kamelio-client" }
 kamelio-net = { path = "../kamelio-net" }
-kamelio-tor = { path = "../kamelio-tor", features = ["arti"] }
+kamelio-tor = { path = "../kamelio-tor" }
 zeroize = "1.9.2"
 
 [target.'cfg(windows)'.dependencies]

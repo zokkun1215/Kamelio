@@ -11,6 +11,7 @@ type QueuedCall = { id: number; cmd: string; args: string; low: boolean };
 // 大量の画像取得や定期ポーリングがユーザーの操作(投稿・いいね・画面遷移)の
 // 先頭に詰まらないよう、client 側で優先度付きキューにして 1 件ずつ渡す。
 const LOW_PRIORITY_CMDS = new Set([
+  "fetch_timeline",
   "get_media",
   "get_media_batch_meta",
   "reaction_counts",
@@ -39,8 +40,6 @@ interface GatewayConfig {
   base: string | null;
   /** 配信元ノードが他ノードへの中継を許すか。 */
   relay: boolean;
-  /** 配信元ノードが `.onion` ノードへの中継を許すか。 */
-  onionRelay: boolean;
   /** 公式シードを使わない(配信元ノードの --web-isolated、または開発時の VITE_KAMELIO_ISOLATED=1)。 */
   isolated: boolean;
   /** 配信元ノードのアドレス(IP:ポート)。シードとして使う。 */
@@ -60,7 +59,6 @@ async function gatewayConfig(): Promise<GatewayConfig> {
         return {
           base: new URL(".", location.href).href,
           relay: j.gateway === true,
-          onionRelay: j.gateway === true && j.onion_gateway === true,
           isolated: j.isolated === true || devIsolated,
           seed: advertise ?? (IP_PORT.test(location.host) ? location.host : null),
         };
@@ -69,7 +67,7 @@ async function gatewayConfig(): Promise<GatewayConfig> {
   } catch {
     // ノードから配信されていない(開発サーバー・静的ホスティング)。
   }
-  return { base: null, relay: false, onionRelay: false, isolated: devIsolated, seed: null };
+  return { base: null, relay: false, isolated: devIsolated, seed: null };
 }
 
 function fail(reason: string) {

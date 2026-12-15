@@ -2672,11 +2672,6 @@ pub(crate) fn fetch_user_core(state: &AppState, account: String) -> Result<UserV
         // 使う(更新がまだ届いていないノードが先頭にあると、古いヘッダー・固定投稿を出してしまう)。
         // ルート鍵は自己証明(アカウント ID = 鍵のハッシュ)なので、一度得たら使い回す。
         const PROFILE_SOURCES: usize = 3;
-        let prefer_direct = state
-            .app_data
-            .lock()
-            .map(|d| matches!(d.comm_mode, CommMode::Standard | CommMode::Relay))
-            .unwrap_or(true);
         let mut root: Option<HybridVerifyingKey> = None;
         let mut best: Option<kamelio_core::objects::Profile> = None;
         let mut answered = 0usize;
@@ -2684,7 +2679,7 @@ pub(crate) fn fetch_user_core(state: &AppState, account: String) -> Result<UserV
             if answered >= PROFILE_SOURCES {
                 break;
             }
-            if answered >= 1 && prefer_direct && routes_via_tor(state, addr) {
+            if answered >= 1 && routes_via_tor(state, addr) {
                 break;
             }
             let Some(conn) = conns.get(i) else { continue };
