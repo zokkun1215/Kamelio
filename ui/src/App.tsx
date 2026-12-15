@@ -7,7 +7,7 @@ import { listenEngineEvent, resetWebAppStorage } from "./transport";
 import { friendlyError, logFailure } from "./format";
 import { clearMediaCache } from "./components/Media";
 import { clearPostCache } from "./components/PostCard";
-import { checkForUpdates, UPDATE_CHECK_INTERVAL_MS } from "./updates";
+import { checkForUpdates, UPDATE_CHECK_INTERVAL_MS, useUpdateStore } from "./updates";
 import { Button } from "./components/Button";
 import { OnboardingScreen } from "./screens/Onboarding";
 import { UnlockScreen } from "./screens/Unlock";
@@ -198,7 +198,20 @@ export default function App() {
     if (runtime() !== "desktop" && runtime() !== "android") return;
     void checkForUpdates();
     const timer = window.setInterval(() => void checkForUpdates(), UPDATE_CHECK_INTERVAL_MS);
-    return () => window.clearInterval(timer);
+    const onWake = () => {
+      if (document.visibilityState === "hidden") return;
+      const last = useUpdateStore.getState().lastCheckedAt ?? 0;
+      if (Date.now() - last >= UPDATE_CHECK_INTERVAL_MS) {
+        void checkForUpdates();
+      }
+    };
+    document.addEventListener("visibilitychange", onWake);
+    window.addEventListener("online", onWake);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onWake);
+      window.removeEventListener("online", onWake);
+    };
   }, []);
 
   // エンジンが集めた新着通知を OS 通知にする(App で 1 箇所)。

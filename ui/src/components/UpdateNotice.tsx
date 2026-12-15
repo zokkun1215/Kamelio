@@ -34,9 +34,10 @@ export function UpdateNotice() {
 
   if (!state.version || state.dismissed || rt === "web" || rt === "mock") return null;
   const desktop = rt === "desktop";
-  const ready = desktop && state.phase === "ready";
-  const downloading = desktop && state.phase === "downloading";
-  const installing = desktop && state.phase === "installing";
+  const autoInstallable = desktop && !state.manualOnly && state.update !== null;
+  const ready = autoInstallable && state.phase === "ready";
+  const downloading = autoInstallable && state.phase === "downloading";
+  const installing = autoInstallable && state.phase === "installing";
   const title = ready
     ? `新しいバージョン ${state.version} をインストールする準備ができました`
     : `新しいバージョン ${state.version} があります`;
@@ -75,7 +76,7 @@ export function UpdateNotice() {
                 ? "インストーラーを起動しています…"
                 : ready
                   ? "再起動すると更新が適用されます"
-                  : desktop
+                  : autoInstallable
                     ? "バックグラウンドで準備します"
                     : "ダウンロードページから入手できます"}
           </div>
@@ -88,9 +89,9 @@ export function UpdateNotice() {
             再起動して適用
           </Button>
         )}
-        {!desktop && (
+        {!autoInstallable && (
           <Button style={{ height: 32, fontSize: 13, flexShrink: 0 }} onClick={() => void openUpdateDownload().catch(logFailure("open update download"))}>
-            開く
+            ダウンロード
           </Button>
         )}
         <button
@@ -130,7 +131,7 @@ export function UpdateNotice() {
                 {state.notes}
               </div>
             )}
-            {desktop ? (
+            {autoInstallable ? (
               <>
                 <p style={{ color: "var(--text-secondary)", fontSize: 13, margin: "0 0 12px" }}>
                   ダウンロードと署名の検証は自動で行われます。インストールは「再起動して適用」を押したときだけ実行されます。
@@ -145,15 +146,20 @@ export function UpdateNotice() {
                 )}
                 {state.error === "download failed" && (
                   <p role="alert" style={{ color: "var(--red)", fontSize: 13, margin: "0 0 12px" }}>
-                    ダウンロードできませんでした。ネットワークを確認して再試行してください。
+                    ダウンロードできませんでした。ネットワークを確認して再試行するか、ダウンロードページから入手してください。
                   </p>
                 )}
                 {state.error === "install failed" && (
                   <p role="alert" style={{ color: "var(--red)", fontSize: 13, margin: "0 0 12px" }}>
-                    インストーラーを起動できませんでした。もう一度お試しください。
+                    自動インストールできませんでした（.deb / Flatpak などでは手動更新が必要です）。ダウンロードページから新しいバージョンを入手してください。
                   </p>
                 )}
-                <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+                <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, flexWrap: "wrap" }}>
+                  {(state.error === "download failed" || state.error === "install failed") && (
+                    <Button variant="secondary" onClick={() => void openUpdateDownload().catch(logFailure("open update download"))}>
+                      ダウンロードページを開く
+                    </Button>
+                  )}
                   {state.error === "download failed" && (
                     <Button variant="secondary" onClick={() => void retryUpdateDownload()}>
                       再試行
@@ -173,7 +179,9 @@ export function UpdateNotice() {
             ) : (
               <>
                 <p style={{ color: "var(--text-secondary)", fontSize: 13, margin: "0 0 12px" }}>
-                  Android 版はアプリの中から自動ではインストールされません。ブラウザでダウンロードページを開き、新しいアプリ（APK）をダウンロードしてインストールしてください。
+                  {desktop
+                    ? "お使いのインストール形式（.deb / Flatpak / macOS など）ではアプリ内からの自動差し替えに対応していません。ダウンロードページから新しいバージョンを入手して更新してください。"
+                    : "Android 版はアプリの中から自動ではインストールされません。ブラウザでダウンロードページを開き、新しいアプリ（APK）をダウンロードしてインストールしてください。"}
                 </p>
                 <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
                   <Button variant="secondary" onClick={() => {

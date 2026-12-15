@@ -5,7 +5,7 @@ import type { Update } from "@tauri-apps/plugin-updater";
 
 export const UPDATE_PAGE_URL = "https://kamelio.top/updates/";
 export const UPDATE_MANIFEST_URL = `${UPDATE_PAGE_URL}latest.json`;
-export const UPDATE_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
+export const UPDATE_CHECK_INTERVAL_MS = 60 * 60 * 1000;
 
 export type UpdatePhase =
   | "idle"
@@ -27,6 +27,8 @@ interface UpdateState {
   error: string;
   androidUrl: string | null;
   update: Update | null;
+  /** 自動差し替え非対応(.deb / Flatpak / macOS 未署名 / Android 等)のため手動ダウンロード案内のみ。 */
+  manualOnly: boolean;
   dismissed: boolean;
   lastResult: UpdateCheckResult | null;
   lastCheckedAt: number | null;
@@ -42,6 +44,7 @@ const initialUpdateState: UpdateState = {
   error: "",
   androidUrl: null,
   update: null,
+  manualOnly: false,
   dismissed: false,
   lastResult: null,
   lastCheckedAt: null,
@@ -151,26 +154,7 @@ async function startDesktopDownload(update: Update): Promise<void> {
   }
 }
 
-async function checkDesktop(): Promise<UpdateCheckResult> {
-  const mod = await import("@tauri-apps/plugin-updater");
-  const update = await mod.check({ timeout: 15000 });
-  if (!update) {
-    useUpdateStore.setState({ ...initialUpdateState, lastResult: "latest", lastCheckedAt: Date.now() });
-    return "latest";
-  }
-  useUpdateStore.setState({
-    ...initialUpdateState,
-    phase: "available",
-    version: update.version,
-    notes: update.body ?? "",
-    date: update.date ?? "",
-    update,
-  });
-  void startDesktopDownload(update);
-  return "update";
-}
-
-async function checkAndroid(): Promise<UpdateCheckResult> {
+async function checkManifestFallback(includeAndroidUrl: boolean): Promise<UpdateCheckResult> {
   const [{ getVersion }, response] = await Promise.all([
     import("@tauri-apps/api/app"),
     fetch(UPDATE_MANIFEST_URL, { cache: "no-store", signal: AbortSignal.timeout(15000) }),
@@ -190,9 +174,38 @@ async function checkAndroid(): Promise<UpdateCheckResult> {
     version: remote.version,
     notes: remote.notes,
     date: remote.date,
-    androidUrl: remote.androidUrl,
+    androidUrl: includeAndroidUrl ? remote.androidUrl : null,
+    manualOnly: true,
   });
   return "update";
+}
+
+async function checkDesktop(): Promise<UpdateCheckResult> {
+  try {
+    const mod = await import("@tauri-apps/plugin-updater");
+    const update = await mod.check({ timeout: 15000 });
+    if (update) {
+      useUpdateStore.setState({
+        ...initialUpdateState,
+        phase: "available",
+        version: update.version,
+        notes: update.body ?? "",
+        date: update.date ?? "",
+        update,
+        manualOnly: false,
+      });
+      void startDesktopDownload(update);
+      return "update";
+    }
+  } catch (e) {
+    // .deb / Flatpak / macOS 未署名など Tauri updater が使えない環境はマニフェスト確認へフォールバック。
+    reportQuiet("desktop updater check fallback", e, "debug");
+  }
+  return checkManifestFallback(false);
+}
+
+async function checkAndroid(): Promise<UpdateCheckResult> {
+  return checkManifestFallback(true);
 }
 
 export async function checkForUpdates(): Promise<UpdateCheckResult> {
@@ -238,8 +251,11 @@ export async function installDownloadedUpdate(): Promise<void> {
 }
 
 export async function openUpdateDownload(): Promise<void> {
-  const configured = useUpdateStore.getState().androidUrl;
-  const url = configured && configured.startsWith(UPDATE_PAGE_URL) ? configured : UPDATE_PAGE_URL;
+  const { androidUrl } = useUpdateStore.getState();
+  const url =
+    runtime() === "android" && androidUrl && androidUrl.startsWith(UPDATE_PAGE_URL)
+      ? androidUrl
+      : UPDATE_PAGE_URL;
   if (runtime() === "desktop" || runtime() === "android") {
     const { openUrl } = await import("@tauri-apps/plugin-opener");
     await openUrl(url);

@@ -1036,19 +1036,19 @@ export function SettingsScreen() {
           {updateState.version ? (
             <p style={{ ...muted, color: "var(--text-primary)" }}>
               新しいバージョン {updateState.version} があります。
-              {runtime() === "desktop"
+              {runtime() === "desktop" && !updateState.manualOnly && updateState.update !== null
                 ? updateState.phase === "ready"
                   ? "ダウンロードと署名の検証が終わっています。再起動すると適用されます。"
                   : updateState.phase === "downloading"
                     ? "バックグラウンドでダウンロードしています。"
                     : "バックグラウンドで準備しています。"
-                : "Android 版はダウンロードページから入手してください。"}
+                : "ダウンロードページから新しいバージョンを入手してください。"}
             </p>
           ) : (
             <p style={muted}>
               {updateState.lastResult === "latest"
                 ? "このバージョンは最新です。"
-                : "起動時と 24 時間ごとに自動で更新を確認します。"}
+                : "起動時と 1 時間ごとに自動で更新を確認します。"}
             </p>
           )}
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
@@ -1058,10 +1058,10 @@ export function SettingsScreen() {
             {updateState.version && updateState.dismissed && (
               <Button variant="secondary" onClick={showUpdateNotice}>案内を表示</Button>
             )}
-            {runtime() === "desktop" && updateState.phase === "ready" && (
+            {runtime() === "desktop" && !updateState.manualOnly && updateState.phase === "ready" && (
               <Button onClick={() => void installDownloadedUpdate().catch(() => {})}>再起動して適用</Button>
             )}
-            {runtime() === "android" && updateState.version && (
+            {updateState.version && (runtime() === "android" || updateState.manualOnly || updateState.error === "install failed") && (
               <Button onClick={() => void openUpdateDownload().catch(logFailure("open update download"))}>ダウンロードページを開く</Button>
             )}
           </div>
