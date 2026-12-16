@@ -87,6 +87,9 @@ body {
   font-size: 15px;
   line-height: 20px;
   -webkit-font-smoothing: antialiased;
+  padding-left: env(safe-area-inset-left, 0px);
+  padding-right: env(safe-area-inset-right, 0px);
+  overscroll-behavior-y: none;
 }
 
 a {

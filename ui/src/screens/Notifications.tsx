@@ -5,8 +5,9 @@ import { Avatar } from "../components/Avatar";
 import { Icon, type IconName } from "../components/Icon";
 import { ago, fullDateTime, logFailure, reportQuiet } from "../format";
 import { postPath } from "../components/PostCard";
-import { useUiStore } from "../store";
-import { listNotifications, markNotificationsRead, type NotifInfo } from "../backend";
+import { OperatorBadge } from "../components/OperatorBadge";
+import { onSessionReset, useUiStore } from "../store";
+import { getPost, listNotifications, markNotificationsRead, type NotifInfo } from "../backend";
 
 // 通知は手元で導出する(あなたの投稿へのいいね・返信・リポスト・引用、メンション、フォロー、
 // グループの招待、端末のリンクなど)。反応した相手のアプリが E2EE で知らせ、届いた知らせは
@@ -29,9 +30,87 @@ const KIND_META: Record<string, { icon: IconName; color: string }> = {
 };
 const FALLBACK_META = { icon: "notifications" as IconName, color: "var(--text-secondary)" };
 
+const previewCache = new Map<string, string>();
+const PREVIEW_CACHE_MAX = 256;
+
+/** ロック・アカウント切り替え時に通知の本文抜粋キャッシュを破棄する。 */
+export function clearNotificationPreviewCache(): void {
+  previewCache.clear();
+}
+onSessionReset(clearNotificationPreviewCache);
+
+function rememberPreview(key: string, value: string): void {
+  previewCache.delete(key);
+  previewCache.set(key, value);
+  while (previewCache.size > PREVIEW_CACHE_MAX) {
+    const first = previewCache.keys().next().value;
+    if (first === undefined) break;
+    previewCache.delete(first);
+  }
+}
+
+/** いいね・リポスト通知の対象投稿の抜粋。古い通知で手元に無ければ投稿を取得して埋める。 */
+function PostPreview({ postKey, preview }: { postKey: string; preview: string }) {
+  const [text, setText] = React.useState(() => preview || previewCache.get(postKey) || "");
+  React.useEffect(() => {
+    const cached = preview || previewCache.get(postKey) || "";
+    setText(cached);
+    if (cached || !postKey) return;
+    let alive = true;
+    void getPost(postKey)
+      .then((p) => {
+        if (!alive || !p) return;
+        const body = p.body.trim();
+        const next = body
+          ? Array.from(body).slice(0, 140).join("")
+          : p.atts.length > 0
+            ? "画像の投稿"
+            : p.poll
+              ? "投票の投稿"
+              : "";
+        if (next) {
+          rememberPreview(postKey, next);
+          setText(next);
+        }
+      })
+      .catch(logFailure("getPost preview", "debug"));
+    return () => {
+      alive = false;
+    };
+  }, [postKey, preview]);
+  if (!text) return null;
+  return (
+    <div
+      title={text}
+      style={{
+        marginTop: 6,
+        padding: "6px 10px",
+        borderLeft: "3px solid var(--border)",
+        color: "var(--text-secondary)",
+        fontSize: 14,
+        lineHeight: "18px",
+        whiteSpace: "pre-wrap",
+        overflowWrap: "anywhere",
+        display: "-webkit-box",
+        WebkitLineClamp: 3,
+        WebkitBoxOrient: "vertical",
+        overflow: "hidden",
+      }}
+    >
+      {text}
+    </div>
+  );
+}
+
 function describe(n: NotifInfo): React.ReactNode {
   const named = n.actor_name.trim();
-  const who = named ? <><strong>{named}</strong> さん</> : null;
+  const who = named ? (
+    <>
+      <strong>{named}</strong>
+      <OperatorBadge account={n.actor} iconSize={14} fontSize={11} style={{ margin: "0 4px" }} />
+      さん
+    </>
+  ) : null;
   switch (n.kind) {
     case "follow":
       return who ? <>{who}があなたをフォローしました</> : <>新しいフォロワーがいます</>;
@@ -83,31 +162,53 @@ export function NotificationsScreen() {
   const navigate = useNavigate();
   const refreshBadges = useUiStore((s) => s.refreshBadges);
   const setCachedNotifications = useUiStore((s) => s.setCachedNotifications);
+  const notificationsVersion = useUiStore((s) => s.notificationsVersion);
   const [items, setItems] = React.useState<NotifInfo[] | null>(() => useUiStore.getState().cachedNotifications);
 
   React.useEffect(() => {
     let alive = true;
-    const load = () =>
-      listNotifications()
-        .then((n) => {
-          if (!alive) return;
-          setItems(n);
-          setCachedNotifications(n);
-        })
-        .catch((e) => {
-          reportQuiet("listNotifications", e);
-          if (alive) setItems((x) => x ?? []);
-        });
-    void load().then(() => {
-      if (!alive) return;
-      void markNotificationsRead().then(refreshBadges).catch(logFailure("markNotificationsRead"));
-    });
+    let seq = 0;
+    const load = async (): Promise<void> => {
+      const my = ++seq;
+      try {
+        const n = await listNotifications();
+        if (!alive || my !== seq) return;
+        setItems(n);
+        setCachedNotifications(n);
+        if (n.some((x) => x.unread)) {
+          try {
+            await markNotificationsRead();
+          } catch (e) {
+            logFailure("markNotificationsRead")(e);
+            return;
+          }
+          if (!alive || my !== seq) return;
+          // 既読にした結果を表示にも反映する(次の取得を待たずにハイライトを消す)。
+          const read = n.map((x) => (x.unread ? { ...x, unread: false } : x));
+          setItems(read);
+          setCachedNotifications(read);
+        }
+        if (!alive || my !== seq) return;
+        void refreshBadges();
+      } catch (e) {
+        reportQuiet("listNotifications", e);
+        if (alive && my === seq) setItems((x) => x ?? []);
+      }
+    };
+    const onWake = () => {
+      if (document.visibilityState === "visible") void load();
+    };
+    document.addEventListener("visibilitychange", onWake);
+    window.addEventListener("focus", onWake);
+    void load();
     const t = setInterval(() => void load(), 30000);
     return () => {
       alive = false;
       clearInterval(t);
+      document.removeEventListener("visibilitychange", onWake);
+      window.removeEventListener("focus", onWake);
     };
-  }, [refreshBadges, setCachedNotifications]);
+  }, [refreshBadges, setCachedNotifications, notificationsVersion]);
 
   const open = (n: NotifInfo) => {
     if (n.post_key) navigate(postPath(n.post_key));
@@ -153,6 +254,9 @@ export function NotificationsScreen() {
             <div style={{ flex: 1, minWidth: 0 }}>
               {n.actor && <Avatar name={n.actor_name || "?"} seed={n.actor} avatarRef={n.actor_avatar} size={32} />}
               <div style={{ marginTop: n.actor ? 8 : 0, fontSize: 15, lineHeight: "20px", overflowWrap: "anywhere" }}>{describe(n)}</div>
+              {(n.kind === "like" || n.kind === "repost") && n.post_key && (
+                <PostPreview postKey={n.post_key} preview={n.post_preview ?? ""} />
+              )}
               {(n.kind === "reply" || n.kind === "quote" || n.kind === "mention") && n.text && (
                 <div style={{ color: "var(--text-secondary)", fontSize: 15, marginTop: 4, overflowWrap: "anywhere" }}>{n.text}</div>
               )}

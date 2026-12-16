@@ -27,6 +27,8 @@ extern "C" {
     fn host_store_truncate(slot: u32, len: f64) -> bool;
     #[wasm_bindgen(js_namespace = __kamelioHost, js_name = rpc)]
     fn host_rpc(addr: &str, body: &[u8]) -> Option<Vec<u8>>;
+    #[wasm_bindgen(js_namespace = __kamelioHost, js_name = nodeInfo)]
+    fn host_node_info(addr: &str) -> Option<Vec<u8>>;
     #[wasm_bindgen(js_namespace = console, js_name = error)]
     pub(crate) fn console_error(s: &str);
 }
@@ -474,6 +476,17 @@ pub fn connect_clearnet(addr: &str) -> Result<BoxedNodeClient, String> {
         pos: 0,
     };
     Ok(kamelio_net::NodeClient::over_stream(stream).boxed())
+}
+
+/// 指定ノードの `/kamelio-node.json` を取得して運営者情報を返す(ブラウザ版)。
+/// 配信ノードのゲートウェイ経由(`/node-info?to=`)または直接 HTTP で取得する。
+pub fn fetch_node_info(addr: &str) -> Option<kamelio_net::http::NodeInfo> {
+    if !kamelio_delivery::routable_discovered_addr(addr) {
+        return None;
+    }
+    let bytes = host_node_info(addr)?;
+    let text = std::str::from_utf8(&bytes).ok()?;
+    kamelio_net::http::parse_node_info_json(text)
 }
 
 #[cfg(test)]

@@ -34,7 +34,8 @@ export type IconName =
   | "at"
   | "plus"
   | "quote"
-  | "refresh";
+  | "refresh"
+  | "check";
 
 const paths: Record<IconName, React.ReactNode> = {
   home: (
@@ -212,6 +213,7 @@ const paths: Record<IconName, React.ReactNode> = {
       <path d="m21 16-5-5-9 9" />
     </>
   ),
+  check: <path d="m5 12.5 4.5 4.5L19 7" />,
 };
 
 export function Icon({

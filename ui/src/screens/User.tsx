@@ -4,6 +4,7 @@ import { ScreenHeader } from "../components/ScreenHeader";
 import { Avatar } from "../components/Avatar";
 import { Button } from "../components/Button";
 import { Icon } from "../components/Icon";
+import { OperatorBadge } from "../components/OperatorBadge";
 import { PostCard, usePost } from "../components/PostCard";
 import { ProfileBanner } from "../components/Media";
 import { invalidateAutoModerationCache } from "../moderation/imageSafety";
@@ -15,12 +16,14 @@ import {
   fetchUser,
   followAccount,
   getLists,
+  getNodes,
   getOwnModList,
   isInviteLink,
   listModListSubscriptions,
   modListAddTarget,
   modListRemoveTarget,
   muteAccount,
+  onModListSubChanged,
   patchNodeCountsAsync,
   publishModFlag,
   setListMember,
@@ -30,6 +33,7 @@ import {
   unfollowAccount,
   unsubscribeModList,
   type ListInfo,
+  type OperatorNodeStatus,
   type UserView,
 } from "../backend";
 
@@ -118,10 +122,60 @@ export function UserScreen() {
   const [flagCategory, setFlagCategory] = React.useState(1);
   const [flagComment, setFlagComment] = React.useState("");
   const [modBusy, setModBusy] = React.useState(false);
+  const [connectedNodes, setConnectedNodes] = React.useState<string[]>([]);
+  const [connectedNodesReady, setConnectedNodesReady] = React.useState(false);
+  const [connectBusy, setConnectBusy] = React.useState<string | null>(null);
+  const [connectFeedback, setConnectFeedback] = React.useState<{ address: string; added: boolean } | null>(null);
   const categoryName = (n: number) => ({ 1: "スパム", 2: "違法", 3: "センシティブな内容", 4: "ハラスメント", 5: "その他" })[n] ?? "その他";
 
   const userAccount = user?.account;
   const userIsSelf = user?.is_self;
+  const userAccountRef = React.useRef<string | undefined>(userAccount);
+  userAccountRef.current = userAccount;
+  React.useEffect(() => {
+    let alive = true;
+    setConnectedNodesReady(false);
+    setConnectFeedback(null);
+    getNodes()
+      .then((list) => {
+        if (alive) setConnectedNodes(list);
+      })
+      .catch(logFailure("getNodes", "debug"))
+      .finally(() => {
+        if (alive) setConnectedNodesReady(true);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [userAccount]);
+  const connectOperatorNode = async (address: string) => {
+    if (connectBusy) return;
+    const targetAcc = userAccount;
+    setConnectBusy(address);
+    try {
+      const added = await addNode(address);
+      try {
+        const list = await getNodes();
+        if (userAccountRef.current === targetAcc) {
+          setConnectedNodes(
+            list.includes(address) ? list : added ? [...list, address] : list,
+          );
+        }
+      } catch {
+        if (added && userAccountRef.current === targetAcc) {
+          setConnectedNodes((cur) => (cur.includes(address) ? cur : [...cur, address]));
+        }
+      }
+      if (userAccountRef.current === targetAcc) {
+        setConnectFeedback({ address, added });
+      }
+      showToast(added ? `接続先ノードに ${address} を追加しました` : "すでに接続先ノードに登録済みです");
+    } catch (e) {
+      showToast(friendlyError(e));
+    } finally {
+      setConnectBusy(null);
+    }
+  };
   React.useEffect(() => {
     if (!userAccount || userIsSelf) return;
     let alive = true;
@@ -132,8 +186,14 @@ export function UserScreen() {
         setInOwnModList(own.targets.some((t) => t.kind === "account" && t.id === userAccount));
       })
       .catch(logFailure("userModLists", "debug"));
+    const unsub = onModListSubChanged((acc, subscribed) => {
+      if (alive && acc === userAccount.toLowerCase()) {
+        setModSubscribed(subscribed);
+      }
+    });
     return () => {
       alive = false;
+      unsub();
     };
   }, [userAccount, userIsSelf]);
 
@@ -233,6 +293,7 @@ export function UserScreen() {
     setTab("posts");
     setConfirmBlock(false);
     setListing(false);
+    setConnectFeedback(null);
     return load();
   }, [load]);
   const shownPosts = React.useMemo(
@@ -322,6 +383,25 @@ export function UserScreen() {
     }
   };
 
+  const declaredOperatorNodes = user?.operator_nodes ?? [];
+  const operatorStatuses = user?.operator_statuses ?? [];
+  const operatorItems: OperatorNodeStatus[] =
+    operatorStatuses.length > 0
+      ? operatorStatuses
+      : declaredOperatorNodes.map((address) => ({
+          address,
+          verified: false,
+          reachable: false,
+          latency_ms: null,
+          verified_at: 0,
+          advertise: null,
+          operator: null,
+          operator_matches: false,
+          advertise_matches: false,
+        }));
+  // 他人のページでは確認済みのノードだけを見せる(未確認のカードは出さない。自分は /profile へ遷移する)。
+  const visibleOperatorNodes = operatorItems.filter((n) => n.verified);
+
   if (error) {
     return (
       <div>
@@ -381,26 +461,12 @@ export function UserScreen() {
               <Icon name="verified" size={20} />
             </span>
           )}
-          {user.operator_verified && (
-            <span
-              title="公開ノードの稼働と本人確認が一致しているノード運営者です"
-              style={{
-                display: "inline-flex",
-                alignItems: "center",
-                gap: 4,
-                padding: "2px 8px",
-                borderRadius: 9999,
-                backgroundColor: "rgba(0, 186, 124, 0.14)",
-                border: "1px solid rgba(0, 186, 124, 0.5)",
-                color: "var(--green)",
-                fontSize: 12,
-                fontWeight: 700,
-              }}
-            >
-              <Icon name="devices" size={13} />
-              ノード運営者
-            </span>
-          )}
+          <OperatorBadge
+            account={user.account}
+            verified={user.operator_verified}
+            iconSize={18}
+            fontSize={12}
+          />
         </div>
         <button
           type="button"
@@ -416,46 +482,77 @@ export function UserScreen() {
           </span>
         )}
         {user.bio && <div style={{ fontSize: 15, marginTop: 12, lineHeight: "20px", whiteSpace: "pre-wrap" }}>{user.bio}</div>}
-        {user.operator_node && (
+        {visibleOperatorNodes.length > 0 && (
           <div
             style={{
               marginTop: 10,
               padding: "10px 12px",
               borderRadius: 12,
-              border: `1px solid ${user.operator_verified ? "rgba(0, 186, 124, 0.4)" : "var(--border)"}`,
+              border: "1px solid var(--border)",
               backgroundColor: "var(--surface)",
               display: "flex",
-              alignItems: "center",
-              gap: 10,
-              flexWrap: "wrap",
+              flexDirection: "column",
+              gap: 8,
             }}
           >
-            <div style={{ flex: 1, minWidth: 160 }}>
-              <div style={{ fontSize: 13, fontWeight: 700, color: user.operator_verified ? "var(--green)" : "var(--text-secondary)" }}>
-                {user.operator_verified ? "稼働確認済みの運営ノード" : "運営ノード（未確認）"}
-              </div>
-              <div style={{ fontSize: 12, color: "var(--text-secondary)", fontFamily: "ui-monospace, Consolas, monospace" }}>
-                {user.operator_node}
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+              <div style={{ fontSize: 13, fontWeight: 700, color: "var(--text-secondary)" }}>
+                稼働確認済みの運営ノード
               </div>
             </div>
-            {user.operator_verified && (
-              <Button
-                variant="secondary"
-                disabled={modBusy}
-                style={{ height: 30, fontSize: 12 }}
-                onClick={() => {
-                  const addr = user.operator_node!;
-                  setModBusy(true);
-                  void addNode(addr)
-                    .then((added) => {
-                      showToast(added ? `接続先ノードに ${addr} を追加しました` : "すでに接続先ノードに登録済みです");
-                    })
-                    .catch((e) => showToast(friendlyError(e)))
-                    .finally(() => setModBusy(false));
+            {visibleOperatorNodes.map((node) => {
+              const connected = connectedNodes.includes(node.address);
+              const busy = connectBusy === node.address;
+              return (
+                <div
+                  key={node.address}
+                  style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}
+                >
+                  <div style={{ flex: 1, minWidth: 160 }}>
+                    <div style={{ fontSize: 12, color: "var(--text-secondary)", fontFamily: "ui-monospace, Consolas, monospace", overflowWrap: "anywhere" }}>
+                      {node.address}
+                    </div>
+                  </div>
+                  {node.verified && (
+                    <Button
+                      variant="secondary"
+                      disabled={!connectedNodesReady || connected || busy}
+                      style={{ height: 30, fontSize: 12 }}
+                      onClick={() => void connectOperatorNode(node.address)}
+                    >
+                      {!connectedNodesReady ? "確認中…" : connected ? "接続済み" : busy ? "接続中…" : "この人のノードに接続"}
+                    </Button>
+                  )}
+                </div>
+              );
+            })}
+            {connectFeedback && (
+              <div
+                role="status"
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 8,
+                  flexWrap: "wrap",
+                  fontSize: 12,
+                  color: "var(--text-secondary)",
+                  borderTop: "1px solid var(--border)",
+                  paddingTop: 8,
                 }}
               >
-                この人のノードに接続
-              </Button>
+                <span>
+                  {connectFeedback.added
+                    ? `${connectFeedback.address} を接続先ノードに追加しました。`
+                    : `${connectFeedback.address} はすでに接続済みです。`}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => navigate("/settings?tab=network")}
+                  style={{ background: "none", border: "none", padding: 0, color: "var(--blue)", fontWeight: 700, cursor: "pointer", fontSize: 12 }}
+                >
+                  設定で確認
+                </button>
+              </div>
             )}
           </div>
         )}

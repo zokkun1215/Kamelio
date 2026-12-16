@@ -103,11 +103,14 @@ export function ComposeModal() {
   const setComposeOpen = useUiStore((s) => s.setComposeOpen);
   const replyTo = useUiStore((s) => s.composeReplyTo);
   const quote = useUiStore((s) => s.composeQuote);
+  const draft = useUiStore((s) => s.composeDraft);
+  const draftFiles = useUiStore((s) => s.composeDraftFiles);
+  const clearComposeDraftFiles = useUiStore((s) => s.clearComposeDraftFiles);
   const me = useUiStore((s) => s.me);
   const showToast = useUiStore((s) => s.showToast);
   const bumpFeed = useUiStore((s) => s.bumpFeed);
   // スレッド(連投)の本文。先頭が最初の投稿で、以降はそれぞれ直前への返信になる。
-  const [parts, setParts] = React.useState<string[]>([""]);
+  const [parts, setParts] = React.useState<string[]>(() => [draft ?? ""]);
   const [focus, setFocus] = React.useState(0);
   // 添付(送れる大きさに整えたデータ URL)。最初の投稿に付ける。投稿時にアップロードする。
   const [media, setMedia] = React.useState<string[]>([]);
@@ -119,6 +122,40 @@ export function ComposeModal() {
   // 引用は最初の投稿に付け済みなので、やり直しでは付けない)。
   const [continueFrom, setContinueFrom] = React.useState<string | null>(null);
   const fileRef = React.useRef<HTMLInputElement>(null);
+  // Web Share Target 等の下書き: マウント後の再レンダーや StrictMode の二重実行で二重に付けない。
+  const mountedRef = React.useRef(true);
+  React.useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  const draftAppliedRef = React.useRef<string | null>(draft);
+  const draftFilesAppliedRef = React.useRef<File[] | null>(null);
+  React.useEffect(() => {
+    if (draft === null || draft === draftAppliedRef.current) return;
+    draftAppliedRef.current = draft;
+    setParts((prev) => (prev.length === 1 && !prev[0].trim() ? [draft] : prev));
+  }, [draft]);
+  React.useEffect(() => {
+    if (draftFiles.length === 0 || draftFiles === draftFilesAppliedRef.current) return;
+    draftFilesAppliedRef.current = draftFiles;
+    const files = draftFiles;
+    clearComposeDraftFiles();
+    void (async () => {
+      for (const f of files.slice(0, MAX_MEDIA)) {
+        try {
+          const url = await prepareMedia(f);
+          if (!mountedRef.current) return;
+          setMedia((xs) => (xs.length < MAX_MEDIA ? [...xs, url] : xs));
+          setMediaAlts((xs) => (xs.length < MAX_MEDIA ? [...xs, ""] : xs));
+        } catch (e) {
+          if (!mountedRef.current) return;
+          showToast(friendlyError(e, "この画像は添付できません"));
+        }
+      }
+    })();
+  }, [draftFiles, clearComposeDraftFiles, showToast]);
   // 文字数は書記素(見た目の 1 文字)単位で数える。家族の絵文字や国旗も 1 文字。
   // 投稿されるのは前後の空白を除いた本文なので、文字数もそれで数える。
   const lengths = React.useMemo(() => parts.map((t) => countGraphemes(t.trim())), [parts]);

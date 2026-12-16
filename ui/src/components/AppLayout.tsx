@@ -4,9 +4,10 @@ import { Badge, NAV_ITEMS, Sidebar } from "./Sidebar";
 import { RightSidebar } from "./RightSidebar";
 import { ComposeModal } from "./ComposeModal";
 import { UpdateNotice } from "./UpdateNotice";
+import { OfflineBanner } from "./OfflineBanner";
 import { Icon } from "./Icon";
 import { useUiStore } from "../store";
-import { pollMessages } from "../backend";
+import { pollMessages, runtime } from "../backend";
 import { reportQuiet } from "../format";
 
 // DESIGN.md §5/§8: 3カラムレイアウトとレスポンシブ分岐
@@ -41,9 +42,26 @@ export function AppLayout() {
   const refreshMe = useUiStore((s) => s.refreshMe);
   const refreshBadges = useUiStore((s) => s.refreshBadges);
   const bumpDm = useUiStore((s) => s.bumpDm);
+  const bumpNotifications = useUiStore((s) => s.bumpNotifications);
   const unread = useUiStore((s) => s.unreadNotifications);
   const unreadDm = useUiStore((s) => s.unreadDm);
   const unreadGroups = useUiStore((s) => s.unreadGroups);
+  const unreadTotal = useUiStore((s) => s.unreadTotal);
+
+  // PWA アイコンの未読バッジ(Badging API。未対応ブラウザでは何もしない)。
+  React.useEffect(() => {
+    if (runtime() !== "web") return;
+    const nav = navigator as Navigator & {
+      setAppBadge?: (n?: number) => Promise<void>;
+      clearAppBadge?: () => Promise<void>;
+    };
+    try {
+      const p = unreadTotal > 0 ? nav.setAppBadge?.(unreadTotal) : nav.clearAppBadge?.();
+      if (p && typeof p.catch === "function") void p.catch(() => {});
+    } catch {
+      // Badging API 非対応
+    }
+  }, [unreadTotal]);
 
   // 自分のプロフィール(サイドバー・投稿欄に出す)。
   React.useEffect(() => {
@@ -51,17 +69,32 @@ export function AppLayout() {
   }, [refreshMe]);
 
   // DM・グループの単一直列ポーラー。重複実行を防ぎつつ、会話中は 8 秒・それ以外は 15 秒間隔で巡回する。
-  // 新着があれば dmVersion を進めて開いている会話画面に再読込を促す。
+  // 新着があれば dmVersion / notificationsVersion を進めて開いている画面に再読込を促す。
+  // タブへ戻ったとき・オンライン復帰時は次のタイマーを待たずに即巡回する。
   const activeChat = inConversation || groupChatOpen;
   const activeChatRef = React.useRef(activeChat);
   activeChatRef.current = activeChat;
   React.useEffect(() => {
     let alive = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const poll = async () => {
+    let running = false;
+    let rerun = false;
+    const runPoll = async (): Promise<void> => {
+      if (!alive) return;
+      if (running) {
+        rerun = true;
+        return;
+      }
+      running = true;
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
       try {
         const r = await pollMessages();
-        if (alive && (r.received > 0 || r.read_receipts_advanced)) {
+        if (!alive) return;
+        if (r.notifications_changed) bumpNotifications();
+        if (r.received > 0 || r.read_receipts_advanced) {
           // 既読水位だけの制御メッセージでも既読表示が変わるので版は進める。
           // ただし新着本文ではないので、件数のトーストは received だけを見る。
           bumpDm();
@@ -75,17 +108,41 @@ export function AppLayout() {
       }
       if (!alive) return;
       void refreshBadges();
-      timer = setTimeout(() => void poll(), activeChatRef.current ? 8000 : 15000);
+      running = false;
+      if (rerun) {
+        rerun = false;
+        void runPoll();
+      } else {
+        timer = setTimeout(() => void runPoll(), activeChatRef.current ? 8000 : 15000);
+      }
     };
-    void poll();
+    let lastWakeAt = 0;
+    const wake = () => {
+      if (!alive) return;
+      const now = Date.now();
+      if (now - lastWakeAt < 2_000) return;
+      lastWakeAt = now;
+      void runPoll();
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") wake();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("focus", wake);
+    window.addEventListener("online", wake);
+    void runPoll();
     return () => {
       alive = false;
       if (timer !== undefined) clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("focus", wake);
+      window.removeEventListener("online", wake);
     };
-  }, [showToast, refreshBadges, bumpDm]);
+  }, [showToast, refreshBadges, bumpDm, bumpNotifications]);
 
   return (
-    <div style={{ display: "flex", justifyContent: "center", minHeight: "100vh" }}>
+    <div style={{ display: "flex", justifyContent: "center", minHeight: "100dvh" }}>
+      <OfflineBanner />
       {!mobile && <Sidebar collapsed={collapsed} />}
       <main
         style={{
@@ -94,8 +151,8 @@ export function AppLayout() {
           minWidth: 0,
           borderLeft: mobile ? "none" : "1px solid var(--border)",
           borderRight: mobile ? "none" : "1px solid var(--border)",
-          minHeight: "100vh",
-          paddingBottom: showMobileChrome ? 56 : 0,
+          minHeight: "100dvh",
+          paddingBottom: showMobileChrome ? "calc(56px + env(safe-area-inset-bottom, 0px))" : 0,
         }}
       >
         <Outlet />
@@ -108,7 +165,7 @@ export function AppLayout() {
             aria-label="投稿する"
             className="fab"
             onClick={() => setComposeOpen(true)}
-            style={{ position: "fixed", right: 16, bottom: 72, width: 56, height: 56, zIndex: 300 }}
+            style={{ position: "fixed", right: 16, bottom: "calc(72px + env(safe-area-inset-bottom, 0px))", width: 56, height: 56, zIndex: 300 }}
           >
             <Icon name="compose" size={24} />
           </button>
@@ -119,7 +176,9 @@ export function AppLayout() {
               left: 0,
               right: 0,
               bottom: 0,
-              height: 56,
+              height: "calc(56px + env(safe-area-inset-bottom, 0px))",
+              paddingBottom: "env(safe-area-inset-bottom, 0px)",
+              boxSizing: "border-box",
               display: "flex",
               justifyContent: "space-around",
               alignItems: "center",
@@ -154,7 +213,12 @@ export function AppLayout() {
       {composeOpen && <ComposeModal />}
       <UpdateNotice />
       {toast && (
-        <div role="status" aria-live="polite" className="toast" style={{ bottom: showMobileChrome ? 80 : 24 }}>
+        <div
+          role="status"
+          aria-live="polite"
+          className="toast"
+          style={{ bottom: showMobileChrome ? "calc(80px + env(safe-area-inset-bottom, 0px))" : 24 }}
+        >
           {toast}
         </div>
       )}

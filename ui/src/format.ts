@@ -118,8 +118,8 @@ export function friendlyError(e: unknown, fallback = "問題が発生しまし�
     "fetch failed": "ノードからの受信に失敗しました。しばらく待ってからもう一度お試しください",
     "node unreachable": "ノードに接続できませんでした。通信状況を確認してもう一度お試しください",
     "no node reachable": "ノードに接続できませんでした。通信状況を確認してもう一度お試しください",
-    "mod list subscription capacity": "購読できる遮断リストの上限に達しました",
-    "mod list publish failed": "遮断リストの公開に失敗しました。通信状況を確認してもう一度お試しください",
+    "mod list subscription capacity": "購読できる共有ブロックリストの上限に達しました",
+    "mod list publish failed": "共有ブロックリストの公開に失敗しました。通信状況を確認してもう一度お試しください",
     "mod flag publish failed": "報告の公開に失敗しました。通信状況を確認してもう一度お試しください",
     "mod flag comment capacity": "コメントが長すぎます",
     "bad target kind": "対象の種類が正しくありません",
@@ -176,4 +176,10 @@ export function friendlyError(e: unknown, fallback = "問題が発生しまし�
   // エンジンが日本語で返す理由(「語句は 100 文字までです」など)は利用者向けの文なのでそのまま出す。
   if (/[\u3040-\u30ff\u4e00-\u9fff]/.test(raw) && raw.length <= 300) return raw;
   return fallback;
+}
+
+/** テキスト・URL から共有ブロックリストのアカウント ID(64 hex)を取り出す。 */
+export function extractModListAccount(text: string): string | null {
+  const m = text.match(/kamelio:\/\/modlist\/?\?(?:[^\s#]*&)?a=([0-9a-f]{64})(?![0-9a-f])/i);
+  return m ? m[1].toLowerCase() : null;
 }

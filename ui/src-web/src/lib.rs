@@ -30,14 +30,20 @@ fn handler() -> tauri::Handler {
             abandon_onboarding,
             export_recovery_phrase,
             reveal_recovery_phrase,
+            prepare_vault_backup,
             get_account_id,
             get_autostart,
             set_autostart,
             take_pending_deep_link,
             reset_device,
             engine::get_nodes,
+            engine::get_connection_diagnostics,
             engine::get_operator_node,
             engine::set_operator_node,
+            engine::get_operator_nodes,
+            engine::set_operator_nodes,
+            engine::resolve_operator_badges,
+            engine::list_operator_directory,
             engine::add_node,
             engine::get_discovered_nodes,
             engine::set_nodes,
@@ -211,6 +217,24 @@ pub fn kamelio_take_media(r: &str) -> Vec<u8> {
     engine::media::take_media_blob_core(&state, r)
         .map(|(_, bytes)| bytes)
         .unwrap_or_default()
+}
+
+/// 用意した Vault バックアップの本体を取り出す(prepare_vault_backup の後に呼ぶ)。
+/// データ URL・JSON を経由せずバイトのまま返す。無ければ空。
+#[wasm_bindgen]
+pub fn kamelio_take_vault_backup() -> Vec<u8> {
+    use tauri::Manager;
+    let state = tauri::AppHandle.state::<AppState>();
+    take_vault_backup_core(&state)
+}
+
+/// ブラウザ版で Vault バックアップを復元する。成功時はアカウント ID(16 進)を返す。
+#[wasm_bindgen]
+pub fn kamelio_import_vault_backup(bytes: &[u8], password: &str) -> Result<String, JsValue> {
+    use tauri::Manager;
+    let state = tauri::AppHandle.state::<AppState>();
+    import_vault_backup_core(&state, bytes, zeroize::Zeroizing::new(password.to_owned()))
+        .map_err(JsValue::from)
 }
 
 /// 復号だけを行う純粋な処理: JS がノードの GET 配信(`/obj/<sha256>`)で並列に集めた

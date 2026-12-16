@@ -7,7 +7,7 @@
 // - 通信: ノードの HTTP 受け口へ同期 XHR(Worker 内では許される)。
 // - コマンドは 1 つずつ順に実行し、応答を返した後に後回しの処理を実行する。
 
-import init, { kamelio_decrypt_media, kamelio_invoke, kamelio_run_deferred, kamelio_start, kamelio_take_media } from "kamelio:wasm";
+import init, { kamelio_decrypt_media, kamelio_import_vault_backup, kamelio_invoke, kamelio_run_deferred, kamelio_start, kamelio_take_media, kamelio_take_vault_backup } from "kamelio:wasm";
 
 interface SyncHandle {
   getSize(): number;
@@ -99,6 +99,36 @@ function rpcUrl(addr: string): string | null {
       return null;
     }
   },
+  nodeInfo(addr: string): Uint8Array | null {
+    if (/\.onion(:\d+)?$/i.test(addr)) return null;
+    const urls: string[] = [];
+    if (gateway) {
+      const own = new URL(gateway).host;
+      if (own === addr || selfAddr === addr) urls.push(`${gateway}kamelio-node.json`);
+      if (relay) urls.push(`${gateway}node-info?to=${encodeURIComponent(addr)}`);
+    }
+    // HTTPS のページからは混在コンテンツで直接 HTTP を読めないので、http の時だけ直接も試す。
+    if (self.location.protocol !== "https:") urls.push(`http://${addr}/kamelio-node.json`);
+    for (const url of urls) {
+      const started = performance.now();
+      try {
+        const x = new XMLHttpRequest();
+        x.open("GET", url, false);
+        x.responseType = "arraybuffer";
+        x.timeout = 2_500;
+        x.send();
+        if (x.status === 200 && x.response instanceof ArrayBuffer) {
+          return new Uint8Array(x.response);
+        }
+        // ゲートウェイ自体が 502(上流到達不能)やタイムアウトで落ちた場合は同じ dead IP への直接フォールバックを省く。
+        if (x.status === 502) break;
+      } catch {
+        if (performance.now() - started >= 2_200) break;
+        // 次の経路を試す
+      }
+    }
+    return null;
+  },
 };
 
 function describe(err: unknown): string {
@@ -139,12 +169,33 @@ function crashed(err: unknown): boolean {
 }
 
 let deferredTimer: ReturnType<typeof setTimeout> | undefined;
+let initPromise: Promise<void> | null = null;
+let resetting = false;
+
+function clearDeferredTimer() {
+  if (deferredTimer !== undefined) {
+    clearTimeout(deferredTimer);
+    deferredTimer = undefined;
+  }
+}
+
+function closeAllHandles() {
+  for (const h of handles) {
+    try {
+      h.close();
+    } catch {
+      // 既に閉じている等。続行。
+    }
+  }
+  handles = [];
+}
+
 function scheduleDeferred() {
   // 連続する UI コマンドの合間に重い裏同期が割り込まないよう、アイドル時間(800ms)を待つ。
-  if (deferredTimer !== undefined) clearTimeout(deferredTimer);
+  clearDeferredTimer();
   deferredTimer = setTimeout(() => {
     deferredTimer = undefined;
-    if (dead) return;
+    if (dead || resetting) return;
     try {
       kamelio_run_deferred();
     } catch (err) {
@@ -156,16 +207,27 @@ function scheduleDeferred() {
 self.onmessage = async (e: MessageEvent) => {
   const m = e.data;
   if (m?.type === "init") {
-    try {
-      gateway = typeof m.base === "string" ? m.base : null;
-      relay = m.relay === true;
-      selfAddr = typeof m.seed === "string" ? m.seed : null;
-      await Promise.all([openStorage(), init()]);
-      kamelio_start(m.isolated === true, selfAddr ?? "");
-      post({ type: "ready" });
-    } catch (err) {
-      post({ type: "fatal", error: describe(err) });
-    }
+    if (resetting) return;
+    const runInit = async () => {
+      try {
+        gateway = typeof m.base === "string" ? m.base : null;
+        relay = m.relay === true;
+        selfAddr = typeof m.seed === "string" ? m.seed : null;
+        await Promise.all([openStorage(), init()]);
+        if (resetting) {
+          closeAllHandles();
+          return;
+        }
+        kamelio_start(m.isolated === true, selfAddr ?? "");
+        post({ type: "ready" });
+      } catch (err) {
+        if (!resetting) {
+          post({ type: "fatal", error: describe(err) });
+        }
+      }
+    };
+    initPromise = runInit();
+    await initPromise;
     return;
   }
   // 保存領域の初期化: 同期ハンドルを閉じる。ハンドルを保持したままだとブラウザの
@@ -173,14 +235,17 @@ self.onmessage = async (e: MessageEvent) => {
   // ここで明示的に手放し、メインスレッド側でディレクトリを消して再読み込みする。
   // dead(エンジン停止)でも受け付ける — 壊れた状態からの回復経路なので。
   if (m?.type === "reset") {
-    for (const h of handles) {
+    resetting = true;
+    clearDeferredTimer();
+    dead = "保存領域を初期化しています";
+    if (initPromise) {
       try {
-        h.close();
+        await initPromise;
       } catch {
-        // 既に閉じている等。続行。
+        // 初期化失敗でもハンドル解放へ進む
       }
     }
-    handles = [];
+    closeAllHandles();
     post({ type: "reset-done" });
     return;
   }
@@ -189,6 +254,10 @@ self.onmessage = async (e: MessageEvent) => {
   // 純粋な計算で、順番を他のコマンドと揃える必要がないため。検証(長さ・チャンク認証・
   // 平文ハッシュ・種類の一致)はエンジンの取得経路と同じだけ wasm 側で行われる。
   if (m?.type === "decrypt-media") {
+    if (dead) {
+      post({ type: "decrypt-media-result", id: m.id, ok: false, error: dead });
+      return;
+    }
     try {
       const bytes = kamelio_decrypt_media(m.ref, new Uint8Array(m.ciphertext));
       (self as unknown as Worker).postMessage(
@@ -196,15 +265,36 @@ self.onmessage = async (e: MessageEvent) => {
         { transfer: [bytes.buffer] },
       );
     } catch (err) {
+      if (crashed(err)) {
+        post({ type: "decrypt-media-result", id: m.id, ok: false, error: dead });
+        return;
+      }
       post({ type: "decrypt-media-result", id: m.id, ok: false, error: String(err) });
     }
     return;
   }
-  if (m?.type !== "call") return;
-  if (deferredTimer !== undefined) {
-    clearTimeout(deferredTimer);
-    deferredTimer = undefined;
+  // Vault バックアップの復元: 選択されたバイト列を wasm のエンジンへ直接渡す。
+  // ファイル本体は JSON を経由せず transferable で運ぶ。client 側のキューで直列化される。
+  if (m?.type === "import-vault") {
+    clearDeferredTimer();
+    if (dead) {
+      post({ type: "import-vault-result", id: m.id, ok: false, error: dead });
+      return;
+    }
+    try {
+      const account = kamelio_import_vault_backup(new Uint8Array(m.bytes), String(m.password ?? ""));
+      post({ type: "import-vault-result", id: m.id, ok: true, value: account });
+    } catch (err) {
+      if (crashed(err)) {
+        post({ type: "import-vault-result", id: m.id, ok: false, error: dead });
+        return;
+      }
+      post({ type: "import-vault-result", id: m.id, ok: false, error: String(err) });
+    }
+    return;
   }
+  if (m?.type !== "call") return;
+  clearDeferredTimer();
   if (dead) {
     post({ id: m.id, ok: false, error: dead });
     return;
@@ -226,6 +316,16 @@ self.onmessage = async (e: MessageEvent) => {
         }
       }
       post({ id: m.id, ok: true, value, blobs });
+      scheduleDeferred();
+      return;
+    }
+    // Vault バックアップの書き出し: 本体は JSON ではなくバイナリのまま添えて transfer する。
+    if (m.cmd === "prepare_vault_backup") {
+      const bytes = kamelio_take_vault_backup();
+      (self as unknown as Worker).postMessage(
+        { id: m.id, ok: true, value, backup: bytes.buffer },
+        { transfer: [bytes.buffer] },
+      );
       scheduleDeferred();
       return;
     }

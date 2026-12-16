@@ -5,16 +5,67 @@ import { Icon } from "./Icon";
 import { isVideoRef, loadMediaUrl, MediaGrid, useInView } from "./Media";
 import { computePdqForImageUrl, invalidateAutoModerationCache, PDQ_MIN_QUALITY } from "../moderation/imageSafety";
 import { RichText } from "./RichText";
-import { shortId, useUiStore } from "../store";
-import { fallbackOnError, friendlyError, fullDateTime, logFailure, reltime } from "../format";
-import { deletePost, getPost, listModListSubscriptions, modListAddTarget, modListAddTargets, muteAccount, muteThread, pinPost, publishModFlag, reactPost, subscribeModList, syncModListsNow, toggleBookmark, unsubscribeModList, votePost, withdrawVote, type PostInfo } from "../backend";
+import { OperatorBadge } from "./OperatorBadge";
+import { onSessionReset, shortId, useUiStore } from "../store";
+import { extractModListAccount, fallbackOnError, friendlyError, fullDateTime, logFailure, reltime } from "../format";
+import { deletePost, getPost, listModListSubscriptions, modListAddTarget, modListAddTargets, muteAccount, muteThread, onModListSubChanged, pinPost, publishModFlag, reactPost, subscribeModList, syncModListsNow, toggleBookmark, unsubscribeModList, votePost, withdrawVote, type PostInfo } from "../backend";
 
 // DESIGN.md §4 Post Card + Action Icons 準拠
 
-function extractModListAccount(body: string): string | null {
-  const m = body.match(/kamelio:\/\/modlist\/?\?(?:[^\s]*&)?a=([0-9a-f]{64})(?:[&\s]|$)/i);
-  return m ? m[1].toLowerCase() : null;
+// 共有ブロックリスト購読状態の共有キャッシュ(カードごとの N+1 照会と二重クリックを防ぐ)。
+let modListSubsLoaded = false;
+let modListSubsInflight: Promise<void> | null = null;
+let modListSubsEpoch = 0;
+const modListSubsSet = new Set<string>();
+const modListSubsListeners = new Set<() => void>();
+
+function notifyModListSubs(): void {
+  for (const l of modListSubsListeners) l();
 }
+
+function subscribeModListSubs(listener: () => void): () => void {
+  modListSubsListeners.add(listener);
+  return () => {
+    modListSubsListeners.delete(listener);
+  };
+}
+
+function ensureModListSubsLoaded(): void {
+  if (modListSubsLoaded || modListSubsInflight) return;
+  const epoch = modListSubsEpoch;
+  modListSubsInflight = listModListSubscriptions()
+    .then((subs) => {
+      if (epoch !== modListSubsEpoch) return;
+      modListSubsSet.clear();
+      for (const s of subs) modListSubsSet.add(s.account.toLowerCase());
+      modListSubsLoaded = true;
+      notifyModListSubs();
+    })
+    .catch(logFailure("modListSubscriptions", "debug"))
+    .finally(() => {
+      if (epoch === modListSubsEpoch) modListSubsInflight = null;
+    });
+}
+
+function setModListSubLocal(account: string, subscribed: boolean): void {
+  const acc = account.toLowerCase();
+  if (subscribed) modListSubsSet.add(acc);
+  else modListSubsSet.delete(acc);
+  notifyModListSubs();
+}
+onModListSubChanged((acc, subscribed) => {
+  if (modListSubsLoaded) setModListSubLocal(acc, subscribed);
+});
+
+/** ロック・アカウント切り替え時に共有ブロックリスト購読キャッシュを捨てる。 */
+export function clearModListSubCache(): void {
+  modListSubsEpoch += 1;
+  modListSubsLoaded = false;
+  modListSubsInflight = null;
+  modListSubsSet.clear();
+  notifyModListSubs();
+}
+onSessionReset(clearModListSubCache);
 
 /** 投稿内の `kamelio://modlist?a=...` リンクを 1 タップ購読できるカードとして展開する。 */
 function ModListShareCard({
@@ -31,21 +82,17 @@ function ModListShareCard({
   const showToast = useUiStore((s) => s.showToast);
   const bumpFeed = useUiStore((s) => s.bumpFeed);
   const me = useUiStore((s) => s.me);
-  const [subscribed, setSubscribed] = React.useState(false);
   const [busy, setBusy] = React.useState(false);
   const isSelf = !!target && me?.account === target;
 
+  const ready = React.useSyncExternalStore(subscribeModListSubs, () => modListSubsLoaded);
+  const subscribed = React.useSyncExternalStore(subscribeModListSubs, () =>
+    target ? modListSubsSet.has(target) : false,
+  );
+
   React.useEffect(() => {
     if (!target || isSelf) return;
-    let alive = true;
-    void listModListSubscriptions()
-      .then((subs) => {
-        if (alive) setSubscribed(subs.some((s) => s.account === target));
-      })
-      .catch(logFailure("modListSubscriptions", "debug"));
-    return () => {
-      alive = false;
-    };
+    ensureModListSubsLoaded();
   }, [target, isSelf]);
 
   if (!target) return null;
@@ -55,17 +102,17 @@ function ModListShareCard({
       : `@${shortId(target)} の共有ブロックリスト`;
   const toggle = async (e: React.MouseEvent) => {
     e.stopPropagation();
-    if (busy || isSelf) return;
+    if (busy || isSelf || !ready) return;
     setBusy(true);
     try {
       if (subscribed) {
         await unsubscribeModList(target);
-        setSubscribed(false);
+        setModListSubLocal(target, false);
         invalidateAutoModerationCache();
         showToast("共有ブロックリストの使用を解除しました");
       } else {
         await subscribeModList(target);
-        setSubscribed(true);
+        setModListSubLocal(target, true);
         void syncModListsNow()
           .then(() => invalidateAutoModerationCache())
           .catch(logFailure("syncModListsNow", "debug"));
@@ -80,10 +127,7 @@ function ModListShareCard({
   };
   return (
     <div
-      onClick={(e) => {
-        e.stopPropagation();
-        navigate(`/u/${target}`);
-      }}
+      onClick={(e) => e.stopPropagation()}
       style={{
         marginTop: 8,
         padding: "10px 12px",
@@ -93,22 +137,42 @@ function ModListShareCard({
         display: "flex",
         alignItems: "center",
         gap: 10,
-        cursor: "pointer",
       }}
     >
-      <span style={{ color: "var(--blue)", display: "inline-flex", flexShrink: 0 }}>
-        <Icon name="shield" size={20} />
-      </span>
-      <div style={{ flex: 1, minWidth: 0 }}>
-        <div className="truncate" style={{ fontSize: 14, fontWeight: 700 }}>{ownerLabel}</div>
-        <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
-          登録された迷惑アカウント・投稿を自動で非表示にします
-        </div>
-      </div>
+      <button
+        type="button"
+        onClick={(e) => {
+          e.stopPropagation();
+          navigate(`/u/${target}`);
+        }}
+        style={{
+          flex: 1,
+          minWidth: 0,
+          display: "flex",
+          alignItems: "center",
+          gap: 10,
+          background: "none",
+          border: "none",
+          padding: 0,
+          textAlign: "left",
+          color: "inherit",
+          cursor: "pointer",
+        }}
+      >
+        <span style={{ color: "var(--blue)", display: "inline-flex", flexShrink: 0 }}>
+          <Icon name="shield" size={20} />
+        </span>
+        <span style={{ flex: 1, minWidth: 0, display: "block" }}>
+          <span className="truncate" style={{ display: "block", fontSize: 14, fontWeight: 700 }}>{ownerLabel}</span>
+          <span style={{ display: "block", fontSize: 12, color: "var(--text-secondary)" }}>
+            登録された迷惑アカウント・投稿を自動で非表示にします
+          </span>
+        </span>
+      </button>
       {!isSelf && (
         <button
           type="button"
-          disabled={busy}
+          disabled={busy || !ready}
           onClick={(e) => void toggle(e)}
           style={{
             background: subscribed ? "none" : "var(--blue)",
@@ -118,12 +182,12 @@ function ModListShareCard({
             padding: "6px 12px",
             fontSize: 12,
             fontWeight: 700,
-            cursor: busy ? "default" : "pointer",
+            cursor: busy || !ready ? "default" : "pointer",
             flexShrink: 0,
-            opacity: busy ? 0.6 : 1,
+            opacity: busy || !ready ? 0.6 : 1,
           }}
         >
-          {subscribed ? "使用中（解除）" : "このリストを使う"}
+          {!ready ? "確認中…" : subscribed ? "使用中（解除）" : "このリストを使う"}
         </button>
       )}
     </div>
@@ -523,6 +587,7 @@ function EmbeddedPost({ postKey }: { postKey: string }) {
       <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
         <Avatar name={p.author_name} seed={p.author} avatarRef={p.author_avatar} size={20} />
         <span className="truncate" style={{ fontWeight: 700, fontSize: 14 }}>{p.author_name}</span>
+        <OperatorBadge account={p.author} iconSize={13} fontSize={10} />
         <span style={{ color: "var(--text-secondary)", fontSize: 14, flexShrink: 0 }}>· {reltime(p.at)}</span>
       </div>
       {p.moderation ? (
@@ -555,11 +620,13 @@ function EmbeddedPost({ postKey }: { postKey: string }) {
 export const PostCard = React.memo(function PostCard({
   post,
   onChanged,
+  onUpdated,
   pinned,
   threadLine,
 }: {
   post: PostInfo;
   onChanged?: () => void;
+  onUpdated?: (next: PostInfo) => void;
   /** プロフィールの固定投稿として出す。 */
   pinned?: boolean;
   /** スレッドの途中(下の投稿へ線をつなぐ)。 */
@@ -567,9 +634,9 @@ export const PostCard = React.memo(function PostCard({
 }) {
   // 本文の無いリポストは「◯◯さんがリポスト」と元の投稿を出す。
   if (post.repost_of && !post.body.trim() && post.atts.length === 0) {
-    return <RepostItem post={post} onChanged={onChanged} />;
+    return <RepostItem post={post} onChanged={onChanged} onUpdated={onUpdated} />;
   }
-  return <PostBody post={post} onChanged={onChanged} pinned={pinned} threadLine={threadLine} />;
+  return <PostBody post={post} onChanged={onChanged} onUpdated={onUpdated} pinned={pinned} threadLine={threadLine} />;
 });
 
 type MenuItem = { label: string; icon: "trash" | "pin" | "mute" | "quote" | "repost" | "shield" | "close"; danger?: boolean; onClick: () => void };
@@ -651,7 +718,15 @@ function PopMenu({
   );
 }
 
-function RepostItem({ post, onChanged }: { post: PostInfo; onChanged?: () => void }) {
+function RepostItem({
+  post,
+  onChanged,
+  onUpdated,
+}: {
+  post: PostInfo;
+  onChanged?: () => void;
+  onUpdated?: (next: PostInfo) => void;
+}) {
   const { ref, inView } = useInView(hasFreshPost(post.repost_of));
   const original = usePost(post.repost_of, inView);
   const navigate = useNavigate();
@@ -668,6 +743,7 @@ function RepostItem({ post, onChanged }: { post: PostInfo; onChanged?: () => voi
         >
           {post.from_me ? "あなた" : `${post.author_name} さん`}がリポストしました
         </button>
+        {!post.from_me && <OperatorBadge account={post.author} iconSize={13} fontSize={11} />}
       </div>
       {original === undefined ? (
         <div className="skeleton" style={{ height: 72, margin: "8px 16px 12px" }} />
@@ -676,7 +752,7 @@ function RepostItem({ post, onChanged }: { post: PostInfo; onChanged?: () => voi
           元の投稿を表示できません(削除されたか、期限切れか、ノードに見つかりません)
         </div>
       ) : (
-        <PostBody post={original} onChanged={onChanged} borderless />
+        <PostBody post={original} onChanged={onChanged} onUpdated={onUpdated} borderless />
       )}
     </div>
   );
@@ -685,12 +761,14 @@ function RepostItem({ post, onChanged }: { post: PostInfo; onChanged?: () => voi
 function PostBody({
   post,
   onChanged,
+  onUpdated,
   borderless,
   pinned,
   threadLine,
 }: {
   post: PostInfo;
   onChanged?: () => void;
+  onUpdated?: (next: PostInfo) => void;
   borderless?: boolean;
   pinned?: boolean;
   threadLine?: boolean;
@@ -702,9 +780,22 @@ function PostBody({
   const me = useUiStore((s) => s.me);
   const refreshMe = useUiStore((s) => s.refreshMe);
   const navigate = useNavigate();
-  // 押した直後に反映し、失敗したら戻す。
+  // 押した直後に反映し、失敗したら該当欄だけ戻す。進行中の楽観更新は親の prop 更新で潰さない。
   const [state, setState] = React.useState(post);
-  React.useEffect(() => setState(post), [post]);
+  const pendingReactRef = React.useRef({ like: false, repost: false });
+  React.useEffect(() => {
+    setState((prev) => {
+      if (prev.key !== post.key) {
+        pendingReactRef.current = { like: false, repost: false };
+        return post;
+      }
+      return {
+        ...post,
+        ...(pendingReactRef.current.like ? { liked: prev.liked, like_count: prev.like_count } : {}),
+        ...(pendingReactRef.current.repost ? { reposted: prev.reposted, repost_count: prev.repost_count } : {}),
+      };
+    });
+  }, [post]);
   const [menu, setMenu] = React.useState<null | "more" | "repost" | "confirm-delete">(null);
   const [opened, setOpened] = React.useState(false);
   const [flagging, setFlagging] = React.useState(false);
@@ -860,23 +951,46 @@ function PostBody({
   ];
 
   const toggle = async (kind: "like" | "repost") => {
+    if (pendingReactRef.current[kind]) return;
+    pendingReactRef.current[kind] = true;
     const on = kind === "like" ? !state.liked : !state.reposted;
-    const prev = state;
-    setState((s) =>
+    const key = state.key;
+    const nextState: PostInfo =
       kind === "like"
-        ? { ...s, liked: on, like_count: Math.max(0, s.like_count + (on ? 1 : -1)) }
-        : { ...s, reposted: on, repost_count: Math.max(0, s.repost_count + (on ? 1 : -1)) },
-    );
+        ? { ...state, liked: on, like_count: Math.max(0, state.like_count + (on ? 1 : -1)) }
+        : { ...state, reposted: on, repost_count: Math.max(0, state.repost_count + (on ? 1 : -1)) };
+    setState(nextState);
     try {
-      await reactPost(state.key, kind === "like" ? (on ? "like" : "unlike") : on ? "repost" : "unrepost");
+      await reactPost(key, kind === "like" ? (on ? "like" : "unlike") : on ? "repost" : "unrepost");
+      // ホームのキャッシュにも反映しておき、画面移動や再描画でいいね前の状態に戻らないようにする。
+      const patchList = (list: PostInfo[]) =>
+        list.map((p) =>
+          p.key === key
+            ? kind === "like"
+              ? { ...p, liked: on, like_count: Math.max(0, p.like_count + (on ? 1 : -1)) }
+              : { ...p, reposted: on, repost_count: Math.max(0, p.repost_count + (on ? 1 : -1)) }
+            : p,
+        );
+      useUiStore.setState((s) => ({
+        ...(s.cachedTimeline ? { cachedTimeline: patchList(s.cachedTimeline) } : {}),
+        ...(s.cachedPublic ? { cachedPublic: { ...s.cachedPublic, posts: patchList(s.cachedPublic.posts) } } : {}),
+      }));
+      onUpdated?.(nextState);
       if (kind === "repost") {
         showToast(on ? "リポストしました" : "リポストを取り消しました");
         bumpFeed();
       }
       onChanged?.();
     } catch (e) {
-      setState(prev);
+      setState((s) => {
+        if (s.key !== key) return s;
+        return kind === "like"
+          ? { ...s, liked: !on, like_count: Math.max(0, s.like_count + (on ? -1 : 1)) }
+          : { ...s, reposted: !on, repost_count: Math.max(0, s.repost_count + (on ? -1 : 1)) };
+      });
       showToast(friendlyError(e));
+    } finally {
+      pendingReactRef.current[kind] = false;
     }
   };
 
@@ -972,6 +1086,7 @@ function PostBody({
               <Icon name="verified" size={18} />
             </span>
           )}
+          <OperatorBadge account={state.author} iconSize={15} fontSize={11} />
           <span className="truncate" style={{ color: "var(--text-secondary)", fontSize: 15, flexShrink: 2, minWidth: 0 }}>
             @{state.author.slice(0, 8)}
           </span>

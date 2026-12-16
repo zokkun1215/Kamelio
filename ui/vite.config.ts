@@ -32,6 +32,9 @@ export default defineConfig(({ mode }) => {
       minify: "esbuild",
       sourcemap: false,
       outDir: web ? "dist-web" : "dist",
+      // PWA のオフライン起動を単純にするためアプリ本体は 1 チャンクにまとめている
+      // (gzip で約 160 KiB)。Rollup の既定 500 KiB 通知は実態と合わないので上げる。
+      chunkSizeWarningLimit: 700,
     },
   };
 });

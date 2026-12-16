@@ -2,6 +2,7 @@ import React from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { ScreenHeader } from "../components/ScreenHeader";
 import { Avatar } from "../components/Avatar";
+import { OperatorBadge } from "../components/OperatorBadge";
 import { shortId, useUiStore } from "../store";
 import { listFollowers, listFollowing, type UserHit } from "../backend";
 import { friendlyError } from "../format";
@@ -88,7 +89,10 @@ export function FollowsScreen() {
           >
             <Avatar name={u.name} seed={u.account} avatarRef={u.avatar} size={40} />
             <div style={{ flex: 1, minWidth: 0 }}>
-              <div className="truncate" style={{ fontWeight: 700 }}>{u.name}</div>
+              <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                <span className="truncate" style={{ fontWeight: 700 }}>{u.name}</span>
+                <OperatorBadge account={u.account} />
+              </div>
               <div className="truncate" style={{ color: "var(--text-secondary)", fontSize: 14 }}>
                 @{shortId(u.account)}
                 {tab === "followers" && u.following ? " · 相互フォロー" : ""}

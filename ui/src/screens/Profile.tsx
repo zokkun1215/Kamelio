@@ -3,6 +3,7 @@ import { useNavigate, useSearchParams } from "react-router-dom";
 import { ScreenHeader } from "../components/ScreenHeader";
 import { Avatar } from "../components/Avatar";
 import { Icon } from "../components/Icon";
+import { OperatorBadge } from "../components/OperatorBadge";
 import { Button } from "../components/Button";
 import { PostCard, usePost } from "../components/PostCard";
 import { ProfileBanner, prepareAvatar, prepareImage } from "../components/Media";
@@ -110,7 +111,10 @@ export function ProfileScreen() {
             </Button>
           </div>
         </div>
-        <div style={{ marginTop: 8, fontSize: 20, fontWeight: 800 }}>{name}</div>
+        <div style={{ marginTop: 8, fontSize: 20, fontWeight: 800, display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+          {name}
+          <OperatorBadge account={me?.account} iconSize={18} fontSize={12} />
+        </div>
         {me && <div style={{ color: "var(--text-secondary)", fontSize: 15 }}>@{shortId(me.account)}</div>}
         {me?.bio && <div style={{ fontSize: 15, marginTop: 12, lineHeight: "20px", whiteSpace: "pre-wrap" }}>{me.bio}</div>}
         {me && !me.published && (

@@ -1076,7 +1076,7 @@ mod tests {
                     pinned: "x".into(),
                     following: None,
                     followers: None,
-                    operator_node: String::new(),
+                    operator_nodes: Vec::new(),
                 };
                 SignedObject::sign(p, signer)
                     .unwrap()

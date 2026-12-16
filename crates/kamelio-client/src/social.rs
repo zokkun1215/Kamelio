@@ -250,7 +250,7 @@ impl Client {
             pinned: pinned.to_string(),
             following: None,
             followers: None,
-            operator_node: String::new(),
+            operator_nodes: Vec::new(),
         };
         let signed = SignedObject::sign(ext, self.account().root().signing_key()).map_err(ClientError::Core)?;
         let object = signed.encode_envelope().map_err(ClientError::Core)?;

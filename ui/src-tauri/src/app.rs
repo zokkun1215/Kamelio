@@ -69,6 +69,8 @@ struct AppState {
     root_vk_cache: Mutex<std::collections::HashMap<[u8; 32], kamelio_core::hybrid::HybridVerifyingKey>>,
     /// 端末リストの短期キャッシュ(アカウント ID → (取得時刻, DeviceList))。
     device_list_cache: Mutex<std::collections::HashMap<[u8; 32], (u64, kamelio_core::objects::DeviceList)>>,
+    /// ノード運営者の検証結果キャッシュ(アカウント 16 進 → 状態)。公開情報のみ。
+    operator_cache: Mutex<std::collections::HashMap<String, engine::OperatorAccountStatus>>,
     /// 自ノードアドレスのファイル読み込みキャッシュ(`own-node.txt`)。
     own_node_cache: Mutex<Option<Vec<String>>>,
     /// 内容から一意に不正と決まる ModFlag の鍵(セッション内だけ)。
@@ -89,6 +91,8 @@ struct AppState {
     unlocked_at: std::sync::atomic::AtomicU64,
     /// 起動時またはロック中に受け取った `kamelio://` ディープリンク(アンロック後にフロントが取得して遷移する)。
     pending_deep_link: Mutex<Option<String>>,
+    /// エクスポート待ちの Vault バックアップ(ブラウザ版のバイナリ側路用。取り出したら消える)。
+    vault_backup_cache: Mutex<Option<Vec<u8>>>,
 }
 
 /// 検証用の分離モード(デスクトップ: 環境変数 `KAMELIO_DATA_DIR`、ブラウザ版: 配信元
@@ -121,6 +125,7 @@ impl AppState {
             link_accept: Mutex::new(None),
             root_vk_cache: Mutex::new(std::collections::HashMap::new()),
             device_list_cache: Mutex::new(std::collections::HashMap::new()),
+            operator_cache: Mutex::new(std::collections::HashMap::new()),
             own_node_cache: Mutex::new(None),
             mod_flag_bad_keys: Mutex::new(std::collections::HashSet::new()),
             mod_flag_node_bad_keys: Mutex::new(std::collections::HashMap::new()),
@@ -129,6 +134,7 @@ impl AppState {
             os_notif_seen: Mutex::new(Vec::new()),
             unlocked_at: std::sync::atomic::AtomicU64::new(0),
             pending_deep_link: Mutex::new(None),
+            vault_backup_cache: Mutex::new(None),
         }
     }
 }
@@ -205,6 +211,12 @@ fn clear_session_caches(state: &AppState) {
     }
     if let Ok(mut seen) = state.os_notif_seen.lock() {
         seen.clear();
+    }
+    if let Ok(mut backup) = state.vault_backup_cache.lock() {
+        *backup = None;
+    }
+    if let Ok(mut op) = state.operator_cache.lock() {
+        op.clear();
     }
     state
         .unlocked_at
@@ -792,20 +804,19 @@ fn install_linked_account(
     install_new_account(state, client, entropy, password, app_data)
 }
 
-/// Vault を開いて検証し、メモリ上の状態へ反映する。呼び出し側は `persist_lock` を保持していること。
-fn open_and_install_locked(
+/// 検証済みの Vault 内容をメモリ上の状態へ反映する。呼び出し側は `persist_lock` を保持していること。
+#[allow(clippy::too_many_arguments)]
+fn install_unlocked_locked(
     state: &AppState,
     path: &std::path::Path,
     file: Option<&str>,
     password: Zeroizing<String>,
+    app_data: engine::AppData,
+    client: Client,
+    entropy: Zeroizing<[u8; 32]>,
+    vault_key: VaultKey,
     update_active: bool,
 ) -> Result<(), String> {
-    let data = platform::read(path).map_err(|_| "vault not found")?;
-    let (payload, vault_key) =
-        Vault::open_with_key(password.as_bytes(), &data).map_err(|_| "wrong password")?;
-    let (snapshot, app_data) = engine::unwrap_envelope(&payload)?;
-    let entropy = extract_entropy(&snapshot)?;
-    let (client, _next_root) = Client::import_state(&snapshot).map_err(|_| "bad snapshot")?;
     let hex: String = client
         .account()
         .account_id()
@@ -847,6 +858,143 @@ fn open_and_install_locked(
         .unlocked_at
         .store(now(), std::sync::atomic::Ordering::Relaxed);
     Ok(())
+}
+
+/// Vault を開いて検証し、メモリ上の状態へ反映する。呼び出し側は `persist_lock` を保持していること。
+fn open_and_install_locked(
+    state: &AppState,
+    path: &std::path::Path,
+    file: Option<&str>,
+    password: Zeroizing<String>,
+    update_active: bool,
+) -> Result<(), String> {
+    let data = platform::read(path).map_err(|_| "vault not found")?;
+    let (payload, vault_key) =
+        Vault::open_with_key(password.as_bytes(), &data).map_err(|_| "wrong password")?;
+    let (snapshot, app_data) = engine::unwrap_envelope(&payload)?;
+    let entropy = extract_entropy(&snapshot)?;
+    let (client, _next_root) = Client::import_state(&snapshot).map_err(|_| "bad snapshot")?;
+    install_unlocked_locked(
+        state,
+        path,
+        file,
+        password,
+        app_data,
+        client,
+        entropy,
+        vault_key,
+        update_active,
+    )
+}
+
+/// Vault バックアップのメタ情報(本体はブラウザ版では `kamelio_take_vault_backup` で取り出す)。
+#[derive(serde::Serialize)]
+pub struct VaultBackupInfo {
+    name: String,
+    size: usize,
+}
+
+/// 現在のアカウントの Vault バックアップ(パスワードで暗号化済みのファイルそのもの)を用意する。
+/// 最新の状態を Vault に書き出してから読み出す。本体は `vault_backup_cache` に入る。
+#[cfg_attr(not(kamelio_web), allow(dead_code))]
+pub(crate) fn prepare_vault_backup_core(state: &AppState) -> Result<VaultBackupInfo, String> {
+    ensure_single_instance(state)?;
+    let _guard = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
+    persist_vault_locked(state)?;
+    let path = active_vault_path(state);
+    let bytes = platform::read(&path).map_err(|_| "vault not found".to_string())?;
+    if bytes.len() < 12 || bytes.len() > 24 * 1024 * 1024 {
+        return Err("bad vault backup".into());
+    }
+    let name = path
+        .file_name()
+        .and_then(|f| f.to_str())
+        .filter(|n| !n.is_empty() && !n.contains('/') && !n.contains('\\'))
+        .unwrap_or("kamelio-vault.bin")
+        .to_string();
+    let size = bytes.len();
+    *state.vault_backup_cache.lock().map_err(|_| "lock poisoned")? = Some(bytes);
+    Ok(VaultBackupInfo { name, size })
+}
+
+#[tauri::command(async)]
+fn prepare_vault_backup(state: tauri::State<AppState>) -> Result<VaultBackupInfo, String> {
+    #[cfg(not(kamelio_web))]
+    {
+        let _ = state;
+        Err("vault backup download is only supported on web".into())
+    }
+    #[cfg(kamelio_web)]
+    {
+        prepare_vault_backup_core(&state)
+    }
+}
+
+/// 用意した Vault バックアップの本体を取り出す(取り出したら消える)。
+#[cfg_attr(not(kamelio_web), allow(dead_code))]
+pub(crate) fn take_vault_backup_core(state: &AppState) -> Vec<u8> {
+    state
+        .vault_backup_cache
+        .lock()
+        .ok()
+        .and_then(|mut c| c.take())
+        .unwrap_or_default()
+}
+
+/// Vault バックアップを復元してアクティブなアカウントとして追加する。
+/// ファイルは暗号化済みの Vault そのもの。パスワードで開けることを確かめてから保存する。
+#[cfg_attr(not(kamelio_web), allow(dead_code))]
+pub(crate) fn import_vault_backup_core(
+    state: &AppState,
+    bytes: &[u8],
+    password: Zeroizing<String>,
+) -> Result<String, String> {
+    ensure_single_instance(state)?;
+    if bytes.len() < 12 || bytes.len() > 24 * 1024 * 1024 {
+        return Err("bad vault backup".into());
+    }
+    let (payload, vault_key) =
+        Vault::open_with_key(password.as_bytes(), bytes).map_err(|_| "wrong password")?;
+    let (snapshot, app_data) = engine::unwrap_envelope(&payload)?;
+    let entropy = extract_entropy(&snapshot)?;
+    let (client, _next_root) = Client::import_state(&snapshot).map_err(|_| "bad snapshot")?;
+    let hex: String = client
+        .account()
+        .account_id()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let file = format!("kamelio-vault-{}.bin", &hex[..16]);
+    let _guard = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
+    if read_registry(&state.vault_dir)
+        .iter()
+        .any(|e| e.account == hex || e.file == file)
+    {
+        return Err("account exists".into());
+    }
+    let path = state.vault_dir.join(&file);
+    if platform::exists(&path) {
+        return Err("account exists".into());
+    }
+    if let Err(e) = platform::write_durable(&path, bytes) {
+        let _ = platform::remove(&path);
+        return Err(e);
+    }
+    if let Err(e) = install_unlocked_locked(
+        state,
+        &path,
+        Some(&file),
+        password,
+        app_data,
+        client,
+        entropy,
+        vault_key,
+        true,
+    ) {
+        let _ = platform::remove(&path);
+        return Err(e);
+    }
+    Ok(hex)
 }
 
 #[tauri::command(async)]
@@ -1055,4 +1203,36 @@ pub(crate) fn logout_account_core(state: &AppState, password: String) -> Result<
     }
     platform::remove_stale_temp_files(&state.vault_dir, std::time::Duration::ZERO);
     Ok(!remaining.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clear_session_caches_empties_operator_cache() {
+        let dir = std::env::temp_dir().join(format!(
+            "kamelio-app-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let state = AppState::new(dir.clone(), dir.join("vault.bin"), None);
+        {
+            let mut cache = state.operator_cache.lock().unwrap();
+            cache.insert(
+                "a".repeat(64),
+                engine::OperatorAccountStatus {
+                    account: "a".repeat(64),
+                    verified: true,
+                    nodes: Vec::new(),
+                    checked_at: 123,
+                },
+            );
+        }
+        assert!(!state.operator_cache.lock().unwrap().is_empty());
+        clear_session_caches(&state);
+        assert!(state.operator_cache.lock().unwrap().is_empty());
+    }
 }

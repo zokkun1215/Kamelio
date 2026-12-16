@@ -5278,3 +5278,68 @@ fn e2e_relike_does_not_add_duplicate_like_notification() {
         .collect();
     assert_eq!(likes.len(), 1, "再いいねで通知が増えない: {likes:?}");
 }
+
+/// 新しい通知が届いたポーリングだけが notifications_changed を立て、通知画面が即座に更新できること。
+#[test]
+fn poll_reports_notifications_changed_only_when_notifications_change() {
+    let node = start_node();
+    let a = device("pna", &node);
+    let b = device("pnb", &node);
+    let _a_hex = create_account(&a, &node, "Alice");
+    let _b_hex = create_account(&b, &node, "Bob");
+    let post = social::publish_post_core(&a.state, "notify target", Vec::new()).unwrap();
+    let key = social::cached_key(&post);
+    let quiet = poll_messages_core(&a.state).unwrap();
+    assert!(!quiet.notifications_changed, "変化がない巡回では立てない");
+    social::react_post_core(&b.state, key, "like".into()).unwrap();
+    let changed = poll_messages_core(&a.state).unwrap();
+    assert!(changed.notifications_changed, "いいね通知が届いた巡回で立てる");
+    let items = social::list_notifications_core(&a.state).unwrap();
+    let like = items.iter().find(|n| n.kind == "like").expect("like notif");
+    assert_eq!(like.post_preview, "notify target", "通知欄に対象投稿の抜粋を返す");
+    let after = poll_messages_core(&a.state).unwrap();
+    assert!(!after.notifications_changed, "同じ通知は再び立てない");
+}
+
+/// Vault バックアップの書き出しと復元(ブラウザ版のストレージ対策)。
+/// バックアップは暗号化されており、正しいパスワードでのみ別の端末状態へ復元できる。
+#[test]
+fn e2e_vault_backup_export_import_roundtrip() {
+    let node = start_node();
+    let a = device("bka", &node);
+    let account = create_account(&a, &node, "BackupUser");
+    let info = crate::prepare_vault_backup_core(&a.state).unwrap();
+    let bytes = crate::take_vault_backup_core(&a.state);
+    assert_eq!(bytes.len(), info.size);
+    assert!(bytes.len() > 32);
+    assert!(
+        !bytes.windows(b"BackupUser".len()).any(|w| w == b"BackupUser"),
+        "バックアップは平文の表示名を含まない"
+    );
+    // 取り出したバックアップは一度きり。
+    assert!(crate::take_vault_backup_core(&a.state).is_empty());
+
+    let b = device("bkb", &node);
+    let wrong = crate::import_vault_backup_core(
+        &b.state,
+        &bytes,
+        Zeroizing::new("wrongpass".into()),
+    );
+    assert_eq!(wrong.unwrap_err(), "wrong password");
+    let hex = crate::import_vault_backup_core(
+        &b.state,
+        &bytes,
+        Zeroizing::new(PASSWORD.into()),
+    )
+    .unwrap();
+    assert_eq!(hex, account);
+    assert_eq!(account_hex(&b), account);
+    assert_eq!(b.state.app_data.lock().unwrap().profile_name, "BackupUser");
+    // 同じアカウントの二重取り込みは拒否する。
+    let again = crate::import_vault_backup_core(
+        &b.state,
+        &bytes,
+        Zeroizing::new(PASSWORD.into()),
+    );
+    assert_eq!(again.unwrap_err(), "account exists");
+}

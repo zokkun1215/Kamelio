@@ -30,8 +30,8 @@ export function Sidebar({ collapsed }: { collapsed: boolean }) {
     <div
       style={{
         width: collapsed ? "var(--sidebar-collapsed)" : "var(--sidebar-width)",
-        padding: "0 8px",
-        height: "100vh",
+        padding: "env(safe-area-inset-top, 0px) 8px 0",
+        height: "100dvh",
         position: "sticky",
         top: 0,
         display: "flex",

@@ -526,7 +526,15 @@ export function HomeScreen() {
               「さらに読み込む」で過去の投稿を探せます。
             </div>
           ) : (
-            shownPosts?.map((p) => <PostCard key={p.key} post={p} />)
+            shownPosts?.map((p) => (
+              <PostCard
+                key={p.key}
+                post={p}
+                onUpdated={(next) =>
+                  setPosts((cur) => (cur ? cur.map((x) => (x.key === next.key ? next : x)) : cur))
+                }
+              />
+            ))
           )}
           {tab === "public" && next && (
             <div style={{ display: "flex", justifyContent: "center", padding: 16 }}>

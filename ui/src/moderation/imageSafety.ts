@@ -538,7 +538,7 @@ async function screenImageInner(
 export function verdictSummaryText(verdict: ImageScreenVerdict): string {
   if (verdict.action === "allow") return "";
   if (verdict.reason === "pdq") {
-    return "遮断リストに登録された画像と一致しました";
+    return "共有ブロックリストに登録された画像と一致しました";
   }
   if (verdict.reason === "nsfl") {
     return "グロテスク・衝撃的な画像の可能性があります";

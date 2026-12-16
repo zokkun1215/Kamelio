@@ -5,7 +5,9 @@
 // 中継口として使う(HTTPS のページから http:// のノードを直接は呼べないため)。
 
 type Pending = { resolve: (v: unknown) => void; reject: (e: unknown) => void };
-type QueuedCall = { id: number; cmd: string; args: string; low: boolean };
+type QueuedCall =
+  | { kind: "call"; id: number; cmd: string; args: string; low: boolean }
+  | { kind: "import-vault"; id: number; bytes: ArrayBuffer; password: string };
 
 // 単一スレッドの WASM Worker は 1 コマンドずつ同期 XHR で処理するため、
 // 大量の画像取得や定期ポーリングがユーザーの操作(投稿・いいね・画面遷移)の
@@ -89,7 +91,14 @@ function pumpQueue() {
   const next = highQueue.shift() ?? lowQueue.shift();
   if (!next) return;
   workerBusy = true;
-  worker.postMessage({ type: "call", id: next.id, cmd: next.cmd, args: next.args });
+  if (next.kind === "import-vault") {
+    worker.postMessage(
+      { type: "import-vault", id: next.id, bytes: next.bytes, password: next.password },
+      [next.bytes],
+    );
+  } else {
+    worker.postMessage({ type: "call", id: next.id, cmd: next.cmd, args: next.args });
+  }
 }
 
 /** 配信元ノードの基底 URL(末尾 /)。静的ホスティング・開発サーバーでは null。 */
@@ -146,7 +155,13 @@ function start() {
       return;
     }
     if (m?.type === "event" && typeof m.event === "string") {
-      for (const cb of eventListeners.get(m.event) ?? []) cb(m.payload);
+      for (const cb of eventListeners.get(m.event) ?? []) {
+        try {
+          cb(m.payload);
+        } catch {
+          // 1 つのリスナーの例外で他の購読者への配信を止めない
+        }
+      }
       return;
     }
     if (m?.type === "decrypt-media-result") {
@@ -158,11 +173,29 @@ function start() {
       }
       return;
     }
+    if (m?.type === "import-vault-result") {
+      const p = pending.get(m.id);
+      if (p) {
+        pending.delete(m.id);
+        workerBusy = false;
+        if (m.ok) p.resolve(m.value);
+        else p.reject(m.error);
+        pumpQueue();
+      }
+      return;
+    }
     const p = pending.get(m?.id);
     if (!p) return;
     pending.delete(m.id);
     workerBusy = false;
     if (m.ok) {
+      // Vault バックアップはメタ情報に本体のバイト列を添えて返す。
+      if (m.backup instanceof ArrayBuffer) {
+        const value = m.value && typeof m.value === "object" ? (m.value as Record<string, unknown>) : {};
+        p.resolve({ ...value, bytes: new Uint8Array(m.backup) });
+        pumpQueue();
+        return;
+      }
       // メディアのバッチ取得の応答には Blob が添えられる。object URL に変換し、
       // 参照 → URL の対応表として返す(Blob の中身はコピーされない)。
       if (m.blobs && typeof m.blobs === "object") {
@@ -208,6 +241,7 @@ export async function webInvoke(cmd: string, args?: Record<string, unknown>): Pr
     const id = seq;
     pending.set(id, { resolve, reject });
     const item: QueuedCall = {
+      kind: "call",
       id,
       cmd,
       args: JSON.stringify(args ?? {}),
@@ -215,6 +249,26 @@ export async function webInvoke(cmd: string, args?: Record<string, unknown>): Pr
     };
     if (item.low) lowQueue.push(item);
     else highQueue.push(item);
+    pumpQueue();
+  });
+}
+
+/** ブラウザ版で Vault バックアップを復元する。成功時はアカウント ID を返す。 */
+export async function importVaultBackup(bytes: Uint8Array, password: string): Promise<string> {
+  start();
+  await ready;
+  if (!worker || fatal) throw fatal ?? "エンジンを起動できませんでした";
+  return new Promise((resolve, reject) => {
+    seq += 1;
+    const id = seq;
+    pending.set(id, { resolve: resolve as (v: unknown) => void, reject });
+    const buf: ArrayBuffer =
+      bytes.buffer instanceof ArrayBuffer &&
+      bytes.byteOffset === 0 &&
+      bytes.byteLength === bytes.buffer.byteLength
+        ? bytes.buffer
+        : bytes.slice().buffer;
+    highQueue.push({ kind: "import-vault", id, bytes: buf, password });
     pumpQueue();
   });
 }
@@ -229,14 +283,15 @@ export async function resetWebStorage(): Promise<void> {
   if (worker) {
     const w = worker;
     await new Promise<void>((resolve) => {
-      const timer = setTimeout(resolve, 3000);
-      const onMsg = (e: MessageEvent) => {
-        if (e.data?.type === "reset-done") {
-          clearTimeout(timer);
-          w.removeEventListener("message", onMsg);
-          resolve();
-        }
+      const finish = () => {
+        clearTimeout(timer);
+        w.removeEventListener("message", onMsg);
+        resolve();
       };
+      const onMsg = (e: MessageEvent) => {
+        if (e.data?.type === "reset-done") finish();
+      };
+      const timer = setTimeout(finish, 3000);
       w.addEventListener("message", onMsg);
       w.postMessage({ type: "reset" });
     });

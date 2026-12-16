@@ -42,7 +42,7 @@ pub struct HttpOptions {
     /// このノードの公開アドレス(ブラウザ版がシードとして使う)。
     pub advertise: Option<String>,
     /// ノード運営者のアカウント ID(64 桁 16 進、任意)。
-    /// 運営者のプロフィール(ProfileExt.operator_node)と相互一致したときだけ検証済みバッジを付ける。
+    /// 運営者のプロフィール(ProfileExt.operator_nodes)と advertise が相互一致したときだけ検証済みバッジを付ける。
     pub operator: Option<String>,
 }
 
@@ -83,6 +83,8 @@ struct HttpRequest {
     content_length: Option<usize>,
     keep_alive: bool,
     chunked: bool,
+    /// `Accept-Encoding` ヘッダー(小文字化・結合済み)。
+    accept_encoding: String,
 }
 
 struct HttpResponse {
@@ -231,6 +233,7 @@ fn parse_head(head: &[u8]) -> Option<HttpRequest> {
     let mut content_length = None;
     let mut keep_alive = version == "HTTP/1.1";
     let mut chunked = false;
+    let mut accept_encoding = String::new();
     for line in lines {
         let Some((name, value)) = line.split_once(':') else {
             continue;
@@ -253,6 +256,12 @@ fn parse_head(head: &[u8]) -> Option<HttpRequest> {
                 }
             }
             "transfer-encoding" => chunked = true,
+            "accept-encoding" => {
+                if !accept_encoding.is_empty() {
+                    accept_encoding.push(',');
+                }
+                accept_encoding.push_str(&value.to_ascii_lowercase());
+            }
             _ => {}
         }
     }
@@ -263,6 +272,7 @@ fn parse_head(head: &[u8]) -> Option<HttpRequest> {
         content_length,
         keep_alive,
         chunked,
+        accept_encoding,
     })
 }
 
@@ -282,6 +292,7 @@ fn route(req: &HttpRequest, body: &[u8], node: &Arc<Mutex<MailboxNode>>, opts: &
         },
         ("POST", "/rpc") => rpc(req, body, node, opts),
         ("GET" | "HEAD", p) if p.starts_with("/obj/") => serve_object(req, node, opts),
+        ("GET", "/node-info") => gateway_node_info(req, opts),
         ("GET" | "HEAD", "/kamelio-node.json") => HttpResponse {
             status: 200,
             reason: "OK",
@@ -290,7 +301,7 @@ fn route(req: &HttpRequest, body: &[u8], node: &Arc<Mutex<MailboxNode>>, opts: &
             body_file: None,
             extra: vec![("Cache-Control", "no-store".into())],
         },
-        ("GET" | "HEAD", _) => static_file(&req.path, opts),
+        ("GET" | "HEAD", _) => static_file(&req.path, &req.accept_encoding, opts),
         _ => HttpResponse::text(405, "Method Not Allowed", "method not allowed"),
     }
 }
@@ -324,19 +335,147 @@ fn node_info_json(opts: &HttpOptions) -> String {
     out
 }
 
-/// 指定ノードの `GET /kamelio-node.json` から `operator` フィールド(64 桁 16 進)を取得する。
-/// 接続失敗・タイムアウト・未設定時は `None`。未信頼入力で panic しない。
-/// 公開 IP リテラルに限定し、全体の待ち時間(2 秒)を上限にする(任意の IP への SSRF 防止)。
-#[cfg(not(target_arch = "wasm32"))]
-pub fn fetch_node_operator(addr: &str) -> Option<String> {
-    if !kamelio_delivery::routable_discovered_addr(addr) {
+/// ノードの `/kamelio-node.json` から取り出した運営者情報。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NodeInfo {
+    pub operator: Option<String>,
+    pub advertise: Option<String>,
+}
+
+fn parse_json_string_at(body: &str, start: usize) -> Option<(&str, usize)> {
+    let bytes = body.as_bytes();
+    if *bytes.get(start)? != b'"' {
         return None;
     }
-    let sock: std::net::SocketAddr = addr.parse().ok()?;
+    let mut i = start + 1;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+        } else if b == b'\\' {
+            escaped = true;
+        } else if b == b'"' {
+            return Some((&body[start + 1..i], i + 1));
+        }
+        i += 1;
+    }
+    None
+}
+
+fn json_string_field<'a>(body: &'a str, key: &str) -> Option<&'a str> {
+    let bytes = body.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    let mut expect_key = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match b {
+            b' ' | b'\t' | b'\r' | b'\n' => i += 1,
+            b'{' => {
+                depth += 1;
+                expect_key = depth == 1;
+                i += 1;
+            }
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                expect_key = false;
+                i += 1;
+            }
+            b',' if depth == 1 => {
+                expect_key = true;
+                i += 1;
+            }
+            b'"' => {
+                let (s, next) = parse_json_string_at(body, i)?;
+                i = next;
+                if depth == 1 && expect_key {
+                    expect_key = false;
+                    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+                        i += 1;
+                    }
+                    if i < bytes.len() && bytes[i] == b':' {
+                        i += 1;
+                        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+                            i += 1;
+                        }
+                        if s == key && i < bytes.len() && bytes[i] == b'"' {
+                            let (val, _) = parse_json_string_at(body, i)?;
+                            return Some(val);
+                        }
+                    }
+                }
+            }
+            b'[' => {
+                depth += 1;
+                expect_key = false;
+                i += 1;
+            }
+            b']' => {
+                depth = depth.saturating_sub(1);
+                expect_key = false;
+                i += 1;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    None
+}
+
+fn encode_node_info_json(info: &NodeInfo) -> Vec<u8> {
+    let mut out = String::from("{\"kamelio\":1");
+    if let Some(ref op) = info.operator {
+        out.push_str(",\"operator\":\"");
+        out.push_str(op);
+        out.push('"');
+    }
+    if let Some(ref adv) = info.advertise {
+        out.push_str(",\"advertise\":\"");
+        out.push_str(adv);
+        out.push('"');
+    }
+    out.push('}');
+    out.into_bytes()
+}
+
+/// `/kamelio-node.json` の JSON 本文から `operator` と `advertise` を取り出す。
+/// 形式が JSON オブジェクトでなければ `None`。値の妥当性(64 hex・公開アドレス形式)も検査する。
+pub fn parse_node_info_json(body: &str) -> Option<NodeInfo> {
+    let trimmed = body.trim();
+    if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
+        return None;
+    }
+    let operator = json_string_field(trimmed, "operator")
+        .filter(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(|v| v.to_ascii_lowercase());
+    let advertise = json_string_field(trimmed, "advertise")
+        .filter(|v| {
+            kamelio_delivery::valid_node_addr(v)
+                && !v.to_ascii_lowercase().contains(".onion:")
+                && v.bytes().all(|c| c.is_ascii_graphic() && c != b'"' && c != b'\\')
+        })
+        .map(str::to_string);
+    Some(NodeInfo {
+        operator,
+        advertise,
+    })
+}
+
+/// `/kamelio-node.json` の JSON 本文から `"operator":"<64hex>"` を取り出す。
+pub fn parse_operator_from_node_json(body: &str) -> Option<String> {
+    parse_node_info_json(body)?.operator
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn fetch_node_json_body_from_sock(
+    sock: std::net::SocketAddr,
+    timeout: Duration,
+) -> Option<Vec<u8>> {
     if sock.port() == 0 {
         return None;
     }
-    let timeout = Duration::from_secs(2);
     let deadline = Instant::now() + timeout;
     let remaining = || -> Option<Duration> {
         let d = deadline.checked_duration_since(Instant::now())?;
@@ -344,47 +483,129 @@ pub fn fetch_node_operator(addr: &str) -> Option<String> {
     };
     let mut stream = std::net::TcpStream::connect_timeout(&sock, remaining()?).ok()?;
     let _ = stream.set_write_timeout(Some(remaining()?));
+    // HTTP/1.0 を使い chunked 転送や keep-alive による 2 秒待ちを避ける。
     let req = format!(
-        "GET /kamelio-node.json HTTP/1.1\r\nHost: {sock}\r\nConnection: close\r\n\r\n"
+        "GET /kamelio-node.json HTTP/1.0\r\nHost: {sock}\r\nConnection: close\r\n\r\n"
     );
     stream.write_all(req.as_bytes()).ok()?;
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 1024];
+    let mut header_end: Option<usize> = None;
+    let mut expected_total: Option<usize> = None;
     while buf.len() < 4096 {
+        if let Some(total) = expected_total {
+            if buf.len() >= total {
+                break;
+            }
+        }
         let Some(rem) = remaining() else { break };
         if stream.set_read_timeout(Some(rem)).is_err() {
             break;
         }
         match stream.read(&mut chunk) {
             Ok(0) => break,
-            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if header_end.is_none() {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let body_start = pos + 4;
+                        header_end = Some(body_start);
+                        if let Ok(head_str) = std::str::from_utf8(&buf[..pos]) {
+                            for line in head_str.lines().skip(1) {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        if let Ok(len) = v.trim().parse::<usize>() {
+                                            expected_total = Some(body_start.saturating_add(len));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             Err(_) => break,
         }
     }
-    let text = std::str::from_utf8(&buf).ok()?;
-    let (head, body) = text.split_once("\r\n\r\n")?;
+    let body_start = header_end?;
+    let head = std::str::from_utf8(&buf[..body_start - 4]).ok()?;
     let mut status = head.lines().next()?.split_whitespace();
     let version = status.next()?;
     let code = status.next()?;
     if !version.starts_with("HTTP/1.") || code != "200" {
         return None;
     }
-    parse_operator_from_node_json(body)
+    let end = expected_total.map(|t| t.min(buf.len())).unwrap_or(buf.len());
+    Some(buf[body_start..end].to_vec())
 }
 
-/// `/kamelio-node.json` の JSON 本文から `"operator":"<64hex>"` を取り出す。
-pub fn parse_operator_from_node_json(body: &str) -> Option<String> {
-    let idx = body.find("\"operator\"")?;
-    let rest = &body[idx + "\"operator\"".len()..];
-    let rest = rest.trim_start().strip_prefix(':')?.trim_start();
-    let rest = rest.strip_prefix('"')?;
-    let end = rest.find('"')?;
-    let val = &rest[..end];
-    if val.len() == 64 && val.bytes().all(|b| b.is_ascii_hexdigit()) {
-        Some(val.to_ascii_lowercase())
-    } else {
-        None
+/// ゲートウェイ経由で対象ノードの `/kamelio-node.json` を返す(ブラウザ版の運営者確認用)。
+/// 対象は `/rpc?to=` と同じ規則(公開 IP リテラル。`--gateway-private` のローカル検証時のみ私有も可)。
+fn gateway_node_info(req: &HttpRequest, opts: &HttpOptions) -> HttpResponse {
+    if !opts.gateway {
+        return HttpResponse::text(403, "Forbidden", "gateway disabled");
     }
+    let to = req
+        .query
+        .as_deref()
+        .and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("to=")))
+        .and_then(percent_decode);
+    let Some(to) = to else {
+        return HttpResponse::text(400, "Bad Request", "missing to");
+    };
+    let Some(sa) = forward_target(&to, opts) else {
+        return HttpResponse::text(403, "Forbidden", "destination not allowed");
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let body = fetch_node_json_body_from_sock(sa, Duration::from_secs(2));
+    #[cfg(target_arch = "wasm32")]
+    let body: Option<Vec<u8>> = {
+        let _ = sa;
+        None
+    };
+    let Some(body) = body else {
+        return HttpResponse::text(502, "Bad Gateway", "node unreachable");
+    };
+    let Some(text) = std::str::from_utf8(&body).ok() else {
+        return HttpResponse::text(502, "Bad Gateway", "bad response");
+    };
+    let Some(info) = parse_node_info_json(text) else {
+        return HttpResponse::text(502, "Bad Gateway", "bad response");
+    };
+    if !text.contains("\"kamelio\"") {
+        return HttpResponse::text(502, "Bad Gateway", "bad response");
+    }
+    // 上流の生の本文をそのまま返さず、検証済みの最小フィールドだけを再構築して返す。
+    HttpResponse {
+        status: 200,
+        reason: "OK",
+        content_type: "application/json",
+        body: encode_node_info_json(&info),
+        body_file: None,
+        extra: vec![("Cache-Control", "no-store".into())],
+    }
+}
+
+/// 指定ノードの `GET /kamelio-node.json` から運営者情報を取得する。
+/// 接続失敗・タイムアウト・未設定時は `None`。未信頼入力で panic しない。
+/// 公開 IP リテラルに限定し、全体の待ち時間(2 秒)を上限にする(任意の IP への SSRF 防止)。
+#[cfg(not(target_arch = "wasm32"))]
+pub fn fetch_node_info(addr: &str) -> Option<NodeInfo> {
+    if !kamelio_delivery::routable_discovered_addr(addr) {
+        return None;
+    }
+    let sock: std::net::SocketAddr = addr.parse().ok()?;
+    if sock.port() == 0 {
+        return None;
+    }
+    let body = fetch_node_json_body_from_sock(sock, Duration::from_secs(2))?;
+    parse_node_info_json(std::str::from_utf8(&body).ok()?)
+}
+
+/// 指定ノードの `operator` フィールド(64 桁 16 進)だけを取得する。
+#[cfg(not(target_arch = "wasm32"))]
+pub fn fetch_node_operator(addr: &str) -> Option<String> {
+    fetch_node_info(addr)?.operator
 }
 
 /// 本文のフレームを検査してリクエストを取り出す。
@@ -640,8 +861,61 @@ fn content_type_of(path: &str) -> &'static str {
     }
 }
 
+/// `Accept-Encoding` に gzip が含まれ、明示的に拒否(q=0)されていないか。
+/// 明示的な gzip 指定をワイルドカードより優先する(`*, gzip;q=0` は拒否)。
+fn accepts_gzip(header: &str) -> bool {
+    let mut explicit: Option<bool> = None;
+    let mut wildcard: Option<bool> = None;
+    for part in header.split(',') {
+        let mut it = part.trim().split(';');
+        let enc = it.next().unwrap_or("").trim().to_ascii_lowercase();
+        let mut q = 1.0f32;
+        for p in it {
+            let p = p.trim();
+            if let Some(v) = p.strip_prefix("q=").or_else(|| p.strip_prefix("Q=")) {
+                if let Ok(parsed) = v.trim().parse::<f32>() {
+                    q = parsed;
+                }
+            }
+        }
+        let ok = q > 0.0;
+        if enc == "gzip" || enc == "x-gzip" {
+            explicit = Some(explicit.unwrap_or(false) || ok);
+        } else if enc == "*" {
+            wildcard = Some(wildcard.unwrap_or(false) || ok);
+        }
+    }
+    explicit.or(wildcard).unwrap_or(false)
+}
+
+/// 事前圧縮した `.gz` サイドカーがあれば採用する。
+/// 配布物はビルドごとに dist-web を作り直して全 `.gz` を再生成するので、
+/// ファイル転送で mtime が前後しても圧縮版を使えるよう時刻は比べない。
+fn gzip_sidecar(full: &std::path::Path) -> Option<(std::path::PathBuf, u64)> {
+    let mut os = full.as_os_str().to_os_string();
+    os.push(".gz");
+    let gz = std::path::PathBuf::from(os);
+    let gm = std::fs::metadata(&gz).ok()?;
+    if !gm.is_file() || gm.len() == 0 {
+        return None;
+    }
+    Some((gz, gm.len()))
+}
+
+fn is_compressible_content(content_type: &str) -> bool {
+    content_type.starts_with("text/")
+        || matches!(
+            content_type,
+            "application/json"
+                | "application/wasm"
+                | "application/manifest+json"
+                | "image/svg+xml"
+        )
+}
+
 /// 静的ファイル。パスは英数字と `._-/` だけを許し、`..` を含むものは拒否する。
-fn static_file(path: &str, opts: &HttpOptions) -> HttpResponse {
+/// 圧縮可能なファイルでは `.gz` サイドカー(ビルド時に生成)を Accept-Encoding に応じて返す。
+fn static_file(path: &str, accept_encoding: &str, opts: &HttpOptions) -> HttpResponse {
     let Some(root) = opts.web_root.as_ref() else {
         return HttpResponse::text(404, "Not Found", "not found");
     };
@@ -660,6 +934,9 @@ fn static_file(path: &str, opts: &HttpOptions) -> HttpResponse {
         _ => return HttpResponse::text(404, "Not Found", "not found"),
     };
     let content_type = content_type_of(rel);
+    // ONNX モデルは octet-stream で配るが、ビルド時に .gz サイドカーを作って圧縮配信する。
+    let compressible = is_compressible_content(content_type)
+        || rel.to_ascii_lowercase().ends_with(".onnx");
     // Vite ビルドの assets/ 配下は内容ハッシュ付きファイル名なので長期キャッシュ可。
     // index.html 等のルートファイルは更新反映のため毎回再検証する。
     let cache = if rel.starts_with("assets/") {
@@ -672,12 +949,22 @@ fn static_file(path: &str, opts: &HttpOptions) -> HttpResponse {
         extra.push(("Content-Security-Policy", CSP.to_string()));
         extra.push(("Referrer-Policy", "no-referrer".to_string()));
     }
+    let mut body_file = (full.clone(), len);
+    if compressible {
+        extra.push(("Vary", "Accept-Encoding".to_string()));
+        if accepts_gzip(accept_encoding) {
+            if let Some((gz, gz_len)) = gzip_sidecar(&full) {
+                body_file = (gz, gz_len);
+                extra.push(("Content-Encoding", "gzip".to_string()));
+            }
+        }
+    }
     HttpResponse {
         status: 200,
         reason: "OK",
         content_type,
         body: Vec::new(),
-        body_file: Some((full, len)),
+        body_file: Some(body_file),
         extra,
     }
 }
@@ -807,6 +1094,64 @@ mod tests {
             let opts = HttpOptions { operator: Some(bad), ..Default::default() };
             assert!(!node_info_json(&opts).contains("operator"));
         }
+        // advertise と operator の両方を取り出し、advertise の形式不正は None にする。
+        let full = format!(
+            "{{\"kamelio\":1,\"gateway\":true,\"objget\":true,\"advertise\":\"168.138.222.165:9393\",\"operator\":\"{}\"}}",
+            acct
+        );
+        let parsed = parse_node_info_json(&full).unwrap();
+        assert_eq!(parsed.operator, Some("ab".repeat(32)));
+        assert_eq!(parsed.advertise.as_deref(), Some("168.138.222.165:9393"));
+        let bad_adv = "{\"kamelio\":1,\"advertise\":\"x\\\"y:1\"}";
+        assert_eq!(parse_node_info_json(bad_adv).unwrap().advertise, None);
+        assert!(parse_node_info_json("[]").is_none());
+        assert!(parse_node_info_json("{} trailing").is_none());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn gateway_node_info_relays_node_json() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body = format!(
+            "{{\"kamelio\":1,\"gateway\":false,\"advertise\":\"8.8.8.8:9393\",\"operator\":\"{}\"}}",
+            "ab".repeat(32)
+        );
+        let body_thread = body.clone();
+        let handle = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 512];
+            let _ = s.read(&mut buf);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body_thread.len(),
+                body_thread
+            );
+            s.write_all(resp.as_bytes()).unwrap();
+        });
+        let opts = HttpOptions { gateway: true, gateway_private: true, ..Default::default() };
+        let req_line = format!(
+            "GET /node-info?to={} HTTP/1.1",
+            addr.to_string().replace(':', "%3A")
+        );
+        let req = parse_head(req_line.as_bytes()).unwrap();
+        let server = NodeServer::new(MailboxNode::new());
+        let node = server.node();
+        let r = route(&req, &[], &node, &opts);
+        handle.join().unwrap();
+        assert_eq!(r.status, 200);
+        let body_str = String::from_utf8(r.body).unwrap();
+        assert!(body_str.contains("\"kamelio\":1"));
+        assert_eq!(parse_node_info_json(&body_str), parse_node_info_json(&body));
+        assert!(r.extra.iter().any(|(k, v)| *k == "Cache-Control" && v == "no-store"));
+        let denied = route(
+            &req,
+            &[],
+            &node,
+            &HttpOptions { gateway: false, gateway_private: true, ..Default::default() },
+        );
+        assert_eq!(denied.status, 403);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -831,16 +1176,65 @@ mod tests {
         std::fs::write(dir.join("index.html"), b"<html>").unwrap();
         std::fs::write(dir.join("assets/a.js"), b"x").unwrap();
         let opts = HttpOptions { web_root: Some(dir.clone()), ..Default::default() };
-        let r = static_file("/", &opts);
+        let r = static_file("/", "", &opts);
         assert_eq!(r.status, 200);
         assert!(r.extra.iter().any(|(k, _)| *k == "Content-Security-Policy"));
         assert!(r.extra.iter().any(|(k, v)| *k == "Cache-Control" && v == "no-cache"));
-        let asset = static_file("/assets/a.js", &opts);
+        let asset = static_file("/assets/a.js", "", &opts);
         assert_eq!(asset.content_type, "text/javascript; charset=utf-8");
         assert!(asset.extra.iter().any(|(k, v)| *k == "Cache-Control" && v.contains("immutable")));
         for bad in ["/../x", "/assets/../index.html", "/.git/config", "//etc/passwd", "/a%2e%2e"] {
-            assert_eq!(static_file(bad, &opts).status, 404, "{bad}");
+            assert_eq!(static_file(bad, "", &opts).status, 404, "{bad}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gzip_sidecar_is_served_when_accepted() {
+        let dir = std::env::temp_dir().join(format!("kamelio-http-gz-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("assets")).unwrap();
+        let orig = b"console.log('kamelio');".repeat(100);
+        let gz = b"compressed-sidecar-bytes".to_vec();
+        std::fs::write(dir.join("assets/app.js"), &orig).unwrap();
+        std::fs::write(dir.join("assets/app.js.gz"), &gz).unwrap();
+        let opts = HttpOptions { web_root: Some(dir.clone()), ..Default::default() };
+        let req = parse_head(
+            b"GET /assets/app.js HTTP/1.1\r\nAccept-Encoding: gzip, deflate, br",
+        )
+        .unwrap();
+        assert!(accepts_gzip(&req.accept_encoding));
+        let r = static_file("/assets/app.js", &req.accept_encoding, &opts);
+        assert_eq!(r.status, 200);
+        assert_eq!(r.content_type, "text/javascript; charset=utf-8");
+        assert!(r.extra.iter().any(|(k, v)| *k == "Content-Encoding" && v == "gzip"));
+        assert!(r.extra.iter().any(|(k, v)| *k == "Vary" && v == "Accept-Encoding"));
+        let (path, len) = r.body_file.clone().expect("file-backed body");
+        assert_eq!(path.file_name().and_then(|f| f.to_str()), Some("app.js.gz"));
+        assert_eq!(len, gz.len() as u64);
+        // q=0 や未指定では圧縮版を返さない。
+        let plain = static_file("/assets/app.js", "gzip;q=0, br", &opts);
+        assert!(!plain.extra.iter().any(|(k, _)| *k == "Content-Encoding"));
+        let (path, len) = plain.body_file.clone().expect("file-backed body");
+        assert_eq!(path.file_name().and_then(|f| f.to_str()), Some("app.js"));
+        assert_eq!(len, orig.len() as u64);
+        let none = static_file("/assets/app.js", "", &opts);
+        assert!(none.extra.iter().any(|(k, v)| *k == "Vary" && v == "Accept-Encoding"));
+        assert!(!accepts_gzip("deflate, br"));
+        assert!(accepts_gzip("*"));
+        assert!(!accepts_gzip("gzip;q=0.000"));
+        assert!(!accepts_gzip("gzip;q=0.0"));
+        assert!(accepts_gzip("gzip; Q=0.5"));
+        assert!(accepts_gzip("br, *;q=0.5"));
+        assert!(!accepts_gzip("*, gzip;q=0"));
+        assert!(accepts_gzip("x-gzip"));
+        // octet-stream 配信の ONNX モデルもサイドカーがあれば圧縮版を返す。
+        std::fs::write(dir.join("assets/model.onnx"), b"model-bytes").unwrap();
+        std::fs::write(dir.join("assets/model.onnx.gz"), b"model-gz").unwrap();
+        let model = static_file("/assets/model.onnx", "gzip", &opts);
+        assert_eq!(model.content_type, "application/octet-stream");
+        assert!(model.extra.iter().any(|(k, v)| *k == "Content-Encoding" && v == "gzip"));
+        let (_, len) = model.body_file.clone().expect("file-backed body");
+        assert_eq!(len, b"model-gz".len() as u64);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -858,7 +1252,7 @@ mod tests {
         }
         std::fs::write(dir.join("big.wasm"), &big).unwrap();
         let opts = HttpOptions { web_root: Some(dir.clone()), ..Default::default() };
-        let r = static_file("/big.wasm", &opts);
+        let r = static_file("/big.wasm", "", &opts);
         assert_eq!(r.status, 200);
         assert_eq!(r.content_type, "application/wasm");
         assert!(r.body.is_empty(), "大きなファイルはメモリに載せない");
@@ -1076,6 +1470,69 @@ mod tests {
 
         // 中継先が NotFound を返した場合も 404。
         assert_eq!(route(&req, &[], &node, &gw).status, 404);
+        mock.join().unwrap();
+    }
+
+    #[test]
+    fn parse_node_info_json_ignores_spoofed_keys_in_strings() {
+        let fake_op = "a".repeat(64);
+        let real_op = "b".repeat(64);
+        let body = format!(
+            r#"{{"kamelio":1,"note":"see \"operator\":\"{fake_op}\"","x":"operator","operator":"{real_op}","advertise":"168.138.222.165:9393"}}"#
+        );
+        let info = parse_node_info_json(&body).expect("valid json");
+        assert_eq!(info.operator.as_deref(), Some(real_op.as_str()));
+        assert_eq!(info.advertise.as_deref(), Some("168.138.222.165:9393"));
+    }
+
+    #[test]
+    fn gateway_node_info_blocks_private_and_sanitizes_response() {
+        use std::io::{Read, Write};
+        let server = NodeServer::new(MailboxNode::new());
+        let node = server.node();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let op = "c".repeat(64);
+        let upstream_body = format!(
+            r#"{{"kamelio":1,"extra":"<script>alert(1)</script>","operator":"{op}","advertise":"168.138.222.165:9393"}}"#
+        );
+        let mock = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut req_buf = [0u8; 512];
+            let _ = s.read(&mut req_buf);
+            let resp = format!(
+                "HTTP/1.0 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                upstream_body.len(),
+                upstream_body
+            );
+            s.write_all(resp.as_bytes()).unwrap();
+        });
+
+        let target = format!("127.0.0.1%3A{}", addr.port());
+        let req = parse_head(format!("GET /node-info?to={target} HTTP/1.1").as_bytes()).unwrap();
+
+        // gateway_private = false では loopback を拒否する。
+        let gw_pub = HttpOptions {
+            gateway: true,
+            gateway_private: false,
+            ..Default::default()
+        };
+        assert_eq!(route(&req, &[], &node, &gw_pub).status, 403);
+
+        // gateway_private = true では検証済みフィールドのみ再構築して返す。
+        let gw_priv = HttpOptions {
+            gateway: true,
+            gateway_private: true,
+            ..Default::default()
+        };
+        let r = route(&req, &[], &node, &gw_priv);
+        assert_eq!(r.status, 200);
+        let body_str = std::str::from_utf8(&r.body).unwrap();
+        assert!(!body_str.contains("<script>"));
+        let info = parse_node_info_json(body_str).unwrap();
+        assert_eq!(info.operator.as_deref(), Some(op.as_str()));
+        assert_eq!(info.advertise.as_deref(), Some("168.138.222.165:9393"));
         mock.join().unwrap();
     }
 }

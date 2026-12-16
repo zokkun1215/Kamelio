@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import {
+  clearMediaNodesCache,
   clearNodeCountsCache,
   clearOwnToggles,
   getBadges,
@@ -12,6 +13,15 @@ import {
 } from "./backend";
 import { reportQuiet } from "./format";
 
+// モジュール単位のセッションキャッシュ(循環参照を避けて resetSession で一括破棄する)。
+const sessionResetHooks = new Set<() => void>();
+export function onSessionReset(fn: () => void): () => void {
+  sessionResetHooks.add(fn);
+  return () => {
+    sessionResetHooks.delete(fn);
+  };
+}
+
 // UI 全体の状態。投稿・メッセージなどの内容はホスト(Tauri)が正本で、
 // 画面は都度 backend.ts から読み直す。ここに置くのは画面をまたぐ状態と、
 // 画面遷移を即座に見せるための短期キャッシュ(ロック・アカウント切り替え時に全破棄)。
@@ -22,8 +32,14 @@ interface UiState {
   composeReplyTo: PostInfo | null;
   /** 引用として書くときの引用元。 */
   composeQuote: PostInfo | null;
+  /** Web Share Target 等から渡された投稿画面の初期本文。 */
+  composeDraft: string | null;
+  /** Web Share Target 等から渡された投稿画面の添付ファイル。 */
+  composeDraftFiles: File[];
   openCompose: (replyTo?: PostInfo | null) => void;
   openQuote: (quote: PostInfo) => void;
+  openComposeWithDraft: (text: string, files?: File[]) => void;
+  clearComposeDraftFiles: () => void;
   setComposeOpen: (open: boolean) => void;
 
   onboarded: boolean;
@@ -53,6 +69,10 @@ interface UiState {
   /** 未読の通知数。 */
   unreadNotifications: number;
   refreshBadges: () => Promise<void>;
+
+  /** 通知一覧の中身が変わったときに増える(通知画面の読み直しの合図)。 */
+  notificationsVersion: number;
+  bumpNotifications: () => void;
 
   /** 投稿・反応のたびに増える(タイムラインなどの読み直しの合図)。 */
   feedVersion: number;
@@ -96,10 +116,45 @@ export const useUiStore = create<UiState>((set) => ({
   composeOpen: false,
   composeReplyTo: null,
   composeQuote: null,
-  openCompose: (replyTo) => set({ composeOpen: true, composeReplyTo: replyTo ?? null, composeQuote: null }),
-  openQuote: (quote) => set({ composeOpen: true, composeReplyTo: null, composeQuote: quote }),
+  composeDraft: null,
+  composeDraftFiles: [],
+  openCompose: (replyTo) =>
+    set({
+      composeOpen: true,
+      composeReplyTo: replyTo ?? null,
+      composeQuote: null,
+      composeDraft: null,
+      composeDraftFiles: [],
+    }),
+  openQuote: (quote) =>
+    set({
+      composeOpen: true,
+      composeReplyTo: null,
+      composeQuote: quote,
+      composeDraft: null,
+      composeDraftFiles: [],
+    }),
+  openComposeWithDraft: (text, files) =>
+    set({
+      composeOpen: true,
+      composeReplyTo: null,
+      composeQuote: null,
+      composeDraft: text,
+      composeDraftFiles: files ?? [],
+    }),
+  clearComposeDraftFiles: () => set({ composeDraftFiles: [] }),
   setComposeOpen: (open) =>
-    set(open ? { composeOpen: true } : { composeOpen: false, composeReplyTo: null, composeQuote: null }),
+    set(
+      open
+        ? { composeOpen: true }
+        : {
+            composeOpen: false,
+            composeReplyTo: null,
+            composeQuote: null,
+            composeDraft: null,
+            composeDraftFiles: [],
+          },
+    ),
 
   // ブラウザ開発ではメイン画面から確認できるよう true 開始。
   onboarded: true,
@@ -149,6 +204,9 @@ export const useUiStore = create<UiState>((set) => ({
     }
   },
 
+  notificationsVersion: 0,
+  bumpNotifications: () => set((s) => ({ notificationsVersion: s.notificationsVersion + 1 })),
+
   feedVersion: 0,
   bumpFeed: () => set((s) => ({ feedVersion: s.feedVersion + 1 })),
 
@@ -185,10 +243,20 @@ export const useUiStore = create<UiState>((set) => ({
     }
     clearOwnToggles();
     clearNodeCountsCache();
+    clearMediaNodesCache();
+    for (const fn of sessionResetHooks) {
+      try {
+        fn();
+      } catch {
+        // 1 つの破棄失敗で他を止めない
+      }
+    }
     set({
       composeOpen: false,
       composeReplyTo: null,
       composeQuote: null,
+      composeDraft: null,
+      composeDraftFiles: [],
       addingAccount: false,
       groupChatOpen: false,
       lockMins: 15,

@@ -57,7 +57,10 @@ export function PostDetailScreen() {
           chain.unshift(a);
           next = a.reply_to;
         }
-        if (alive()) setAncestors(chain);
+        if (alive()) {
+          setAncestors(chain);
+          if (chain.length > 0) patchNodeCountsAsync(chain, alive, setAncestors);
+        }
       })
       .catch((e) => {
         reportQuiet("getPost", e);

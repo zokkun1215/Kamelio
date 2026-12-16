@@ -19,3 +19,7 @@ export function decryptMediaBinary(): Promise<Uint8Array> {
 export function gatewayBase(): string | null {
   return null;
 }
+
+export function importVaultBackup(): Promise<string> {
+  return Promise.reject("web engine is not available in this build");
+}

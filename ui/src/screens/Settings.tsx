@@ -5,7 +5,7 @@ import { invalidateAutoModerationCache } from "../moderation/imageSafety";
 import { Button } from "../components/Button";
 import { Toggle } from "../components/Toggle";
 import { QrCameraScanner, decodeQrFromImageFile, supportsQrScan } from "../components/QrCode";
-import { useUiStore } from "../store";
+import { shortId, useUiStore } from "../store";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { getMutes, muteAccount, muteThread, setMutedWords,
   exportRecoveryPhrase,
@@ -28,7 +28,11 @@ import { getMutes, muteAccount, muteThread, setMutedWords,
   setListPublicly,
   getDiscoveredNodes,
   getNodes,
+  getConnectionDiagnostics,
   getPublishStatus,
+  exportVaultBackup,
+  importVaultBackup,
+  downloadBytes,
   canSavePhraseFile,
   downloadText,
   recoveryPhraseFileBody,
@@ -54,31 +58,47 @@ import { getMutes, muteAccount, muteThread, setMutedWords,
   unblockAccount,
   verificationCode,
   getAutostart,
-  getOperatorNode,
+  getOperatorNodes,
   getOwnModList,
   getModerationPolicy,
   listModListSubscriptions,
+  listOperatorDirectory,
   listOwnModFlags,
   modListAddTarget,
   modListRemoveTarget,
+  resolveOperatorBadges,
   retractModFlag,
   setAutostart,
   setModerationPolicy,
-  setOperatorNode,
+  setOperatorNodes,
   subscribeModList,
   syncModListsNow,
   unsubscribeModList,
+  addNode as addConnectionNode,
   type AccountInfo,
+  type ConnectionDiagnostics,
   type ModListSubscriptionInfo,
   type ModerationPolicyInfo,
+  type OperatorAccountStatus,
+  type OperatorDirectoryEntry,
+  type OperatorNodeStatus,
   type OwnModFlagInfo,
   type OwnModListInfo,
   type ContactInfo,
   type DevicesView,
   type LinkStatus,
 } from "../backend";
-import { friendlyError, logFailure, shortDate } from "../format";
+import { ago, extractModListAccount, friendlyError, fullDateTime, logFailure, shortDate } from "../format";
+import {
+  formatBytes,
+  getWebStorageInfo,
+  isIosBrowserNotInstalled,
+  requestPersistentStorage,
+  type WebStorageInfo,
+} from "../web/storageInfo";
+import { useOnlineStatus } from "../components/OfflineBanner";
 import { Avatar } from "../components/Avatar";
+import { OperatorBadge, invalidateOperatorStatus, primeOperatorStatus } from "../components/OperatorBadge";
 import { DesktopDownloadLink } from "../components/DesktopDownload";
 import { PwaInstallHint } from "../components/PwaInstallHint";
 import { VerifyDialog } from "./Conversation";
@@ -139,6 +159,59 @@ const muted: React.CSSProperties = {
   margin: "0 0 12px",
 };
 
+function operatorStatusText(n: OperatorNodeStatus): string {
+  if (n.verified) return "稼働確認済み";
+  if (!n.reachable) return "未確認（ノードに到達できません）";
+  if (!n.operator) return "未確認（--operator が設定されていません）";
+  if (!n.operator_matches) return "未確認（--operator がこのアカウントと一致しません）";
+  if (!n.advertise) return "未確認（--advertise が設定されていません）";
+  if (!n.advertise_matches) return `未確認（--advertise が登録アドレスと一致しません: ${n.advertise}）`;
+  return "未確認";
+}
+
+function OperatorCheckStep({
+  done,
+  number,
+  title,
+  children,
+}: {
+  done: boolean;
+  number: number;
+  title: string;
+  children: React.ReactNode;
+}) {
+  return (
+    <li style={{ display: "flex", gap: 8, alignItems: "flex-start", marginBottom: 10 }}>
+      <span
+        aria-hidden
+        style={{
+          width: 22,
+          height: 22,
+          borderRadius: 9999,
+          display: "inline-flex",
+          alignItems: "center",
+          justifyContent: "center",
+          border: `1px solid ${done ? "var(--green)" : "var(--border)"}`,
+          color: done ? "var(--green)" : "var(--text-secondary)",
+          flexShrink: 0,
+          fontSize: 12,
+          fontWeight: 700,
+        }}
+      >
+        {done ? <Icon name="check" size={14} /> : number}
+      </span>
+      <div style={{ flex: 1, minWidth: 0 }}>
+        <div style={{ fontSize: 13, fontWeight: 700, color: done ? "var(--text-primary)" : "var(--text-secondary)" }}>
+          {title}
+        </div>
+        <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: "18px", marginTop: 2 }}>
+          {children}
+        </div>
+      </div>
+    </li>
+  );
+}
+
 // 分散モデレーションの設定。自分の ModList・購読先・表示ポリシー・自分のフラグを管理する。
 function ModerationSettings() {
   const me = useUiStore((s) => s.me);
@@ -167,7 +240,9 @@ function ModerationSettings() {
   const parseModListAccount = (raw: string): string | null => {
     const s = raw.trim();
     if (/^[0-9a-f]{64}$/i.test(s)) return s.toLowerCase();
-    const m = s.match(/(?:[?&#](?:a|modlist)=)([0-9a-f]{64})/i);
+    const fromLink = extractModListAccount(s);
+    if (fromLink) return fromLink;
+    const m = s.match(/(?:[?&#](?:a|modlist)=)([0-9a-f]{64})(?![0-9a-f])/i);
     return m ? m[1].toLowerCase() : null;
   };
   const parsedSubAccount = parseModListAccount(subInput);
@@ -330,7 +405,7 @@ function ModerationSettings() {
           <span>
             類似画像の自動遮断（画像指紋）
             <span style={{ display: "block", fontSize: 12, color: "var(--text-secondary)" }}>
-              自分・購読中の遮断リストに登録された画像と似ている画像を自動遮断します
+              自分・購読中の共有ブロックリストに登録された画像と似ている画像を自動遮断します
             </span>
           </span>
           <Toggle
@@ -423,7 +498,7 @@ function ModerationSettings() {
               void run(async () => {
                 await modListAddTarget(targetKind, id);
                 setTargetId("");
-              }, "遮断リストに追加しました");
+              }, "共有ブロックリストに追加しました");
             }}>公開して追加</Button>
           </div>
         </div>
@@ -436,7 +511,7 @@ function ModerationSettings() {
               {t.name && <div className="truncate" style={{ fontWeight: 700, fontSize: 13 }}>{t.name}</div>}
               <code className="truncate" style={{ display: "block", fontSize: 12, color: t.name ? "var(--text-secondary)" : "inherit" }}>{t.id}</code>
             </div>
-            <button type="button" disabled={busy} onClick={() => void run(() => modListRemoveTarget(t.kind, t.id), "遮断リストから削除しました")} style={{ background: "none", border: "none", color: "var(--red)", cursor: "pointer", fontWeight: 700, flexShrink: 0 }}>削除</button>
+            <button type="button" disabled={busy} onClick={() => void run(() => modListRemoveTarget(t.kind, t.id), "共有ブロックリストから削除しました")} style={{ background: "none", border: "none", color: "var(--red)", cursor: "pointer", fontWeight: 700, flexShrink: 0 }}>削除</button>
           </div>
         ))}
       </div>
@@ -530,6 +605,426 @@ function ModerationSettings() {
               </button>
             </div>
           ))
+        )}
+      </div>
+    </Section>
+  );
+}
+
+interface WebNodeMeta {
+  gateway?: boolean;
+  isolated?: boolean;
+  objget?: boolean;
+  advertise?: string;
+  operator?: string;
+}
+
+function ConnectionDiagnosticsSection() {
+  const online = useOnlineStatus();
+  const [diag, setDiag] = React.useState<ConnectionDiagnostics | null>(null);
+  const [nodeInfo, setNodeInfo] = React.useState<WebNodeMeta | null>(null);
+  const [loading, setLoading] = React.useState(false);
+  const [failed, setFailed] = React.useState(false);
+  const seqRef = React.useRef(0);
+  const mountedRef = React.useRef(true);
+  React.useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  const fetchDiagnostics = React.useCallback(async (isAlive: () => boolean = () => mountedRef.current) => {
+    const seq = ++seqRef.current;
+    const current = () => isAlive() && seq === seqRef.current;
+    setLoading(true);
+    try {
+      const nodeFetch: Promise<WebNodeMeta | null> =
+        runtime() === "web"
+          ? fetch(new URL("kamelio-node.json", window.location.href), { cache: "no-store" })
+              .then((r) => (r.ok ? r.json() : null))
+              .then((j) => {
+                if (!j || typeof j !== "object" || (j as { kamelio?: unknown }).kamelio !== 1) return null;
+                const o = j as Record<string, unknown>;
+                return {
+                  gateway: o.gateway === true,
+                  isolated: o.isolated === true,
+                  objget: o.objget === true,
+                  advertise: typeof o.advertise === "string" ? o.advertise : undefined,
+                  operator: typeof o.operator === "string" ? o.operator : undefined,
+                };
+              })
+              .catch(() => null)
+          : Promise.resolve(null);
+      const [d, ni] = await Promise.all([getConnectionDiagnostics(), nodeFetch]);
+      if (!current()) return;
+      setDiag(d);
+      setNodeInfo(ni);
+      setFailed(false);
+    } catch (e) {
+      if (!current()) return;
+      setFailed(true);
+      logFailure("getConnectionDiagnostics", "debug")(e);
+    } finally {
+      if (current()) setLoading(false);
+    }
+  }, []);
+  React.useEffect(() => {
+    let alive = true;
+    void fetchDiagnostics(() => alive && mountedRef.current);
+    return () => {
+      alive = false;
+    };
+  }, [fetchDiagnostics, online]);
+  return (
+    <Section icon="refresh" title="接続診断">
+      <p style={muted}>
+        接続中のノードの応答状況、送信待ちのデータ、最終公開時刻を表示します。値はこの端末が確認したものです。
+      </p>
+      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", marginBottom: 10 }}>
+        <span
+          style={{
+            display: "inline-flex",
+            alignItems: "center",
+            gap: 5,
+            padding: "2px 8px",
+            borderRadius: 9999,
+            backgroundColor: "var(--surface)",
+            color: online ? "var(--green)" : "var(--yellow)",
+            fontSize: 12,
+            fontWeight: 700,
+          }}
+        >
+          <span
+            aria-hidden
+            style={{ width: 7, height: 7, borderRadius: 999, backgroundColor: online ? "var(--green)" : "var(--yellow)" }}
+          />
+          {online ? "オンライン" : "オフライン"}
+        </span>
+        <span style={{ flex: 1 }} />
+        <Button
+          variant="secondary"
+          disabled={loading}
+          onClick={() => void fetchDiagnostics()}
+          style={{ height: 30, fontSize: 12 }}
+        >
+          {loading ? "確認中…" : "再確認"}
+        </Button>
+      </div>
+      {runtime() === "web" && (
+        <div
+          style={{
+            padding: "8px 10px",
+            borderRadius: 10,
+            backgroundColor: "var(--surface)",
+            fontSize: 12,
+            lineHeight: "18px",
+            marginBottom: 10,
+          }}
+        >
+          <div>
+            配信元: <code>{window.location.host}</code>
+          </div>
+          {nodeInfo ? (
+            <>
+              <div>
+                ゲートウェイ中継: {nodeInfo.gateway ? "有効" : "無効"}
+                {nodeInfo.isolated ? "・分離モード" : ""}・GET 配信: {nodeInfo.objget ? "対応" : "非対応"}
+              </div>
+              {nodeInfo.advertise && (
+                <div>
+                  告知アドレス: <code>{nodeInfo.advertise}</code>
+                </div>
+              )}
+              {nodeInfo.operator && (
+                <div>
+                  運営者: <code>{shortId(nodeInfo.operator)}</code>
+                </div>
+              )}
+            </>
+          ) : (
+            <div style={{ color: "var(--text-secondary)" }}>
+              配信元ノードの情報を取得できません（静的ホスティングの可能性があります）。
+            </div>
+          )}
+        </div>
+      )}
+      {failed && (
+        <p role="alert" style={{ color: "var(--red)", fontSize: 12, margin: "0 0 8px" }}>
+          診断情報を取得できませんでした。
+        </p>
+      )}
+      {diag && (
+        <>
+          <div
+            style={{
+              fontSize: 12,
+              color: diag.pending_total > 0 ? "var(--yellow)" : "var(--text-secondary)",
+              marginBottom: 6,
+            }}
+          >
+            {diag.pending_total > 0
+              ? `未送信: 投稿 ${diag.pending_posts}・DM ${diag.unsent_dms}・シード配布 ${diag.pending_seed_groups}・端末リンク ${diag.pending_link_transfers}`
+              : "未送信のデータはありません"}
+          </div>
+          <div style={{ fontSize: 12, color: "var(--text-secondary)", marginBottom: 8 }}>
+            最終身元公開: {diag.last_identity_publish ? fullDateTime(diag.last_identity_publish) : "未実行"}・
+            最終投稿延長: {diag.last_post_refresh ? fullDateTime(diag.last_post_refresh) : "未実行"}
+          </div>
+          {diag.nodes.length === 0 ? (
+            <p style={{ ...muted, margin: 0 }}>ノードが設定されていません。</p>
+          ) : (
+            diag.nodes.map((n) => (
+              <div
+                key={n.addr}
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 8,
+                  padding: "6px 0",
+                  borderTop: "1px solid var(--border)",
+                  fontSize: 12,
+                }}
+              >
+                <span
+                  aria-hidden
+                  style={{
+                    width: 8,
+                    height: 8,
+                    borderRadius: 999,
+                    flexShrink: 0,
+                    backgroundColor:
+                      n.last_ok > 0 && n.last_ok >= n.last_fail
+                        ? "var(--green)"
+                        : n.fails > 0
+                          ? "var(--red)"
+                          : "var(--text-secondary)",
+                  }}
+                />
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <div
+                    style={{
+                      fontFamily: "ui-monospace, Consolas, monospace",
+                      overflowWrap: "anywhere",
+                      color: "var(--text-primary)",
+                    }}
+                  >
+                    {n.addr}
+                    {n.manual ? "・手動" : ""}
+                    {n.effective ? "・使用候補" : ""}
+                  </div>
+                  <div style={{ color: "var(--text-secondary)" }}>
+                    {n.rtt_ms != null ? `応答 ${n.rtt_ms}ms` : "応答時間 未計測"}
+                    {n.last_ok > 0 ? `・最終成功 ${ago(n.last_ok)}` : ""}
+                    {n.fails > 0 ? `・失敗 ${n.fails} 回${n.hung ? "（応答なし）" : ""}` : ""}
+                    {n.last_ok > 0 && n.last_fail > n.last_ok ? `・最終失敗 ${ago(n.last_fail)}` : ""}
+                  </div>
+                </div>
+              </div>
+            ))
+          )}
+        </>
+      )}
+    </Section>
+  );
+}
+
+function WebStorageSection() {
+  const showToast = useUiStore((s) => s.showToast);
+  const [info, setInfo] = React.useState<WebStorageInfo | null>(null);
+  const [busy, setBusy] = React.useState(false);
+  const [persistBusy, setPersistBusy] = React.useState(false);
+  const [file, setFile] = React.useState<File | null>(null);
+  const [password, setPassword] = React.useState("");
+  const [feedback, setFeedback] = React.useState("");
+  const fileRef = React.useRef<HTMLInputElement>(null);
+  const refresh = React.useCallback(() => {
+    void getWebStorageInfo()
+      .then(setInfo)
+      .catch(logFailure("getWebStorageInfo", "debug"));
+  }, []);
+  React.useEffect(() => {
+    refresh();
+    void requestPersistentStorage()
+      .then(() => refresh())
+      .catch(() => {});
+  }, [refresh]);
+
+  const ensurePersist = async () => {
+    if (persistBusy) return;
+    setPersistBusy(true);
+    try {
+      const ok = await requestPersistentStorage();
+      showToast(ok ? "保存領域の永続化を有効にしました" : "ブラウザが永続化を許可しませんでした");
+      refresh();
+    } finally {
+      setPersistBusy(false);
+    }
+  };
+
+  const exportBackup = async () => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const b = await exportVaultBackup();
+      if (!b.bytes || b.bytes.length === 0) throw new Error("バックアップを作成できませんでした");
+      const name = b.name && b.name.endsWith(".bin") ? b.name : `${b.name || "kamelio-vault"}.bin`;
+      downloadBytes(name, b.bytes);
+      setFeedback(`バックアップを保存しました: ${name} (${formatBytes(b.bytes.length)})`);
+      showToast("暗号化されたバックアップをダウンロードしました");
+      refresh();
+    } catch (e) {
+      showToast(friendlyError(e, "バックアップを作成できませんでした"));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const restore = async () => {
+    if (!file || !password || busy) return;
+    if (file.size < 12 || file.size > 24 * 1024 * 1024) {
+      showToast("バックアップファイルの大きさが正しくありません（最大 24 MB）");
+      return;
+    }
+    setBusy(true);
+    try {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      await importVaultBackup(bytes, password);
+      setPassword("");
+      setFeedback("バックアップを復元しました。再読み込み後、パスワードでロック解除してください。");
+      setTimeout(() => window.location.reload(), 1000);
+    } catch (e) {
+      setBusy(false);
+      showToast(friendlyError(e, "バックアップを復元できませんでした"));
+    }
+  };
+
+  return (
+    <Section icon="key" title="保存領域とバックアップ">
+      <p style={muted}>
+        アカウントのデータはこのブラウザの保存領域（OPFS）に暗号化して保存されます。ブラウザのデータ削除や端末の掃除で消えることがあるため、
+        大切なデータはバックアップを保存してください。バックアップには現在のアカウントの鍵・連絡先・投稿・設定などが含まれ、保存したときのパスワードで暗号化されています。
+      </p>
+      {isIosBrowserNotInstalled() && (
+        <div
+          role="note"
+          style={{
+            padding: "10px 12px",
+            borderRadius: 12,
+            border: "1px solid var(--yellow)",
+            color: "var(--text-primary)",
+            fontSize: 13,
+            lineHeight: "19px",
+            marginBottom: 12,
+            backgroundColor: "var(--surface)",
+          }}
+        >
+          iPhone / iPad の Safari では、ホーム画面に追加していない場合、しばらく使わないうちに保存データが消えることがあります。
+          共有メニューの「ホーム画面に追加」でインストールし、バックアップも保存してください。
+        </div>
+      )}
+      <div
+        style={{
+          display: "flex",
+          alignItems: "center",
+          gap: 10,
+          flexWrap: "wrap",
+          padding: "8px 10px",
+          borderRadius: 10,
+          backgroundColor: "var(--surface)",
+          marginBottom: 12,
+        }}
+      >
+        <div style={{ flex: 1, minWidth: 180 }}>
+          <div style={{ fontSize: 13, color: "var(--text-primary)" }}>
+            使用量:{" "}
+            {info
+              ? !info.supported
+                ? "非対応"
+                : `${formatBytes(info.usage)}${info.quota != null ? ` / ${formatBytes(info.quota)}` : ""}`
+              : "確認中…"}
+          </div>
+          <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+            永続化:{" "}
+            {info
+              ? !info.supported
+                ? "非対応"
+                : info.persisted
+                  ? "有効（ブラウザによる自動削除の対象外）"
+                  : "無効（ブラウザの判断で消える可能性があります）"
+              : "確認中…"}
+          </div>
+        </div>
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+          <Button variant="secondary" style={{ height: 30, fontSize: 12 }} onClick={refresh}>
+            再確認
+          </Button>
+          {info?.supported && !info.persisted && (
+            <Button
+              variant="secondary"
+              style={{ height: 30, fontSize: 12 }}
+              disabled={persistBusy}
+              onClick={() => void ensurePersist()}
+            >
+              {persistBusy ? "要求中…" : "永続化を要求"}
+            </Button>
+          )}
+        </div>
+      </div>
+      <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+        <Button variant="secondary" disabled={busy} onClick={() => void exportBackup()}>
+          {busy ? "処理中…" : "暗号化バックアップを保存"}
+        </Button>
+      </div>
+      <p style={{ ...muted, fontSize: 12, marginTop: 6 }}>
+        バックアップは保存したときのパスワードで暗号化されています。復元するときはそのパスワードを入力してください。
+      </p>
+      <div style={{ marginTop: 12, borderTop: "1px solid var(--border)", paddingTop: 12 }}>
+        <strong style={{ display: "block", fontSize: 13, marginBottom: 6 }}>バックアップから復元</strong>
+        <input
+          ref={fileRef}
+          type="file"
+          accept=".bin,application/octet-stream"
+          style={{ display: "none" }}
+          onChange={(e) => {
+            const f = e.target.files?.[0] ?? null;
+            setFile(f);
+            setFeedback(f ? `選択: ${f.name} (${formatBytes(f.size)})` : "");
+            e.target.value = "";
+          }}
+        />
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+          <Button variant="secondary" disabled={busy} onClick={() => fileRef.current?.click()}>
+            バックアップファイルを選択
+          </Button>
+          {file && (
+            <span style={{ fontSize: 12, color: "var(--text-secondary)", overflowWrap: "anywhere" }}>
+              {file.name} ({formatBytes(file.size)})
+            </span>
+          )}
+        </div>
+        <div style={{ display: "flex", gap: 8, marginTop: 8, flexWrap: "wrap" }}>
+          <input
+            className="text-input"
+            type="password"
+            aria-label="バックアップのパスワード"
+            placeholder="このバックアップのパスワード"
+            autoComplete="current-password"
+            value={password}
+            disabled={busy}
+            onChange={(e) => setPassword(e.target.value)}
+            style={{ flex: "1 1 200px", minWidth: 0 }}
+          />
+          <Button variant="secondary" disabled={busy || !file || !password} onClick={() => void restore()}>
+            {busy ? "復元中…" : "復元して再読み込み"}
+          </Button>
+        </div>
+        <p style={{ ...muted, fontSize: 12, marginTop: 6 }}>
+          復元すると、そのバックアップのアカウントがこの端末のアクティブなアカウントになります（既存のアカウントは残ります）。
+        </p>
+        {feedback && (
+          <div role="status" style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 4 }}>
+            {feedback}
+          </div>
         )}
       </div>
     </Section>
@@ -655,9 +1150,160 @@ export function SettingsScreen() {
   const [autostart, setAutostartState] = React.useState(false);
   const [autostartBusy, setAutostartBusy] = React.useState(false);
   const [autostartReady, setAutostartReady] = React.useState(false);
-  const [operatorNode, setOperatorNodeState] = React.useState("");
-  const [operatorNodeBusy, setOperatorNodeBusy] = React.useState(false);
-  const [operatorNodeReady, setOperatorNodeReady] = React.useState(false);
+  const [operatorNodes, setOperatorNodesState] = React.useState<string[]>([]);
+  const [operatorInput, setOperatorInput] = React.useState("");
+  const [operatorNodesBusy, setOperatorNodesBusy] = React.useState(false);
+  const [operatorNodesReady, setOperatorNodesReady] = React.useState(false);
+  const [operatorStatus, setOperatorStatus] = React.useState<OperatorAccountStatus | null>(null);
+  const [operatorChecking, setOperatorChecking] = React.useState(false);
+  const [operatorDirectory, setOperatorDirectory] = React.useState<OperatorDirectoryEntry[]>([]);
+  const [operatorDirectoryBusy, setOperatorDirectoryBusy] = React.useState(false);
+  const [operatorConnectBusy, setOperatorConnectBusy] = React.useState<string | null>(null);
+  const [operatorConnectFeedback, setOperatorConnectFeedback] = React.useState<{ address: string; added: boolean } | null>(null);
+
+  const mountedRef = React.useRef(true);
+  React.useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  const opStatusSeqRef = React.useRef(0);
+  const opDirSeqRef = React.useRef(0);
+
+  const refreshOperatorStatus = React.useCallback(
+    (force = false) => {
+      const account = me?.account;
+      if (!account || !/^[0-9a-f]{64}$/i.test(account)) {
+        setOperatorStatus(null);
+        return;
+      }
+      const seq = ++opStatusSeqRef.current;
+      setOperatorChecking(true);
+      void resolveOperatorBadges([account], force)
+        .then((list) => {
+          if (!mountedRef.current || opStatusSeqRef.current !== seq) return;
+          const st = list.find((x) => x.account === account.toLowerCase()) ?? null;
+          if (st) {
+            setOperatorStatus(st);
+            primeOperatorStatus(st);
+          }
+        })
+        .catch(logFailure("resolveOperatorBadges"))
+        .finally(() => {
+          if (mountedRef.current && opStatusSeqRef.current === seq) {
+            setOperatorChecking(false);
+          }
+        });
+    },
+    [me?.account],
+  );
+
+  const refreshOperatorDirectory = React.useCallback((force = false) => {
+    const seq = ++opDirSeqRef.current;
+    setOperatorDirectoryBusy(true);
+    void listOperatorDirectory(force)
+      .then((list) => {
+        if (mountedRef.current && opDirSeqRef.current === seq) {
+          setOperatorDirectory(list);
+        }
+      })
+      .catch(logFailure("listOperatorDirectory"))
+      .finally(() => {
+        if (mountedRef.current && opDirSeqRef.current === seq) {
+          setOperatorDirectoryBusy(false);
+        }
+      });
+  }, []);
+
+  React.useEffect(() => {
+    let alive = true;
+    setOperatorNodesReady(false);
+    setOperatorStatus(null);
+    getOperatorNodes()
+      .then((v) => {
+        if (alive) setOperatorNodesState(v ?? []);
+      })
+      .catch(logFailure("getOperatorNodes"))
+      .finally(() => {
+        if (alive) setOperatorNodesReady(true);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [me?.account]);
+
+  React.useEffect(() => {
+    if (tab !== "network") return;
+    refreshOperatorStatus(false);
+    refreshOperatorDirectory(false);
+  }, [tab, refreshOperatorStatus, refreshOperatorDirectory]);
+
+  const saveOperatorNodes = (next: string[]) => {
+    if (operatorNodesBusy) return;
+    setOperatorNodesBusy(true);
+    void setOperatorNodes(next)
+      .then((saved) => {
+        if (!mountedRef.current) return;
+        setOperatorNodesState(saved);
+        setOperatorInput("");
+        if (me?.account) invalidateOperatorStatus(me.account);
+        refreshOperatorStatus(true);
+        refreshOperatorDirectory(false);
+        showToast(saved.length > 0 ? "運営ノードをプロフィールに公開しました" : "運営ノードの登録を解除しました");
+      })
+      .catch((e) => {
+        if (mountedRef.current) showToast(friendlyError(e));
+      })
+      .finally(() => {
+        if (mountedRef.current) setOperatorNodesBusy(false);
+      });
+  };
+
+  const addOperatorNode = () => {
+    const v = operatorInput.trim();
+    if (!v) return;
+    if (operatorNodes.includes(v)) {
+      showToast("すでに登録されています");
+      return;
+    }
+    if (operatorNodes.length >= 4) {
+      showToast("登録できる運営ノードは最大 4 件です");
+      return;
+    }
+    saveOperatorNodes([...operatorNodes, v]);
+  };
+
+  const connectOperatorDirectoryNode = (address: string) => {
+    if (operatorConnectBusy) return;
+    setOperatorConnectBusy(address);
+    void addConnectionNode(address)
+      .then((added) => {
+        if (!mountedRef.current) return;
+        setOperatorConnectFeedback({ address, added });
+        showToast(added ? `接続先ノードに ${address} を追加しました` : "すでに接続先ノードに登録済みです");
+        setOperatorDirectory((prev) =>
+          prev.map((e) => (e.address === address ? { ...e, connected: true } : e)),
+        );
+        if (added) {
+          setNodesState((prev) => (prev.includes(address) ? prev : [...prev, address]));
+        }
+        void getNodes()
+          .then((list) => {
+            if (!mountedRef.current) return;
+            setNodesState(list.includes(address) ? list : added ? [...list, address] : list);
+          })
+          .catch(logFailure("getNodes"));
+        refreshOperatorDirectory(false);
+      })
+      .catch((e) => {
+        if (mountedRef.current) showToast(friendlyError(e));
+      })
+      .finally(() => {
+        if (mountedRef.current) setOperatorConnectBusy(null);
+      });
+  };
+
   React.useEffect(() => {
     let alive = true;
     getNotifyOs()
@@ -670,14 +1316,6 @@ export function SettingsScreen() {
         if (alive) setNotifyBodyState(v);
       })
       .catch(logFailure("getNotifyBody"));
-    getOperatorNode()
-      .then((v) => {
-        if (alive) setOperatorNodeState(v);
-      })
-      .catch(logFailure("getOperatorNode"))
-      .finally(() => {
-        if (alive) setOperatorNodeReady(true);
-      });
     if (runtime() !== "desktop") {
       return () => {
         alive = false;
@@ -916,6 +1554,14 @@ export function SettingsScreen() {
       showToast(friendlyError(e, "ロックできませんでした"));
     }
   };
+
+  const operatorNodeStatuses = operatorNodes.map((address) => ({
+    address,
+    status: operatorStatus?.nodes.find((n) => n.address === address),
+  }));
+  const operatorStep1 = !!operatorStatus && operatorStatus.nodes.some((n) => n.reachable && n.operator_matches);
+  const operatorStep2 = operatorNodes.length > 0;
+  const operatorStep3 = operatorStatus?.verified === true;
 
   return (
     <div>
@@ -1157,37 +1803,189 @@ export function SettingsScreen() {
       <div style={{ display: tab === "network" ? undefined : "none" }}>
       <Section icon="devices" title="ノード運営者バッジ（任意）">
         <p style={muted}>
-          自分で公開ノード（<code>kamelio-node</code>）を運営している場合、ノードのアドレスを登録するとプロフィールに
+          自分で公開ノード（<code>kamelio-node</code>）を運営している場合、次の 3 ステップでプロフィールに
           「ノード運営者」バッジが表示され、他の人が 1 タップであなたのノードに接続できるようになります。
-          ノードを <code>--operator {me?.account ?? "<自分のアカウントID>"}</code> 付きで起動すると相互確認が完了します。
+          1 アカウントで最大 4 件まで登録できます。
         </p>
+        <ol style={{ listStyle: "none", margin: "0 0 14px", padding: 0 }}>
+          <OperatorCheckStep done={operatorStep1} number={1} title="ノードを --operator 付きで起動する">
+            <code
+              style={{
+                display: "block",
+                marginTop: 4,
+                padding: "6px 8px",
+                borderRadius: 8,
+                backgroundColor: "var(--surface)",
+                fontFamily: "ui-monospace, Consolas, monospace",
+                fontSize: 11,
+                overflowWrap: "anywhere",
+              }}
+            >
+              kamelio-node &lt;公開IP:ポート&gt; --operator {me?.account ?? "<自分のアカウントID>"} --advertise &lt;公開IP:ポート&gt;
+            </code>
+            <span style={{ display: "block", marginTop: 4 }}>
+              登録するノードと同じアドレスを <code>--advertise</code> に指定してください。
+            </span>
+          </OperatorCheckStep>
+          <OperatorCheckStep done={operatorStep2} number={2} title="ノードのアドレスを保存する">
+            下の欄に公開アドレス（IP:ポート）を入力して追加してください。
+          </OperatorCheckStep>
+          <OperatorCheckStep done={operatorStep3} number={3} title="稼働と運営者を確認する">
+            {operatorStep3
+              ? "ノードの告知内容とプロフィールが一致し、稼働を確認できました。"
+              : operatorStep2
+                ? operatorChecking
+                  ? "確認中…"
+                  : me?.published === false
+                    ? "プロフィールを公開すると確認結果が反映されます。"
+                    : "「今すぐ確認」を押すか、ノードの設定を見直してください。"
+                : "アドレスを保存すると確認できます。"}
+          </OperatorCheckStep>
+        </ol>
+        {operatorNodes.length > 0 && (
+          <div style={{ marginBottom: 10 }}>
+            {operatorNodeStatuses.map(({ address, status }) => (
+              <div
+                key={address}
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 8,
+                  padding: "6px 10px",
+                  borderRadius: 10,
+                  backgroundColor: "var(--surface)",
+                  marginBottom: 6,
+                }}
+              >
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <div style={{ fontSize: 12, color: "var(--text-primary)", fontFamily: "ui-monospace, Consolas, monospace", overflowWrap: "anywhere" }}>
+                    {address}
+                  </div>
+                  <div style={{ fontSize: 11, color: "var(--text-secondary)", marginTop: 2 }}>
+                    {status ? operatorStatusText(status) : operatorChecking ? "確認中…" : "未確認"}
+                    {status?.verified && status.latency_ms != null ? `・応答 ${status.latency_ms}ms` : ""}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  aria-label={`${address} を削除`}
+                  disabled={operatorNodesBusy}
+                  onClick={() => saveOperatorNodes(operatorNodes.filter((x) => x !== address))}
+                  style={{
+                    background: "none",
+                    border: "none",
+                    color: "var(--red)",
+                    cursor: operatorNodesBusy ? "default" : "pointer",
+                    opacity: operatorNodesBusy ? 0.5 : 1,
+                    fontSize: 12,
+                    flexShrink: 0,
+                  }}
+                >
+                  削除
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
           <input
             className="text-input"
             aria-label="運営中のノードアドレス"
-            placeholder="例: 203.0.113.10:9393（空で解除）"
-            value={operatorNode}
-            disabled={!operatorNodeReady || operatorNodeBusy}
-            onChange={(e) => setOperatorNodeState(e.target.value)}
+            placeholder="例: 203.0.113.10:9393"
+            value={operatorInput}
+            disabled={!operatorNodesReady || operatorNodesBusy}
+            onChange={(e) => setOperatorInput(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.nativeEvent.isComposing && e.keyCode !== 229) addOperatorNode();
+            }}
             style={{ flex: "1 1 220px", minWidth: 0, fontFamily: "ui-monospace, Consolas, monospace" }}
           />
           <Button
-            disabled={!operatorNodeReady || operatorNodeBusy}
+            variant="secondary"
+            disabled={!operatorNodesReady || operatorNodesBusy || !operatorInput.trim()}
+            onClick={addOperatorNode}
+          >
+            {operatorNodesBusy ? "保存中…" : "追加"}
+          </Button>
+          <Button
+            variant="secondary"
+            disabled={operatorChecking}
             onClick={() => {
-              setOperatorNodeBusy(true);
-              void setOperatorNode(operatorNode)
-                .then((saved) => {
-                  setOperatorNodeState(saved);
-                  showToast(saved ? "運営ノードをプロフィールに公開しました" : "運営ノードの登録を解除しました");
-                })
-                .catch((e) => showToast(friendlyError(e)))
-                .finally(() => setOperatorNodeBusy(false));
+              refreshOperatorStatus(true);
+              refreshOperatorDirectory(true);
             }}
           >
-            {operatorNodeBusy ? "保存中…" : "保存"}
+            {operatorChecking ? "確認中…" : "今すぐ確認"}
           </Button>
         </div>
+
+        <div style={{ marginTop: 18 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 6 }}>
+            <strong style={{ fontSize: 15 }}>運営中ノード一覧</strong>
+            <span style={{ flex: 1 }} />
+            <Button
+              variant="secondary"
+              disabled={operatorDirectoryBusy}
+              onClick={() => refreshOperatorDirectory(true)}
+              style={{ height: 28, fontSize: 12 }}
+            >
+              {operatorDirectoryBusy ? "確認中…" : "一覧を更新"}
+            </Button>
+          </div>
+          <p style={muted}>
+            中央の一覧はなく、この端末がプロフィールとノードを実際に確かめて稼働を確認できたものだけを表示します。
+          </p>
+          {operatorDirectory.length === 0 ? (
+            <p style={muted}>
+              まだ確認できた運営ノードはありません。連絡先やフォロワーのプロフィールを開くと確認できます。
+            </p>
+          ) : (
+            operatorDirectory.map((entry) => (
+              <div
+                key={`${entry.account}:${entry.address}`}
+                style={{ display: "flex", alignItems: "center", gap: 10, padding: "8px 0", borderTop: "1px solid var(--border)" }}
+              >
+                <button
+                  type="button"
+                  onClick={() => navigate(`/u/${entry.account}`)}
+                  style={{ display: "flex", alignItems: "center", gap: 10, flex: 1, minWidth: 0, background: "none", border: "none", padding: 0, color: "inherit", cursor: "pointer", textAlign: "left" }}
+                >
+                  <Avatar name={entry.name} seed={entry.account} avatarRef={entry.avatar} size={36} />
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 5, minWidth: 0 }}>
+                      <span className="truncate" style={{ fontWeight: 700, fontSize: 14 }}>{entry.name}</span>
+                      <OperatorBadge account={entry.account} verified iconSize={13} fontSize={10} />
+                    </div>
+                    <div style={{ fontSize: 12, color: "var(--text-secondary)", fontFamily: "ui-monospace, Consolas, monospace", overflowWrap: "anywhere" }}>
+                      {entry.address}
+                    </div>
+                    <div style={{ fontSize: 11, color: "var(--text-secondary)" }}>
+                      {entry.latency_ms != null ? `応答 ${entry.latency_ms}ms・` : ""}稼働確認 {shortDate(entry.verified_at)}
+                    </div>
+                  </div>
+                </button>
+                <Button
+                  variant="secondary"
+                  disabled={entry.connected || operatorConnectBusy === entry.address}
+                  onClick={() => connectOperatorDirectoryNode(entry.address)}
+                  style={{ height: 30, fontSize: 12, flexShrink: 0 }}
+                >
+                  {entry.connected ? "接続済み" : operatorConnectBusy === entry.address ? "接続中…" : "接続"}
+                </Button>
+              </div>
+            ))
+          )}
+          {operatorConnectFeedback && (
+            <div role="status" style={{ marginTop: 8, fontSize: 12, color: "var(--text-secondary)" }}>
+              {operatorConnectFeedback.added
+                ? `${operatorConnectFeedback.address} を接続先ノードに追加しました。`
+                : `${operatorConnectFeedback.address} はすでに接続済みです。`}
+            </div>
+          )}
+        </div>
       </Section>
+
+      <ConnectionDiagnosticsSection />
 
       <Section icon="devices" title="ノード">
         <p style={muted}>
@@ -1489,6 +2287,8 @@ export function SettingsScreen() {
       <DevicesSection />
 
       <RecoverySection />
+
+      {runtime() === "web" && <WebStorageSection />}
       </div>
 
       <div style={{ display: tab === "moderation" ? undefined : "none" }}>

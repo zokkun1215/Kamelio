@@ -1694,8 +1694,8 @@ pub(crate) enum ExtChange {
     },
     /// 公開設定がオンのときだけ最新のフォロー・フォロワー一覧で再公開する。
     RefreshFollows,
-    /// 運営中の公開ノードアドレス(空文字で解除)。
-    OperatorNode(String),
+    /// 運営中の公開ノードアドレス一覧(空配列で解除)。
+    OperatorNodes(Vec<String>),
 }
 
 fn collect_follow_ids<'a>(
@@ -1737,8 +1737,8 @@ pub(crate) fn publish_profile_ext_with(
 ) -> Result<(), String> {
     // 運営ノードは公開・署名する前に必ず同じ規則で正規化する。
     let update = match update {
-        Some(ExtChange::OperatorNode(addr)) => Some(ExtChange::OperatorNode(
-            normalize_operator_node(&addr)?,
+        Some(ExtChange::OperatorNodes(addrs)) => Some(ExtChange::OperatorNodes(
+            normalize_operator_nodes(&addrs)?,
         )),
         other => other,
     };
@@ -1792,7 +1792,7 @@ pub(crate) fn publish_profile_ext_with(
         return Err("ノードから現在のプロフィールを取得できませんでした".into());
     }
     let now = now();
-    let (version, header, pinned, pub_following, pub_followers, op_node) = {
+    let (version, header, pinned, pub_following, pub_followers, op_nodes) = {
         let _publishing = state.publish_lock.lock().map_err(|_| "lock poisoned")?;
         let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
         if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
@@ -1811,9 +1811,7 @@ pub(crate) fn publish_profile_ext_with(
                 // トグル操作はこの後に適用されるので、利用者の明示的な変更が常に勝つ。
                 d.publish_following = s.following.is_some();
                 d.publish_followers = s.followers.is_some();
-                if let Ok(v) = normalize_operator_node(&s.operator_node) {
-                    d.operator_node = v;
-                }
+                d.operator_nodes = sanitize_operator_nodes(&s.operator_nodes);
             }
             // 外す対象が手元でもノード上の最新の版でも固定されていなければ、変えるものは
             // 無い(出し直さない)。手元は削除の時点で先に外していることがある。
@@ -1845,8 +1843,8 @@ pub(crate) fn publish_profile_ext_with(
                 Some(ExtChange::RefreshFollows) if !d.publish_following && !d.publish_followers => {
                     unchanged = true;
                 }
-                Some(ExtChange::OperatorNode(addr)) => {
-                    d.operator_node = addr.clone();
+                Some(ExtChange::OperatorNodes(addrs)) => {
+                    d.operator_nodes = addrs.clone();
                 }
                 Some(ExtChange::RefreshFollows) | None => {}
             }
@@ -1861,7 +1859,7 @@ pub(crate) fn publish_profile_ext_with(
                     && d.pinned_post.is_empty()
                     && !d.publish_following
                     && !d.publish_followers
-                    && d.operator_node.is_empty())
+                    && d.operator_nodes.is_empty())
             {
                 return None;
             }
@@ -1887,7 +1885,7 @@ pub(crate) fn publish_profile_ext_with(
                 d.pinned_post.clone(),
                 following_ids,
                 followers_ids,
-                d.operator_node.clone(),
+                d.operator_nodes.clone(),
             ))
         })?;
         let Some(r) = r else { return Ok(()) };
@@ -1908,7 +1906,7 @@ pub(crate) fn publish_profile_ext_with(
             pinned: pinned.clone(),
             following: pub_following.clone(),
             followers: pub_followers.clone(),
-            operator_node: op_node.clone(),
+            operator_nodes: op_nodes.clone(),
         };
         kamelio_core::objects::SignedObject::sign(ext, c.account().root().signing_key())
             .and_then(|s| s.encode_envelope())
@@ -1973,6 +1971,7 @@ pub(crate) fn publish_profile_ext_if_set(state: &AppState, app: Option<&tauri::A
                 || !d.pinned_post.is_empty()
                 || d.publish_following
                 || d.publish_followers
+                || !d.operator_nodes.is_empty()
         })
         .unwrap_or(false);
     if set {

@@ -391,7 +391,7 @@ function GroupConversation({
   const invitable = contacts.filter((c) => !members.some((m) => m.account === c.account));
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", height: "100%", minHeight: "100vh" }}>
+    <div style={{ display: "flex", flexDirection: "column", height: "100%", minHeight: "100dvh", paddingBottom: "env(safe-area-inset-bottom, 0px)", boxSizing: "border-box" }}>
       <ScreenHeader
         title={title}
         subtitle={`${members.length || memberCount} 人のメンバー`}

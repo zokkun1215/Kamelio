@@ -1,5 +1,6 @@
 import React from "react";
 import { runtime } from "../transport";
+import { isIosDevice, isStandalonePwa } from "../web/storageInfo";
 
 // web 版をアプリのように使うための PWA インストール案内。
 // ブラウザの保存領域は掃除で消えうるが、インストール済み PWA の領域は保持されやすい。
@@ -26,19 +27,6 @@ if (typeof window !== "undefined") {
   });
 }
 
-function isInstalled(): boolean {
-  if (typeof window === "undefined") return false;
-  if (window.matchMedia("(display-mode: standalone)").matches) return true;
-  // iOS Safari は display-mode が効かないことがあるため navigator.standalone も見る。
-  const nav = window.navigator as { standalone?: boolean };
-  return nav.standalone === true;
-}
-
-function isIos(): boolean {
-  if (typeof navigator === "undefined") return false;
-  return /iP(hone|ad|od)/.test(navigator.userAgent);
-}
-
 /** web 版の入り口画面に出す PWA インストール案内。インストール済み・web 以外では何も描画しない。 */
 export function PwaInstallHint() {
   const [installable, setInstallable] = React.useState(capturedPrompt !== null);
@@ -50,9 +38,9 @@ export function PwaInstallHint() {
     };
   }, []);
 
-  if (runtime() !== "web" || isInstalled()) return null;
+  if (runtime() !== "web" || isStandalonePwa()) return null;
 
-  const body = isIos()
+  const body = isIosDevice()
     ? "共有ボタンから「ホーム画面に追加」を選ぶと、アプリのように使えます。ブラウザのデータ削除でアカウント情報が消える心配も減ります。"
     : "ホーム画面やアプリ一覧に追加すると、アプリのように使えます。ブラウザのデータ削除でアカウント情報が消える心配も減ります。";
 

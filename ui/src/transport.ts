@@ -7,7 +7,13 @@
 // どの経路もコマンド名と引数(camelCase)・戻り値の形は同じ。
 
 import { invoke as tauriInvoke } from "@tauri-apps/api/core";
-import { webInvoke, webListen, resetWebStorage } from "kamelio:web-engine";
+import {
+  gatewayBase,
+  importVaultBackup,
+  webInvoke,
+  webListen,
+  resetWebStorage,
+} from "kamelio:web-engine";
 
 export type Runtime = "desktop" | "android" | "web" | "mock";
 
@@ -33,6 +39,16 @@ export function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<
 export async function resetWebAppStorage(): Promise<void> {
   if (runtime() !== "web") return;
   await resetWebStorage();
+}
+
+/** ブラウザ版の配信元ノード基底 URL(静的ホスティング等では null)。 */
+export function webGatewayBase(): string | null {
+  return gatewayBase();
+}
+
+/** ブラウザ版で Vault バックアップを復元する。 */
+export function webImportVaultBackup(bytes: Uint8Array, password: string): Promise<string> {
+  return importVaultBackup(bytes, password);
 }
 
 /** エンジンからのイベントを購読する(デスクトップ/Android は Tauri、ブラウザ版は Worker)。 */

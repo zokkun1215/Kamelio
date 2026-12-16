@@ -111,6 +111,11 @@ pub fn connect_clearnet(addr: &str) -> Result<BoxedNodeClient, String> {
         .map(|c| c.boxed())
 }
 
+/// 指定ノードの `/kamelio-node.json` を取得して運営者情報を返す(デスクトップ/Android)。
+pub fn fetch_node_info(addr: &str) -> Option<kamelio_net::http::NodeInfo> {
+    kamelio_net::http::fetch_node_info(addr)
+}
+
 /// データディレクトリのロックファイルを排他ロックする。
 pub fn acquire_instance_lock(dir: &Path) -> Result<InstanceLock, String> {
     let f = std::fs::OpenOptions::new()

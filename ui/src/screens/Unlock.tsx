@@ -90,11 +90,13 @@ export function UnlockScreen() {
   return (
     <div
       style={{
-        minHeight: "100vh",
+        minHeight: "100dvh",
         display: "flex",
         alignItems: "center",
         justifyContent: "center",
         background: "var(--black)",
+        padding: "env(safe-area-inset-top, 0px) 0 env(safe-area-inset-bottom, 0px)",
+        boxSizing: "border-box",
       }}
     >
       <form

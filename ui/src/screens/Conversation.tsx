@@ -200,7 +200,7 @@ function RealConversation({ account }: { account: string }) {
   const name = contact?.name ?? `${account.slice(0, 8)}…`;
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", height: "100%", minHeight: "100vh" }}>
+    <div style={{ display: "flex", flexDirection: "column", height: "100%", minHeight: "100dvh", paddingBottom: "env(safe-area-inset-bottom, 0px)", boxSizing: "border-box" }}>
       <ScreenHeader
         title={name}
         subtitle={contact?.verified ? "相互検証済み · E2E 暗号化" : "未検証 · 右上のメニューから本人確認できます"}

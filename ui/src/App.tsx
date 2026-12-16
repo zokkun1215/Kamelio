@@ -24,6 +24,7 @@ import { UserScreen } from "./screens/User";
 import { ListScreen, ListsScreen } from "./screens/Lists";
 import { FollowsScreen } from "./screens/Follows";
 import { AddScreen } from "./screens/Add";
+import { ComposeEntry } from "./screens/ComposeEntry";
 
 interface OsNotification {
   id: string;
@@ -31,6 +32,42 @@ interface OsNotification {
   title: string;
   body: string;
   at: number;
+  /** 通知クリック時に開くアプリ内パス(例: `/post/<key>`)。 */
+  path?: string;
+}
+
+function isSafeInternalPath(path: unknown): path is string {
+  return typeof path === "string" && path.startsWith("/") && !path.startsWith("//");
+}
+
+async function showWebNotification(n: OsNotification): Promise<void> {
+  const path = isSafeInternalPath(n.path) ? n.path : "/notifications";
+  const options: NotificationOptions = { body: n.body, tag: n.id, data: { path } };
+  const sw = typeof navigator !== "undefined" ? navigator.serviceWorker : undefined;
+  if (sw) {
+    try {
+      // iOS Safari は Service Worker 経由でしか通知を出せないため、registration の
+      // 準備を少し待つ。登録されていない環境ではタイムアウトして従来経路へ落とす。
+      const reg = await Promise.race([
+        sw.ready,
+        new Promise<undefined>((resolve) => {
+          setTimeout(() => resolve(undefined), 2500);
+        }),
+      ]);
+      if (reg && typeof reg.showNotification === "function") {
+        await reg.showNotification(n.title, options);
+        return;
+      }
+    } catch {
+      // SW 経由が使えなければ Notification 直呼びへフォールバック
+    }
+  }
+  if (!("Notification" in window)) return;
+  const notification = new Notification(n.title, options);
+  notification.onclick = () => {
+    window.focus();
+    if (path) window.location.hash = `#${path}`;
+  };
 }
 
 // 同一会話の連投で OS 通知が連発しないよう、同じ通知 id は数秒おさえる。
@@ -83,6 +120,7 @@ async function showOsNotifications(items: OsNotification[]): Promise<void> {
         title: "新しい通知",
         body: `${fresh.length} 件の新しい通知があります`,
         at: Math.floor(nowMs / 1000),
+        path: "/notifications",
       },
     ];
   } else {
@@ -93,8 +131,7 @@ async function showOsNotifications(items: OsNotification[]): Promise<void> {
     try {
       if (runtime() === "web") {
         if (!("Notification" in window) || Notification.permission !== "granted") continue;
-        const notification = new Notification(n.title, { body: n.body, tag: n.id });
-        notification.onclick = () => window.focus();
+        await showWebNotification(n);
       } else {
         if (!(await desktopNotifyAllowed())) continue;
         const nmod = await import("@tauri-apps/plugin-notification");
@@ -113,6 +150,7 @@ async function showOsNotifications(items: OsNotification[]): Promise<void> {
 }
 
 export default function App() {
+  const pendingNavigateRef = React.useRef<string | null>(null);
   const onboarded = useUiStore((s) => s.onboarded);
   const unlocked = useUiStore((s) => s.unlocked);
   const setOnboarded = useUiStore((s) => s.setOnboarded);
@@ -152,6 +190,52 @@ export default function App() {
       });
   }, [setOnboarded, setUnlocked]);
   React.useEffect(load, [load]);
+
+  // Service Worker の通知クリックから同一ウィンドウへ遷移依頼が届く。
+  // ロック中・オンボーディング中は保留し、解除後に移動する。
+  React.useEffect(() => {
+    if (runtime() !== "web") return;
+    const sw = typeof navigator !== "undefined" ? navigator.serviceWorker : undefined;
+    if (!sw) return;
+    const onMessage = (e: MessageEvent) => {
+      const m = e.data;
+      if (!m || m.type !== "kamelio-navigate" || typeof m.path !== "string") return;
+      const path = isSafeInternalPath(m.path) ? m.path : "/notifications";
+      if (!onboarded || !unlocked) {
+        pendingNavigateRef.current = path;
+        return;
+      }
+      navigate(path);
+    };
+    sw.addEventListener("message", onMessage);
+    return () => sw.removeEventListener("message", onMessage);
+  }, [navigate, onboarded, unlocked, sessionEpoch]);
+
+  React.useEffect(() => {
+    if (!onboarded || !unlocked) {
+      pendingNavigateRef.current = null;
+    }
+  }, [sessionEpoch, onboarded, unlocked]);
+
+  React.useEffect(() => {
+    if (!onboarded || !unlocked) return;
+    const path = pendingNavigateRef.current;
+    if (!path) return;
+    pendingNavigateRef.current = null;
+    navigate(path);
+  }, [onboarded, unlocked, sessionEpoch, navigate]);
+
+  // ロック中・オンボーディング中は PWA アイコンの未読バッジを消す。
+  React.useEffect(() => {
+    if (runtime() !== "web" || (onboarded && unlocked)) return;
+    const nav = navigator as Navigator & { clearAppBadge?: () => Promise<void> };
+    try {
+      const p = nav.clearAppBadge?.();
+      if (p && typeof p.catch === "function") void p.catch(() => {});
+    } catch {
+      // Badging API 非対応
+    }
+  }, [onboarded, unlocked]);
 
   // 自動ロック(デスクトップで窓を閉じて設定時間がたったとき)でロック画面に戻す。
   React.useEffect(() => {
@@ -364,7 +448,7 @@ export default function App() {
     return (
       <div
         style={{
-          minHeight: "100vh",
+          minHeight: "100dvh",
           background: "var(--black)",
           display: "flex",
           alignItems: "center",
@@ -382,7 +466,7 @@ export default function App() {
       <div
         role="alert"
         style={{
-          minHeight: "100vh",
+          minHeight: "100dvh",
           display: "flex",
           flexDirection: "column",
           alignItems: "center",
@@ -475,6 +559,7 @@ export default function App() {
         <Route path="/lists/:id" element={<ListScreen />} />
         <Route path="/follows" element={<FollowsScreen />} />
         <Route path="/add" element={<AddScreen />} />
+        <Route path="/compose" element={<ComposeEntry />} />
         <Route path="*" element={<Navigate to="/" replace />} />
       </Route>
     </Routes>

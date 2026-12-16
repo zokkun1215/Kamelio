@@ -2633,10 +2633,12 @@ pub struct UserView {
     pub public_following: Option<Vec<FollowListEntry>>,
     /// 相手が公開設定オンで共有しているフォロワー一覧(`None` = 非公開)。
     pub public_followers: Option<Vec<FollowListEntry>>,
-    /// 相手がプロフィールで宣言している運営ノードアドレス(空 = 未設定)。
-    pub operator_node: String,
-    /// ノード側の `/kamelio-node.json` の `operator` と相互一致して稼働確認できたか。
+    /// 相手がプロフィールで宣言している運営ノードアドレス一覧(空 = 未設定)。
+    pub operator_nodes: Vec<String>,
+    /// ノード側の `/kamelio-node.json` の `operator`・`advertise` と相互一致して稼働確認できたか。
     pub operator_verified: bool,
+    /// 宣言ノードごとの確認状態(自分または確認済みの相手のみ表示に使う)。
+    pub operator_statuses: Vec<crate::engine::OperatorNodeStatus>,
     /// 既に同期済みの共有ブロックリスト登録件数(未購読・未取得なら 0)。
     pub mod_list_count: usize,
 }
@@ -2861,13 +2863,13 @@ pub(crate) fn fetch_user_core(state: &AppState, account: String) -> Result<UserV
     };
     let public_following = resolve_follow_list(ext.as_ref().and_then(|e| e.following.as_deref()));
     let public_followers = resolve_follow_list(ext.as_ref().and_then(|e| e.followers.as_deref()));
-    let mut operator_node = ext
+    let mut operator_nodes = ext
         .as_ref()
-        .and_then(|e| normalize_operator_node(&e.operator_node).ok())
+        .map(|e| sanitize_operator_nodes(&e.operator_nodes))
         .unwrap_or_default();
     if ext.is_none() && hex == self_hex {
         // ノードから拡張を取得できないときは手元の設定を表示する(ヘッダー・固定と同じ)。
-        operator_node = d.operator_node.clone();
+        operator_nodes = sanitize_operator_nodes(&d.operator_nodes);
     }
     let mod_list_count = d
         .mod_list_states
@@ -2885,19 +2887,10 @@ pub(crate) fn fetch_user_core(state: &AppState, account: String) -> Result<UserV
     let view_follows_you = d.followers.iter().any(|f| f.account_hex == hex);
     let view_muted = d.muted_accounts.contains(&hex);
     drop(d);
-    let operator_verified = if !operator_node.is_empty() {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            kamelio_net::http::fetch_node_operator(&operator_node)
-                .is_some_and(|op| op.eq_ignore_ascii_case(&hex))
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            false
-        }
-    } else {
-        false
-    };
+    let operator_status =
+        crate::engine::verify_declared_operator_nodes(state, &hex, &operator_nodes);
+    let operator_verified = operator_status.verified;
+    let operator_statuses = operator_status.nodes;
     // ノードへの問い合わせ中にアカウントが切り替わっていたら、前の画面の結果を返さない。
     if !scope.is_current(state) {
         return Err(ACCOUNT_SWITCHED.into());
@@ -2920,8 +2913,9 @@ pub(crate) fn fetch_user_core(state: &AppState, account: String) -> Result<UserV
         muted: view_muted,
         public_following,
         public_followers,
-        operator_node,
+        operator_nodes,
         operator_verified,
+        operator_statuses,
         mod_list_count,
     })
 }
@@ -4661,6 +4655,28 @@ pub(crate) fn moderated_notif_text(
     }
 }
 
+/// 通知から開く投稿の抜粋(いいね・リポスト通知で「どの投稿だったか」を出すため)。
+fn notification_post_preview(
+    d: &AppData,
+    foreign: &std::collections::VecDeque<CachedPost>,
+    key: &str,
+) -> String {
+    let Some(p) = find_cached(d, foreign, key) else {
+        return String::new();
+    };
+    let body = p.body.trim();
+    if !body.is_empty() {
+        return body.chars().take(140).collect();
+    }
+    if !atts_of(&p.refs).is_empty() {
+        return "画像の投稿".to_string();
+    }
+    if p.poll.is_some() {
+        return "投票の投稿".to_string();
+    }
+    String::new()
+}
+
 #[derive(Serialize)]
 pub struct NotifInfo {
     pub id: String,
@@ -4670,13 +4686,19 @@ pub struct NotifInfo {
     pub actor_avatar: String,
     pub post_key: String,
     pub text: String,
+    /// いいね・リポスト通知の対象投稿の抜粋(手元のキャッシュにある場合)。
+    pub post_preview: String,
     pub at: u64,
     pub unread: bool,
 }
 
 #[tauri::command(async)]
 pub fn list_notifications(state: tauri::State<AppState>) -> Result<Vec<NotifInfo>, String> {
-    let self_hex = with_client(&state, |c| Ok(hex_encode(&c.account().account_id())))?;
+    list_notifications_core(&state)
+}
+
+pub(crate) fn list_notifications_core(state: &AppState) -> Result<Vec<NotifInfo>, String> {
+    let self_hex = with_client(state, |c| Ok(hex_encode(&c.account().account_id())))?;
     let d = state.app_data.lock().map_err(|_| "lock poisoned")?;
     let foreign = state.foreign_posts.lock().map_err(|_| "lock poisoned")?;
     let mut out: Vec<NotifInfo> = d
@@ -4695,6 +4717,11 @@ pub fn list_notifications(state: tauri::State<AppState>) -> Result<Vec<NotifInfo
             {
                 name = n.text.clone();
             }
+            let post_preview = if matches!(n.kind.as_str(), "like" | "repost") {
+                notification_post_preview(&d, &foreign, &n.post_key)
+            } else {
+                String::new()
+            };
             NotifInfo {
                 id: n.id.clone(),
                 kind: n.kind.clone(),
@@ -4703,6 +4730,7 @@ pub fn list_notifications(state: tauri::State<AppState>) -> Result<Vec<NotifInfo
                 actor_avatar: avatar,
                 post_key: n.post_key.clone(),
                 text: moderated_notif_text(&d, &foreign, n),
+                post_preview,
                 at: n.at,
                 unread: n.at > d.notif_seen_at,
             }
@@ -5277,14 +5305,14 @@ fn recent_page_core(
             }
         }
     }
-    // 連絡先でない投稿者、または表示名が未取得の連絡先のプロフィール(ルート鍵で検証・バッチ取得)。
+    // 連絡先でない投稿者、または表示名・アイコンが未取得の連絡先のプロフィール(ルート鍵で検証・バッチ取得)。
     let contacts_with_name: HashSet<String> = state
         .app_data
         .lock()
         .map(|d| {
             d.contacts
                 .iter()
-                .filter(|c| !c.display_name.is_empty())
+                .filter(|c| !c.display_name.is_empty() && !c.avatar.is_empty())
                 .map(|c| c.account_hex.clone())
                 .collect()
         })

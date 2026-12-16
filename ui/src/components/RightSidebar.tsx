@@ -2,6 +2,7 @@ import React from "react";
 import { useNavigate } from "react-router-dom";
 import { Icon } from "./Icon";
 import { Avatar } from "./Avatar";
+import { OperatorBadge } from "./OperatorBadge";
 import { followAccount, isInviteLink, listContacts, suggestAccounts, type ContactInfo, type UserHit } from "../backend";
 import { friendlyError, logFailure } from "../format";
 import { shortId, useUiStore } from "../store";
@@ -113,7 +114,10 @@ export function RightSidebar() {
               >
                 <Avatar name={u.name} seed={u.account} avatarRef={u.avatar} size={40} />
                 <div style={{ flex: 1, minWidth: 0 }}>
-                  <div className="truncate" style={{ fontWeight: 700, fontSize: 15 }}>{u.name}</div>
+                  <div style={{ display: "flex", alignItems: "center", gap: 5, minWidth: 0 }}>
+                    <span className="truncate" style={{ fontWeight: 700, fontSize: 15 }}>{u.name}</span>
+                    <OperatorBadge account={u.account} iconSize={13} fontSize={10} />
+                  </div>
                   <div className="truncate" style={{ color: "var(--text-secondary)", fontSize: 15 }}>@{shortId(u.account)}</div>
                 </div>
               </button>
@@ -155,6 +159,7 @@ export function RightSidebar() {
                       <Icon name="verified" size={16} />
                     </span>
                   )}
+                  <OperatorBadge account={c.account} iconSize={13} fontSize={10} />
                 </div>
                 <div className="truncate" style={{ color: "var(--text-secondary)", fontSize: 15 }}>
                   @{shortId(c.account)}

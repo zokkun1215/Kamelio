@@ -18,6 +18,7 @@ import {
   linkJoinPoll,
   linkJoinStart,
   restoreAccount,
+  importVaultBackup,
   updateProfile,
   type LinkStatus,
 } from "../backend";
@@ -143,8 +144,33 @@ export function OnboardingScreen() {
   const [verifyInput, setVerifyInput] = React.useState<Record<number, string>>({});
   const [error, setError] = React.useState("");
   const [busy, setBusy] = React.useState(false);
+  // Web 版: 設定画面で保存した暗号化 Vault バックアップからの復元。
+  const [backupFile, setBackupFile] = React.useState<File | null>(null);
+  const [backupPassword, setBackupPassword] = React.useState("");
+  const [backupBusy, setBackupBusy] = React.useState(false);
+  const [backupError, setBackupError] = React.useState("");
+  const backupFileRef = React.useRef<HTMLInputElement>(null);
 
   const words = React.useMemo(() => phrase.split(/\s+/).filter(Boolean), [phrase]);
+
+  const restoreFromBackup = async () => {
+    if (!backupFile || !backupPassword || backupBusy) return;
+    if (backupFile.size < 12 || backupFile.size > 24 * 1024 * 1024) {
+      setBackupError("バックアップファイルの大きさが正しくありません（最大 24 MB）");
+      return;
+    }
+    setBackupBusy(true);
+    setBackupError("");
+    try {
+      const bytes = new Uint8Array(await backupFile.arrayBuffer());
+      await importVaultBackup(bytes, backupPassword);
+      setBackupPassword("");
+      window.location.reload();
+    } catch (e) {
+      setBackupError(friendlyError(e, "バックアップを復元できませんでした"));
+      setBackupBusy(false);
+    }
+  };
 
   // リカバリーフレーズの txt エクスポート(作成中のこの画面でのみ可能)。
   // Tauri では保存ダイアログで場所を選び、ホストが pending の正本から書き出す。
@@ -187,6 +213,9 @@ export function OnboardingScreen() {
       setWritten(false);
       setExportState("idle");
       setExportError("");
+      setBackupFile(null);
+      setBackupPassword("");
+      setBackupError("");
       // ホスト側に残っている作成途中のアカウント・リンクの手続きも破棄する。
       linkReqIdRef.current += 1;
       setBusy(false);
@@ -393,12 +422,12 @@ export function OnboardingScreen() {
   return (
     <div
       style={{
-        minHeight: "100vh",
+        minHeight: "100dvh",
         display: "flex",
         alignItems: "center",
         justifyContent: "center",
         background: "var(--black)",
-        padding: 24,
+        padding: "calc(24px + env(safe-area-inset-top, 0px)) 24px calc(24px + env(safe-area-inset-bottom, 0px))",
       }}
     >
       <div style={{ width: "100%", maxWidth: 480 }}>
@@ -455,6 +484,72 @@ export function OnboardingScreen() {
                 </div>
               )}
             </div>
+            {runtime() === "web" && (
+              <div
+                style={{
+                  marginTop: 20,
+                  padding: 12,
+                  borderRadius: 12,
+                  border: "1px solid var(--border)",
+                  textAlign: "left",
+                }}
+              >
+                <div style={{ fontWeight: 700, fontSize: 13, marginBottom: 4 }}>
+                  バックアップファイルから復元（ブラウザ版）
+                </div>
+                <p style={{ fontSize: 12, color: "var(--text-secondary)", margin: "0 0 8px", lineHeight: "17px" }}>
+                  設定画面で保存した暗号化バックアップ（.bin）から、アカウントとデータを復元します。
+                </p>
+                <input
+                  ref={backupFileRef}
+                  type="file"
+                  accept=".bin,application/octet-stream"
+                  style={{ display: "none" }}
+                  onChange={(e) => {
+                    const f = e.target.files?.[0] ?? null;
+                    setBackupFile(f);
+                    setBackupError("");
+                    e.target.value = "";
+                  }}
+                />
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+                  <Button
+                    variant="secondary"
+                    style={{ height: 36, fontSize: 13 }}
+                    disabled={backupBusy}
+                    onClick={() => backupFileRef.current?.click()}
+                  >
+                    {backupFile ? `${backupFile.name} (${Math.max(1, Math.round(backupFile.size / 1024))} KB)` : "バックアップファイルを選択"}
+                  </Button>
+                </div>
+                <div style={{ display: "flex", gap: 8, marginTop: 8, flexWrap: "wrap" }}>
+                  <input
+                    className="text-input"
+                    type="password"
+                    aria-label="バックアップのパスワード"
+                    placeholder="パスワード"
+                    autoComplete="current-password"
+                    value={backupPassword}
+                    disabled={backupBusy}
+                    onChange={(e) => setBackupPassword(e.target.value)}
+                    style={{ flex: "1 1 140px", minWidth: 0, fontSize: 14 }}
+                  />
+                  <Button
+                    variant="secondary"
+                    style={{ height: 36, fontSize: 13 }}
+                    disabled={backupBusy || !backupFile || !backupPassword}
+                    onClick={() => void restoreFromBackup()}
+                  >
+                    {backupBusy ? "復元中…" : "復元"}
+                  </Button>
+                </div>
+                {backupError && (
+                  <div role="alert" style={{ color: "var(--red)", fontSize: 12, marginTop: 6 }}>
+                    {backupError}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         )}
 

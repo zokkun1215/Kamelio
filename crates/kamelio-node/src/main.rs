@@ -5,7 +5,7 @@
 //!   --advertise host:port  ピアに告知する自分の公開アドレス
 //!   --operator hex64       ノード運営者のアカウント ID(64 桁 16 進、任意)。
 //!                          /kamelio-node.json に載せ、運営者プロフィールの
-//!                          operator_node と一致したときバッジが付く
+//!                          operator_nodes と --advertise が一致したときバッジが付く
 //!   --gossip-interval sec  ゴシップ間隔(既定 300 秒)
 //!   --register-pow bits    新規メールボックス登録に計算証明を要求する(§23.5)。
 //!                          推奨 20(デスクトップで 1 秒未満)。既定 0 = 要求しない
@@ -341,6 +341,12 @@ fn main() {
             );
             std::process::exit(2);
         }
+    }
+    if http.operator.is_some() && advertise.is_none() {
+        eprintln!(
+            "kamelio-node: warning: --operator is set without --advertise; \
+             clients require both operator and advertise in /kamelio-node.json to verify the badge"
+        );
     }
     eprintln!("kamelio-node: listening on {listen}");
     eprintln!("kamelio-node: v1 clearnet TCP transport (onion/Tor support was removed)");

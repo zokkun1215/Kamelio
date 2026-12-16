@@ -634,8 +634,8 @@ pub struct AppData {
     pub publish_following: bool,
     /// フォロワー一覧をプロフィール拡張(PROFILE_EXT)で公開するか(既定でオフ・プライバシー保護)。
     pub publish_followers: bool,
-    /// このアカウントが運営している公開ノードのアドレス(任意・空 = 未設定)。
-    pub operator_node: String,
+    /// このアカウントが運営している公開ノードのアドレス一覧(任意・空 = 未設定)。
+    pub operator_nodes: Vec<String>,
     /// 既読水位を送るか(既定でオン。オフでも受信水位の記録は行う)。
     pub read_receipts: bool,
     /// OS レベルの通知を出すか(既定でオン)。
@@ -826,7 +826,7 @@ impl AppData {
             dm_open: true,
             publish_following: true,
             publish_followers: true,
-            operator_node: String::new(),
+            operator_nodes: Vec::new(),
             read_receipts: true,
             notify_os: true,
             notify_body: true,
@@ -880,6 +880,8 @@ pub struct OsNotification {
     pub title: String,
     pub body: String,
     pub at: u64,
+    /// 通知クリック時に開くアプリ内パス(HashRouter のパス。例: `/post/<key>`)。
+    pub path: String,
 }
 
 /// 通知の保持上限。
@@ -1510,6 +1512,8 @@ pub(crate) fn poll_from_cbor(v: &kamelio_cbor::Value, created_at: u64) -> Option
 /// (端末リンク転送の共有秘密を含むため)。
 pub fn app_data_to_cbor(d: &AppData) -> zeroize::Zeroizing<Vec<u8>> {
     use kamelio_cbor::Value;
+    let operator_nodes = sanitize_operator_nodes(&d.operator_nodes);
+    let operator_legacy = operator_nodes.first().cloned().unwrap_or_default();
     let nodes = Value::Array(d.nodes.iter().map(|n| Value::text(n.clone())).collect());
     let contacts = Value::Array(
         d.contacts
@@ -1960,9 +1964,10 @@ pub fn app_data_to_cbor(d: &AppData) -> zeroize::Zeroizing<Vec<u8>> {
         ("pfr", Value::Uint(d.publish_followers as u64)),
         ("pf2g", Value::Uint(d.publish_following as u64)),
         ("pf2r", Value::Uint(d.publish_followers as u64)),
+        ("opnode", Value::text(operator_legacy)),
         (
-            "opnode",
-            Value::text(normalize_operator_node(&d.operator_node).unwrap_or_default()),
+            "opnodes",
+            Value::Array(operator_nodes.iter().map(|n| Value::text(n.clone())).collect()),
         ),
         ("rr", Value::Uint(d.read_receipts as u64)),
         ("nos", Value::Uint(d.notify_os as u64)),
@@ -2522,10 +2527,19 @@ pub fn app_data_from_cbor(bytes: &[u8]) -> AppData {
     // 新キー pf2g/pf2r はこのバージョン以降の明示的な状態として扱う。
     out.publish_following = v.get_uint("pf2g").unwrap_or(1) != 0;
     out.publish_followers = v.get_uint("pf2r").unwrap_or(1) != 0;
-    out.operator_node = v
-        .get_text("opnode")
-        .and_then(|s| normalize_operator_node(s).ok())
-        .unwrap_or_default();
+    out.operator_nodes = if let Some(Value::Array(items)) = v.get("opnodes") {
+        let raw: Vec<String> = items
+            .iter()
+            .filter_map(|x| x.as_text().map(str::to_string))
+            .collect();
+        sanitize_operator_nodes(&raw)
+    } else {
+        v.get_text("opnode")
+            .and_then(|s| normalize_operator_node(s).ok())
+            .filter(|s| !s.is_empty())
+            .map(|s| vec![s])
+            .unwrap_or_default()
+    };
     out.read_receipts = v.get_uint("rr").unwrap_or(1) != 0;
     out.notify_os = v.get_uint("nos").unwrap_or(1) != 0;
     out.notify_body = v.get_uint("nbd").unwrap_or(1) != 0;
@@ -3091,6 +3105,52 @@ pub fn set_comm_mode(mode: String, state: tauri::State<AppState>) -> Result<(), 
     persist_vault(&state)
 }
 
+/// 運営者検証キャッシュの有効期間(秒)。
+pub(crate) const OPERATOR_CACHE_TTL_SECS: u64 = 10 * 60;
+const OPERATOR_CACHE_MAX: usize = 512;
+const OPERATOR_BATCH_MAX_ACCOUNTS: usize = 64;
+#[cfg(target_arch = "wasm32")]
+const OPERATOR_BATCH_MAX_CHECKS: usize = 4;
+#[cfg(not(target_arch = "wasm32"))]
+const OPERATOR_BATCH_MAX_CHECKS: usize = 16;
+
+#[derive(Clone, Serialize, Default)]
+pub struct OperatorNodeStatus {
+    pub address: String,
+    pub verified: bool,
+    /// `/kamelio-node.json` に到達できたか。
+    pub reachable: bool,
+    pub latency_ms: Option<u64>,
+    pub verified_at: u64,
+    /// ノードが告知しているアドレス(不一致の確認用)。
+    pub advertise: Option<String>,
+    /// `/kamelio-node.json` の `operator`(64 桁 16 進、未設定なら None)。
+    pub operator: Option<String>,
+    /// ノードの `operator` がこのアカウントと一致するか。
+    pub operator_matches: bool,
+    /// ノードの `advertise` が登録アドレスと一致するか。
+    pub advertise_matches: bool,
+}
+
+#[derive(Clone, Serialize, Default)]
+pub struct OperatorAccountStatus {
+    pub account: String,
+    pub verified: bool,
+    pub nodes: Vec<OperatorNodeStatus>,
+    pub checked_at: u64,
+}
+
+#[derive(Clone, Serialize)]
+pub struct OperatorDirectoryEntry {
+    pub account: String,
+    pub name: String,
+    pub avatar: String,
+    pub address: String,
+    pub latency_ms: Option<u64>,
+    pub verified_at: u64,
+    pub connected: bool,
+}
+
 /// 公開ノードのアドレス(グローバル IP:ポート)を検査し、標準形へ正規化する。
 /// 空文字は未設定として許す。プロフィール拡張・ノード追加・接続検証で同じ規則を使う。
 pub(crate) fn normalize_operator_node(addr: &str) -> Result<String, String> {
@@ -3117,33 +3177,526 @@ pub(crate) fn normalize_operator_node(addr: &str) -> Result<String, String> {
     Ok(canonical)
 }
 
-/// 自分が運営している公開ノードのアドレスを取得する(未設定なら空文字)。
+/// 複数の運営ノードアドレスを検査・正規化する(空は無視、重複除去、上限あり)。
+pub(crate) fn normalize_operator_nodes(addrs: &[String]) -> Result<Vec<String>, String> {
+    let mut out: Vec<String> = Vec::new();
+    for addr in addrs {
+        let normalized = normalize_operator_node(addr)?;
+        if normalized.is_empty() {
+            continue;
+        }
+        if !out.contains(&normalized) {
+            out.push(normalized);
+        }
+    }
+    if out.len() > kamelio_core::objects::PROFILE_EXT_MAX_OPERATOR_NODES {
+        return Err(format!(
+            "登録できる運営ノードは最大 {} 件です",
+            kamelio_core::objects::PROFILE_EXT_MAX_OPERATOR_NODES
+        ));
+    }
+    Ok(out)
+}
+
+/// 相手由来のアドレス一覧から妥当なものだけを取り出す(不正は黙って捨てる)。
+pub(crate) fn sanitize_operator_nodes(addrs: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for addr in addrs {
+        if let Ok(normalized) = normalize_operator_node(addr) {
+            if !normalized.is_empty() && !out.contains(&normalized) {
+                out.push(normalized);
+                if out.len() >= kamelio_core::objects::PROFILE_EXT_MAX_OPERATOR_NODES {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// ノードの告知内容が「このアカウントの運営」と「プロフィールに登録したアドレス」に一致するか。
+pub(crate) fn node_info_matches_operator(
+    addr: &str,
+    account_hex: &str,
+    info: &kamelio_net::http::NodeInfo,
+) -> bool {
+    let Ok(normalized) = normalize_operator_node(addr) else {
+        return false;
+    };
+    let Ok(sock) = normalized.parse::<std::net::SocketAddr>() else {
+        return false;
+    };
+    let Some(op) = info.operator.as_deref() else {
+        return false;
+    };
+    if !op.eq_ignore_ascii_case(account_hex) {
+        return false;
+    }
+    let Some(advertise) = info.advertise.as_deref() else {
+        return false;
+    };
+    let Ok(adv) = normalize_operator_node(advertise) else {
+        return false;
+    };
+    adv.parse::<std::net::SocketAddr>().ok() == Some(sock)
+}
+
+fn check_operator_node(addr: &str, account_hex: &str) -> OperatorNodeStatus {
+    let canonical = normalize_operator_node(addr).unwrap_or_default();
+    if canonical.is_empty() {
+        return OperatorNodeStatus {
+            address: addr.to_string(),
+            ..Default::default()
+        };
+    }
+    let started = crate::platform::monotonic_ms();
+    let info = crate::platform::fetch_node_info(&canonical);
+    let elapsed = crate::platform::monotonic_ms().saturating_sub(started);
+    let reachable = info.is_some();
+    let operator = info.as_ref().and_then(|i| i.operator.clone());
+    let advertise = info.as_ref().and_then(|i| i.advertise.clone());
+    let operator_matches = operator
+        .as_deref()
+        .is_some_and(|op| op.eq_ignore_ascii_case(account_hex));
+    let advertise_matches = advertise
+        .as_deref()
+        .and_then(|a| normalize_operator_node(a).ok())
+        .filter(|a| !a.is_empty())
+        == normalize_operator_node(&canonical).ok().filter(|a| !a.is_empty());
+    let verified = info
+        .as_ref()
+        .is_some_and(|i| node_info_matches_operator(&canonical, account_hex, i));
+    OperatorNodeStatus {
+        address: canonical,
+        verified,
+        reachable,
+        latency_ms: reachable.then_some(elapsed),
+        verified_at: if verified { now() } else { 0 },
+        advertise,
+        operator,
+        operator_matches,
+        advertise_matches,
+    }
+}
+
+fn cache_operator_status(state: &AppState, status: OperatorAccountStatus) {
+    let Ok(mut cache) = state.operator_cache.lock() else {
+        return;
+    };
+    if cache.len() >= OPERATOR_CACHE_MAX && !cache.contains_key(&status.account) {
+        if let Some(oldest) = cache
+            .iter()
+            .min_by_key(|(_, s)| s.checked_at)
+            .map(|(k, _)| k.clone())
+        {
+            cache.remove(&oldest);
+        }
+    }
+    cache.insert(status.account.clone(), status);
+}
+
+/// アカウントの運営者検証キャッシュを無効化する(自分のプロフィールを更新したとき)。
+pub(crate) fn invalidate_operator_cache(state: &AppState, account_hex: &str) {
+    if let Ok(mut cache) = state.operator_cache.lock() {
+        cache.remove(&account_hex.to_ascii_lowercase());
+    }
+}
+
+/// 一時的な到達失敗(タイムアウト等)の短い負キャッシュ TTL。
+const OPERATOR_UNREACHABLE_TTL_SECS: u64 = 120;
+/// ブラウザ版(シングルスレッド同期 XHR)での 1 回の検証あたり時間上限(ms)。
+#[cfg(target_arch = "wasm32")]
+const WASM_OPERATOR_CHECK_BUDGET_MS: u64 = 4_000;
+
+fn operator_checked_at_for(verified: bool, checks: &[OperatorNodeStatus]) -> u64 {
+    let ts = now();
+    if !verified && checks.iter().any(|n| !n.reachable) {
+        ts.saturating_sub(OPERATOR_CACHE_TTL_SECS.saturating_sub(OPERATOR_UNREACHABLE_TTL_SECS))
+    } else {
+        ts
+    }
+}
+
+fn check_operator_nodes_batch(tasks: &[(String, String)]) -> Vec<OperatorNodeStatus> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let started = crate::platform::monotonic_ms();
+        let mut out = Vec::with_capacity(tasks.len());
+        for (acc, addr) in tasks {
+            if crate::platform::monotonic_ms().saturating_sub(started)
+                >= WASM_OPERATOR_CHECK_BUDGET_MS
+            {
+                let canonical = normalize_operator_node(addr).unwrap_or_else(|_| addr.clone());
+                out.push(OperatorNodeStatus {
+                    address: canonical,
+                    ..Default::default()
+                });
+                continue;
+            }
+            out.push(check_operator_node(addr, acc));
+        }
+        out
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        nodes::par_map(tasks, |(acc, addr)| check_operator_node(addr, acc))
+    }
+}
+
+/// 既に取得したプロフィール拡張の宣言ノードを使って検証する(キャッシュが同じノードなら再利用)。
+pub(crate) fn verify_declared_operator_nodes(
+    state: &AppState,
+    account_hex: &str,
+    addrs: &[String],
+) -> OperatorAccountStatus {
+    let account_hex = account_hex.to_ascii_lowercase();
+    let normalized = sanitize_operator_nodes(addrs);
+    let now_ts = now();
+    if let Ok(cache) = state.operator_cache.lock() {
+        if let Some(st) = cache.get(&account_hex) {
+            let cached_addrs: Vec<String> = st.nodes.iter().map(|n| n.address.clone()).collect();
+            if st.checked_at > 0
+                && now_ts.saturating_sub(st.checked_at) < OPERATOR_CACHE_TTL_SECS
+                && cached_addrs == normalized
+            {
+                return st.clone();
+            }
+        }
+    }
+    if normalized.is_empty() {
+        let status = OperatorAccountStatus {
+            account: account_hex,
+            verified: false,
+            nodes: Vec::new(),
+            checked_at: now(),
+        };
+        cache_operator_status(state, status.clone());
+        return status;
+    }
+    let tasks: Vec<(String, String)> = normalized
+        .iter()
+        .map(|addr| (account_hex.clone(), addr.clone()))
+        .collect();
+    let checks = check_operator_nodes_batch(&tasks);
+    let verified = checks.iter().any(|n| n.verified);
+    let checked_at = operator_checked_at_for(verified, &checks);
+    let status = OperatorAccountStatus {
+        account: account_hex,
+        verified,
+        nodes: checks,
+        checked_at,
+    };
+    cache_operator_status(state, status.clone());
+    status
+}
+
+/// 複数アカウントの運営者状態を解決する(プロフィール拡張をバッチ取得し、ノードを確認する)。
+pub(crate) fn resolve_operator_accounts(
+    state: &AppState,
+    accounts: &[String],
+    force: bool,
+) -> Vec<OperatorAccountStatus> {
+    let now_ts = now();
+    let mut requested: Vec<String> = Vec::new();
+    for a in accounts {
+        let a = a.trim().to_ascii_lowercase();
+        if hex_to_account(&a).is_some() && !requested.contains(&a) {
+            requested.push(a);
+            if requested.len() >= OPERATOR_BATCH_MAX_ACCOUNTS {
+                break;
+            }
+        }
+    }
+    if requested.is_empty() {
+        return Vec::new();
+    }
+    let mut out: Vec<Option<OperatorAccountStatus>> = vec![None; requested.len()];
+    let mut missing: Vec<usize> = Vec::new();
+    if let Ok(cache) = state.operator_cache.lock() {
+        for (i, account) in requested.iter().enumerate() {
+            if !force {
+                if let Some(st) = cache.get(account) {
+                    if st.checked_at > 0
+                        && now_ts.saturating_sub(st.checked_at) < OPERATOR_CACHE_TTL_SECS
+                    {
+                        out[i] = Some(st.clone());
+                        continue;
+                    }
+                }
+            }
+            missing.push(i);
+        }
+    } else {
+        missing.extend(0..requested.len());
+    }
+    if missing.is_empty() {
+        return out.into_iter().map(|s| s.unwrap_or_default()).collect();
+    }
+    for &i in &missing {
+        out[i] = Some(OperatorAccountStatus {
+            account: requested[i].clone(),
+            ..Default::default()
+        });
+    }
+    let own = own_node_addrs(state);
+    let search_list = state
+        .app_data
+        .lock()
+        .map(|d| search_nodes(&d, &own))
+        .unwrap_or_default();
+    if search_list.is_empty() {
+        return out.into_iter().map(|s| s.unwrap_or_default()).collect();
+    }
+    let mut conns = NodeConns::new(state, &search_list);
+    let mut idx_acc: Vec<(usize, AccountId)> = Vec::new();
+    let mut acc_ids: Vec<AccountId> = Vec::new();
+    for &i in &missing {
+        if let Some(acc) = hex_to_account(&requested[i]) {
+            acc_ids.push(acc);
+            idx_acc.push((i, acc));
+        }
+    }
+    let roots = timeline::fetch_root_keys_batch(state, &mut conns, &acc_ids);
+    let keys: Vec<Vec<u8>> = acc_ids.iter().map(|a| a.to_vec()).collect();
+    let (profiles, incomplete) = conns.fetch_objects_verified(
+        kamelio_net::protocol::objkind::PROFILE_EXT,
+        &keys,
+        &|key, bytes| {
+            let account = <[u8; 32]>::try_from(key).ok()?;
+            let root_vk = roots.get(&account)?;
+            let signed: kamelio_core::objects::SignedObject<kamelio_core::objects::ProfileExt> =
+                kamelio_core::objects::SignedObject::decode_envelope(bytes).ok()?;
+            signed.verify(root_vk).ok()?;
+            if signed.payload.account != account {
+                return None;
+            }
+            Some(signed.payload)
+        },
+    );
+    let mut pending: Vec<(usize, String, Vec<String>)> = Vec::new();
+    for (i, account) in idx_acc {
+        let account_hex = &requested[i];
+        match profiles.get(account.as_slice()) {
+            Some(ext) => {
+                let list = sanitize_operator_nodes(&ext.operator_nodes);
+                if list.is_empty() {
+                    let status = OperatorAccountStatus {
+                        account: account_hex.clone(),
+                        verified: false,
+                        nodes: Vec::new(),
+                        checked_at: now(),
+                    };
+                    cache_operator_status(state, status.clone());
+                    out[i] = Some(status);
+                } else {
+                    pending.push((i, account_hex.clone(), list));
+                }
+            }
+            None => {
+                if !incomplete && roots.contains_key(&account) {
+                    // ノードがすべて応答し、プロフィール拡張が無いことを確かめられた。
+                    let status = OperatorAccountStatus {
+                        account: account_hex.clone(),
+                        verified: false,
+                        nodes: Vec::new(),
+                        checked_at: now(),
+                    };
+                    cache_operator_status(state, status.clone());
+                    out[i] = Some(status);
+                } else if !incomplete {
+                    // ルート鍵がまだ公開されていない(または取得できなかった)。
+                    // 短期だけ負キャッシュして毎回の一斉照会を避ける。
+                    let status = OperatorAccountStatus {
+                        account: account_hex.clone(),
+                        verified: false,
+                        nodes: Vec::new(),
+                        checked_at: now().saturating_sub(OPERATOR_CACHE_TTL_SECS - 120),
+                    };
+                    cache_operator_status(state, status.clone());
+                    out[i] = Some(status);
+                }
+            }
+        }
+    }
+    let mut budget = OPERATOR_BATCH_MAX_CHECKS;
+    let mut chosen: Vec<(usize, String, Vec<String>)> = Vec::new();
+    for item in pending {
+        if item.2.len() <= budget {
+            budget -= item.2.len();
+            chosen.push(item);
+        }
+    }
+    let tasks: Vec<(String, String)> = chosen
+        .iter()
+        .flat_map(|(_, acc, list)| list.iter().map(move |addr| (acc.clone(), addr.clone())))
+        .collect();
+    let results = check_operator_nodes_batch(&tasks);
+    let mut pos = 0usize;
+    for (i, account_hex, list) in chosen {
+        let checks: Vec<OperatorNodeStatus> = results[pos..pos + list.len()].to_vec();
+        pos += list.len();
+        let verified = checks.iter().any(|n| n.verified);
+        let checked_at = operator_checked_at_for(verified, &checks);
+        let status = OperatorAccountStatus {
+            account: account_hex,
+            verified,
+            nodes: checks,
+            checked_at,
+        };
+        cache_operator_status(state, status.clone());
+        out[i] = Some(status);
+    }
+    out.into_iter().map(|s| s.unwrap_or_default()).collect()
+}
+
+/// 自分が運営している公開ノードのアドレス一覧を取得する。
+#[tauri::command]
+pub fn get_operator_nodes(state: tauri::State<AppState>) -> Vec<String> {
+    state
+        .app_data
+        .lock()
+        .map(|d| d.operator_nodes.clone())
+        .unwrap_or_default()
+}
+
+/// 旧クライアント互換: 先頭の 1 件を返す。
 #[tauri::command]
 pub fn get_operator_node(state: tauri::State<AppState>) -> String {
     state
         .app_data
         .lock()
-        .map(|d| d.operator_node.clone())
+        .map(|d| d.operator_nodes.first().cloned().unwrap_or_default())
         .unwrap_or_default()
 }
 
-/// 自分が運営している公開ノードのアドレスを設定・公開する(空文字で解除)。
-/// ノード側を `--operator <自分のアカウントID>` 付きで動かすと相互検証済みバッジが付く。
+fn publish_operator_nodes(
+    state: &AppState,
+    app: &tauri::AppHandle,
+    addrs: Vec<String>,
+) -> Result<Vec<String>, String> {
+    let normalized = normalize_operator_nodes(&addrs)?;
+    let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
+    extras::publish_profile_ext_with(
+        state,
+        Some(extras::ExtChange::OperatorNodes(normalized.clone())),
+        Some(app),
+        Some(gen),
+    )?;
+    if let Ok(self_hex) = with_client(state, |c| Ok(hex_encode(&c.account().account_id()))) {
+        invalidate_operator_cache(state, &self_hex);
+    }
+    Ok(normalized)
+}
+
+/// 自分が運営している公開ノードのアドレス一覧を設定・公開する(空配列で解除)。
+/// ノード側を `--operator <自分のアカウントID>` 付きで動かし、`--advertise` を
+/// 登録するアドレスと同じにすると相互検証済みバッジが付く。
+#[tauri::command(async)]
+pub fn set_operator_nodes(
+    addrs: Vec<String>,
+    app: tauri::AppHandle,
+    state: tauri::State<AppState>,
+) -> Result<Vec<String>, String> {
+    publish_operator_nodes(&state, &app, addrs)
+}
+
+/// 旧クライアント互換: 1 件だけ登録する。
 #[tauri::command(async)]
 pub fn set_operator_node(
     addr: String,
     app: tauri::AppHandle,
     state: tauri::State<AppState>,
 ) -> Result<String, String> {
-    let normalized = normalize_operator_node(&addr)?;
+    let saved = publish_operator_nodes(&state, &app, vec![addr])?;
+    Ok(saved.into_iter().next().unwrap_or_default())
+}
+
+/// 複数アカウントの運営者バッジ状態を解決する(タイムライン・検索・通知の名前横バッジ用)。
+#[tauri::command(async)]
+pub fn resolve_operator_badges(
+    accounts: Vec<String>,
+    force: bool,
+    state: tauri::State<AppState>,
+) -> Result<Vec<OperatorAccountStatus>, String> {
     let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
-    extras::publish_profile_ext_with(
-        &state,
-        Some(extras::ExtChange::OperatorNode(normalized.clone())),
-        Some(&app),
-        Some(gen),
-    )?;
-    Ok(normalized)
+    let out = resolve_operator_accounts(&state, &accounts, force);
+    if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
+        return Err(social::ACCOUNT_SWITCHED.into());
+    }
+    Ok(out)
+}
+
+/// このクライアントで稼働を確認できた運営ノードの一覧(連絡先・フォロワー・閲覧済みから)。
+/// 中央の一覧は持たず、各クライアントが確認できたものだけを返す。
+#[tauri::command(async)]
+pub fn list_operator_directory(
+    force: bool,
+    state: tauri::State<AppState>,
+) -> Result<Vec<OperatorDirectoryEntry>, String> {
+    let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
+    let self_hex = with_client(&state, |c| Ok(hex_encode(&c.account().account_id())))?;
+    let mut candidates: Vec<String> = vec![self_hex.clone()];
+    let manual_nodes: Vec<String>;
+    {
+        let d = state.app_data.lock().map_err(|_| "lock poisoned")?;
+        manual_nodes = d.nodes.clone();
+        if let Ok(cache) = state.operator_cache.lock() {
+            for (account, st) in cache.iter() {
+                if st.verified && !d.blocked.contains(account) && !candidates.contains(account) {
+                    candidates.push(account.clone());
+                    if candidates.len() >= 16 {
+                        break;
+                    }
+                }
+            }
+        }
+        for c in &d.contacts {
+            if !d.blocked.contains(&c.account_hex) && !candidates.contains(&c.account_hex) {
+                candidates.push(c.account_hex.clone());
+                if candidates.len() >= 52 {
+                    break;
+                }
+            }
+        }
+        for f in &d.followers {
+            if !d.blocked.contains(&f.account_hex) && !candidates.contains(&f.account_hex) {
+                candidates.push(f.account_hex.clone());
+                if candidates.len() >= OPERATOR_BATCH_MAX_ACCOUNTS {
+                    break;
+                }
+            }
+        }
+    }
+    let statuses = resolve_operator_accounts(&state, &candidates, force);
+    if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
+        return Err(social::ACCOUNT_SWITCHED.into());
+    }
+    let d = state.app_data.lock().map_err(|_| "lock poisoned")?;
+    let mut out: Vec<OperatorDirectoryEntry> = Vec::new();
+    for st in statuses.iter().filter(|s| s.verified) {
+        let (name, avatar, _) = social::identity_of(&d, &st.account, &self_hex);
+        for node in st.nodes.iter().filter(|n| n.verified) {
+            let connected = manual_nodes.iter().any(|n| {
+                n == &node.address
+                    || normalize_operator_node(n).ok().as_deref() == Some(node.address.as_str())
+            });
+            out.push(OperatorDirectoryEntry {
+                account: st.account.clone(),
+                name: name.clone(),
+                avatar: avatar.clone(),
+                address: node.address.clone(),
+                latency_ms: node.latency_ms,
+                verified_at: node.verified_at,
+                connected,
+            });
+        }
+    }
+    out.sort_by(|a, b| {
+        b.verified_at
+            .cmp(&a.verified_at)
+            .then_with(|| a.address.cmp(&b.address))
+    });
+    Ok(out)
 }
 
 /// 指定ノード(公開 clearnet IP:ポート)を自分の接続先ノード一覧へ 1 件追加し、
@@ -3211,6 +3764,92 @@ pub fn get_nodes(state: tauri::State<AppState>) -> Vec<String> {
         .lock()
         .map(|d| d.nodes.clone())
         .unwrap_or_default()
+}
+
+/// 接続診断に出すノード情報(応答速度・最終成否)。
+#[derive(Serialize, Default)]
+pub struct NodeDiagnostic {
+    pub addr: String,
+    pub manual: bool,
+    pub effective: bool,
+    pub rtt_ms: Option<u32>,
+    pub last_ok: u64,
+    pub last_fail: u64,
+    pub fails: u32,
+    pub hung: bool,
+}
+
+/// Web 版の接続診断と送信待ちの件数。
+#[derive(Serialize, Default)]
+pub struct ConnectionDiagnostics {
+    pub nodes: Vec<NodeDiagnostic>,
+    pub pending_posts: usize,
+    pub unsent_dms: usize,
+    pub pending_seed_groups: usize,
+    pub pending_link_transfers: usize,
+    pub pending_total: usize,
+    pub last_identity_publish: u64,
+    pub last_post_refresh: u64,
+}
+
+/// 接続中ノードの応答状況・未送信件数・最終公開時刻をまとめて返す(設定画面の診断用)。
+#[tauri::command]
+pub fn get_connection_diagnostics(state: tauri::State<AppState>) -> ConnectionDiagnostics {
+    let own = own_node_addrs(&state);
+    let Ok(d) = state.app_data.lock() else {
+        return ConnectionDiagnostics::default();
+    };
+    let effective = effective_nodes(&d, &own);
+    let manual = d.nodes.clone();
+    let mut addrs: Vec<String> = Vec::new();
+    for a in manual.iter().chain(effective.iter()) {
+        if !addrs.contains(a) {
+            addrs.push(a.clone());
+        }
+    }
+    for h in &d.node_health {
+        if !addrs.contains(&h.addr) {
+            addrs.push(h.addr.clone());
+        }
+    }
+    addrs.truncate(64);
+    let nodes_out = addrs
+        .into_iter()
+        .map(|addr| {
+            let h = nodes::health(&d, &addr);
+            NodeDiagnostic {
+                effective: effective.contains(&addr),
+                manual: manual.contains(&addr),
+                addr,
+                rtt_ms: h.and_then(|h| (h.rtt_ms > 0).then_some(h.rtt_ms)),
+                last_ok: h.map(|h| h.last_ok).unwrap_or(0),
+                last_fail: h.map(|h| h.last_fail).unwrap_or(0),
+                fails: h.map(|h| h.fails).unwrap_or(0),
+                hung: h.is_some_and(|h| h.hung),
+            }
+        })
+        .collect();
+    let pending_posts = d.pending_posts.len();
+    let unsent_dms = d
+        .messages
+        .iter()
+        .filter(|m| m.from_me && m.unsent)
+        .count();
+    let pending_seed_groups = d.pending_seed_groups.len();
+    let pending_link_transfers = d.pending_link_transfers.len();
+    ConnectionDiagnostics {
+        nodes: nodes_out,
+        pending_posts,
+        unsent_dms,
+        pending_seed_groups,
+        pending_link_transfers,
+        pending_total: pending_posts
+            + unsent_dms
+            + pending_seed_groups
+            + pending_link_transfers,
+        last_identity_publish: d.last_identity_publish,
+        last_post_refresh: d.last_post_refresh,
+    }
 }
 /// 自動発見したノード一覧(読み取り専用。手動 nodes とは別管理)。
 #[tauri::command]
@@ -5489,6 +6128,27 @@ pub fn get_group_messages(
 
 // --- OS 通知の受け渡し ---
 
+/// 通知クリック時の遷移先パスを決める(危険な文字を含む値は使わない)。
+fn notification_path(n: &Notif) -> String {
+    let hex64 = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
+    let safe_key = |s: &str| {
+        !s.is_empty()
+            && s.len() <= 200
+            && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.')
+    };
+    match n.kind.as_str() {
+        "like" | "reply" | "repost" | "quote" | "mention" if safe_key(&n.post_key) => {
+            format!("/post/{}", n.post_key)
+        }
+        "follow" if hex64(&n.actor_hex) => format!("/u/{}", n.actor_hex),
+        "dm" | "dm_disappear" if hex64(&n.actor_hex) => format!("/messages/{}", n.actor_hex),
+        "dm" | "dm_disappear" => "/messages".to_string(),
+        "group_message" | "group_invite" | "group_removed" => "/groups".to_string(),
+        "device_linked" | "device_revoked" => "/settings?tab=security".to_string(),
+        _ => "/notifications".to_string(),
+    }
+}
+
 /// アプリ内通知を OS 通知の表示用に組み立てる。本文を出すか・ミュートかは
 /// 通知を作った時点ではなく、実際に取り出す時点の設定で判断する。
 fn render_os_notification(d: &AppData, n: &Notif, self_hex: &str) -> OsNotification {
@@ -5547,6 +6207,7 @@ fn render_os_notification(d: &AppData, n: &Notif, self_hex: &str) -> OsNotificat
         title,
         body,
         at: n.at,
+        path: notification_path(n),
     }
 }
 
@@ -5656,6 +6317,7 @@ fn digest_os_notification(d: &AppData, items: &[Notif]) -> OsNotification {
         title: "新しい通知".to_string(),
         body,
         at: now(),
+        path: "/notifications".to_string(),
     }
 }
 
@@ -6394,6 +7056,20 @@ pub struct PollResult {
     /// 既読水位や消えるメッセージのタイマーが進んだ(履歴は増えないが、開いている
     /// 会話は読み直す)。
     pub read_receipts_advanced: bool,
+    /// 通知一覧の中身が変わった(新着通知・通知の更新・削除)。開いている通知画面は
+    /// ポーリングを待たずに読み直す。
+    pub notifications_changed: bool,
+}
+
+/// 通知一覧の変化を検出するための軽量な指紋。
+fn notif_fingerprint(d: &AppData) -> (usize, String, u64, u64) {
+    let last = d.notifications.last();
+    (
+        d.notifications.len(),
+        last.map(|n| n.id.clone()).unwrap_or_default(),
+        last.map(|n| n.at).unwrap_or(0),
+        d.notifications.iter().map(|n| n.at).max().unwrap_or(0),
+    )
 }
 
 /// 全ノードの自分のメールボックスを巡回し、新着を復号して記録する。
@@ -6430,6 +7106,7 @@ pub fn poll_messages(
 }
 
 pub(crate) fn poll_messages_core(state: &AppState) -> Result<PollResult, String> {
+    let notif_before = state.app_data.lock().ok().map(|d| notif_fingerprint(&d));
     let own = own_node_addrs(state);
     let nodes = state
         .app_data
@@ -6441,6 +7118,7 @@ pub(crate) fn poll_messages_core(state: &AppState) -> Result<PollResult, String>
             received: 0,
             errors: 0,
             read_receipts_advanced: false,
+            notifications_changed: false,
         });
     }
     let active_nodes = nodes;
@@ -6547,6 +7225,7 @@ pub(crate) fn poll_messages_core(state: &AppState) -> Result<PollResult, String>
                 received: 0,
                 errors: 0,
                 read_receipts_advanced: false,
+                notifications_changed: false,
             });
         }
         // フォローの通知(名乗ったアカウント, 送信端末の検証鍵)。ack の後で確かめる。
@@ -7308,6 +7987,7 @@ pub(crate) fn poll_messages_core(state: &AppState) -> Result<PollResult, String>
             received: new_count,
             errors: err_count,
             read_receipts_advanced,
+            notifications_changed: false,
         });
     }
 
@@ -7341,10 +8021,19 @@ pub(crate) fn poll_messages_core(state: &AppState) -> Result<PollResult, String>
     // 8. 間引き中に進んだ既読水位の trailing edge を送る。失敗しても受信結果は変えない。
     flush_pending_read_receipts(state);
 
+    let notifications_changed = same_session()
+        && notif_before.is_some_and(|before| {
+            state
+                .app_data
+                .lock()
+                .map(|d| notif_fingerprint(&d) != before)
+                .unwrap_or(false)
+        });
     Ok(PollResult {
         received: new_count,
         errors: err_count,
         read_receipts_advanced,
+        notifications_changed,
     })
 }
 
@@ -9922,13 +10611,120 @@ mod tests {
             );
         }
         let mut d = AppData::new();
-        d.operator_node = "[2606:4700:4700:0:0:0:0:1111]:9393".into();
+        d.operator_nodes = vec![
+            "[2606:4700:4700:0:0:0:0:1111]:9393".into(),
+            "8.8.8.8:9393".into(),
+        ];
         let back = app_data_from_cbor(&app_data_to_cbor(&d));
-        assert_eq!(back.operator_node, "[2606:4700:4700::1111]:9393");
-        // 不正な値は Vault に書かず、読み込みでも空へ落とす。
+        assert_eq!(
+            back.operator_nodes,
+            vec![
+                "[2606:4700:4700::1111]:9393".to_string(),
+                "8.8.8.8:9393".to_string()
+            ]
+        );
+        // 不正な値は Vault に書かず、読み込みでも落とす。
         let mut bad = AppData::new();
-        bad.operator_node = "127.0.0.1:9393".into();
+        bad.operator_nodes = vec!["127.0.0.1:9393".into(), "8.8.8.8:9393".into()];
         let back = app_data_from_cbor(&app_data_to_cbor(&bad));
-        assert_eq!(back.operator_node, "");
+        assert_eq!(back.operator_nodes, vec!["8.8.8.8:9393".to_string()]);
+        // 旧キー opnode のみの Vault も 1 件として読む。
+        let legacy = kamelio_cbor::Value::map(vec![
+            ("nodes", kamelio_cbor::Value::Array(Vec::new())),
+            ("opnode", kamelio_cbor::Value::text("8.8.8.8:9393".to_string())),
+        ]);
+        let legacy_bytes = kamelio_cbor::encode(&legacy).unwrap();
+        let parsed = app_data_from_cbor(&legacy_bytes);
+        assert_eq!(parsed.operator_nodes, vec!["8.8.8.8:9393".to_string()]);
+    }
+
+    #[test]
+    fn operator_verification_requires_operator_and_advertise_match() {
+        let acct = "ab".repeat(32);
+        let other = "cd".repeat(32);
+        let addr = "8.8.8.8:9393";
+        let info = |operator: Option<&str>, advertise: Option<&str>| kamelio_net::http::NodeInfo {
+            operator: operator.map(str::to_string),
+            advertise: advertise.map(str::to_string),
+        };
+        assert!(node_info_matches_operator(
+            addr,
+            &acct,
+            &info(Some(&acct), Some(addr))
+        ));
+        // advertise が無い・違うアドレスを指す場合は確認済みにしない。
+        assert!(!node_info_matches_operator(
+            addr,
+            &acct,
+            &info(Some(&acct), None)
+        ));
+        assert!(!node_info_matches_operator(
+            addr,
+            &acct,
+            &info(Some(&acct), Some("1.1.1.1:9393"))
+        ));
+        // 別アカウントの operator では確認済みにしない。
+        assert!(!node_info_matches_operator(
+            addr,
+            &acct,
+            &info(Some(&other), Some(addr))
+        ));
+        // IPv6 の標準形でも一致を判定する。
+        assert!(node_info_matches_operator(
+            "[2606:4700:4700:0:0:0:0:1111]:9393",
+            &acct,
+            &info(Some(&acct), Some("[2606:4700:4700::1111]:9393"))
+        ));
+        // 複数ノードは正規化・重複除去・上限 4 件。
+        assert_eq!(
+            normalize_operator_nodes(&[
+                " 8.8.8.8:9393 ".to_string(),
+                "8.8.8.8:9393".to_string(),
+                "1.1.1.1:9393".to_string()
+            ])
+            .unwrap(),
+            vec!["8.8.8.8:9393".to_string(), "1.1.1.1:9393".to_string()]
+        );
+        let too_many: Vec<String> = (0..5).map(|i| format!("8.8.8.{}:9393", i + 1)).collect();
+        assert!(normalize_operator_nodes(&too_many).is_err());
+    }
+
+    #[test]
+    fn os_notification_paths_are_safe() {
+        let notif = |kind: &str, actor: &str, post_key: &str| Notif {
+            id: format!("n-{kind}"),
+            kind: kind.to_string(),
+            actor_hex: actor.to_string(),
+            post_key: post_key.to_string(),
+            text: String::new(),
+            at: 1,
+            event_at: 1,
+        };
+        let actor = "ab".repeat(32);
+        assert_eq!(
+            notification_path(&notif("like", &actor, "aa.bb.1.cc")),
+            "/post/aa.bb.1.cc"
+        );
+        assert_eq!(
+            notification_path(&notif("like", &actor, "../../settings")),
+            "/notifications"
+        );
+        assert_eq!(
+            notification_path(&notif("dm", &actor, "")),
+            format!("/messages/{actor}")
+        );
+        assert_eq!(
+            notification_path(&notif("dm", "unknown:abc", "")),
+            "/messages"
+        );
+        assert_eq!(notification_path(&notif("group_message", "", "")), "/groups");
+        assert_eq!(
+            notification_path(&notif("device_linked", "", "")),
+            "/settings?tab=security"
+        );
+        assert_eq!(
+            notification_path(&notif("follow", &actor, "")),
+            format!("/u/{actor}")
+        );
     }
 }

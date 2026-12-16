@@ -1207,15 +1207,17 @@ pub struct ProfileExt {
     pub following: Option<Vec<crate::keys::AccountId>>,
     /// 公開するフォロワー一覧(`None` = 非公開、`Some([])` = 0 人で公開)。
     pub followers: Option<Vec<crate::keys::AccountId>>,
-    /// このアカウントが運営している公開ノードのアドレス(`IP:port`、空 = 未設定)。
-    /// ノード側の `/kamelio-node.json` の `operator` と相互一致したときだけ検証済みとして扱う。
-    pub operator_node: String,
+    /// このアカウントが運営している公開ノードのアドレス一覧(`IP:port`、空 = 未設定)。
+    /// ノード側の `/kamelio-node.json` の `operator` / `advertise` と相互一致したときだけ検証済みとして扱う。
+    pub operator_nodes: Vec<String>,
 }
 
 /// 拡張の文字列欄の上限(相手由来なので有界にする)。
 const PROFILE_EXT_MAX_TEXT: usize = 1024;
 /// 運営ノードのアドレス欄の上限(`IP:port` として十分な長さ)。
 const PROFILE_EXT_MAX_OPERATOR_NODE: usize = 64;
+/// 1 アカウントに登録できる運営ノードの上限。
+pub const PROFILE_EXT_MAX_OPERATOR_NODES: usize = 4;
 /// 公開するフォロー・フォロワー一覧の上限件数(512 × 32B = 16 KiB/一覧)。
 pub const PROFILE_EXT_MAX_FOLLOW_ENTRIES: usize = 512;
 
@@ -1279,11 +1281,29 @@ impl SignedPayload for ProfileExt {
                 ),
             ));
         }
-        if !self.operator_node.is_empty() {
-            if self.operator_node.len() > PROFILE_EXT_MAX_OPERATOR_NODE {
-                return Err(CoreError::MalformedObject("profile ext operator_node limit"));
+        if !self.operator_nodes.is_empty() {
+            if self.operator_nodes.len() > PROFILE_EXT_MAX_OPERATOR_NODES {
+                return Err(CoreError::MalformedObject("profile ext operator nodes limit"));
             }
-            entries.push(("operator_node", Value::text(self.operator_node.clone())));
+            for node in &self.operator_nodes {
+                if node.is_empty() || node.len() > PROFILE_EXT_MAX_OPERATOR_NODE {
+                    return Err(CoreError::MalformedObject("profile ext operator_node limit"));
+                }
+            }
+            // 旧クライアント向けに先頭を旧フィールドにも載せ、新クライアントは配列を読む。
+            entries.push((
+                "operator_node",
+                Value::text(self.operator_nodes[0].clone()),
+            ));
+            entries.push((
+                "operator_nodes",
+                Value::Array(
+                    self.operator_nodes
+                        .iter()
+                        .map(|n| Value::text(n.clone()))
+                        .collect(),
+                ),
+            ));
         }
         Ok(Value::map(entries))
     }
@@ -1299,6 +1319,39 @@ impl SignedPayload for ProfileExt {
                 Some(_) => Err(err()),
             }
         };
+        let operator_nodes = if let Some(val) = v.get("operator_nodes") {
+            let arr = val
+                .as_array()
+                .ok_or(CoreError::MalformedObject("profile ext operator_nodes"))?;
+            if arr.len() > PROFILE_EXT_MAX_OPERATOR_NODES {
+                return Err(CoreError::MalformedObject("profile ext operator_nodes limit"));
+            }
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let t = item
+                    .as_text()
+                    .ok_or(CoreError::MalformedObject("profile ext operator_nodes"))?;
+                if t.is_empty() || t.len() > PROFILE_EXT_MAX_OPERATOR_NODE {
+                    return Err(CoreError::MalformedObject("profile ext operator_node limit"));
+                }
+                out.push(t.to_string());
+            }
+            out
+        } else {
+            match v.get("operator_node") {
+                None => Vec::new(),
+                Some(Value::Text(t)) if t.is_empty() => Vec::new(),
+                Some(Value::Text(t)) if t.len() <= PROFILE_EXT_MAX_OPERATOR_NODE => {
+                    vec![t.clone()]
+                }
+                Some(Value::Text(_)) => {
+                    return Err(CoreError::MalformedObject("profile ext operator_node limit"));
+                }
+                Some(_) => {
+                    return Err(CoreError::MalformedObject("profile ext operator_node"));
+                }
+            }
+        };
         Ok(ProfileExt {
             account,
             version: v.get_uint("version").ok_or_else(err)?,
@@ -1307,11 +1360,7 @@ impl SignedPayload for ProfileExt {
             pinned: text("pinned")?,
             following: decode_account_id_list(v, "following")?,
             followers: decode_account_id_list(v, "followers")?,
-            operator_node: match v.get_text("operator_node") {
-                None => String::new(),
-                Some(t) if t.len() <= PROFILE_EXT_MAX_OPERATOR_NODE => t.to_string(),
-                Some(_) => return Err(CoreError::MalformedObject("profile ext operator_node limit")),
-            },
+            operator_nodes,
         })
     }
 
@@ -2067,7 +2116,10 @@ mod tests {
             pinned: String::new(),
             following: Some(vec![[2u8; 32], [3u8; 32]]),
             followers: Some(Vec::new()),
-            operator_node: "168.138.222.165:9393".to_string(),
+            operator_nodes: vec![
+                "168.138.222.165:9393".to_string(),
+                "93.184.216.34:9393".to_string(),
+            ],
         };
         let obj = SignedObject::sign(ext.clone(), &root).unwrap();
         let bytes = obj.encode_envelope().unwrap();
@@ -2075,12 +2127,18 @@ mod tests {
         decoded.verify(&root.verifying_key()).unwrap();
         assert_eq!(decoded.payload.following, Some(vec![[2u8; 32], [3u8; 32]]));
         assert_eq!(decoded.payload.followers, Some(Vec::new()));
-        assert_eq!(decoded.payload.operator_node, "168.138.222.165:9393");
+        assert_eq!(
+            decoded.payload.operator_nodes,
+            vec![
+                "168.138.222.165:9393".to_string(),
+                "93.184.216.34:9393".to_string()
+            ]
+        );
 
         let private_ext = ProfileExt {
             following: None,
             followers: None,
-            operator_node: String::new(),
+            operator_nodes: Vec::new(),
             ..ext.clone()
         };
         let p_obj = SignedObject::sign(private_ext, &root).unwrap();
@@ -2089,6 +2147,7 @@ mod tests {
         p_dec.verify(&root.verifying_key()).unwrap();
         assert_eq!(p_dec.payload.following, None);
         assert_eq!(p_dec.payload.followers, None);
+        assert!(p_dec.payload.operator_nodes.is_empty());
 
         let too_many = ProfileExt {
             account: [1u8; 32],
@@ -2098,16 +2157,21 @@ mod tests {
             pinned: String::new(),
             following: Some(vec![[9u8; 32]; PROFILE_EXT_MAX_FOLLOW_ENTRIES + 1]),
             followers: None,
-            operator_node: String::new(),
+            operator_nodes: Vec::new(),
         };
         assert!(<ProfileExt as SignedPayload>::encode_body(&too_many).is_err());
 
         // 運営ノード欄は 64 バイトを超えるとエンコード・デコードとも拒否する。
         let too_long_node = ProfileExt {
-            operator_node: "1".repeat(PROFILE_EXT_MAX_OPERATOR_NODE + 1),
-            ..ext
+            operator_nodes: vec!["1".repeat(PROFILE_EXT_MAX_OPERATOR_NODE + 1)],
+            ..ext.clone()
         };
         assert!(<ProfileExt as SignedPayload>::encode_body(&too_long_node).is_err());
+        let too_many_nodes = ProfileExt {
+            operator_nodes: vec!["1.1.1.1:1".to_string(); PROFILE_EXT_MAX_OPERATOR_NODES + 1],
+            ..ext.clone()
+        };
+        assert!(<ProfileExt as SignedPayload>::encode_body(&too_many_nodes).is_err());
         let bad_body = Value::map(vec![
             ("account", Value::bytes(vec![1u8; 32])),
             ("version", Value::Uint(1)),
@@ -2120,5 +2184,64 @@ mod tests {
             ),
         ]);
         assert!(<ProfileExt as SignedPayload>::decode_body(&bad_body).is_err());
+        // 旧形式(単一文字列フィールドのみ)は配列 1 件として読む。
+        let legacy_body = Value::map(vec![
+            ("account", Value::bytes(vec![1u8; 32])),
+            ("version", Value::Uint(1)),
+            ("created_at", Value::Uint(1)),
+            ("header", Value::text(String::new())),
+            ("pinned", Value::text(String::new())),
+            ("operator_node", Value::text("168.138.222.165:9393".to_string())),
+        ]);
+        let legacy = <ProfileExt as SignedPayload>::decode_body(&legacy_body).unwrap();
+        assert_eq!(legacy.operator_nodes, vec!["168.138.222.165:9393".to_string()]);
+
+        // 不正型・空要素・件数超過のデコードを拒否する。
+        let non_text_legacy = Value::map(vec![
+            ("account", Value::bytes(vec![1u8; 32])),
+            ("version", Value::Uint(1)),
+            ("created_at", Value::Uint(1)),
+            ("header", Value::text(String::new())),
+            ("pinned", Value::text(String::new())),
+            ("operator_node", Value::Uint(42)),
+        ]);
+        assert!(<ProfileExt as SignedPayload>::decode_body(&non_text_legacy).is_err());
+
+        let non_array_nodes = Value::map(vec![
+            ("account", Value::bytes(vec![1u8; 32])),
+            ("version", Value::Uint(1)),
+            ("created_at", Value::Uint(1)),
+            ("header", Value::text(String::new())),
+            ("pinned", Value::text(String::new())),
+            ("operator_nodes", Value::text("168.138.222.165:9393".to_string())),
+        ]);
+        assert!(<ProfileExt as SignedPayload>::decode_body(&non_array_nodes).is_err());
+
+        let empty_entry_nodes = Value::map(vec![
+            ("account", Value::bytes(vec![1u8; 32])),
+            ("version", Value::Uint(1)),
+            ("created_at", Value::Uint(1)),
+            ("header", Value::text(String::new())),
+            ("pinned", Value::text(String::new())),
+            ("operator_nodes", Value::Array(vec![Value::text(String::new())])),
+        ]);
+        assert!(<ProfileExt as SignedPayload>::decode_body(&empty_entry_nodes).is_err());
+
+        let too_many_decode = Value::map(vec![
+            ("account", Value::bytes(vec![1u8; 32])),
+            ("version", Value::Uint(1)),
+            ("created_at", Value::Uint(1)),
+            ("header", Value::text(String::new())),
+            ("pinned", Value::text(String::new())),
+            (
+                "operator_nodes",
+                Value::Array(
+                    (0..=PROFILE_EXT_MAX_OPERATOR_NODES)
+                        .map(|i| Value::text(format!("1.1.1.{i}:9393")))
+                        .collect(),
+                ),
+            ),
+        ]);
+        assert!(<ProfileExt as SignedPayload>::decode_body(&too_many_decode).is_err());
     }
 }

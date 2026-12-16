@@ -4,22 +4,18 @@ import { ScreenHeader } from "../components/ScreenHeader";
 import { PostCard } from "../components/PostCard";
 import { Avatar } from "../components/Avatar";
 import { Icon } from "../components/Icon";
+import { OperatorBadge } from "../components/OperatorBadge";
 import { shortId } from "../store";
 import { isInviteLink, patchNodeCountsAsync, search, searchPublic, type PostInfo, type SearchResult } from "../backend";
-import { friendlyError, logFailure } from "../format";
+import { extractModListAccount, friendlyError, logFailure } from "../format";
 
 // kamelio には中央の検索サーバーがない。名前・本文は手元に届いている投稿と連絡先から探し、
 // 「みんなの投稿」(ノードが受け取った掲載希望の投稿)はノードに本文で絞り込んでもらう。
 // アカウント ID・招待リンクはノードに直接問い合わせてユーザーページを開く。
-function parseModListLink(query: string): string | null {
-  const m = query.trim().match(/^kamelio:\/\/modlist\?(?:.*&)?a=([0-9a-f]{64})(?:&|$)/i);
-  return m ? m[1].toLowerCase() : null;
-}
-
 /** 「みんなの投稿」をノードに問い合わせる入力か(アカウント ID・招待リンク・ModList リンクでは聞かない)。 */
 function asksNode(query: string): boolean {
   const q = query.trim();
-  return !!q && !/^[0-9a-f]{64}$/i.test(q) && !isInviteLink(q) && !parseModListLink(q);
+  return !!q && !/^[0-9a-f]{64}$/i.test(q) && !isInviteLink(q) && !extractModListAccount(q);
 }
 
 export function ExploreScreen() {
@@ -33,7 +29,7 @@ export function ExploreScreen() {
   const [pub, setPub] = React.useState<{ posts: PostInfo[]; supported: boolean; error?: string; modOmitted?: boolean } | null>(null);
 
   React.useEffect(() => {
-    const ml = parseModListLink(query);
+    const ml = extractModListAccount(query);
     if (ml) {
       navigate(`/settings?tab=moderation&modlist=${ml}`, { replace: true });
     }
@@ -144,7 +140,10 @@ export function ExploreScreen() {
             >
               <Avatar name={u.name} seed={u.account} avatarRef={u.avatar} size={40} />
               <div style={{ flex: 1, minWidth: 0 }}>
-                <div className="truncate" style={{ fontWeight: 700 }}>{u.name}</div>
+                <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                  <span className="truncate" style={{ fontWeight: 700 }}>{u.name}</span>
+                  <OperatorBadge account={u.account} />
+                </div>
                 <div className="truncate" style={{ color: "var(--text-secondary)", fontSize: 14 }}>
                   @{shortId(u.account)}
                   {u.following ? " · フォロー中" : ""}
@@ -163,7 +162,16 @@ export function ExploreScreen() {
       ) : (
         <>
           {result.posts.map((p) => (
-            <PostCard key={p.key} post={p} />
+            <PostCard
+              key={p.key}
+              post={p}
+              onUpdated={(next) =>
+                setResult((cur) => ({
+                  ...cur,
+                  posts: cur.posts.map((x) => (x.key === next.key ? next : x)),
+                }))
+              }
+            />
           ))}
           {asksNode(query) && !target && (
             <section>
@@ -185,7 +193,17 @@ export function ExploreScreen() {
               ) : publicOnly.length === 0 ? (
                 <p style={{ color: "var(--text-secondary)", fontSize: 13, padding: "8px 16px" }}>見つかりませんでした。</p>
               ) : (
-                publicOnly.map((p) => <PostCard key={p.key} post={p} />)
+                publicOnly.map((p) => (
+                  <PostCard
+                    key={p.key}
+                    post={p}
+                    onUpdated={(next) =>
+                      setPub((cur) =>
+                        cur ? { ...cur, posts: cur.posts.map((x) => (x.key === next.key ? next : x)) } : cur,
+                      )
+                    }
+                  />
+                ))
               )}
               {!pub?.error && pub?.modOmitted && (
                 <p style={{ color: "var(--text-secondary)", fontSize: 13, padding: "8px 16px" }}>
