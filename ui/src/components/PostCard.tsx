@@ -5,11 +5,130 @@ import { Icon } from "./Icon";
 import { isVideoRef, loadMediaUrl, MediaGrid, useInView } from "./Media";
 import { computePdqForImageUrl, invalidateAutoModerationCache, PDQ_MIN_QUALITY } from "../moderation/imageSafety";
 import { RichText } from "./RichText";
-import { useUiStore } from "../store";
-import { fallbackOnError, friendlyError, fullDateTime, reltime } from "../format";
-import { deletePost, getPost, modListAddTarget, modListAddTargets, muteAccount, muteThread, pinPost, publishModFlag, reactPost, toggleBookmark, votePost, withdrawVote, type PostInfo } from "../backend";
+import { shortId, useUiStore } from "../store";
+import { fallbackOnError, friendlyError, fullDateTime, logFailure, reltime } from "../format";
+import { deletePost, getPost, listModListSubscriptions, modListAddTarget, modListAddTargets, muteAccount, muteThread, pinPost, publishModFlag, reactPost, subscribeModList, syncModListsNow, toggleBookmark, unsubscribeModList, votePost, withdrawVote, type PostInfo } from "../backend";
 
 // DESIGN.md §4 Post Card + Action Icons 準拠
+
+function extractModListAccount(body: string): string | null {
+  const m = body.match(/kamelio:\/\/modlist\/?\?(?:[^\s]*&)?a=([0-9a-f]{64})(?:[&\s]|$)/i);
+  return m ? m[1].toLowerCase() : null;
+}
+
+/** 投稿内の `kamelio://modlist?a=...` リンクを 1 タップ購読できるカードとして展開する。 */
+function ModListShareCard({
+  body,
+  author,
+  authorName,
+}: {
+  body: string;
+  author: string;
+  authorName: string;
+}) {
+  const target = React.useMemo(() => extractModListAccount(body), [body]);
+  const navigate = useNavigate();
+  const showToast = useUiStore((s) => s.showToast);
+  const bumpFeed = useUiStore((s) => s.bumpFeed);
+  const me = useUiStore((s) => s.me);
+  const [subscribed, setSubscribed] = React.useState(false);
+  const [busy, setBusy] = React.useState(false);
+  const isSelf = !!target && me?.account === target;
+
+  React.useEffect(() => {
+    if (!target || isSelf) return;
+    let alive = true;
+    void listModListSubscriptions()
+      .then((subs) => {
+        if (alive) setSubscribed(subs.some((s) => s.account === target));
+      })
+      .catch(logFailure("modListSubscriptions", "debug"));
+    return () => {
+      alive = false;
+    };
+  }, [target, isSelf]);
+
+  if (!target) return null;
+  const ownerLabel =
+    target === author && authorName
+      ? `${authorName} さんの共有ブロックリスト`
+      : `@${shortId(target)} の共有ブロックリスト`;
+  const toggle = async (e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (busy || isSelf) return;
+    setBusy(true);
+    try {
+      if (subscribed) {
+        await unsubscribeModList(target);
+        setSubscribed(false);
+        invalidateAutoModerationCache();
+        showToast("共有ブロックリストの使用を解除しました");
+      } else {
+        await subscribeModList(target);
+        setSubscribed(true);
+        void syncModListsNow()
+          .then(() => invalidateAutoModerationCache())
+          .catch(logFailure("syncModListsNow", "debug"));
+        showToast("共有ブロックリストを使い始めました");
+      }
+      bumpFeed();
+    } catch (err) {
+      showToast(friendlyError(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div
+      onClick={(e) => {
+        e.stopPropagation();
+        navigate(`/u/${target}`);
+      }}
+      style={{
+        marginTop: 8,
+        padding: "10px 12px",
+        borderRadius: 12,
+        border: "1px solid var(--border)",
+        backgroundColor: "var(--surface)",
+        display: "flex",
+        alignItems: "center",
+        gap: 10,
+        cursor: "pointer",
+      }}
+    >
+      <span style={{ color: "var(--blue)", display: "inline-flex", flexShrink: 0 }}>
+        <Icon name="shield" size={20} />
+      </span>
+      <div style={{ flex: 1, minWidth: 0 }}>
+        <div className="truncate" style={{ fontSize: 14, fontWeight: 700 }}>{ownerLabel}</div>
+        <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+          登録された迷惑アカウント・投稿を自動で非表示にします
+        </div>
+      </div>
+      {!isSelf && (
+        <button
+          type="button"
+          disabled={busy}
+          onClick={(e) => void toggle(e)}
+          style={{
+            background: subscribed ? "none" : "var(--blue)",
+            border: subscribed ? "1px solid var(--border)" : "none",
+            color: subscribed ? "var(--text-primary)" : "#fff",
+            borderRadius: 9999,
+            padding: "6px 12px",
+            fontSize: 12,
+            fontWeight: 700,
+            cursor: busy ? "default" : "pointer",
+            flexShrink: 0,
+            opacity: busy ? 0.6 : 1,
+          }}
+        >
+          {subscribed ? "使用中（解除）" : "このリストを使う"}
+        </button>
+      )}
+    </div>
+  );
+}
 
 /** 投稿キーから著者のアカウント ID を取り出す。 */
 export function keyAuthor(key: string): string {
@@ -639,19 +758,19 @@ function PostBody({
           onClick: () => void run(() => muteThread(state.reply_to || state.key, true), "このスレッドをミュートしました"),
         },
         {
-          label: "この投稿を遮断リストに追加",
+          label: "この投稿を共有ブロックリストに追加",
           icon: "shield",
-          onClick: () => void run(async () => { await modListAddTarget("post", state.id); }, "投稿を自分の遮断リストに追加しました"),
+          onClick: () => void run(async () => { await modListAddTarget("post", state.id); }, "投稿を自分の共有ブロックリストに追加しました"),
         },
         {
-          label: "投稿者を遮断リストに追加",
+          label: "投稿者を共有ブロックリストに追加",
           icon: "shield",
-          onClick: () => void run(async () => { await modListAddTarget("account", state.author); }, "アカウントを自分の遮断リストに追加しました"),
+          onClick: () => void run(async () => { await modListAddTarget("account", state.author); }, "アカウントを自分の共有ブロックリストに追加しました"),
         },
         ...(state.atts.length > 0
           ? [
               {
-                label: "添付画像を遮断リストに追加",
+                label: "添付画像を共有ブロックリストに追加",
                 icon: "shield" as const,
                 onClick: () =>
                   void run(async () => {
@@ -690,11 +809,11 @@ function PostBody({
                     const changed = await modListAddTargets(hashes);
                     invalidateAutoModerationCache();
                     if (!changed) {
-                      showToast("この画像はすでに遮断リストに登録済みです");
+                      showToast("この画像はすでに共有ブロックリストに登録済みです");
                     } else if (skipped > 0) {
-                      showToast(`画像を ${hashes.length} 件、遮断リストに追加しました（${skipped} 件除外）`);
+                      showToast(`画像を ${hashes.length} 件、共有ブロックリストに追加しました（${skipped} 件除外）`);
                     } else {
-                      showToast("画像を自分の遮断リストに追加しました");
+                      showToast("画像を自分の共有ブロックリストに追加しました");
                     }
                   }),
               },
@@ -926,6 +1045,9 @@ function PostBody({
           <div style={{ fontSize: 15, lineHeight: "20px", whiteSpace: "pre-wrap", wordBreak: "break-word", overflowWrap: "anywhere", marginTop: 2 }}>
             <RichText text={state.body} mentions={state.mentions} />
           </div>
+        )}
+        {!folded && state.body && (
+          <ModListShareCard body={state.body} author={state.author} authorName={state.author_name} />
         )}
         {!folded && state.poll && <PollView post={state} onChanged={onChanged} />}
         {!folded && <MediaGrid atts={state.atts} alts={state.alt_texts} />}

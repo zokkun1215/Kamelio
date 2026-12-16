@@ -54,6 +54,7 @@ import { getMutes, muteAccount, muteThread, setMutedWords,
   unblockAccount,
   verificationCode,
   getAutostart,
+  getOperatorNode,
   getOwnModList,
   getModerationPolicy,
   listModListSubscriptions,
@@ -63,6 +64,7 @@ import { getMutes, muteAccount, muteThread, setMutedWords,
   retractModFlag,
   setAutostart,
   setModerationPolicy,
+  setOperatorNode,
   subscribeModList,
   syncModListsNow,
   unsubscribeModList,
@@ -237,8 +239,8 @@ function ModerationSettings() {
   return (
     <Section icon="shield" title="モデレーション">
       <p style={muted}>
-        自分の遮断リストに入れたアカウント・投稿・画像は、リストを購読している人の画面でも遮断されます。
-        ユーザーページや投稿の「…」メニューからも直接追加・購読できます。
+        信頼できる人の「共有ブロックリスト」を使うと、その人がブロックした迷惑アカウント・投稿・画像を自動で非表示にできます。
+        自分の共有ブロックリストも作って友達に共有でき、ユーザーページや投稿の「…」メニューから簡単に追加できます。
       </p>
 
       <strong style={{ fontSize: 15 }}>表示設定（この端末）</strong>
@@ -362,7 +364,7 @@ function ModerationSettings() {
       </div>
 
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-        <strong style={{ fontSize: 15 }}>自分の遮断リスト</strong>
+        <strong style={{ fontSize: 15 }}>自分の共有ブロックリスト</strong>
         <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
           {me?.account && (
             <Button
@@ -373,7 +375,7 @@ function ModerationSettings() {
                 const link = `kamelio://modlist?a=${me.account}`;
                 void navigator.clipboard
                   .writeText(link)
-                  .then(() => showToast("共有リンクをコピーしました。検索欄かモデレーション設定に貼ると購読できます"))
+                  .then(() => showToast("共有リンクをコピーしました。タイムラインに貼ると誰でも 1 タップで使えます"))
                   .catch(() => showToast("クリップボードへのコピーに失敗しました"));
               }}
             >
@@ -384,24 +386,29 @@ function ModerationSettings() {
             variant="secondary"
             disabled={busy}
             style={{ height: 30, fontSize: 12 }}
-            onClick={() => void run(() => syncModListsNow(), "遮断リストを同期しました")}
+            onClick={() => void run(() => syncModListsNow(), "共有ブロックリストを同期しました")}
           >
             今すぐ同期
           </Button>
         </div>
       </div>
       <div style={{ ...muted, marginTop: 4 }}>
-        更新回数 {own?.seq ?? 0}{own?.pending_publish ? " · 公開処理中" : ""}{own && own.published_seq < own.seq ? " · 未公開の変更あり" : ""}
+        登録 {own?.targets.length ?? 0} 件{own?.pending_publish ? " · 公開処理中" : ""}{own && own.published_seq < own.seq ? " · 未公開の変更あり" : ""}
       </div>
-      <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 8 }}>
-        <select aria-label="対象の種類" value={targetKind} onChange={(e) => setTargetKind(e.target.value as "account" | "post" | "pdq")} style={{ ...inputStyle, width: "auto", minWidth: 112, background: "var(--black)" }}>
-          <option value="account">アカウント</option>
-          <option value="post">投稿</option>
-          <option value="pdq">画像指紋</option>
-        </select>
-        <input aria-label="対象 ID" value={targetId} onChange={(e) => setTargetId(e.target.value)} placeholder={targetKind === "pdq" ? "64 文字の画像ハッシュ（16 進）" : "64 文字の 16 進 ID"} style={{ ...inputStyle, flex: "1 1 180px", width: "auto" }} />
-        <Button disabled={busy || !validHex(targetId)} onClick={() => setConfirmAdd(true)}>追加</Button>
-      </div>
+      <details style={{ marginTop: 8 }}>
+        <summary style={{ fontSize: 13, color: "var(--text-secondary)", cursor: "pointer" }}>
+          上級者向け: ID を直接入力して追加
+        </summary>
+        <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 8 }}>
+          <select aria-label="対象の種類" value={targetKind} onChange={(e) => setTargetKind(e.target.value as "account" | "post" | "pdq")} style={{ ...inputStyle, width: "auto", minWidth: 112, background: "var(--black)" }}>
+            <option value="account">アカウント</option>
+            <option value="post">投稿</option>
+            <option value="pdq">画像指紋</option>
+          </select>
+          <input aria-label="対象 ID" value={targetId} onChange={(e) => setTargetId(e.target.value)} placeholder={targetKind === "pdq" ? "64 文字の画像ハッシュ（16 進）" : "64 文字の 16 進 ID"} style={{ ...inputStyle, flex: "1 1 180px", width: "auto" }} />
+          <Button disabled={busy || !validHex(targetId)} onClick={() => setConfirmAdd(true)}>追加</Button>
+        </div>
+      </details>
       {confirmAdd && validHex(targetId) && (
         <div style={{ marginTop: 8, padding: 10, border: "1px solid var(--border)", borderRadius: 10 }}>
           <div style={{ fontSize: 14, fontWeight: 700 }}>公開リストに追加しますか？</div>
@@ -434,7 +441,7 @@ function ModerationSettings() {
         ))}
       </div>
 
-      <strong style={{ display: "block", fontSize: 15, marginTop: 18 }}>購読している遮断リスト</strong>
+      <strong style={{ display: "block", fontSize: 15, marginTop: 18 }}>使用中の共有ブロックリスト</strong>
       <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 8 }}>
         <input
           aria-label="購読するアカウント ID または共有リンク"
@@ -648,11 +655,34 @@ export function SettingsScreen() {
   const [autostart, setAutostartState] = React.useState(false);
   const [autostartBusy, setAutostartBusy] = React.useState(false);
   const [autostartReady, setAutostartReady] = React.useState(false);
+  const [operatorNode, setOperatorNodeState] = React.useState("");
+  const [operatorNodeBusy, setOperatorNodeBusy] = React.useState(false);
+  const [operatorNodeReady, setOperatorNodeReady] = React.useState(false);
   React.useEffect(() => {
-    getNotifyOs().then(setNotifyOsState).catch(logFailure("getNotifyOs"));
-    getNotifyBody().then(setNotifyBodyState).catch(logFailure("getNotifyBody"));
-    if (runtime() !== "desktop") return;
     let alive = true;
+    getNotifyOs()
+      .then((v) => {
+        if (alive) setNotifyOsState(v);
+      })
+      .catch(logFailure("getNotifyOs"));
+    getNotifyBody()
+      .then((v) => {
+        if (alive) setNotifyBodyState(v);
+      })
+      .catch(logFailure("getNotifyBody"));
+    getOperatorNode()
+      .then((v) => {
+        if (alive) setOperatorNodeState(v);
+      })
+      .catch(logFailure("getOperatorNode"))
+      .finally(() => {
+        if (alive) setOperatorNodeReady(true);
+      });
+    if (runtime() !== "desktop") {
+      return () => {
+        alive = false;
+      };
+    }
     getAutostart()
       .then((v) => {
         if (alive) setAutostartState(v);
@@ -1125,6 +1155,40 @@ export function SettingsScreen() {
       </div>
 
       <div style={{ display: tab === "network" ? undefined : "none" }}>
+      <Section icon="devices" title="ノード運営者バッジ（任意）">
+        <p style={muted}>
+          自分で公開ノード（<code>kamelio-node</code>）を運営している場合、ノードのアドレスを登録するとプロフィールに
+          「ノード運営者」バッジが表示され、他の人が 1 タップであなたのノードに接続できるようになります。
+          ノードを <code>--operator {me?.account ?? "<自分のアカウントID>"}</code> 付きで起動すると相互確認が完了します。
+        </p>
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+          <input
+            className="text-input"
+            aria-label="運営中のノードアドレス"
+            placeholder="例: 203.0.113.10:9393（空で解除）"
+            value={operatorNode}
+            disabled={!operatorNodeReady || operatorNodeBusy}
+            onChange={(e) => setOperatorNodeState(e.target.value)}
+            style={{ flex: "1 1 220px", minWidth: 0, fontFamily: "ui-monospace, Consolas, monospace" }}
+          />
+          <Button
+            disabled={!operatorNodeReady || operatorNodeBusy}
+            onClick={() => {
+              setOperatorNodeBusy(true);
+              void setOperatorNode(operatorNode)
+                .then((saved) => {
+                  setOperatorNodeState(saved);
+                  showToast(saved ? "運営ノードをプロフィールに公開しました" : "運営ノードの登録を解除しました");
+                })
+                .catch((e) => showToast(friendlyError(e)))
+                .finally(() => setOperatorNodeBusy(false));
+            }}
+          >
+            {operatorNodeBusy ? "保存中…" : "保存"}
+          </Button>
+        </div>
+      </Section>
+
       <Section icon="devices" title="ノード">
         <p style={muted}>
           メッセージの預け入れ・受け取りに使うノードです（IPアドレス:ポート）。

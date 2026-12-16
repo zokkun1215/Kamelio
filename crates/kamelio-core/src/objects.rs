@@ -1207,10 +1207,15 @@ pub struct ProfileExt {
     pub following: Option<Vec<crate::keys::AccountId>>,
     /// 公開するフォロワー一覧(`None` = 非公開、`Some([])` = 0 人で公開)。
     pub followers: Option<Vec<crate::keys::AccountId>>,
+    /// このアカウントが運営している公開ノードのアドレス(`IP:port`、空 = 未設定)。
+    /// ノード側の `/kamelio-node.json` の `operator` と相互一致したときだけ検証済みとして扱う。
+    pub operator_node: String,
 }
 
 /// 拡張の文字列欄の上限(相手由来なので有界にする)。
 const PROFILE_EXT_MAX_TEXT: usize = 1024;
+/// 運営ノードのアドレス欄の上限(`IP:port` として十分な長さ)。
+const PROFILE_EXT_MAX_OPERATOR_NODE: usize = 64;
 /// 公開するフォロー・フォロワー一覧の上限件数(512 × 32B = 16 KiB/一覧)。
 pub const PROFILE_EXT_MAX_FOLLOW_ENTRIES: usize = 512;
 
@@ -1274,6 +1279,12 @@ impl SignedPayload for ProfileExt {
                 ),
             ));
         }
+        if !self.operator_node.is_empty() {
+            if self.operator_node.len() > PROFILE_EXT_MAX_OPERATOR_NODE {
+                return Err(CoreError::MalformedObject("profile ext operator_node limit"));
+            }
+            entries.push(("operator_node", Value::text(self.operator_node.clone())));
+        }
         Ok(Value::map(entries))
     }
 
@@ -1296,6 +1307,11 @@ impl SignedPayload for ProfileExt {
             pinned: text("pinned")?,
             following: decode_account_id_list(v, "following")?,
             followers: decode_account_id_list(v, "followers")?,
+            operator_node: match v.get_text("operator_node") {
+                None => String::new(),
+                Some(t) if t.len() <= PROFILE_EXT_MAX_OPERATOR_NODE => t.to_string(),
+                Some(_) => return Err(CoreError::MalformedObject("profile ext operator_node limit")),
+            },
         })
     }
 
@@ -2051,6 +2067,7 @@ mod tests {
             pinned: String::new(),
             following: Some(vec![[2u8; 32], [3u8; 32]]),
             followers: Some(Vec::new()),
+            operator_node: "168.138.222.165:9393".to_string(),
         };
         let obj = SignedObject::sign(ext.clone(), &root).unwrap();
         let bytes = obj.encode_envelope().unwrap();
@@ -2058,11 +2075,13 @@ mod tests {
         decoded.verify(&root.verifying_key()).unwrap();
         assert_eq!(decoded.payload.following, Some(vec![[2u8; 32], [3u8; 32]]));
         assert_eq!(decoded.payload.followers, Some(Vec::new()));
+        assert_eq!(decoded.payload.operator_node, "168.138.222.165:9393");
 
         let private_ext = ProfileExt {
             following: None,
             followers: None,
-            ..ext
+            operator_node: String::new(),
+            ..ext.clone()
         };
         let p_obj = SignedObject::sign(private_ext, &root).unwrap();
         let p_dec: SignedObject<ProfileExt> =
@@ -2079,7 +2098,27 @@ mod tests {
             pinned: String::new(),
             following: Some(vec![[9u8; 32]; PROFILE_EXT_MAX_FOLLOW_ENTRIES + 1]),
             followers: None,
+            operator_node: String::new(),
         };
         assert!(<ProfileExt as SignedPayload>::encode_body(&too_many).is_err());
+
+        // 運営ノード欄は 64 バイトを超えるとエンコード・デコードとも拒否する。
+        let too_long_node = ProfileExt {
+            operator_node: "1".repeat(PROFILE_EXT_MAX_OPERATOR_NODE + 1),
+            ..ext
+        };
+        assert!(<ProfileExt as SignedPayload>::encode_body(&too_long_node).is_err());
+        let bad_body = Value::map(vec![
+            ("account", Value::bytes(vec![1u8; 32])),
+            ("version", Value::Uint(1)),
+            ("created_at", Value::Uint(1)),
+            ("header", Value::text(String::new())),
+            ("pinned", Value::text(String::new())),
+            (
+                "operator_node",
+                Value::text("1".repeat(PROFILE_EXT_MAX_OPERATOR_NODE + 1)),
+            ),
+        ]);
+        assert!(<ProfileExt as SignedPayload>::decode_body(&bad_body).is_err());
     }
 }

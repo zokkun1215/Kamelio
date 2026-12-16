@@ -1168,6 +1168,7 @@ fn transfer_app_data(d: &AppData, this_device: OwnDevice) -> Zeroizing<Vec<u8>> 
     t.dm_open = d.dm_open;
     t.publish_following = d.publish_following;
     t.publish_followers = d.publish_followers;
+    t.operator_node = d.operator_node.clone();
     t.read_receipts = d.read_receipts;
     t.notify_os = d.notify_os;
     t.notify_body = d.notify_body;

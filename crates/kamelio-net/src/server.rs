@@ -1076,6 +1076,7 @@ mod tests {
                     pinned: "x".into(),
                     following: None,
                     followers: None,
+                    operator_node: String::new(),
                 };
                 SignedObject::sign(p, signer)
                     .unwrap()

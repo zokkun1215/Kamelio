@@ -47,8 +47,8 @@ const MAX_POST_BYTES: usize = 4096;
 const MAX_FOREIGN_POSTS: usize = 500;
 /// ユーザーページで 1 端末から取る投稿の数。
 const USER_PAGE_POSTS: usize = 20;
-/// 「みんなの投稿」の 1 ページで表示名を調べる投稿者の数(1 人あたりノードへ 2 往復)。
-const MAX_NAME_LOOKUPS: usize = 12;
+/// 「みんなの投稿」の 1 ページで表示名・アイコンを調べる投稿者の数(バッチ RPC 2 往復でまとめて取得)。
+const MAX_NAME_LOOKUPS: usize = 64;
 
 // ---------------------------------------------------------------------------
 // 投稿キー・参照
@@ -2633,6 +2633,12 @@ pub struct UserView {
     pub public_following: Option<Vec<FollowListEntry>>,
     /// 相手が公開設定オンで共有しているフォロワー一覧(`None` = 非公開)。
     pub public_followers: Option<Vec<FollowListEntry>>,
+    /// 相手がプロフィールで宣言している運営ノードアドレス(空 = 未設定)。
+    pub operator_node: String,
+    /// ノード側の `/kamelio-node.json` の `operator` と相互一致して稼働確認できたか。
+    pub operator_verified: bool,
+    /// 既に同期済みの共有ブロックリスト登録件数(未購読・未取得なら 0)。
+    pub mod_list_count: usize,
 }
 
 /// ユーザーページ: プロフィールと最近の投稿をノードから直接取る(連絡先でなくてもよい)。
@@ -2855,24 +2861,68 @@ pub(crate) fn fetch_user_core(state: &AppState, account: String) -> Result<UserV
     };
     let public_following = resolve_follow_list(ext.as_ref().and_then(|e| e.following.as_deref()));
     let public_followers = resolve_follow_list(ext.as_ref().and_then(|e| e.followers.as_deref()));
+    let mut operator_node = ext
+        .as_ref()
+        .and_then(|e| normalize_operator_node(&e.operator_node).ok())
+        .unwrap_or_default();
+    if ext.is_none() && hex == self_hex {
+        // ノードから拡張を取得できないときは手元の設定を表示する(ヘッダー・固定と同じ)。
+        operator_node = d.operator_node.clone();
+    }
+    let mod_list_count = d
+        .mod_list_states
+        .iter()
+        .find(|l| l.account_hex == hex)
+        .map(|l| l.targets.len())
+        .unwrap_or(0);
+    // 相互検証: ノードの /kamelio-node.json にアクセスする間は app_data ロックを持たない。
+    let view_is_self = hex == self_hex;
+    let view_found = found || contact.is_some() || view_is_self;
+    let view_is_contact = contact.is_some();
+    let view_following = contact.is_some_and(|c| c.follow);
+    let view_blocked = d.blocked.contains(&hex);
+    let view_verified = contact.is_some_and(contact_verified);
+    let view_follows_you = d.followers.iter().any(|f| f.account_hex == hex);
+    let view_muted = d.muted_accounts.contains(&hex);
+    drop(d);
+    let operator_verified = if !operator_node.is_empty() {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            kamelio_net::http::fetch_node_operator(&operator_node)
+                .is_some_and(|op| op.eq_ignore_ascii_case(&hex))
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
+        }
+    } else {
+        false
+    };
+    // ノードへの問い合わせ中にアカウントが切り替わっていたら、前の画面の結果を返さない。
+    if !scope.is_current(state) {
+        return Err(ACCOUNT_SWITCHED.into());
+    }
     Ok(UserView {
-        account: hex.clone(),
-        found: found || contact.is_some() || hex == self_hex,
+        account: hex,
+        found: view_found,
         name,
         bio,
         avatar,
-        is_self: hex == self_hex,
-        is_contact: contact.is_some(),
-        following: contact.is_some_and(|c| c.follow),
-        blocked: d.blocked.contains(&hex),
-        verified: contact.is_some_and(contact_verified),
+        is_self: view_is_self,
+        is_contact: view_is_contact,
+        following: view_following,
+        blocked: view_blocked,
+        verified: view_verified,
         posts,
         header,
         pinned,
-        follows_you: d.followers.iter().any(|f| f.account_hex == hex),
-        muted: d.muted_accounts.contains(&hex),
+        follows_you: view_follows_you,
+        muted: view_muted,
         public_following,
         public_followers,
+        operator_node,
+        operator_verified,
+        mod_list_count,
     })
 }
 
@@ -4386,20 +4436,99 @@ pub(crate) fn push_notif(d: &mut AppData, n: Notif) {
     }
 }
 
+fn is_reaction_notif_kind(kind: &str) -> bool {
+    matches!(kind, "like" | "repost" | "quote" | "reply" | "mention")
+}
+
+/// 反応通知の意味的な同一性(同じ相手の、同じ投稿への反応)。
+/// いいね・リポストの相手投稿はキー連番を落とした同一性で比べる。
+fn reaction_notif_key(n: &Notif) -> String {
+    format!(
+        "{}:{}:{}",
+        n.kind,
+        n.actor_hex,
+        identity_of_post_key(&n.post_key)
+    )
+}
+
+/// 通知の重複を整理する。
+/// 旧形式 ID (`{kind}:{post_id}`) と新形式 ID の併存、およびいいね/リポストの
+/// 解除→再反応などで増えた同じ相手・同じ投稿への通知を 1 件にまとめる。
+/// 新形式 ID を優先し、時刻は最初に届いた通知のもの(=既読状態)を残す。
+pub(crate) fn dedupe_notifications(items: &mut Vec<Notif>) {
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    items.retain(|n| seen_ids.insert(n.id.clone()));
+    if items.len() <= 1 {
+        return;
+    }
+    let mut groups: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, n) in items.iter().enumerate() {
+        if is_reaction_notif_kind(&n.kind) {
+            groups.entry(reaction_notif_key(n)).or_default().push(i);
+        }
+    }
+    if groups.values().all(|g| g.len() <= 1) {
+        return;
+    }
+    let mut keep = vec![true; items.len()];
+    for idxs in groups.into_values().filter(|g| g.len() > 1) {
+        // 新形式 ID (`kind:author.device.post_id`、ドット 2 個以上)を優先し、
+        // 同形式なら先に届いたもの(リストの前)を残す。
+        let chosen = *idxs
+            .iter()
+            .min_by_key(|&&i| {
+                let n = &items[i];
+                let new_format = n.id.matches('.').count() >= 2;
+                (!new_format, i)
+            })
+            .unwrap_or(&idxs[0]);
+        let first_at = idxs.iter().map(|&i| items[i].at).min().unwrap_or(items[chosen].at);
+        items[chosen].at = first_at;
+        for i in idxs {
+            if i != chosen {
+                keep[i] = false;
+            }
+        }
+    }
+    let mut i = 0;
+    items.retain(|_| {
+        let k = keep[i];
+        i += 1;
+        k
+    });
+}
+
 fn push_post_notif(d: &mut AppData, kind: &str, p: &CachedPost, n: Notif) {
+    // 既存の重複(旧形式 ID の併存など)を先に整理しておく。
+    dedupe_notifications(&mut d.notifications);
     if d.notifications.iter().any(|x| x.id == n.id) {
         return;
     }
     // 0.1.x 以前の旧形式 id ("{kind}:{post_id}") で既に同じ投稿・同じ著者からの通知があれば、
     // id だけ新形式へ移行して再通知・未読化を防ぐ(post_key と actor_hex の両一致を要求する)。
     let legacy_id = format!("{kind}:{}", p.id);
+    let same_target = |x: &Notif| {
+        identity_of_post_key(&x.post_key) == identity_of_post_key(&n.post_key)
+    };
     if let Some(existing) = d
         .notifications
         .iter_mut()
-        .find(|x| x.id == legacy_id && x.actor_hex == p.author_hex && x.post_key == n.post_key)
+        .find(|x| x.id == legacy_id && x.actor_hex == p.author_hex && same_target(x))
     {
         existing.id = n.id;
         return;
+    }
+    // いいね・リポストは同じ相手の同じ投稿に対して 1 件だけ表示する
+    // (解除してから反応し直しても通知を増やさない)。
+    if matches!(kind, "like" | "repost") {
+        let tid = identity_of_post_key(&n.post_key);
+        if d.notifications.iter().any(|x| {
+            x.kind == kind
+                && x.actor_hex == p.author_hex
+                && identity_of_post_key(&x.post_key) == tid
+        }) {
+            return;
+        }
     }
     push_notif(d, n);
 }
@@ -5148,11 +5277,17 @@ fn recent_page_core(
             }
         }
     }
-    // 連絡先でない投稿者の表示名(ルート鍵で検証したプロフィール。1 ページで上限つき)。
-    let contacts: HashSet<String> = state
+    // 連絡先でない投稿者、または表示名が未取得の連絡先のプロフィール(ルート鍵で検証・バッチ取得)。
+    let contacts_with_name: HashSet<String> = state
         .app_data
         .lock()
-        .map(|d| d.contacts.iter().map(|c| c.account_hex.clone()).collect())
+        .map(|d| {
+            d.contacts
+                .iter()
+                .filter(|c| !c.display_name.is_empty())
+                .map(|c| c.account_hex.clone())
+                .collect()
+        })
         .unwrap_or_default();
     let mut lookup_targets: Vec<(String, AccountId)> = Vec::new();
     let mut looked: HashSet<String> = HashSet::new();
@@ -5161,7 +5296,7 @@ fn recent_page_core(
             break;
         }
         if p.author_hex == self_hex
-            || contacts.contains(&p.author_hex)
+            || contacts_with_name.contains(&p.author_hex)
             || !extras::needs_name_lookup(self_hex, &p.author_hex)
             || !looked.insert(p.author_hex.clone())
         {
@@ -5576,6 +5711,68 @@ mod tests {
         alice_other_dev.device_hex = "bb".repeat(16);
         notify_from_posts(&mut d, &me, &[alice_other_dev]);
         assert_eq!(d.notifications.len(), 4);
+    }
+
+    #[test]
+    fn like_notifications_collapse_and_legacy_duplicates_are_cleaned() {
+        let me = "11".repeat(32);
+        let alice = "22".repeat(32);
+        let target = post_key_str(&me, &"dd".repeat(16), 1, &"ee".repeat(32));
+        let mut d = AppData::new();
+        let first = post("p1", &alice, "", 10, vec![format!("lk:{target}")]);
+        let second = post("p2", &alice, "", 20, vec![format!("lk:{target}")]);
+        notify_from_posts(&mut d, &me, std::slice::from_ref(&first));
+        let first_at = d.notifications[0].at;
+        notify_from_posts(&mut d, &me, std::slice::from_ref(&second));
+        let likes: Vec<&Notif> = d.notifications.iter().filter(|n| n.kind == "like").collect();
+        assert_eq!(likes.len(), 1, "解除してから反応し直しても通知を増やさない");
+        assert_eq!(likes[0].at, first_at, "最初に届いた通知の時刻を保つ");
+
+        // 0.2.0 で作られた旧形式ID + 新形式IDの併存データを、Vault 往復で1件に整理する。
+        let mut old = AppData::new();
+        old.notifications.push(Notif {
+            id: format!("like:{}", first.id),
+            kind: "like".into(),
+            actor_hex: alice.clone(),
+            post_key: target.clone(),
+            text: String::new(),
+            at: 10,
+            event_at: 0,
+        });
+        old.notifications.push(Notif {
+            id: format!("like:{}.{}.{}", first.author_hex, first.device_hex, first.id),
+            kind: "like".into(),
+            actor_hex: alice.clone(),
+            post_key: target.clone(),
+            text: String::new(),
+            at: 20,
+            event_at: 0,
+        });
+        let round = crate::engine::app_data_from_cbor(&crate::engine::app_data_to_cbor(&old));
+        assert_eq!(round.notifications.len(), 1);
+        assert!(
+            round.notifications[0].id.matches('.').count() >= 2,
+            "新形式IDを残す: {}",
+            round.notifications[0].id
+        );
+        assert_eq!(round.notifications[0].at, 10, "既読状態を保つため最初の時刻を残す");
+
+        // 新形式IDが2件(別の反応投稿)残っていても同じ相手・同じ投稿なら1件にする。
+        let mut copied = AppData::new();
+        for (i, p) in [&first, &second].iter().enumerate() {
+            copied.notifications.push(Notif {
+                id: format!("like:{}.{}.{}", p.author_hex, p.device_hex, p.id),
+                kind: "like".into(),
+                actor_hex: alice.clone(),
+                post_key: target.clone(),
+                text: String::new(),
+                at: 10 + i as u64,
+                event_at: 0,
+            });
+        }
+        dedupe_notifications(&mut copied.notifications);
+        assert_eq!(copied.notifications.len(), 1);
+        assert_eq!(copied.notifications[0].at, 10);
     }
 
     #[test]

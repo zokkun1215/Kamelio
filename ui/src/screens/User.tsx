@@ -8,8 +8,9 @@ import { PostCard, usePost } from "../components/PostCard";
 import { ProfileBanner } from "../components/Media";
 import { invalidateAutoModerationCache } from "../moderation/imageSafety";
 import { shortId, useUiStore } from "../store";
-import { friendlyError } from "../format";
+import { friendlyError, logFailure } from "../format";
 import {
+  addNode,
   blockAccount,
   fetchUser,
   followAccount,
@@ -119,37 +120,49 @@ export function UserScreen() {
   const [modBusy, setModBusy] = React.useState(false);
   const categoryName = (n: number) => ({ 1: "スパム", 2: "違法", 3: "センシティブな内容", 4: "ハラスメント", 5: "その他" })[n] ?? "その他";
 
+  const userAccount = user?.account;
+  const userIsSelf = user?.is_self;
   React.useEffect(() => {
-    if (!user || user.is_self) return;
+    if (!userAccount || userIsSelf) return;
     let alive = true;
     void Promise.all([listModListSubscriptions(), getOwnModList()])
       .then(([subs, own]) => {
         if (!alive) return;
-        setModSubscribed(subs.some((s) => s.account === user.account));
-        setInOwnModList(own.targets.some((t) => t.kind === "account" && t.id === user.account));
+        setModSubscribed(subs.some((s) => s.account === userAccount));
+        setInOwnModList(own.targets.some((t) => t.kind === "account" && t.id === userAccount));
       })
-      .catch(() => {});
+      .catch(logFailure("userModLists", "debug"));
     return () => {
       alive = false;
     };
-  }, [user]);
+  }, [userAccount, userIsSelf]);
 
   const toggleModSubscribe = async () => {
     if (!user || modBusy) return;
+    const targetAccount = user.account;
     setModBusy(true);
     try {
       if (modSubscribed) {
-        await unsubscribeModList(user.account);
+        await unsubscribeModList(targetAccount);
         setModSubscribed(false);
         invalidateAutoModerationCache();
-        showToast("ModList の購読を解除しました");
+        showToast("共有ブロックリストの使用を解除しました");
       } else {
-        await subscribeModList(user.account);
+        await subscribeModList(targetAccount);
         setModSubscribed(true);
         void syncModListsNow()
-          .then(() => invalidateAutoModerationCache())
-          .catch(() => {});
-        showToast("このアカウントの ModList を購読しました");
+          .then(() => {
+            invalidateAutoModerationCache();
+            return listModListSubscriptions();
+          })
+          .then((subs) => {
+            const count = subs.find((s) => s.account === targetAccount)?.target_count;
+            if (count !== undefined) {
+              setUser((u) => (u && u.account === targetAccount ? { ...u, mod_list_count: count } : u));
+            }
+          })
+          .catch(logFailure("syncModListsNow", "debug"));
+        showToast("この人の共有ブロックリストを使い始めました");
       }
       bumpFeed();
     } catch (e) {
@@ -166,11 +179,11 @@ export function UserScreen() {
       if (inOwnModList) {
         await modListRemoveTarget("account", user.account);
         setInOwnModList(false);
-        showToast("自分の ModList から削除しました");
+        showToast("自分の共有ブロックリストから削除しました");
       } else {
         await modListAddTarget("account", user.account);
         setInOwnModList(true);
-        showToast("自分の ModList に追加しました");
+        showToast("自分の共有ブロックリストに追加しました");
       }
       bumpFeed();
     } catch (e) {
@@ -361,11 +374,31 @@ export function UserScreen() {
             )}
           </div>
         </div>
-        <div style={{ marginTop: 8, fontSize: 20, fontWeight: 800, display: "flex", alignItems: "center", gap: 4 }}>
+        <div style={{ marginTop: 8, fontSize: 20, fontWeight: 800, display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
           {user.name}
           {user.verified && (
             <span style={{ color: "var(--blue)", display: "inline-flex" }} title="相互検証済み" aria-label="相互検証済み">
               <Icon name="verified" size={20} />
+            </span>
+          )}
+          {user.operator_verified && (
+            <span
+              title="公開ノードの稼働と本人確認が一致しているノード運営者です"
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 4,
+                padding: "2px 8px",
+                borderRadius: 9999,
+                backgroundColor: "rgba(0, 186, 124, 0.14)",
+                border: "1px solid rgba(0, 186, 124, 0.5)",
+                color: "var(--green)",
+                fontSize: 12,
+                fontWeight: 700,
+              }}
+            >
+              <Icon name="devices" size={13} />
+              ノード運営者
             </span>
           )}
         </div>
@@ -383,6 +416,49 @@ export function UserScreen() {
           </span>
         )}
         {user.bio && <div style={{ fontSize: 15, marginTop: 12, lineHeight: "20px", whiteSpace: "pre-wrap" }}>{user.bio}</div>}
+        {user.operator_node && (
+          <div
+            style={{
+              marginTop: 10,
+              padding: "10px 12px",
+              borderRadius: 12,
+              border: `1px solid ${user.operator_verified ? "rgba(0, 186, 124, 0.4)" : "var(--border)"}`,
+              backgroundColor: "var(--surface)",
+              display: "flex",
+              alignItems: "center",
+              gap: 10,
+              flexWrap: "wrap",
+            }}
+          >
+            <div style={{ flex: 1, minWidth: 160 }}>
+              <div style={{ fontSize: 13, fontWeight: 700, color: user.operator_verified ? "var(--green)" : "var(--text-secondary)" }}>
+                {user.operator_verified ? "稼働確認済みの運営ノード" : "運営ノード（未確認）"}
+              </div>
+              <div style={{ fontSize: 12, color: "var(--text-secondary)", fontFamily: "ui-monospace, Consolas, monospace" }}>
+                {user.operator_node}
+              </div>
+            </div>
+            {user.operator_verified && (
+              <Button
+                variant="secondary"
+                disabled={modBusy}
+                style={{ height: 30, fontSize: 12 }}
+                onClick={() => {
+                  const addr = user.operator_node!;
+                  setModBusy(true);
+                  void addNode(addr)
+                    .then((added) => {
+                      showToast(added ? `接続先ノードに ${addr} を追加しました` : "すでに接続先ノードに登録済みです");
+                    })
+                    .catch((e) => showToast(friendlyError(e)))
+                    .finally(() => setModBusy(false));
+                }}
+              >
+                この人のノードに接続
+              </Button>
+            )}
+          </div>
+        )}
         {(user.public_following !== null || user.public_followers !== null) && (
           <div style={{ display: "flex", gap: 16, marginTop: 10, fontSize: 14, flexWrap: "wrap" }}>
             {user.public_following !== null && (
@@ -440,7 +516,9 @@ export function UserScreen() {
                 onClick={() => void toggleModSubscribe()}
                 style={{ background: "none", border: "none", color: modSubscribed ? "var(--blue)" : "var(--text-secondary)", fontSize: 13, fontWeight: 700, cursor: "pointer" }}
               >
-                {modSubscribed ? "遮断リストを購読中" : "この人の遮断リストを購読"}
+                {modSubscribed
+                  ? `共有ブロックリスト使用中${user.mod_list_count ? ` (${user.mod_list_count}件)` : ""}`
+                  : "この人の共有ブロックリストを使う"}
               </button>
               <button
                 type="button"
@@ -448,7 +526,7 @@ export function UserScreen() {
                 onClick={() => void toggleOwnModList()}
                 style={{ background: "none", border: "none", color: inOwnModList ? "var(--red)" : "var(--text-secondary)", fontSize: 13, fontWeight: 700, cursor: "pointer" }}
               >
-                {inOwnModList ? "自分の遮断リストから削除" : "自分の遮断リストに追加"}
+                {inOwnModList ? "自分の共有ブロックリストから削除" : "自分の共有ブロックリストに追加"}
               </button>
               <button
                 type="button"

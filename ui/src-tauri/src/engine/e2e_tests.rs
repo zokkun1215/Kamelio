@@ -5160,3 +5160,121 @@ fn thread_mute_covers_transitive_descendants() {
     d5.muted_threads.push(mirrored);
     assert!(extras::is_thread_muted(&d5, &post("ee".repeat(32), 0, Vec::new())));
 }
+
+/// いいね通知が Notice とタイムライン同期の両経路から二重に入らないこと。
+#[test]
+fn e2e_like_notification_not_duplicated_by_timeline_sync() {
+    let node = start_node();
+    let a = device("lka", &node);
+    let b = device("lkb", &node);
+    let _a_hex = create_account(&a, &node, "Alice");
+    let b_hex = create_account(&b, &node, "Bob");
+    // Alice が Bob をフォローしているので、Bob の反応投稿はタイムライン同期でも届く。
+    add_contact_core(&a.state, &b_hex).unwrap();
+    let post = social::publish_post_core(&a.state, "like target", Vec::new()).unwrap();
+    let key = social::cached_key(&post);
+    social::react_post_core(&b.state, key, "like".into()).unwrap();
+    let _ = poll_messages_core(&a.state);
+    let after_poll: Vec<String> = a
+        .state
+        .app_data
+        .lock()
+        .unwrap()
+        .notifications
+        .iter()
+        .filter(|n| n.kind == "like")
+        .map(|n| n.id.clone())
+        .collect();
+    assert_eq!(after_poll.len(), 1, "Notice 経路で 1 件: {after_poll:?}");
+    let _ = fetch_timeline_core(&a.state);
+    let after_timeline: Vec<String> = a
+        .state
+        .app_data
+        .lock()
+        .unwrap()
+        .notifications
+        .iter()
+        .filter(|n| n.kind == "like")
+        .map(|n| n.id.clone())
+        .collect();
+    assert_eq!(
+        after_timeline, after_poll,
+        "タイムライン同期で同じいいね通知が増えない"
+    );
+}
+
+/// タイムライン同期が先に届いても、後からの Notice でいいね通知が増えないこと。
+#[test]
+fn e2e_like_notification_timeline_first_then_notice() {
+    let node = start_node();
+    let a = device("lka2", &node);
+    let b = device("lkb2", &node);
+    let _a_hex = create_account(&a, &node, "Alice");
+    let b_hex = create_account(&b, &node, "Bob");
+    add_contact_core(&a.state, &b_hex).unwrap();
+    let post = social::publish_post_core(&a.state, "like target 2", Vec::new()).unwrap();
+    let key = social::cached_key(&post);
+    social::react_post_core(&b.state, key, "like".into()).unwrap();
+    let _ = fetch_timeline_core(&a.state);
+    let has_bob_post = a
+        .state
+        .app_data
+        .lock()
+        .unwrap()
+        .timeline
+        .iter()
+        .any(|p| p.author_hex == b_hex);
+    assert!(has_bob_post, "タイムライン同期で Bob の反応投稿が届く");
+    let after_timeline: Vec<String> = a
+        .state
+        .app_data
+        .lock()
+        .unwrap()
+        .notifications
+        .iter()
+        .filter(|n| n.kind == "like")
+        .map(|n| n.id.clone())
+        .collect();
+    assert_eq!(after_timeline.len(), 1, "タイムライン経路で 1 件: {after_timeline:?}");
+    let _ = poll_messages_core(&a.state);
+    let after_poll: Vec<String> = a
+        .state
+        .app_data
+        .lock()
+        .unwrap()
+        .notifications
+        .iter()
+        .filter(|n| n.kind == "like")
+        .map(|n| n.id.clone())
+        .collect();
+    assert_eq!(after_poll, after_timeline, "Notice 経路で増えない");
+}
+
+/// いいね→取り消し→いいね(再反応)で、同じ相手の同じ投稿への通知が増えないこと。
+#[test]
+fn e2e_relike_does_not_add_duplicate_like_notification() {
+    let node = start_node();
+    let a = device("lka3", &node);
+    let b = device("lkb3", &node);
+    let _a_hex = create_account(&a, &node, "Alice");
+    let _b_hex = create_account(&b, &node, "Bob");
+    let post = social::publish_post_core(&a.state, "like target 3", Vec::new()).unwrap();
+    let key = social::cached_key(&post);
+    social::react_post_core(&b.state, key.clone(), "like".into()).unwrap();
+    let _ = poll_messages_core(&a.state);
+    social::react_post_core(&b.state, key.clone(), "unlike".into()).unwrap();
+    let _ = poll_messages_core(&a.state);
+    social::react_post_core(&b.state, key, "like".into()).unwrap();
+    let _ = poll_messages_core(&a.state);
+    let likes: Vec<String> = a
+        .state
+        .app_data
+        .lock()
+        .unwrap()
+        .notifications
+        .iter()
+        .filter(|n| n.kind == "like")
+        .map(|n| n.id.clone())
+        .collect();
+    assert_eq!(likes.len(), 1, "再いいねで通知が増えない: {likes:?}");
+}

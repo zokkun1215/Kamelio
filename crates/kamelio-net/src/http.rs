@@ -41,6 +41,9 @@ pub struct HttpOptions {
     pub isolated: bool,
     /// このノードの公開アドレス(ブラウザ版がシードとして使う)。
     pub advertise: Option<String>,
+    /// ノード運営者のアカウント ID(64 桁 16 進、任意)。
+    /// 運営者のプロフィール(ProfileExt.operator_node)と相互一致したときだけ検証済みバッジを付ける。
+    pub operator: Option<String>,
 }
 
 impl std::fmt::Debug for HttpOptions {
@@ -51,6 +54,7 @@ impl std::fmt::Debug for HttpOptions {
             .field("gateway_private", &self.gateway_private)
             .field("isolated", &self.isolated)
             .field("advertise", &self.advertise)
+            .field("operator", &self.operator)
             .finish()
     }
 }
@@ -301,16 +305,85 @@ fn node_info_json(opts: &HttpOptions) -> String {
                 && !a.to_ascii_lowercase().contains(".onion:")
                 && a.bytes().all(|c| c.is_ascii_graphic() && c != b'"' && c != b'\\')
         });
+    let operator = opts
+        .operator
+        .as_deref()
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()));
     // objget: GET /obj/<sha256> で内容アドレスの添付オブジェクトを配信できる。
-    match advertise {
-        Some(a) => format!(
-            "{{\"kamelio\":1,\"gateway\":{},\"isolated\":{},\"objget\":true,\"advertise\":\"{a}\"}}",
-            opts.gateway, opts.isolated
-        ),
-        None => format!(
-            "{{\"kamelio\":1,\"gateway\":{},\"isolated\":{},\"objget\":true}}",
-            opts.gateway, opts.isolated
-        ),
+    let mut out = format!(
+        "{{\"kamelio\":1,\"gateway\":{},\"isolated\":{},\"objget\":true",
+        opts.gateway, opts.isolated
+    );
+    if let Some(a) = advertise {
+        out.push_str(&format!(",\"advertise\":\"{a}\""));
+    }
+    if let Some(op) = operator {
+        out.push_str(&format!(",\"operator\":\"{}\"", op.to_ascii_lowercase()));
+    }
+    out.push('}');
+    out
+}
+
+/// 指定ノードの `GET /kamelio-node.json` から `operator` フィールド(64 桁 16 進)を取得する。
+/// 接続失敗・タイムアウト・未設定時は `None`。未信頼入力で panic しない。
+/// 公開 IP リテラルに限定し、全体の待ち時間(2 秒)を上限にする(任意の IP への SSRF 防止)。
+#[cfg(not(target_arch = "wasm32"))]
+pub fn fetch_node_operator(addr: &str) -> Option<String> {
+    if !kamelio_delivery::routable_discovered_addr(addr) {
+        return None;
+    }
+    let sock: std::net::SocketAddr = addr.parse().ok()?;
+    if sock.port() == 0 {
+        return None;
+    }
+    let timeout = Duration::from_secs(2);
+    let deadline = Instant::now() + timeout;
+    let remaining = || -> Option<Duration> {
+        let d = deadline.checked_duration_since(Instant::now())?;
+        (!d.is_zero()).then_some(d)
+    };
+    let mut stream = std::net::TcpStream::connect_timeout(&sock, remaining()?).ok()?;
+    let _ = stream.set_write_timeout(Some(remaining()?));
+    let req = format!(
+        "GET /kamelio-node.json HTTP/1.1\r\nHost: {sock}\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).ok()?;
+    let mut buf = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 1024];
+    while buf.len() < 4096 {
+        let Some(rem) = remaining() else { break };
+        if stream.set_read_timeout(Some(rem)).is_err() {
+            break;
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(_) => break,
+        }
+    }
+    let text = std::str::from_utf8(&buf).ok()?;
+    let (head, body) = text.split_once("\r\n\r\n")?;
+    let mut status = head.lines().next()?.split_whitespace();
+    let version = status.next()?;
+    let code = status.next()?;
+    if !version.starts_with("HTTP/1.") || code != "200" {
+        return None;
+    }
+    parse_operator_from_node_json(body)
+}
+
+/// `/kamelio-node.json` の JSON 本文から `"operator":"<64hex>"` を取り出す。
+pub fn parse_operator_from_node_json(body: &str) -> Option<String> {
+    let idx = body.find("\"operator\"")?;
+    let rest = &body[idx + "\"operator\"".len()..];
+    let rest = rest.trim_start().strip_prefix(':')?.trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let end = rest.find('"')?;
+    let val = &rest[..end];
+    if val.len() == 64 && val.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(val.to_ascii_lowercase())
+    } else {
+        None
     }
 }
 
@@ -714,6 +787,41 @@ mod tests {
         assert!(forward_target("8.8.8.8:0", &opts).is_none());
         let private = HttpOptions { gateway: true, gateway_private: true, ..Default::default() };
         assert!(forward_target("127.0.0.1:9393", &private).is_some());
+    }
+
+    #[test]
+    fn node_info_operator_field_and_parser() {
+        let acct = "AB".repeat(32);
+        let opts = HttpOptions { operator: Some(acct.clone()), ..Default::default() };
+        let json = node_info_json(&opts);
+        assert!(json.contains(&format!("\"operator\":\"{}\"", "ab".repeat(32))), "{json}");
+        assert_eq!(
+            parse_operator_from_node_json(&format!("{{\"operator\":\"{}\"}}", acct)),
+            Some("ab".repeat(32))
+        );
+        assert_eq!(parse_operator_from_node_json("{\"operator\":\"abc\"}"), None);
+        assert_eq!(parse_operator_from_node_json("{\"operator\":\"zz\"}"), None);
+        assert_eq!(parse_operator_from_node_json("{}"), None);
+        // 不正な値(長さ・文字種)は JSON に出さない。
+        for bad in ["ab".repeat(31), "zz".repeat(32), format!("{}g", "a".repeat(63))] {
+            let opts = HttpOptions { operator: Some(bad), ..Default::default() };
+            assert!(!node_info_json(&opts).contains("operator"));
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn fetch_node_operator_rejects_non_public_and_closed_addresses() {
+        // ループバックや私有アドレスには接続しない(SSRF 防止)。
+        for addr in ["127.0.0.1:9393", "192.168.1.2:9393", "[::1]:9393", "example.com:9393"] {
+            assert_eq!(fetch_node_operator(addr), None, "{addr}");
+        }
+        // 公開 IP リテラルでない宛先には接続自体を行わない(panic もしない)。
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        assert_eq!(fetch_node_operator(&addr), None);
+        l.set_nonblocking(true).unwrap();
+        assert!(l.accept().is_err(), "拒否したアドレスへ接続しない");
     }
 
     #[test]

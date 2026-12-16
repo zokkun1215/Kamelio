@@ -3,6 +3,9 @@
 //! 使い方: kamelio-node [listen-addr] [options]
 //!   --seed host:port       起動時に接続するシードノード(複数回指定可)
 //!   --advertise host:port  ピアに告知する自分の公開アドレス
+//!   --operator hex64       ノード運営者のアカウント ID(64 桁 16 進、任意)。
+//!                          /kamelio-node.json に載せ、運営者プロフィールの
+//!                          operator_node と一致したときバッジが付く
 //!   --gossip-interval sec  ゴシップ間隔(既定 300 秒)
 //!   --register-pow bits    新規メールボックス登録に計算証明を要求する(§23.5)。
 //!                          推奨 20(デスクトップで 1 秒未満)。既定 0 = 要求しない
@@ -241,6 +244,14 @@ fn main() {
             }
             "--advertise" => {
                 advertise = Some(required_value("--advertise", "a host:port", &mut args));
+            }
+            "--operator" => {
+                let v = required_value("--operator", "a 64-hex account ID", &mut args);
+                if v.len() != 64 || !v.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    eprintln!("kamelio-node: --operator must be a 64-character hex account ID");
+                    std::process::exit(2);
+                }
+                http.operator = Some(v.to_ascii_lowercase());
             }
             "--onion" => {
                 // onion(Tor)公開は廃止した。黙って無視すると公開できていると

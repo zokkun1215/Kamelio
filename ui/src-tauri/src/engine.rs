@@ -634,6 +634,8 @@ pub struct AppData {
     pub publish_following: bool,
     /// フォロワー一覧をプロフィール拡張(PROFILE_EXT)で公開するか(既定でオフ・プライバシー保護)。
     pub publish_followers: bool,
+    /// このアカウントが運営している公開ノードのアドレス(任意・空 = 未設定)。
+    pub operator_node: String,
     /// 既読水位を送るか(既定でオン。オフでも受信水位の記録は行う)。
     pub read_receipts: bool,
     /// OS レベルの通知を出すか(既定でオン)。
@@ -824,6 +826,7 @@ impl AppData {
             dm_open: true,
             publish_following: true,
             publish_followers: true,
+            operator_node: String::new(),
             read_receipts: true,
             notify_os: true,
             notify_body: true,
@@ -1957,6 +1960,10 @@ pub fn app_data_to_cbor(d: &AppData) -> zeroize::Zeroizing<Vec<u8>> {
         ("pfr", Value::Uint(d.publish_followers as u64)),
         ("pf2g", Value::Uint(d.publish_following as u64)),
         ("pf2r", Value::Uint(d.publish_followers as u64)),
+        (
+            "opnode",
+            Value::text(normalize_operator_node(&d.operator_node).unwrap_or_default()),
+        ),
         ("rr", Value::Uint(d.read_receipts as u64)),
         ("nos", Value::Uint(d.notify_os as u64)),
         ("nbd", Value::Uint(d.notify_body as u64)),
@@ -2515,6 +2522,10 @@ pub fn app_data_from_cbor(bytes: &[u8]) -> AppData {
     // 新キー pf2g/pf2r はこのバージョン以降の明示的な状態として扱う。
     out.publish_following = v.get_uint("pf2g").unwrap_or(1) != 0;
     out.publish_followers = v.get_uint("pf2r").unwrap_or(1) != 0;
+    out.operator_node = v
+        .get_text("opnode")
+        .and_then(|s| normalize_operator_node(s).ok())
+        .unwrap_or_default();
     out.read_receipts = v.get_uint("rr").unwrap_or(1) != 0;
     out.notify_os = v.get_uint("nos").unwrap_or(1) != 0;
     out.notify_body = v.get_uint("nbd").unwrap_or(1) != 0;
@@ -2728,6 +2739,9 @@ pub fn app_data_from_cbor(bytes: &[u8]) -> AppData {
             }
         }
     }
+    // 通知の重複(旧形式 ID の併存や、解除→再反応で増えた同じ相手・同じ投稿への
+    // いいね/リポスト通知)を整理する。既存利用者の Vault に残った重複もここで直る。
+    social::dedupe_notifications(&mut out.notifications);
     out
 }
 
@@ -3075,6 +3089,119 @@ pub fn set_comm_mode(mode: String, state: tauri::State<AppState>) -> Result<(), 
     };
     with_app_data(&state, |d| d.comm_mode = parsed)?;
     persist_vault(&state)
+}
+
+/// 公開ノードのアドレス(グローバル IP:ポート)を検査し、標準形へ正規化する。
+/// 空文字は未設定として許す。プロフィール拡張・ノード追加・接続検証で同じ規則を使う。
+pub(crate) fn normalize_operator_node(addr: &str) -> Result<String, String> {
+    let trimmed = addr.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if trimmed.len() > 64 {
+        return Err("ノードアドレスが長すぎます".into());
+    }
+    let sa: std::net::SocketAddr = trimmed
+        .parse()
+        .map_err(|_| "ノードアドレスは IP:ポート 形式で指定してください".to_string())?;
+    if sa.port() == 0 {
+        return Err("ノードアドレスのポートが不正です".into());
+    }
+    let canonical = match sa {
+        std::net::SocketAddr::V4(sa) => format!("{}:{}", sa.ip(), sa.port()),
+        std::net::SocketAddr::V6(sa) => format!("[{}]:{}", sa.ip(), sa.port()),
+    };
+    if !kamelio_delivery::routable_discovered_addr(&canonical) {
+        return Err("公開ノードのアドレス(グローバル IP:ポート)を指定してください".into());
+    }
+    Ok(canonical)
+}
+
+/// 自分が運営している公開ノードのアドレスを取得する(未設定なら空文字)。
+#[tauri::command]
+pub fn get_operator_node(state: tauri::State<AppState>) -> String {
+    state
+        .app_data
+        .lock()
+        .map(|d| d.operator_node.clone())
+        .unwrap_or_default()
+}
+
+/// 自分が運営している公開ノードのアドレスを設定・公開する(空文字で解除)。
+/// ノード側を `--operator <自分のアカウントID>` 付きで動かすと相互検証済みバッジが付く。
+#[tauri::command(async)]
+pub fn set_operator_node(
+    addr: String,
+    app: tauri::AppHandle,
+    state: tauri::State<AppState>,
+) -> Result<String, String> {
+    let normalized = normalize_operator_node(&addr)?;
+    let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
+    extras::publish_profile_ext_with(
+        &state,
+        Some(extras::ExtChange::OperatorNode(normalized.clone())),
+        Some(&app),
+        Some(gen),
+    )?;
+    Ok(normalized)
+}
+
+/// 指定ノード(公開 clearnet IP:ポート)を自分の接続先ノード一覧へ 1 件追加し、
+/// メールボックスを登録する。既に登録済みなら `false`、新しく追加したら `true`。
+#[tauri::command(async)]
+pub fn add_node(addr: String, state: tauri::State<AppState>) -> Result<bool, String> {
+    let canonical = normalize_operator_node(&addr)?;
+    if canonical.is_empty() {
+        return Err("ノードアドレスは IP:ポート 形式で指定してください".into());
+    }
+    let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
+    let has_node = |nodes: &[String]| {
+        nodes
+            .iter()
+            .any(|n| n == &canonical || normalize_operator_node(n).ok().as_deref() == Some(canonical.as_str()))
+    };
+    {
+        let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
+        if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
+            return Err(social::ACCOUNT_SWITCHED.into());
+        }
+        let (already, full) = with_app_data(&state, |d| {
+            (has_node(&d.nodes), d.nodes.len() >= MAX_NODES)
+        })?;
+        if already {
+            return Ok(false);
+        }
+        if full {
+            return Err(format!("接続先ノードが上限({MAX_NODES}件)に達しています"));
+        }
+        // 利用者が明示的に追加したノードは、過去の失敗記録に関係なくすぐ試す。
+        with_app_data(&state, |d| nodes::forgive(d, &canonical))?;
+    }
+    // メールボックス登録はネットワーク I/O なのでロックを手放して行う。
+    let reg = with_client(&state, |c| mailbox_registration(c, &canonical))?;
+    register_mailbox_at(&state, &reg)?;
+    let added = {
+        let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
+        if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
+            return Err(social::ACCOUNT_SWITCHED.into());
+        }
+        let changed = with_app_data(&state, |d| -> Result<bool, String> {
+            if has_node(&d.nodes) {
+                return Ok(false);
+            }
+            if d.nodes.len() >= MAX_NODES {
+                return Err(format!("接続先ノードが上限({MAX_NODES}件)に達しています"));
+            }
+            d.nodes.push(canonical.clone());
+            nodes::forgive(d, &canonical);
+            Ok(true)
+        })??;
+        if changed {
+            crate::persist_vault_locked(&state)?;
+        }
+        changed
+    };
+    Ok(added)
 }
 
 #[tauri::command]
@@ -9758,5 +9885,50 @@ mod tests {
                 "own reply {i} should be preserved"
             );
         }
+    }
+
+    #[test]
+    fn operator_node_is_normalized_and_restricted_to_public_ip_literals() {
+        assert_eq!(normalize_operator_node("").unwrap(), "");
+        assert_eq!(
+            normalize_operator_node(" 8.8.8.8:9393 ").unwrap(),
+            "8.8.8.8:9393"
+        );
+        assert_eq!(
+            normalize_operator_node("[2606:4700:4700:0:0:0:0:1111]:9393").unwrap(),
+            "[2606:4700:4700::1111]:9393"
+        );
+        let long = format!("8.8.8.8:{}", "9".repeat(64));
+        for bad in [
+            "127.0.0.1:9393",
+            "192.168.1.2:9393",
+            "10.0.0.1:9393",
+            "169.254.1.1:9393",
+            "100.64.0.1:9393",
+            "203.0.113.10:9393",
+            "[::1]:9393",
+            "[fe80::1]:9393",
+            "example.com:9393",
+            "abc.onion:9393",
+            "8.8.8.8:0",
+            "8.8.8.8",
+            "8.8.8.8:9393/evil",
+            long.as_str(),
+        ] {
+            assert!(
+                normalize_operator_node(bad).is_err(),
+                "should reject {bad}: {:?}",
+                normalize_operator_node(bad)
+            );
+        }
+        let mut d = AppData::new();
+        d.operator_node = "[2606:4700:4700:0:0:0:0:1111]:9393".into();
+        let back = app_data_from_cbor(&app_data_to_cbor(&d));
+        assert_eq!(back.operator_node, "[2606:4700:4700::1111]:9393");
+        // 不正な値は Vault に書かず、読み込みでも空へ落とす。
+        let mut bad = AppData::new();
+        bad.operator_node = "127.0.0.1:9393".into();
+        let back = app_data_from_cbor(&app_data_to_cbor(&bad));
+        assert_eq!(back.operator_node, "");
     }
 }

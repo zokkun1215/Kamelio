@@ -63,6 +63,24 @@ export async function abandonOnboarding(): Promise<void> {
   if (inTauri()) await invoke("abandon_onboarding");
 }
 
+/// 自分が運営している公開ノードのアドレス(未設定なら空文字)。
+export async function getOperatorNode(): Promise<string> {
+  if (inTauri()) return invoke<string>("get_operator_node");
+  return "";
+}
+
+/// 自分が運営している公開ノードのアドレスを設定・公開する(空文字で解除)。
+export async function setOperatorNode(addr: string): Promise<string> {
+  if (inTauri()) return invoke<string>("set_operator_node", { addr });
+  return addr.trim();
+}
+
+/// 指定ノード(clearnet IP:ポート)を接続先ノード一覧へ 1 件追加する。
+export async function addNode(addr: string): Promise<boolean> {
+  if (inTauri()) return invoke<boolean>("add_node", { addr });
+  return true;
+}
+
 /// 自分のアカウント ID(16 進 64 文字)。ロック中などで取得できなければ null。
 export async function getAccountId(): Promise<string | null> {
   if (inTauri()) {
@@ -465,13 +483,13 @@ export interface PostInfo {
 }
 
 export async function fetchTimeline(): Promise<PostInfo[]> {
-  if (inTauri()) return invoke<PostInfo[]>("fetch_timeline");
+  if (inTauri()) return applyCachedNodeCounts(await invoke<PostInfo[]>("fetch_timeline"));
   return mock.posts.filter((p) => !mock.isReaction(p)).map((p) => ({ ...p }));
 }
 
 /** ネットワーク同期なしで手元キャッシュからタイムラインを即座に返す。 */
 export async function getCachedTimeline(): Promise<PostInfo[]> {
-  if (inTauri()) return invoke<PostInfo[]>("get_cached_timeline");
+  if (inTauri()) return applyCachedNodeCounts(await invoke<PostInfo[]>("get_cached_timeline"));
   return mock.posts.filter((p) => !mock.isReaction(p)).map((p) => ({ ...p }));
 }
 
@@ -488,7 +506,10 @@ export interface PublicPage {
 
 /** 「みんなの投稿」(ノードが受け取った、投稿者が掲載を選んだ投稿。新しい順)。 */
 export async function fetchPublicTimeline(before?: string): Promise<PublicPage> {
-  if (inTauri()) return invoke<PublicPage>("fetch_public_timeline", { before: before ?? null });
+  if (inTauri()) {
+    const page = await invoke<PublicPage>("fetch_public_timeline", { before: before ?? null });
+    return { ...page, posts: applyCachedNodeCounts(page.posts) };
+  }
   return { posts: mock.posts.filter((p) => !mock.isReaction(p)).map((p) => ({ ...p })), next: null, supported: true, moderation_omitted: 0 };
 }
 
@@ -806,9 +827,12 @@ export async function listOwnModFlags(): Promise<OwnModFlagInfo[]> {
 export async function deletePost(key: string): Promise<void> {
   if (inTauri()) {
     await invoke("delete_post", { key });
+    // 返信の削除などで対象投稿の返信数が減るので、古いノード件数キャッシュを使わない。
+    clearNodeCountsCache();
     return;
   }
   mock.deletePost(key);
+  clearNodeCountsCache();
 }
 
 /** 投稿をプロフィールに固定する(空文字で外す)。 */
@@ -861,8 +885,60 @@ function recentlyToggled(key: string, field: "like" | "repost"): boolean {
   return !!t && Date.now() - t[field] < OWN_TOGGLE_MS;
 }
 
+const NODE_COUNTS_CACHE_MAX = 512;
+/** キャッシュしたノード件数を使う期間。外部の反応の減少などで古い値が居座らないようにする。 */
+const NODE_COUNTS_TTL_MS = 10 * 60 * 1000;
+const nodeCountsCache = new Map<string, { c: ReactionCount; at: number }>();
+/** ローカルの反応変更・セッション切替で進め、変更前に始まった取得結果の反映を捨てる。 */
+let nodeCountsGeneration = 0;
+
+/** ロック・アカウント切り替え時にノード件数キャッシュを捨てる(別アカウントへ持ち越さない)。 */
+export function clearNodeCountsCache(): void {
+  nodeCountsGeneration += 1;
+  nodeCountsCache.clear();
+}
+
+function rememberNodeCounts(counts: ReactionCount[]): void {
+  const at = Date.now();
+  for (const c of counts) {
+    nodeCountsCache.delete(c.key);
+    nodeCountsCache.set(c.key, { c, at });
+  }
+  while (nodeCountsCache.size > NODE_COUNTS_CACHE_MAX) {
+    const first = nodeCountsCache.keys().next().value;
+    if (first === undefined) break;
+    nodeCountsCache.delete(first);
+  }
+}
+
+/** 取得済みのノード反応数キャッシュを即座に反映し、再読み込み時の件数チラつき(4→1→4)を防ぐ。 */
+export function applyCachedNodeCounts(posts: PostInfo[]): PostInfo[] {
+  if (nodeCountsCache.size === 0 || posts.length === 0) return posts;
+  const now = Date.now();
+  let changed = false;
+  const next = posts.map((p) => {
+    const entry = nodeCountsCache.get(p.key);
+    if (!entry) return p;
+    if (now - entry.at > NODE_COUNTS_TTL_MS) {
+      nodeCountsCache.delete(p.key);
+      return p;
+    }
+    const c = entry.c;
+    const like_count = recentlyToggled(p.key, "like") ? p.like_count : Math.max(p.like_count, c.likes);
+    const repost_count = recentlyToggled(p.key, "repost") ? p.repost_count : Math.max(p.repost_count, c.reposts);
+    const reply_count = Math.max(p.reply_count, c.replies);
+    if (like_count === p.like_count && repost_count === p.repost_count && reply_count === p.reply_count) {
+      return p;
+    }
+    changed = true;
+    return { ...p, like_count, repost_count, reply_count };
+  });
+  return changed ? next : posts;
+}
+
 export async function withNodeCounts(posts: PostInfo[]): Promise<PostInfo[]> {
   const keys = posts.slice(0, 64).map((p) => p.key);
+  const generation = nodeCountsGeneration;
   let counts: ReactionCount[] = [];
   try {
     counts = await reactionCounts(keys);
@@ -870,9 +946,12 @@ export async function withNodeCounts(posts: PostInfo[]): Promise<PostInfo[]> {
     // ノードの数は検証できない目安なので、取れなければ手元の数だけで表示する
     // (投稿の表示そのものは失敗させない)。画面ごとに呼ばれるので debug で残す。
     reportQuiet("reactionCounts", e, "debug");
-    return posts;
+    return applyCachedNodeCounts(posts);
   }
-  if (counts.length === 0) return posts;
+  if (counts.length === 0 || generation !== nodeCountsGeneration) {
+    return applyCachedNodeCounts(posts);
+  }
+  rememberNodeCounts(counts);
   const by = new Map(counts.map((c) => [c.key, c]));
   return posts.map((p) => {
     const c = by.get(p.key);
@@ -897,9 +976,12 @@ export function patchNodeCountsAsync(
 ): void {
   if (!inTauri() || posts.length === 0) return;
   const keys = posts.slice(0, 64).map((p) => p.key);
+  const generation = nodeCountsGeneration;
   reactionCounts(keys)
     .then((counts) => {
-      if (!isAlive() || counts.length === 0) return;
+      // 画面離脱・セッション切替・ローカル反応の変更後に届いた古い結果はキャッシュしない。
+      if (!isAlive() || generation !== nodeCountsGeneration || counts.length === 0) return;
+      rememberNodeCounts(counts);
       const by = new Map(counts.map((c) => [c.key, c]));
       onPatched((cur) =>
         cur.map((p) => {
@@ -961,6 +1043,10 @@ export async function withdrawVote(key: string): Promise<void> {
 }
 
 export async function reactPost(key: string, action: ReactAction): Promise<void> {
+  // 自分で反応を変えた投稿は、古いノード件数キャッシュで上書きしない
+  // (取り消し直後に以前の件数が復活して見えるのを防ぐ)。
+  nodeCountsGeneration += 1;
+  nodeCountsCache.delete(key);
   const t = ownToggles.get(key) ?? { like: 0, repost: 0 };
   if (action === "like" || action === "unlike") t.like = Date.now();
   else t.repost = Date.now();
@@ -1045,10 +1131,19 @@ export interface UserView {
   public_following: FollowListEntry[] | null;
   /** 相手が公開設定オンで共有しているフォロワー一覧(`null` = 非公開)。 */
   public_followers: FollowListEntry[] | null;
+  /** 相手がプロフィールで宣言している運営ノードアドレス(空 = 未設定)。 */
+  operator_node?: string;
+  /** ノード側と相互一致して稼働確認できたか。 */
+  operator_verified?: boolean;
+  /** 既に同期済みの共有ブロックリスト登録件数。 */
+  mod_list_count?: number;
 }
 
 export async function fetchUser(account: string): Promise<UserView> {
-  if (inTauri()) return invoke<UserView>("fetch_user", { account });
+  if (inTauri()) {
+    const u = await invoke<UserView>("fetch_user", { account });
+    return { ...u, posts: applyCachedNodeCounts(u.posts) };
+  }
   const c = mock.contacts.find((x) => x.account === account);
   const self = account === mock.me.account;
   return {
@@ -1069,6 +1164,9 @@ export async function fetchUser(account: string): Promise<UserView> {
     muted: false,
     public_following: null,
     public_followers: null,
+    operator_node: "",
+    operator_verified: false,
+    mod_list_count: 0,
   };
 }
 

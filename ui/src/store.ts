@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import {
+  clearNodeCountsCache,
   clearOwnToggles,
   getBadges,
   getMyProfile,
@@ -183,6 +184,7 @@ export const useUiStore = create<UiState>((set) => ({
       toastTimer = undefined;
     }
     clearOwnToggles();
+    clearNodeCountsCache();
     set({
       composeOpen: false,
       composeReplyTo: null,

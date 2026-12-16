@@ -94,6 +94,10 @@ export function HomeScreen() {
             useUiStore.setState((s) =>
               s.cachedTimeline ? { cachedTimeline: updater(s.cachedTimeline) } : s,
             );
+          } else {
+            useUiStore.setState((s) =>
+              s.cachedPublic ? { cachedPublic: { ...s.cachedPublic, posts: updater(s.cachedPublic.posts) } } : s,
+            );
           }
         });
       })
