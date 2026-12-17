@@ -405,6 +405,11 @@ export async function setTorEnabled(enabled: boolean): Promise<void> {
   else if (enabled) throw new Error("tor unsupported");
 }
 
+/** 更新のインストール後にアプリを再起動する(Linux の自動更新で使用)。 */
+export async function restartApp(): Promise<void> {
+  if (inTauri()) await invoke("restart_app");
+}
+
 // ---------------------------------------------------------------------------
 // 連絡先・フォロー・ブロック
 // ---------------------------------------------------------------------------

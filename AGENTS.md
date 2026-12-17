@@ -649,6 +649,8 @@ social.rs。匿名性のため、誰が誰をフォロー/ミュート/リスト
   実行し外部通信しない。**AI 画像モデレーション(`mod_image_safety_enabled`)は既定オフ**
   (2026-12 変更。Vault の新キー `mis2` を読み、旧版が既定オンを自動で書いていた旧キー
   `mise` は参照しない)。オンにすると端末内 AI で判定し、NSFW/NSFL は表示ポリシーに従う。
+  性的判定(NSFW)は小型モデルがアニメ調・肌色の多い健全な画像を誤判定することがあるため
+  確度の高いときだけ採用し、肌色の面積などの単純な色判定は使わない(`ui/src/moderation/safetyDecision.ts`)。
   PDQ 一致は利用者の明示的な遮断なので表示ポリシー show でも
   折りたたみ、ONNX の統計的判定は表示ポリシーに従う。対象は公開投稿の添付・アバター・
   ヘッダーのみ(DM 添付は対象外)。埋め込みノードの deny には反映しない(暗号文では
@@ -1578,16 +1580,25 @@ advance_profile_version、端末リストは Vault 内で単調増加管理す�
 
 ## 自動更新とリリース
 
-- **自動更新は Windows NSIS と Linux AppImage だけ**: `getBundleType()` が `nsis` / `appimage` の
-  ときだけ updater プラグインを使う(`ui/src/updateBundle.ts`)。`.deb` / `.rpm` / Flatpak では
-  プラグインが `latest.json` の `linux-x86_64`(AppImage)へフォールバックして `.deb` として
-  インストールしようとし失敗するため、プラグインを呼ばずマニフェスト確認の手動ダウンロード案内へ
-  フォールバックする
+- **自動更新は専用エントリのある形式だけ**: `getBundleType()` が `nsis` / `appimage` / `deb` / `rpm` の
+  ときだけ updater プラグインを使う(`ui/src/updateBundle.ts`)。`latest.json` には Windows NSIS
+  (`windows-x86_64`)、Linux AppImage (`linux-x86_64`)、Linux .deb (`linux-x86_64-deb`)、
+  Linux .rpm (`linux-x86_64-rpm`) の専用エントリを載せる。Tauri updater は
+  `{os}-{arch}-{installer}` を探して無ければ `{os}-{arch}` にフォールバックするため、専用エントリが
+  無い .deb は AppImage を拾って失敗する。Flatpak / pacman / MSI / app など専用エントリの無い形式は
+  プラグインを呼ばずマニフェスト確認の手動ダウンロード案内へフォールバックする
 - **Windows デスクトップ**: `tauri-plugin-updater` を使う。`https://kamelio.top/updates/latest.json`
-  を起動時(ロック解除後)と 24 時間ごとに確認し、新しい版があればバックグラウンドでダウンロードと署名検証まで行う。
+  を起動時(ロック解除後)と 1 時間ごとに確認し、新しい版があればバックグラウンドでダウンロードと署名検証まで行う。
   インストールは利用者が「再起動して適用」を選んだときだけ。確認・ダウンロードの失敗は
   コンソールに debug レベルで残すだけで、利用者に出さない(次回の確認に委ねる)。UI は
   `ui/src/updates.ts` と `ui/src/components/UpdateNotice.tsx`、設定画面に現在版と「今すぐ確認」がある
+- **Linux (.deb / .rpm / AppImage)**: 更新のインストールは `dpkg -i` / `rpm -U`(管理者認証に
+  `pkexec`・GUI sudo・`sudo` を順に試す)や AppImage の置き換えで行う。Linux はインストール後に
+  プロセスを再起動しないと新しいバイナリが反映されないため、フロントは完了後に `restart_app`
+  コマンド(`AppHandle::restart`)を呼ぶ。管理者認証をキャンセルした場合は手動ダウンロード案内を表示する。
+  Flatpak は .deb の中身から組み立てるため、`deploy/build-flatpak.sh` が実行ファイルの
+  バンドル種別マーカーを `UNK` に置き換え、deb を名乗って `dpkg` 自動更新を試みないようにする
+  (Flatpak は手動更新のまま)
 - **Android**: updater プラグインはモバイル非対応なので登録しない(`cfg(not(any(target_os = "android", target_os = "ios")))`)。
   Android はフロントで `latest.json` を取り semver 比較だけ行い、案内とブラウザで開く導線を出す。
   アプリ内インストールはしない。`android_url` が manifest にあればその APK、なければ `/updates/` の
@@ -1595,11 +1606,14 @@ advance_profile_version、端末リストは Vault 内で単調増加管理す�
 - **ブラウザ版**: 更新機構なし。`dist-web` はデプロイで常に最新。updater/opener は動的 import で、
   web/mock 実行時には読み込まない。コマンド一致テストを維持するためエンジンコマンドは増やしていない
 - `latest.json` は Tauri updater v2 の静的 JSON。`platforms.windows-x86_64.signature/url` に加えて、
+  `linux-x86_64`(AppImage)・`linux-x86_64-deb`(.deb)・`linux-x86_64-rpm`(.rpm) の各エントリと、
   kamelio 独自の任意フィールド `android_url` を置ける(Tauri updater は未知フィールドを無視する)。
   **signature と pubkey は base64 化した minisign box**(updater が base64 デコードして
   minisign の untrusted comment ごと読む)。現在の tauri signer が作る `.sig` / `.pub` は既にその
   base64 文字列なので内容をそのまま使い、平文の minisign box だけを base64 化する。base64 を二重に
-  かけないこと。release.mjs が両形式を正規化してこの形で作る。`requireSignedVersion: true` なので、署名は必ず `--app-version` で manifest の版に束縛する
+  かけないこと。release.mjs が両形式を正規化してこの形で作る。`requireSignedVersion: true` なので、署名は必ず `--app-version` で manifest の版に束縛する。
+  Linux の AppImage / .deb / .rpm を `release-input/linux` に置く場合は、それぞれの `.sig` も必要で、
+  release.mjs がファイル名の版一致と署名の版束縛を確かめる
 - 署名検証を有効にするには `ui/src-tauri/tauri.conf.json` の `plugins.updater.pubkey` に実際の公開鍵が必要。
   実装時点は `KAMELIO_UPDATER_PUBLIC_KEY_PLACEHOLDER` のままなので、開発ビルドでは更新確認は静かに失敗する
   (仕様どおり無視される)。初回リリース時に `npm run release` が鍵を生成し、正しい値へ書き換える。
@@ -1657,6 +1671,9 @@ docker run --rm -v "O:\Project\Kamelio:/src:ro" -v "C:\Users\<user>\.kamelio:/ke
 Windows 側の target/ を壊し、IO も遅い)。署名はコンテナ内で自動だが、失敗した場合はホストの
 `ui` で `node node_modules/@tauri-apps/cli/tauri.js signer sign --private-key-path ~/.kamelio/kamelio.updater.key
 --app-version <ver> <artifact>` で事後署名できる(Windows 側でも署名は作れる)。
+`ui/release-input/linux` には AppImage と `.sig` に加えて、同梱するなら `.deb` / `.deb.sig`・
+`.rpm` / `.rpm.sig`・`.flatpak` を置く(前の版の成果物は残さず入れ替える。release.mjs が
+ファイル名の版一致と署名の版束縛を検証する)。
 
 flatpak は deb から組み立てる(`deploy/build-flatpak.sh`、コンテナ内で実行):
 

@@ -4,7 +4,7 @@ import { reportQuiet } from "./format";
 import type { Update } from "@tauri-apps/plugin-updater";
 import { canAutoInstallBundle } from "./updateBundle";
 import { torBlocksUpdate } from "./updateGate";
-import { getTorEnabled } from "./backend";
+import { getTorEnabled, restartApp } from "./backend";
 
 export const UPDATE_PAGE_URL = "https://kamelio.top/updates/";
 export const UPDATE_MANIFEST_URL = `${UPDATE_PAGE_URL}latest.json`;
@@ -30,7 +30,7 @@ interface UpdateState {
   error: string;
   androidUrl: string | null;
   update: Update | null;
-  /** 自動差し替え非対応(.deb / Flatpak / macOS 未署名 / Android 等)のため手動ダウンロード案内のみ。 */
+  /** 自動差し替え非対応(Flatpak / macOS 未署名 / Android 等)のため手動ダウンロード案内のみ。 */
   manualOnly: boolean;
   dismissed: boolean;
   lastResult: UpdateCheckResult | null;
@@ -232,9 +232,9 @@ async function canAutoInstallDesktop(): Promise<boolean> {
 }
 
 async function checkDesktop(): Promise<UpdateCheckResult> {
-  // .deb / .rpm / Flatpak などではプラグインが latest.json の linux-x86_64
-  // (AppImage) を拾って .deb としてインストールしようとし失敗するため、
-  // 自動更新が対応する形式のときだけプラグインを使う。
+  // Flatpak など専用の updater エントリが無い形式では、プラグインが
+  // latest.json の linux-x86_64(AppImage)を拾って失敗するため、自動更新が
+  // 対応する形式のときだけプラグインを使う。
   if (!(await canAutoInstallDesktop())) {
     return checkManifestFallback(false);
   }
@@ -310,6 +310,17 @@ export async function installDownloadedUpdate(): Promise<void> {
   useUpdateStore.setState({ phase: "installing", error: "" });
   try {
     await update.install({ restartAfterInstall: true });
+    // Windows はインストーラー起動後にプロセスが終了する。Linux の
+    // AppImage / .deb / .rpm はインストール後にアプリを再起動しないと
+    // 新しいバイナリが反映されないため、ここで再起動する。
+    if (runtime() === "desktop" && /Linux/i.test(navigator.userAgent)) {
+      try {
+        await restartApp();
+      } catch (e) {
+        reportQuiet("restart after update install", e, "debug");
+        useUpdateStore.setState({ phase: "ready" });
+      }
+    }
   } catch (e) {
     reportQuiet("update install", e);
     useUpdateStore.setState({ phase: "ready", error: "install failed" });

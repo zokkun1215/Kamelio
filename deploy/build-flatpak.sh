@@ -20,6 +20,12 @@ dpkg-deb -x "$DEB" "$WORK/stage"
 test -f "$WORK/stage/usr/bin/kamelio-app-host" || { echo "deb に usr/bin/kamelio-app-host がありません"; exit 1; }
 test -f "$WORK/stage/usr/lib/kamelio/gstreamer-1.0/libgsttauriasset.so" || { echo "deb に libgsttauriasset.so がありません"; exit 1; }
 
+echo "== バンドル種別マーカーを Flatpak 用(未対応)に付け替える"
+# Flatpak は .deb の中身から組み立てるため、そのままだと実行ファイルが deb を名乗り、
+# Tauri updater が .deb 用の自動更新(dpkg)を試みてしまう。Flatpak は手動更新のままにするため、
+# 同じ長さのマーカー文字列を UNK に置き換える。
+sed -i 's/__TAURI_BUNDLE_TYPE_VAR_DEB/__TAURI_BUNDLE_TYPE_VAR_UNK/g' "$WORK/stage/usr/bin/kamelio-app-host"
+
 echo "== extra-libs を集める(GNOME ランタイムに無いトレイ用ライブラリ)"
 mkdir -p "$WORK/stage/extra-libs"
 for pat in \

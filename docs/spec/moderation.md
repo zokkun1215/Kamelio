@@ -106,7 +106,9 @@ version mismatch は恒久な negative cache にせずノード固有の不正�
 2. **ローカル画像分類**: 同梱の ONNX モデル(image-safety-classifier-xs、
    3 クラス NSFL/NSFW/SFW)を専用 Web Worker 上の onnxruntime-web(WASM)で実行し、
    NSFL(グロテスク・衝撃的)または NSFW(性的)の確率がしきい値を超えた画像を
-   センシティブとみなす。既定ではオフで、オン時は NSFL・NSFW を個別に
+   センシティブとみなす。性的判定は小型モデルの誤判定(アニメ調・肌色の多い健全な画像など)を
+   避けるため高い確度のときだけ採用し、肌色の面積などの単純な色判定は使わない。
+   既定ではオフで、オン時は NSFL・NSFW を個別に
    ON/OFF できる。統計的な推測なので、表示ポリシー(fold/show/hide)に従う —
    show ならそのまま表示する
 

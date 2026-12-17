@@ -160,7 +160,7 @@ export function UpdateNotice() {
                 )}
                 {state.error === "install failed" && (
                   <p role="alert" style={{ color: "var(--red)", fontSize: 13, margin: "0 0 12px" }}>
-                    自動インストールできませんでした（.deb / RPM / Flatpak などでは手動更新が必要です）。ダウンロードページから新しいバージョンを入手してください。
+                    自動インストールできませんでした（管理者認証をキャンセルした場合や、Flatpak など手動更新が必要な形式ではインストールできません）。ダウンロードページから新しいバージョンを入手してください。
                   </p>
                 )}
                 <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, flexWrap: "wrap" }}>
@@ -191,7 +191,7 @@ export function UpdateNotice() {
               <>
                 <p style={{ color: "var(--text-secondary)", fontSize: 13, margin: "0 0 12px" }}>
                   {desktop
-                    ? "お使いのインストール形式（.deb / RPM / Flatpak / macOS など）ではアプリ内からの自動差し替えに対応していません。ダウンロードページから新しいバージョンを入手して更新してください。"
+                    ? "お使いのインストール形式（Flatpak / macOS など）ではアプリ内からの自動差し替えに対応していません。ダウンロードページから新しいバージョンを入手して更新してください。"
                     : "Android 版はアプリの中から自動ではインストールされません。ブラウザでダウンロードページを開き、新しいアプリ（APK）をダウンロードしてインストールしてください。"}
                 </p>
                 <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>

@@ -382,6 +382,7 @@ pub fn run() {
             engine::get_tor_enabled,
             engine::get_tor_status,
             engine::set_tor_enabled,
+            engine::restart_app,
             engine::verification_code_cmd,
             engine::create_group,
             engine::list_groups,

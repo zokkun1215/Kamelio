@@ -17,6 +17,9 @@ import {
   pdqHexToBytes,
   type PdqResult,
 } from "./pdq";
+import { decideSafetyHit, type SafetyScores } from "./safetyDecision";
+
+export type { SafetyScores } from "./safetyDecision";
 
 export type ImageScreenVerdict =
   | { action: "allow" }
@@ -27,8 +30,6 @@ const MODEL_INPUT_SIZE = 224;
 const PDQ_MAX_DIM = 512;
 /** この品質スコア未満(近単色など)の画像はハッシュが不安定なため照合・登録の対象外。 */
 export const PDQ_MIN_QUALITY = 10;
-const NSFL_THRESHOLD = 0.5;
-const NSFW_THRESHOLD = 0.65;
 const POLICY_TTL_MS = 60_000;
 const SESSION_RETRY_COOLDOWN_MS = 60_000;
 const MAX_VERDICT_CACHE = 500;
@@ -250,12 +251,6 @@ function imageToModelTensor(img: HTMLImageElement): Float32Array {
     out[2 * plane + i] = data[o + 2];
   }
   return out;
-}
-
-export interface SafetyScores {
-  nsfl: number;
-  nsfw: number;
-  sfw: number;
 }
 
 let safetyWorker: Worker | null = null;
@@ -509,12 +504,7 @@ async function screenImageInner(
       const scores = await classifyImageElement(img);
       const checkNsfl = policy.image_nsfl_enabled ?? true;
       const checkNsfw = policy.image_nsfw_enabled ?? true;
-      const hit =
-        checkNsfl && scores.nsfl >= NSFL_THRESHOLD
-          ? { reason: "nsfl" as const, score: scores.nsfl }
-          : checkNsfw && scores.nsfw >= NSFW_THRESHOLD
-            ? { reason: "nsfw" as const, score: scores.nsfw }
-            : null;
+      const hit = decideSafetyHit(scores, { checkNsfl, checkNsfw });
       if (hit) {
         const verdict: ImageScreenVerdict = {
           action: policy.sensitive_mode === "hide" ? "hide" : "fold",

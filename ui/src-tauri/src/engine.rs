@@ -3212,6 +3212,21 @@ pub(crate) fn get_tor_enabled_core(state: &AppState) -> bool {
     state.app_data.lock().map(|d| d.tor_enabled).unwrap_or(true)
 }
 
+/// 更新のインストール後にアプリを再起動する。
+/// Linux の .deb / .rpm / AppImage はインストール完了後にプロセスを再起動しないと
+/// 新しいバイナリが反映されないため、フロントから呼ぶ。
+#[tauri::command]
+pub fn restart_app(app: tauri::AppHandle) {
+    #[cfg(not(kamelio_web))]
+    {
+        app.restart();
+    }
+    #[cfg(kamelio_web)]
+    {
+        let _ = app;
+    }
+}
+
 /// Tor 接続の状態を返す。有効ならクライアントの起動(初回はブートストラップ開始)も促す。
 /// persist_lock を取るため async にして UI スレッドを止めない。
 #[tauri::command(async)]

@@ -358,8 +358,8 @@ function writeDownloadPage(dir, version, notes, files) {
     [/\.apk$/, "Android(APK)"],
     [/\.AppImage$/, "Linux (AppImage・自動更新対応)"],
     [/\.flatpak$/, "Linux (Flatpak・Debian 11 以前 / NVIDIA 環境推奨)"],
-    [/\.deb$/, "Linux (Ubuntu / Debian .deb)"],
-    [/\.rpm$/, "Linux (Fedora / RHEL .rpm)"],
+    [/\.deb$/, "Linux (Ubuntu / Debian .deb・自動更新対応)"],
+    [/\.rpm$/, "Linux (Fedora / RHEL .rpm・自動更新対応)"],
   ];
   const links = files
     .map((f) => {
@@ -452,27 +452,53 @@ async function buildAndPackage(version, key, notes) {
   }
 
   // Linux 成果物(docker の kamelio-linux-build / kamelio-flatpak-build で作ったもの)を
-  // release-input/linux/ から同梱する。AppImage(+署名)は linux-x86_64 の自動更新が
-  // 参照するので、Linux を同梱するなら必須。deb/rpm/flatpak はダウンロードページ用の任意ファイル。
+  // release-input/linux/ から同梱する。AppImage(+署名)は必須。.deb / .rpm は署名付きで
+  // 置かれていればそれぞれ専用の updater ターゲット(linux-x86_64-deb / -rpm)も作る。
+  // Tauri updater は `{os}-{arch}-{installer}` を探して見つからなければ `{os}-{arch}` に
+  // フォールバックするため、専用エントリが無い .deb が AppImage を拾って失敗していた。
   const linuxInput = join(ui, "release-input", "linux");
   let linuxAppImage = null;
+  let linuxDeb = null;
+  let linuxRpm = null;
   if (existsSync(linuxInput)) {
     const files = readdirSync(linuxInput);
     const pick = (re) => files.find((f) => re.test(f));
     const appImage = pick(/^kamelio_.+_amd64\.AppImage$/);
-    const appImageSig = appImage && files.includes(`${appImage}.sig`) ? `${appImage}.sig` : null;
-    const extra = [pick(/\.deb$/), pick(/\.rpm$/), pick(/\.flatpak$/)].filter((x) => x);
-    if (appImage || extra.length > 0) {
-      if (!appImage) fail("release-input/linux に AppImage がありません(Linux を同梱するなら自動更新用に必須です)");
-      if (!appImageSig) fail(`release-input/linux に ${appImage}.sig がありません(docker ビルドで署名が付いているか確認してください)`);
-      if (!appImage.includes(version)) fail(`AppImage のファイル名に版 ${version} が含まれていません: ${appImage}`);
-      copyFileSync(join(linuxInput, appImage), join(staging, appImage));
-      copyFileSync(join(linuxInput, appImageSig), join(staging, appImageSig));
-      for (const f of extra) {
-        copyFileSync(join(linuxInput, f), join(staging, f));
+    const deb = pick(/\.deb$/);
+    const rpm = pick(/\.rpm$/);
+    const flatpak = pick(/\.flatpak$/);
+    const signedLinuxArtifact = (file, label) => {
+      if (!file) return null;
+      if (!file.includes(version)) fail(`${label} のファイル名に版 ${version} が含まれていません: ${file}`);
+      const sigName = `${file}.sig`;
+      if (!files.includes(sigName)) {
+        fail(`release-input/linux に ${sigName} がありません(docker ビルドで署名が付いているか確認してください)`);
       }
-      linuxAppImage = { name: appImage, sigName: appImageSig };
-      console.log(`Linux 成果物を同梱します: ${[appImage, ...extra].join(", ")}`);
+      if (!signatureBindsVersion(join(linuxInput, sigName), version)) {
+        fail(`${sigName} の署名が版 ${version} に束縛されていません`);
+      }
+      return { name: file, sigName };
+    };
+    if (appImage || deb || rpm || flatpak) {
+      if (!appImage) fail("release-input/linux に AppImage がありません(Linux を同梱するなら自動更新用に必須です)");
+      if (flatpak && !flatpak.includes(version)) {
+        fail(`Flatpak のファイル名に版 ${version} が含まれていません: ${flatpak}`);
+      }
+      const appInfo = signedLinuxArtifact(appImage, "AppImage");
+      const debInfo = signedLinuxArtifact(deb, ".deb");
+      const rpmInfo = signedLinuxArtifact(rpm, ".rpm");
+      copyFileSync(join(linuxInput, appInfo.name), join(staging, appInfo.name));
+      copyFileSync(join(linuxInput, appInfo.sigName), join(staging, appInfo.sigName));
+      for (const info of [debInfo, rpmInfo].filter(Boolean)) {
+        copyFileSync(join(linuxInput, info.name), join(staging, info.name));
+        copyFileSync(join(linuxInput, info.sigName), join(staging, info.sigName));
+      }
+      if (flatpak) copyFileSync(join(linuxInput, flatpak), join(staging, flatpak));
+      linuxAppImage = appInfo;
+      linuxDeb = debInfo;
+      linuxRpm = rpmInfo;
+      const names = [appInfo.name, debInfo?.name, rpmInfo?.name, flatpak].filter(Boolean);
+      console.log(`Linux 成果物を同梱します: ${names.join(", ")}`);
     }
   }
 
@@ -491,6 +517,18 @@ async function buildAndPackage(version, key, notes) {
     manifest.platforms["linux-x86_64"] = {
       signature: encodeMinisignBox(readFileSync(join(staging, linuxAppImage.sigName), "utf8"), "署名"),
       url: `${updateBaseUrl}${encodeURIComponent(linuxAppImage.name)}`,
+    };
+  }
+  if (linuxDeb) {
+    manifest.platforms["linux-x86_64-deb"] = {
+      signature: encodeMinisignBox(readFileSync(join(staging, linuxDeb.sigName), "utf8"), "署名"),
+      url: `${updateBaseUrl}${encodeURIComponent(linuxDeb.name)}`,
+    };
+  }
+  if (linuxRpm) {
+    manifest.platforms["linux-x86_64-rpm"] = {
+      signature: encodeMinisignBox(readFileSync(join(staging, linuxRpm.sigName), "utf8"), "署名"),
+      url: `${updateBaseUrl}${encodeURIComponent(linuxRpm.name)}`,
     };
   }
   if (androidUrl) manifest.android_url = androidUrl;

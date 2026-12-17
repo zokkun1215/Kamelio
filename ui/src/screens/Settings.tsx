@@ -378,7 +378,7 @@ function ModerationSettings() {
               <span>
                 性的な画像（成人向け）を対象にする
                 <span style={{ display: "block", fontSize: 12, color: "var(--text-secondary)" }}>
-                  性的な表現を含むと判定された画像を隠します
+                  性的な表現が明確な画像を隠します（肌色の多さだけでは判定しません）
                 </span>
               </span>
               <Toggle
