@@ -429,8 +429,9 @@ fn e2e_posts_raw_batch_budget_truncation_is_incomplete() {
         }
     }
 
+    let out_route = NetRoute::capture(&a.state).unwrap();
     let nodes = [node.clone()];
-    let mut conns = NodeConns::new(&a.state, &nodes);
+    let mut conns = NodeConns::new(&a.state, &nodes, out_route);
     let (out, incomplete) = conns.fetch_posts_raw_batch(&keys);
     // 200 KiB × 7 = 1.4 MiB は収まるが 8 件目(1.6 MiB)はバジェット 1.5 MiB を超えるので
     // 応答は 7 件で打ち切られる(サーバのバジェット計上は本文だけ)。
@@ -441,7 +442,7 @@ fn e2e_posts_raw_batch_budget_truncation_is_incomplete() {
     );
 
     // 予算に収まる少数なら incomplete は立たない。
-    let mut conns = NodeConns::new(&a.state, &nodes);
+    let mut conns = NodeConns::new(&a.state, &nodes, out_route);
     let few: Vec<Vec<u8>> = keys.iter().take(3).cloned().collect();
     let (out, incomplete) = conns.fetch_posts_raw_batch(&few);
     assert_eq!(out.len(), 3);
@@ -698,6 +699,7 @@ fn e2e_social_media_groups_and_device_link() {
         std::slice::from_ref(&node),
         &hex_to_account(&a_hex).unwrap(),
         now(),
+        NetRoute::capture(&b.state).unwrap(),
     )
     .unwrap();
     assert_eq!(jobs.len(), 1);
@@ -841,8 +843,14 @@ fn e2e_follow_notifies_the_followed_account() {
     add_contact_core(&c.state, &b_hex).unwrap();
     let own = own_node_addrs(&c.state);
     let nodes = effective_nodes(&c.state.app_data.lock().unwrap(), &own);
-    let jobs =
-        discover_peer_devices(&c.state, &nodes, &hex_to_account(&b_hex).unwrap(), now()).unwrap();
+    let jobs = discover_peer_devices(
+        &c.state,
+        &nodes,
+        &hex_to_account(&b_hex).unwrap(),
+        now(),
+        NetRoute::capture(&c.state).unwrap(),
+    )
+    .unwrap();
     let meta = social::AppMeta {
         follow: Some(a_hex.clone()),
         ..Default::default()
@@ -861,8 +869,9 @@ fn e2e_follow_notifies_the_followed_account() {
     })
     .unwrap();
     persist_vault(&c.state).unwrap();
+    let route = NetRoute::capture(&c.state).unwrap();
     for (d, bl) in &blobs {
-        deposit_to_dests(&c.state, d, bl, now() + 3600);
+        deposit_to_dests(&c.state, d, bl, now() + 3600, route);
     }
     b.state.app_data.lock().unwrap().notifications.clear();
     poll_messages_core(&b.state).unwrap();
@@ -2713,7 +2722,7 @@ fn link_confirm_persists_device_and_pending_transfer_before_deposit() {
     }
     assert!(verified, "リンクがコード照合まで進む");
 
-    let forced = |_state: &AppState, _node: &str, _master: &[u8; 32], _blob: &[u8]| {
+    let forced = |_state: &AppState, _node: &str, _master: &[u8; 32], _blob: &[u8], _route: NetRoute| {
         Err("forced deposit failure".to_string())
     };
     let err = devices::link_accept_confirm_core_with(&a.state, forced).unwrap_err();
@@ -2942,7 +2951,7 @@ fn pending_link_transfer_is_not_resent_after_device_registration_is_lost() {
         }
     }
     assert!(verified);
-    let forced = |_state: &AppState, _node: &str, _master: &[u8; 32], _blob: &[u8]| {
+    let forced = |_state: &AppState, _node: &str, _master: &[u8; 32], _blob: &[u8], _route: NetRoute| {
         Err("forced deposit failure".to_string())
     };
     assert_eq!(

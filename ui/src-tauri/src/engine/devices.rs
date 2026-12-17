@@ -271,7 +271,7 @@ pub(crate) fn revoke_device_core(state: &AppState, device: String) -> Result<(),
     }
     // 解除前に、対象端末がノード上に残している最新の検証済み投稿連番をベストエフォートで確認する
     // (この端末がオフラインだった間に別端末から投稿された分も過去投稿として残せるように)。
-    let (target_vk_bytes, nodes) = {
+    let (target_vk_bytes, nodes, route) = {
         let own_addrs = own_node_addrs(state);
         let d = state.app_data.lock().map_err(|_| "lock poisoned")?;
         let vk = d
@@ -279,14 +279,14 @@ pub(crate) fn revoke_device_core(state: &AppState, device: String) -> Result<(),
             .iter()
             .find(|o| o.device_hex == hex)
             .and_then(|o| hex_decode(&o.vk_hex));
-        (vk, effective_nodes(&d, &own_addrs))
+        (vk, effective_nodes(&d, &own_addrs), NetRoute::from_data(&d))
     };
     let remote_max_seq_ex = if let (Some(vk_bytes), Some(dev_id)) = (
         target_vk_bytes.as_deref(),
         hex_decode(&hex).and_then(|b| <[u8; 16]>::try_from(b.as_slice()).ok()),
     ) {
         if let Ok(vk) = HybridVerifyingKey::from_bytes(vk_bytes) {
-            let mut conns = NodeConns::new(state, &nodes);
+            let mut conns = NodeConns::new(state, &nodes, route);
             let prefix = [&self_account[..], &dev_id[..]].concat();
             let check = |b: &[u8]| -> Option<kamelio_core::objects::SignedObject<kamelio_core::objects::PublicPost>> {
                 let obj = kamelio_core::objects::SignedObject::<kamelio_core::objects::PublicPost>::decode_envelope(b).ok()?;
@@ -446,25 +446,31 @@ fn rdv_caps(master: &[u8; 32], node: &str) -> Result<RdvCaps, String> {
     ))
 }
 
-fn rdv_register(state: &AppState, node: &str, master: &[u8; 32]) -> Result<(), String> {
+fn rdv_register(state: &AppState, node: &str, master: &[u8; 32], route: NetRoute) -> Result<(), String> {
     let (mbox, [r, a, d]) = rdv_caps(master, node)?;
-    let mut conn = connect_node(state, node)?;
+    let mut conn = connect_node(state, node, route)?;
     conn.register(&mbox, &r, &a, &d)
         .map_err(|_| "register failed".to_string())
 }
 
-fn rdv_deposit(state: &AppState, node: &str, master: &[u8; 32], blob: &[u8]) -> Result<(), String> {
+fn rdv_deposit(
+    state: &AppState,
+    node: &str,
+    master: &[u8; 32],
+    blob: &[u8],
+    route: NetRoute,
+) -> Result<(), String> {
     let (mbox, _) = rdv_caps(master, node)?;
-    let mut conn = connect_node(state, node)?;
+    let mut conn = connect_node(state, node, route)?;
     conn.deposit(&mbox, blob, now() + 3600)
         .map(|_| ())
         .map_err(|_| "deposit failed".to_string())
 }
 
 /// 受信箱の中身を取り、読めたものは受領確認して消す(戻り値は中身)。
-fn rdv_take(state: &AppState, node: &str, master: &[u8; 32]) -> Result<Vec<Vec<u8>>, String> {
+fn rdv_take(state: &AppState, node: &str, master: &[u8; 32], route: NetRoute) -> Result<Vec<Vec<u8>>, String> {
     let (mbox, [read, ack, _]) = rdv_caps(master, node)?;
-    let mut conn = connect_node(state, node)?;
+    let mut conn = connect_node(state, node, route)?;
     let (ch, exp) = conn
         .challenge()
         .map_err(|_| "challenge failed".to_string())?;
@@ -621,13 +627,14 @@ pub(crate) fn link_join_start_core_with_label(
     label: Option<String>,
 ) -> Result<String, String> {
     crate::ensure_single_instance(state)?;
+    let route = NetRoute::capture(state)?;
     let k: Zeroizing<[u8; 16]> = Zeroizing::new(kamelio_crypto::rng::random_bytes());
     let mj = rdv_master(&k, "j")?;
     let ma = rdv_master(&k, "a")?;
     let mut chosen = None;
     let mut last_err = String::from("no nodes configured");
     for node in link_nodes(state) {
-        match rdv_register(state, &node, &mj).and_then(|_| rdv_register(state, &node, &ma)) {
+        match rdv_register(state, &node, &mj, route).and_then(|_| rdv_register(state, &node, &ma, route)) {
             Ok(()) => {
                 chosen = Some(node);
                 break;
@@ -671,6 +678,7 @@ pub fn link_join_poll(state: tauri::State<AppState>) -> Result<LinkStatus, Strin
 }
 
 pub(crate) fn link_join_poll_core(state: &AppState) -> Result<LinkStatus, String> {
+    let route = NetRoute::capture(state)?;
     let (node, k) = {
         let g = state.link_join.lock().map_err(|_| "lock poisoned")?;
         let j = g.as_ref().ok_or("no link in progress")?;
@@ -686,7 +694,7 @@ pub(crate) fn link_join_poll_core(state: &AppState) -> Result<LinkStatus, String
     };
     let mj = rdv_master(&k, "j")?;
     let ma = rdv_master(&k, "a")?;
-    let blobs = rdv_take(state, &node, &mj)?;
+    let blobs = rdv_take(state, &node, &mj, route)?;
     let mut g = state.link_join.lock().map_err(|_| "lock poisoned")?;
     let j = g.as_mut().ok_or("no link in progress")?;
     for blob in blobs {
@@ -770,7 +778,7 @@ pub(crate) fn link_join_poll_core(state: &AppState) -> Result<LinkStatus, String
         if let Some(blob) = j.info_blob.clone() {
             j.info_sent_at = now();
             drop(g);
-            let _ = rdv_deposit(state, &node, &ma, &blob);
+            let _ = rdv_deposit(state, &node, &ma, &blob, route);
             g = state.link_join.lock().map_err(|_| "lock poisoned")?;
         }
     }
@@ -971,6 +979,7 @@ pub fn link_accept_start(code: String, state: tauri::State<AppState>) -> Result<
 }
 
 pub(crate) fn link_accept_start_core(state: &AppState, code: String) -> Result<(), String> {
+    let route = NetRoute::capture(state)?;
     let (node, k) = parse_link_code(&code).ok_or("bad link code")?;
     if is_onion_node_addr(&node) {
         return Err(
@@ -1021,7 +1030,7 @@ pub(crate) fn link_accept_start_core(state: &AppState, code: String) -> Result<(
     })?;
     let hello_blob = rdv_seal(&k, "a2j", 0, &hello)?;
     let mj = rdv_master(&k, "j")?;
-    rdv_deposit(state, &node, &mj, &hello_blob)?;
+    rdv_deposit(state, &node, &mj, &hello_blob, route)?;
     *state.link_accept.lock().map_err(|_| "lock poisoned")? = Some(AcceptState {
         node,
         k,
@@ -1049,6 +1058,7 @@ pub fn link_accept_poll(state: tauri::State<AppState>) -> Result<LinkStatus, Str
 }
 
 pub(crate) fn link_accept_poll_core(state: &AppState) -> Result<LinkStatus, String> {
+    let route = NetRoute::capture(state)?;
     let (node, k, waiting) = {
         let g = state.link_accept.lock().map_err(|_| "lock poisoned")?;
         let a = g.as_ref().ok_or("no link in progress")?;
@@ -1072,7 +1082,7 @@ pub(crate) fn link_accept_poll_core(state: &AppState) -> Result<LinkStatus, Stri
     };
     if waiting {
         let ma = rdv_master(&k, "a")?;
-        let blobs = rdv_take(state, &node, &ma)?;
+        let blobs = rdv_take(state, &node, &ma, route)?;
         let mut g = state.link_accept.lock().map_err(|_| "lock poisoned")?;
         let a = g.as_mut().ok_or("no link in progress")?;
         for blob in blobs {
@@ -1121,7 +1131,7 @@ pub(crate) fn link_accept_poll_core(state: &AppState) -> Result<LinkStatus, Stri
             let blob = a.hello_blob.clone();
             drop(g);
             let mj = rdv_master(&k, "j")?;
-            let _ = rdv_deposit(state, &node, &mj, &blob);
+            let _ = rdv_deposit(state, &node, &mj, &blob, route);
         }
     }
     let g = state.link_accept.lock().map_err(|_| "lock poisoned")?;
@@ -1297,8 +1307,9 @@ pub(crate) fn link_accept_confirm_core(state: &AppState) -> Result<(), String> {
 
 pub(crate) fn link_accept_confirm_core_with(
     state: &AppState,
-    mut deposit: impl FnMut(&AppState, &str, &[u8; 32], &[u8]) -> Result<(), String>,
+    mut deposit: impl FnMut(&AppState, &str, &[u8; 32], &[u8], NetRoute) -> Result<(), String>,
 ) -> Result<(), String> {
+    let route = NetRoute::capture(state)?;
     let (node, k, gen) = {
         let g = state.link_accept.lock().map_err(|_| "lock poisoned")?;
         let a = g.as_ref().ok_or("no link in progress")?;
@@ -1482,7 +1493,7 @@ pub(crate) fn link_accept_confirm_core_with(
         }
     }
     for b in std::iter::once(&primary_blob).chain(extra_blobs.iter()) {
-        if let Err(e) = deposit(state, &node, &mj, b) {
+        if let Err(e) = deposit(state, &node, &mj, b, route) {
             let _ = e;
             return Err(LINK_TRANSFER_DEPOSIT_FAILED.into());
         }
@@ -1523,17 +1534,19 @@ pub(crate) fn process_pending_link_transfers(state: &AppState) {
     // 登録が消えた端末への再送はここで止め、pending も除去する。端末一覧の競合で
     // 登録が外れた以上、その端末は自分の端末として扱えず、root entropy を送り続ける
     // 正当な根拠がないため(設計判断: pending は残さず除去)。
-    let (gen, pending) = {
+    let (gen, pending, route) = {
         let Ok(_persist) = state.persist_lock.lock() else {
             return;
         };
         let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
         let mut revoked = false;
         let mut changed = false;
+        let route;
         let snapshot = {
             let Ok(mut d) = state.app_data.lock() else {
                 return;
             };
+            route = NetRoute::from_data(&d);
             if d.device_revoked {
                 // 解除済みの端末からはアカウント秘密を送らない。未配送分は取り消す。
                 revoked = true;
@@ -1578,7 +1591,7 @@ pub(crate) fn process_pending_link_transfers(state: &AppState) {
         let Some(pending) = snapshot else {
             return;
         };
-        (gen, pending)
+        (gen, pending, route)
     };
     for p in pending {
         let expired = p.started != 0 && now.saturating_sub(p.started) > LINK_TTL_SECS;
@@ -1631,7 +1644,7 @@ pub(crate) fn process_pending_link_transfers(state: &AppState) {
         };
         let all_ok = std::iter::once(&p.blob)
             .chain(p.extra_blobs.iter())
-            .all(|b| rdv_deposit(state, &p.node, &master, b).is_ok());
+            .all(|b| rdv_deposit(state, &p.node, &master, b, route).is_ok());
         if all_ok {
             remove(state);
         } else if let Ok(_persist) = state.persist_lock.lock() {
@@ -1815,6 +1828,7 @@ mod tests {
         d.notify_body = false;
         d.lock_mins = 30;
         d.lock_on_close = true;
+        d.tor_enabled = true;
         d.notif_seen_at = 1_700_000_000;
         d.muted_words = vec!["ネタバレ".into()];
         d.muted_accounts = vec!["ab".repeat(32)];
@@ -1856,6 +1870,8 @@ mod tests {
         assert!(!decoded.notify_body);
         assert_eq!(decoded.lock_mins, 30);
         assert!(decoded.lock_on_close);
+        // Tor 接続は端末ごとの通信経路なので、端末リンクで新端末へは引き継がない。
+        assert!(!decoded.tor_enabled);
         assert_eq!(decoded.notif_seen_at, 1_700_000_000);
         assert_eq!(decoded.muted_words, vec!["ネタバレ"]);
         assert_eq!(decoded.muted_accounts, vec!["ab".repeat(32)]);

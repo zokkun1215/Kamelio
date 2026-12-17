@@ -1359,7 +1359,7 @@ fn delete_post_with_gen(
     }
     let tomb_ref = format!("{}{key}", social::REF_DELETE);
     let self_hex = hex_encode(&self_acc);
-    let (targets, existing_tomb, nodes) = {
+    let (targets, existing_tomb, nodes, route) = {
         let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
         if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
             return Err(social::ACCOUNT_SWITCHED.into());
@@ -1398,15 +1398,15 @@ fn delete_post_with_gen(
         let tomb_bytes = tomb
             .as_ref()
             .and_then(|t| d.pending_posts.iter().find(|p| &p.key == t).map(|p| p.bytes.clone()));
-        (targets, (tomb, tomb_bytes), effective_nodes(&d, &own))
+        (targets, (tomb, tomb_bytes), effective_nodes(&d, &own), NetRoute::from_data(&d))
     };
     let (existing_tomb, existing_bytes) = existing_tomb;
     // タイムラインのキャッシュから押し出されていたら、印で置き換える前にノードの投稿から求める
     // (直通のノードがあればそこから — 削除の操作を Tor の接続待ちで止めない)。
     let targets = targets.unwrap_or_else(|| {
-        let direct: Vec<String> = nodes.iter().filter(|a| !routes_via_tor(state, a)).cloned().collect();
+        let direct: Vec<String> = nodes.iter().filter(|a| !routes_via_tor(route, a)).cloned().collect();
         let lookup = if direct.is_empty() { &nodes } else { &direct };
-        social::fetch_single_post(state, lookup, &k)
+        social::fetch_single_post(state, lookup, &k, route)
             .map(|p| social::notice_targets(&p))
             .unwrap_or_default()
     });
@@ -1458,7 +1458,7 @@ fn delete_post_with_gen(
         if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
             return;
         }
-        overwrite_with_marker(state, &nodes, &node_key, tomb_bytes.as_deref().map(|b| (tomb_key.as_str(), b)));
+        overwrite_with_marker(state, &nodes, &node_key, tomb_bytes.as_deref().map(|b| (tomb_key.as_str(), b)), route);
         // 確定済みだった削除の投稿(記録の前に落ちた場合など)の通知。まだ待ち行列にあれば
         // 通知先を足して配り直しに任せ(ノードに置けてから知らせる)、無ければ今知らせる。
         if notify_now && !targets.is_empty() {
@@ -1583,14 +1583,20 @@ fn withdraw_vote_with(state: &AppState, target: &str, app: Option<&tauri::AppHan
 /// キーと中身)があれば同じ接続で先に置く(裏で Tor 経由の配布が続いている・配布に失敗した
 /// ノードでも印が拒否されないように)。拒否されたノードは自分の投稿の置き直し
 /// (`refresh_own_posts` — 削除の投稿を先に置く)で後から届く。
-pub(crate) fn overwrite_with_marker(state: &AppState, nodes: &[String], node_key: &[u8], tomb: Option<(&str, &[u8])>) {
+pub(crate) fn overwrite_with_marker(
+    state: &AppState,
+    nodes: &[String],
+    node_key: &[u8],
+    tomb: Option<(&str, &[u8])>,
+    route: NetRoute,
+) {
     let expires = now() + 60 * 86400;
     let tomb = tomb.and_then(|(k, b)| {
         let k = social::parse_post_key(k)?;
         Some((kamelio_client::social::post_key(&k.author, &k.device, k.key_seq), b))
     });
     for addr in nodes {
-        if let Ok(mut conn) = connect_node(state, addr) {
+        if let Ok(mut conn) = connect_node(state, addr, route) {
             if let Some((tk, tb)) = &tomb {
                 let _ = conn.put_object(kamelio_net::protocol::objkind::POST, tk, 1, tb, expires);
             }
@@ -1743,14 +1749,20 @@ pub(crate) fn publish_profile_ext_with(
         other => other,
     };
     let own = own_node_addrs(state);
-    let (gen, nodes, revoked, published) = {
+    let (gen, nodes, revoked, published, route) = {
         let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
         let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
         if expect_gen.is_some_and(|g| g != gen) {
             return Err(social::ACCOUNT_SWITCHED.into());
         }
         let d = state.app_data.lock().map_err(|_| "lock poisoned")?;
-        (gen, effective_nodes(&d, &own), d.device_revoked, d.last_identity_publish > 0)
+        (
+            gen,
+            effective_nodes(&d, &own),
+            d.device_revoked,
+            d.last_identity_publish > 0,
+            NetRoute::from_data(&d),
+        )
     };
     if revoked {
         return Err("device revoked".into());
@@ -1761,7 +1773,7 @@ pub(crate) fn publish_profile_ext_with(
     let (acc, root_vk) = with_same_client(state, gen, |c| {
         Ok((c.account().account_id(), c.account().root().verifying_key()))
     })?;
-    let (via_tor, direct): (Vec<String>, Vec<String>) = nodes.iter().cloned().partition(|a| routes_via_tor(state, a));
+    let (via_tor, direct): (Vec<String>, Vec<String>) = nodes.iter().cloned().partition(|a| routes_via_tor(route, a));
     // 別の端末が出した版(より新しければ、出し直しではそちらを引き継ぐ)。直通のノードが
     // あればそこから読む(公式ノードは直通と .onion の両方で同じ内容を持つ)。
     // 1 つのノードからも読めなかったら出さない(別の端末が出したより新しい版を確かめられないまま
@@ -1773,7 +1785,7 @@ pub(crate) fn publish_profile_ext_with(
         if checked && !direct.is_empty() && via_tor.contains(addr) {
             break;
         }
-        if let Ok(mut conn) = connect_node(state, addr) {
+        if let Ok(mut conn) = connect_node(state, addr, route) {
             match Client::fetch_profile_ext(&mut conn, &acc, &root_vk) {
                 Ok(Some(e)) => {
                     checked = true;
@@ -1918,7 +1930,7 @@ pub(crate) fn publish_profile_ext_with(
             if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
                 break;
             }
-            if let Ok(mut conn) = connect_node(state, addr) {
+            if let Ok(mut conn) = connect_node(state, addr, route) {
                 if conn
                     .put_object(
                         kamelio_net::protocol::objkind::PROFILE_EXT,
@@ -2230,7 +2242,7 @@ pub fn set_list_member(
                 .lock()
                 .map_err(|_| "lock poisoned")
                 .map(|d| search_nodes(&d, &own))?;
-            let mut conns = NodeConns::new(&state, &nodes);
+            let mut conns = NodeConns::new(&state, &nodes, scope.route);
             name = social::fetch_display(&state, &mut conns, &acc, &scope)
                 .map(|(n, _)| n)
                 .unwrap_or_default();

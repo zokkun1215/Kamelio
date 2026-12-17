@@ -320,7 +320,13 @@ export default function App() {
 
   React.useEffect(() => {
     if (runtime() !== "desktop" && runtime() !== "android") return;
-    void checkForUpdates();
+    // ロック中は Tor 設定を読めないため、更新確認はロック解除後に始める
+    // (Tor 接続中のアカウントで起動直後に直接通信して IP が漏れるのを防ぐ)。
+    if (!unlocked) return;
+    const last = useUpdateStore.getState().lastCheckedAt ?? 0;
+    if (last === 0 || Date.now() - last >= UPDATE_CHECK_INTERVAL_MS) {
+      void checkForUpdates();
+    }
     const timer = window.setInterval(() => void checkForUpdates(), UPDATE_CHECK_INTERVAL_MS);
     const onWake = () => {
       if (document.visibilityState === "hidden") return;
@@ -336,7 +342,7 @@ export default function App() {
       document.removeEventListener("visibilitychange", onWake);
       window.removeEventListener("online", onWake);
     };
-  }, []);
+  }, [unlocked]);
 
   // ウィンドウタイトル(ブラウザタブ・OS タスクバー)に未読件数を反映する。
   React.useEffect(() => {

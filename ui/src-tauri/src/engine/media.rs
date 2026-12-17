@@ -186,9 +186,10 @@ pub fn upload_media(data: String, state: tauri::State<AppState>) -> Result<Strin
 }
 
 pub(crate) fn upload_media_core(state: &AppState, data: String) -> Result<String, String> {
-    // 暗号化と複製には時間がかかりうる。開始時の世代を覚え、最初の put の
+    // 暗号化と複製には時間がかかりうる。開始時の世代と通信経路を覚え、最初の put の
     // 直前に照合する(切り替え後のプロセスから旧アカウントの画像を出さない)。
     let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
+    let route = NetRoute::capture(state)?;
     let raw = data.split_once(',').map(|(_, b)| b).unwrap_or(&data);
     if raw.len() > MAX_MEDIA_BYTES / 3 * 4 + 16 {
         return Err("media too large".into());
@@ -222,7 +223,7 @@ pub(crate) fn upload_media_core(state: &AppState, data: String) -> Result<String
     if nodes.is_empty() {
         return Err("no nodes configured".into());
     }
-    let stored = put_objects(state, &nodes, &objects, gen)?;
+    let stored = put_objects(state, &nodes, &objects, gen, route)?;
     if stored == 0 {
         return Err("どのノードにも画像をアップロードできませんでした".into());
     }
@@ -244,12 +245,13 @@ fn put_objects(
     nodes: &[String],
     objects: &[([u8; 32], &[u8])],
     expect_gen: u64,
+    route: NetRoute,
 ) -> Result<usize, String> {
     let now = now();
     let mut ok_nodes = 0usize;
     let mut committed = false;
     for addr in nodes.iter().take(MAX_UPLOAD_NODES) {
-        let Ok(mut conn) = connect_node(state, addr) else {
+        let Ok(mut conn) = connect_node(state, addr, route) else {
             continue;
         };
         // 版は時刻にする: 内容アドレス検査に未対応の古いノードでも、同じ内容の
@@ -286,10 +288,11 @@ fn get_verified(
     conns: &mut [(String, Option<BoxedNodeClient>)],
     state: &AppState,
     hash: &[u8; 32],
+    route: NetRoute,
 ) -> Option<Vec<u8>> {
     for (addr, conn) in conns.iter_mut() {
         if conn.is_none() {
-            *conn = connect_node(state, addr).ok();
+            *conn = connect_node(state, addr, route).ok();
         }
         let Some(c) = conn.as_mut() else { continue };
         match c.get_object(kamelio_net::protocol::objkind::ATTACHMENT, hash) {
@@ -315,6 +318,7 @@ fn get_pieces_verified(
     conns: &mut [(String, Option<BoxedNodeClient>)],
     state: &AppState,
     hashes: &[[u8; 32]],
+    route: NetRoute,
 ) -> Option<Vec<Vec<u8>>> {
     let mut pieces: Vec<Option<Vec<u8>>> = hashes.iter().map(|_| None).collect();
     // バッチ非対応と分かったノードの番号(この取得の間だけ覚える)。
@@ -330,7 +334,7 @@ fn get_pieces_verified(
                 break;
             }
             if conn.is_none() {
-                *conn = connect_node(state, addr).ok();
+                *conn = connect_node(state, addr, route).ok();
             }
             let Some(c) = conn.as_mut() else { continue };
             if !legacy[i] {
@@ -527,19 +531,19 @@ pub(crate) fn fetch_media_into_cache(state: &AppState, refs: &[String]) -> Vec<B
     }
 
     let own = own_node_addrs(state);
-    let (gen, nodes) = {
+    let (gen, nodes, route) = {
         let _persist = match state.persist_lock.lock() {
             Ok(g) => g,
             Err(_) => return err_all(&uniq, "lock poisoned"),
         };
         let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
-        let nodes = match state.app_data.lock() {
-            Ok(d) => search_nodes(&d, &own),
+        let d = match state.app_data.lock() {
+            Ok(d) => d,
             Err(_) => return err_all(&uniq, "lock poisoned"),
         };
-        (gen, nodes)
+        (gen, search_nodes(&d, &own), NetRoute::from_data(&d))
     };
-    let mut conns = NodeConns::new(state, &nodes);
+    let mut conns = NodeConns::new(state, &nodes, route);
     // 内容アドレスの検証: キー = 内容の SHA-256 に合うものだけを値として採用する。
     let verify = |k: &[u8], b: &[u8]| -> Option<Vec<u8>> {
         if k.len() == 32 && kamelio_crypto::hash::sha256(b)[..] == *k {
@@ -723,13 +727,13 @@ pub(crate) fn refresh_own_media_impl(
     before_commit: impl Fn(),
 ) -> Result<(), String> {
     let own = own_node_addrs(state);
-    let (refs, nodes) = {
+    let (refs, nodes, route) = {
         let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
         if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
             return Err("account switched".into());
         }
         let d = state.app_data.lock().map_err(|_| "lock poisoned")?;
-        (d.own_attachments.clone(), effective_nodes(&d, &own))
+        (d.own_attachments.clone(), effective_nodes(&d, &own), NetRoute::from_data(&d))
     };
     if nodes.is_empty() {
         return Err("no nodes configured".into());
@@ -741,7 +745,7 @@ pub(crate) fn refresh_own_media_impl(
             return Err("account switched".into());
         }
         let Some(m) = parse_ref(r) else { continue };
-        let Some(index) = get_verified(&mut conns, state, &m.index) else {
+        let Some(index) = get_verified(&mut conns, state, &m.index, route) else {
             continue;
         };
         if index.is_empty() || index.len() % 32 != 0 || index.len() / 32 > MAX_PIECES {
@@ -751,7 +755,7 @@ pub(crate) fn refresh_own_media_impl(
             .chunks(32)
             .map(|h| <[u8; 32]>::try_from(h).unwrap_or([0u8; 32]))
             .collect();
-        let Some(pieces) = get_pieces_verified(&mut conns, state, &hashes) else {
+        let Some(pieces) = get_pieces_verified(&mut conns, state, &hashes, route) else {
             continue;
         };
         let mut objects: Vec<([u8; 32], Vec<u8>)> = hashes.iter().copied().zip(pieces).collect();
@@ -762,7 +766,7 @@ pub(crate) fn refresh_own_media_impl(
         // 世代を確かめる(API 側でも最初の投入前に強制する)。
         before_commit();
         ensure_generation_current(state, gen)?;
-        let _ = put_objects(state, &nodes, &borrowed, gen)?;
+        let _ = put_objects(state, &nodes, &borrowed, gen, route)?;
     }
     Ok(())
 }

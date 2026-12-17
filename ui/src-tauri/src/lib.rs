@@ -10,6 +10,8 @@
 mod desktop_os;
 mod engine;
 mod platform;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+mod tor;
 
 use tauri::Manager;
 
@@ -377,6 +379,9 @@ pub fn run() {
             engine::list_blocked,
             engine::get_comm_mode,
             engine::set_comm_mode,
+            engine::get_tor_enabled,
+            engine::get_tor_status,
+            engine::set_tor_enabled,
             engine::verification_code_cmd,
             engine::create_group,
             engine::list_groups,

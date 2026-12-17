@@ -86,10 +86,15 @@ pub(crate) fn remove_member_core_impl(
 ) -> Result<(), String> {
     let own = own_node_addrs(state);
     // 世代・接続先・解除状態・現在の名簿を同じ persist_lock の下で確定する。
-    let (gen, nodes, roster_before, recipients, target_devices) = {
+    let (gen, nodes, roster_before, recipients, target_devices, route) = {
         let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
         let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
         let nodes = send_gate_locked(state, &own)?;
+        let route = state
+            .app_data
+            .lock()
+            .map_err(|_| "lock poisoned")
+            .map(|d| NetRoute::from_data(&d))?;
         let (roster, recipients, targets) = with_same_client(state, gen, |c| {
             if !c.is_group_creator(gid) {
                 return Err("グループの作成者だけがメンバーを外せます".to_string());
@@ -123,7 +128,7 @@ pub(crate) fn remove_member_core_impl(
             recipients.dedup();
             Ok((roster, recipients, targets))
         })?;
-        (gen, nodes, roster, recipients, targets)
+        (gen, nodes, roster, recipients, targets, route)
     };
     let now = now();
 
@@ -135,12 +140,12 @@ pub(crate) fn remove_member_core_impl(
     let mut jobs: Vec<PeerJob> = Vec::new();
     let mut member_incomplete = false;
     for acc in &recipients {
-        match discover_peer_devices(state, &nodes, acc, now) {
+        match discover_peer_devices(state, &nodes, acc, now, route) {
             Ok(found) => jobs.extend(found),
             Err(_) => member_incomplete = true,
         }
     }
-    let removed_jobs = discover_peer_devices(state, &nodes, account, now).unwrap_or_default();
+    let removed_jobs = discover_peer_devices(state, &nodes, account, now, route).unwrap_or_default();
 
     // 2. 世代確認・名簿変更・配布暗号化・水位整理・pending 記録・永続化を
     //    1 つの critical section で完了する。
@@ -219,7 +224,7 @@ pub(crate) fn remove_member_core_impl(
     for (i, (dests, blob)) in prepared.iter().enumerate() {
         // 届かなかった端末分は保留のまま再配布に回す。除去通知(prepared の後ろ)は
         // 再配布されないので、そちらの失敗はクリア判定に入れない。
-        if deposit_to_dests(state, dests, blob, expires) == 0 && i < member_blobs {
+        if deposit_to_dests(state, dests, blob, expires, route) == 0 && i < member_blobs {
             member_incomplete = true;
         }
     }
@@ -272,7 +277,7 @@ fn leave_group_core_with(
     let own = own_node_addrs(state);
     // 通信を伴う退出は送信ゲート(解除端末・接続先)を最初に確定する。
     // 手元だけの破棄(偽招待の拒否)は送信しないためゲートを要求しない。
-    let (gen, nodes) = {
+    let (gen, nodes, route) = {
         let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
         let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
         let nodes = if notify_network {
@@ -284,7 +289,12 @@ fn leave_group_core_with(
                 .map_err(|_| "lock poisoned")
                 .map(|d| effective_nodes(&d, &own))?
         };
-        (gen, nodes)
+        let route = state
+            .app_data
+            .lock()
+            .map_err(|_| "lock poisoned")
+            .map(|d| NetRoute::from_data(&d))?;
+        (gen, nodes, route)
     };
     let now = now();
     let (is_creator, notify_targets) = with_same_client(state, gen, |c| {
@@ -316,7 +326,7 @@ fn leave_group_core_with(
     let jobs: Vec<PeerJob> = if !nodes.is_empty() && !notify_targets.is_empty() {
         let mut js = Vec::new();
         for acc in &notify_targets {
-            if let Ok(found) = discover_peer_devices(state, &nodes, acc, now) {
+            if let Ok(found) = discover_peer_devices(state, &nodes, acc, now, route) {
                 js.extend(found);
             }
         }
@@ -376,7 +386,7 @@ fn leave_group_core_with(
     }
     let expires = now + 30 * 86400;
     for (dests, blob) in &prepared {
-        deposit_to_dests(state, dests, blob, expires);
+        deposit_to_dests(state, dests, blob, expires, route);
     }
     Ok(())
 }

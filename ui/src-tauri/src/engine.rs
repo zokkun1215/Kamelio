@@ -544,6 +544,9 @@ pub struct AppData {
     pub messages: Vec<StoredMessage>,
     /// 通信モード(§5)。既定は standard。
     pub comm_mode: CommMode,
+    /// デスクトップ版で Tor(Arti)経由でノードに接続するか(既定 false)。
+    /// 通信モードとは別軸。Web/Android では読み込み時に false へ落とす。
+    pub tor_enabled: bool,
     /// 端末リストの公開版(単調増加)。ノードは同版の再公開を拒否するため、
     /// 公開のたびに進める。ローカルで管理し、ノードの巻き戻しに騙されない。
     pub device_list_version: u64,
@@ -785,6 +788,7 @@ impl AppData {
             contacts: Vec::new(),
             messages: Vec::new(),
             comm_mode: CommMode::Standard,
+            tor_enabled: false,
             device_list_version: 0,
             bundle_epoch: 0,
             discovered_nodes: Vec::new(),
@@ -1582,6 +1586,7 @@ pub fn app_data_to_cbor(d: &AppData) -> zeroize::Zeroizing<Vec<u8>> {
         ("contacts", contacts),
         ("messages", messages),
         ("mode", Value::text(mode_text)),
+        ("tor", Value::Uint(d.tor_enabled as u64)),
         ("dlver", Value::Uint(d.device_list_version)),
         ("bepoch", Value::Uint(d.bundle_epoch)),
         (
@@ -2314,6 +2319,9 @@ pub fn app_data_from_cbor(bytes: &[u8]) -> AppData {
         Some("relay") => CommMode::Relay,
         _ => CommMode::Standard,
     };
+    // Tor 経由はデスクトップ版だけの機能。他環境(Web/Android)で Vault を持ち込んでも
+    // Tor 必須で詰まらないよう、非対応環境では既定(false)として扱う。
+    out.tor_enabled = v.get_uint("tor").unwrap_or(0) != 0 && crate::platform::TOR_SUPPORTED;
     if let Some(Value::Array(items)) = v.get("contacts") {
         for c in items.iter().take(MAX_CONTACTS) {
             let account = c.get("account").and_then(|x| x.as_text()).unwrap_or("");
@@ -2805,9 +2813,49 @@ pub fn unwrap_envelope(payload: &[u8]) -> Result<(zeroize::Zeroizing<Vec<u8>>, A
 // ノード接続ヘルパー
 // ---------------------------------------------------------------------------
 
-/// このアドレスが .onion か(onion/Tor は廃止した。旧設定との互換のため分類だけ残す)。
-fn routes_via_tor(_state: &AppState, addr: &str) -> bool {
-    NodeAddr::parse(addr).map(|a| a.is_onion()).unwrap_or(false)
+/// 1 回の操作で使う通信経路(Tor 経由か)のスナップショット。
+///
+/// 操作の途中でロック・アカウント切り替え・Tor 設定の変更が起きても、その操作が
+/// 途中から直通接続へ化けないよう、操作開始時に確定した経路だけを使う。
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct NetRoute {
+    tor: bool,
+}
+
+impl NetRoute {
+    pub(crate) fn from_data(d: &AppData) -> Self {
+        NetRoute { tor: d.tor_enabled }
+    }
+
+    pub(crate) fn capture(state: &AppState) -> Result<Self, String> {
+        state
+            .app_data
+            .lock()
+            .map(|d| Self::from_data(&d))
+            .map_err(|_| "lock poisoned".to_string())
+    }
+
+    pub(crate) fn via_tor(self, addr: &str) -> bool {
+        is_onion_node_addr(addr) || self.tor
+    }
+}
+
+/// 操作の経路スナップショットと現在の設定のどちらかが Tor を要求しているか。
+/// 判定できない(ロックが壊れている)ときは安全側に倒す。
+fn route_requires_tor(state: &AppState, route: NetRoute) -> bool {
+    route.tor
+        || state
+            .app_data
+            .lock()
+            .map(|d| d.tor_enabled)
+            .unwrap_or(true)
+}
+
+/// このアドレスが `.onion` か、または操作が Tor 経由接続を使うか。
+/// `.onion` ノード自体は廃止済み(接続はエラー)。Tor モードでは通常の clearnet ノードも
+/// Tor 経由になるため、配布・取得の一部は「Tor 経由ノード」として扱われる。
+fn routes_via_tor(route: NetRoute, addr: &str) -> bool {
+    route.via_tor(addr)
 }
 
 /// 通信モードの送信遅延(§5/§10)を接続の前にかける。
@@ -2853,26 +2901,39 @@ fn apply_mode_delay(mode: CommMode) {
     }
 }
 
-/// ノードに接続する(clearnet TCP のみ。onion/Tor は廃止した)。
+/// ノードに接続する(通常は clearnet TCP 直通。Tor 接続が有効なら組み込み Tor 経由)。
 ///
-/// 続けてつながらなかったノードは、間隔が明けるまで接続せずにすぐ断る(`nodes.rs`。
+/// 続けてつながらなかったノードは、間隔が明けるまで接続せずにすぐ断る(`nodes.rs`)。
 /// 落ちたノードで受信・投稿を毎回待たせない)。結果はノードの記録に残す。
-fn connect_node(state: &AppState, addr: &str) -> Result<BoxedNodeClient, String> {
+/// Tor の起動待ち・Tor 自体の失敗はノードの失敗として数えない(末尾の経路が異なるだけ)。
+fn connect_node(state: &AppState, addr: &str, route: NetRoute) -> Result<BoxedNodeClient, String> {
     if is_onion_node_addr(addr) {
         return Err("オニオン(.onion)ノードは廃止されました".into());
     }
     NodeAddr::parse(addr).map_err(|_| "invalid node address".to_string())?;
-    let (mode, backed_off) = state
+    let (mode, backed_off, current_tor) = state
         .app_data
         .lock()
-        .map(|d| (d.comm_mode, nodes::backed_off(&d, addr, now())))
-        .unwrap_or((CommMode::Standard, false));
+        .map(|d| (d.comm_mode, nodes::backed_off(&d, addr, now()), d.tor_enabled))
+        .unwrap_or((CommMode::Standard, false, true));
     if backed_off {
         return Err("node unreachable".into());
     }
+    // 操作の経路スナップショットと現在の設定のどちらかが Tor を要求していれば Tor のみを使う
+    // (古い操作が設定変更・切り替え後に直通へ化けない / 現在 Tor 有効なら直通しない)。
+    let use_tor = route.tor || current_tor;
     apply_mode_delay(mode);
     let started = crate::platform::monotonic_ms();
-    let r = crate::platform::connect_clearnet(addr);
+    let r = if use_tor {
+        if crate::platform::TOR_SUPPORTED {
+            crate::platform::connect_tor(addr, &state.vault_dir)
+        } else {
+            // 非対応環境で直接接続に落ちると Tor 期待の IP 秘匿が破れるため、接続しない。
+            Err(crate::platform::TOR_UNAVAILABLE.to_string())
+        }
+    } else {
+        crate::platform::connect_clearnet(addr)
+    };
     let elapsed = crate::platform::monotonic_ms()
         .saturating_sub(started)
         .max(1);
@@ -2883,6 +2944,13 @@ fn connect_node(state: &AppState, addr: &str) -> Result<BoxedNodeClient, String>
             nodes::record(state, addr, nodes::Event::Connected(elapsed))
         }
         Ok(_) => {}
+        Err(e)
+            if use_tor
+                && (e == crate::platform::TOR_NOT_READY
+                    || e == crate::platform::TOR_UNAVAILABLE) =>
+        {
+            // Tor の準備待ち・Tor 自体の不通。ノードのせいではないので失敗に数えない。
+        }
         Err(_) => nodes::record(state, addr, nodes::Event::ConnectFailed),
     }
     r
@@ -3031,8 +3099,12 @@ fn mailbox_registration(client: &Client, addr: &str) -> Result<MailboxRegistrati
 }
 
 /// 登録をノードに送る(クライアントのロックは持たずに呼ぶ)。
-fn register_mailbox_at(state: &AppState, reg: &MailboxRegistration) -> Result<(), String> {
-    let mut conn = connect_node(state, &reg.addr)?;
+fn register_mailbox_at(
+    state: &AppState,
+    reg: &MailboxRegistration,
+    route: NetRoute,
+) -> Result<(), String> {
+    let mut conn = connect_node(state, &reg.addr, route)?;
     conn.register(&reg.mbox, &reg.read, &reg.ack, &reg.delete)
         .map_err(|_| "register failed".to_string())
 }
@@ -3103,6 +3175,121 @@ pub fn set_comm_mode(mode: String, state: tauri::State<AppState>) -> Result<(), 
     };
     with_app_data(&state, |d| d.comm_mode = parsed)?;
     persist_vault(&state)
+}
+
+/// 組み込み Tor 接続の有効状態(UI 表示・更新確認の停止判定用)。
+#[derive(Clone, Serialize)]
+pub struct TorStatusInfo {
+    pub supported: bool,
+    pub enabled: bool,
+    /// "disabled" / "starting" / "bootstrapping" / "ready" / "failed" / "unsupported"
+    pub phase: String,
+    pub percent: u8,
+}
+
+/// Tor 経由接続が有効か(設定値。Tor の準備完了とは別)。
+///
+/// 更新確認の停止判定に使う。ロック中は設定を読めない(アプリデータを破棄する)
+/// ため、判定できないときは安全側(Tor 有効扱い)を返して直接通信させない。
+/// アカウント差し替え・ロックと同じ persist_lock の下で確定する。
+#[tauri::command(async)]
+pub fn get_tor_enabled(state: tauri::State<AppState>) -> bool {
+    get_tor_enabled_core(&state)
+}
+
+pub(crate) fn get_tor_enabled_core(state: &AppState) -> bool {
+    if !crate::platform::TOR_SUPPORTED {
+        return false;
+    }
+    let _persist = match state.persist_lock.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let unlocked = state.client.lock().map(|c| c.is_some()).unwrap_or(false);
+    if !unlocked {
+        return true;
+    }
+    state.app_data.lock().map(|d| d.tor_enabled).unwrap_or(true)
+}
+
+/// Tor 接続の状態を返す。有効ならクライアントの起動(初回はブートストラップ開始)も促す。
+/// persist_lock を取るため async にして UI スレッドを止めない。
+#[tauri::command(async)]
+pub fn get_tor_status(state: tauri::State<AppState>) -> TorStatusInfo {
+    // set_tor_enabled / アンロック処理と同じロックを取って、設定の読み取りから
+    // 起動判断までを直列化する。
+    let _persist = match state.persist_lock.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let enabled = state.app_data.lock().map(|d| d.tor_enabled).unwrap_or(false);
+    if !enabled {
+        return TorStatusInfo {
+            supported: crate::platform::TOR_SUPPORTED,
+            enabled: false,
+            phase: "disabled".into(),
+            percent: 0,
+        };
+    }
+    if !crate::platform::TOR_SUPPORTED {
+        return TorStatusInfo {
+            supported: false,
+            enabled,
+            phase: "unsupported".into(),
+            percent: 0,
+        };
+    }
+    crate::platform::tor_warmup(&state.vault_dir);
+    let st = crate::platform::tor_status();
+    TorStatusInfo {
+        supported: true,
+        enabled: true,
+        phase: st.phase,
+        percent: st.percent,
+    }
+}
+
+/// Tor 経由接続を切り替える。設定を Vault に永続化してから起動/停止する。
+/// オフにすると Tor のバックグラウンド通信も止める。
+#[tauri::command(async)]
+pub fn set_tor_enabled(enabled: bool, state: tauri::State<AppState>) -> Result<(), String> {
+    if enabled && !crate::platform::TOR_SUPPORTED {
+        return Err("tor unsupported".into());
+    }
+    let dir = state.vault_dir.clone();
+    {
+        let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
+        if state.client.lock().map_err(|_| "lock poisoned")?.is_none() {
+            return Err("locked".into());
+        }
+        let mut saved_health: Option<Vec<nodes::NodeHealth>> = None;
+        let prev = with_app_data(&state, |d| {
+            let prev = d.tor_enabled;
+            if prev != enabled {
+                d.tor_enabled = enabled;
+                // 経路が変わるので、旧経路の接続失敗の記録(バックオフ)を引き継がない。
+                saved_health = Some(std::mem::take(&mut d.node_health));
+            }
+            prev
+        })?;
+        if let Err(e) = crate::persist_vault_locked(&state) {
+            let _ = with_app_data(&state, |d| {
+                d.tor_enabled = prev;
+                if let Some(h) = saved_health.take() {
+                    d.node_health = h;
+                }
+            });
+            return Err(e);
+        }
+        // 設定の書き込みと同じ persist_lock 下で起動/停止を確定する(状態確認や
+        // アンロック処理と競合して、無効化直後に再起動されないように)。
+        if enabled {
+            crate::platform::tor_warmup(&dir);
+        } else {
+            crate::platform::tor_stop();
+        }
+    }
+    Ok(())
 }
 
 /// 運営者検証キャッシュの有効期間(秒)。
@@ -3241,7 +3428,7 @@ pub(crate) fn node_info_matches_operator(
     adv.parse::<std::net::SocketAddr>().ok() == Some(sock)
 }
 
-fn check_operator_node(addr: &str, account_hex: &str) -> OperatorNodeStatus {
+fn check_operator_node(state: &AppState, addr: &str, account_hex: &str, route: NetRoute) -> OperatorNodeStatus {
     let canonical = normalize_operator_node(addr).unwrap_or_default();
     if canonical.is_empty() {
         return OperatorNodeStatus {
@@ -3250,7 +3437,11 @@ fn check_operator_node(addr: &str, account_hex: &str) -> OperatorNodeStatus {
         };
     }
     let started = crate::platform::monotonic_ms();
-    let info = crate::platform::fetch_node_info(&canonical);
+    let info = if route_requires_tor(state, route) {
+        crate::platform::fetch_node_info_tor(&canonical, &state.vault_dir)
+    } else {
+        crate::platform::fetch_node_info(&canonical)
+    };
     let elapsed = crate::platform::monotonic_ms().saturating_sub(started);
     let reachable = info.is_some();
     let operator = info.as_ref().and_then(|i| i.operator.clone());
@@ -3317,7 +3508,11 @@ fn operator_checked_at_for(verified: bool, checks: &[OperatorNodeStatus]) -> u64
     }
 }
 
-fn check_operator_nodes_batch(tasks: &[(String, String)]) -> Vec<OperatorNodeStatus> {
+fn check_operator_nodes_batch(
+    state: &AppState,
+    tasks: &[(String, String)],
+    route: NetRoute,
+) -> Vec<OperatorNodeStatus> {
     #[cfg(target_arch = "wasm32")]
     {
         let started = crate::platform::monotonic_ms();
@@ -3333,13 +3528,13 @@ fn check_operator_nodes_batch(tasks: &[(String, String)]) -> Vec<OperatorNodeSta
                 });
                 continue;
             }
-            out.push(check_operator_node(addr, acc));
+            out.push(check_operator_node(state, addr, acc, route));
         }
         out
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        nodes::par_map(tasks, |(acc, addr)| check_operator_node(addr, acc))
+        nodes::par_map(tasks, |(acc, addr)| check_operator_node(state, addr, acc, route))
     }
 }
 
@@ -3348,6 +3543,7 @@ pub(crate) fn verify_declared_operator_nodes(
     state: &AppState,
     account_hex: &str,
     addrs: &[String],
+    route: NetRoute,
 ) -> OperatorAccountStatus {
     let account_hex = account_hex.to_ascii_lowercase();
     let normalized = sanitize_operator_nodes(addrs);
@@ -3377,7 +3573,7 @@ pub(crate) fn verify_declared_operator_nodes(
         .iter()
         .map(|addr| (account_hex.clone(), addr.clone()))
         .collect();
-    let checks = check_operator_nodes_batch(&tasks);
+    let checks = check_operator_nodes_batch(state, &tasks, route);
     let verified = checks.iter().any(|n| n.verified);
     let checked_at = operator_checked_at_for(verified, &checks);
     let status = OperatorAccountStatus {
@@ -3395,6 +3591,7 @@ pub(crate) fn resolve_operator_accounts(
     state: &AppState,
     accounts: &[String],
     force: bool,
+    route: NetRoute,
 ) -> Vec<OperatorAccountStatus> {
     let now_ts = now();
     let mut requested: Vec<String> = Vec::new();
@@ -3447,7 +3644,7 @@ pub(crate) fn resolve_operator_accounts(
     if search_list.is_empty() {
         return out.into_iter().map(|s| s.unwrap_or_default()).collect();
     }
-    let mut conns = NodeConns::new(state, &search_list);
+    let mut conns = NodeConns::new(state, &search_list, route);
     let mut idx_acc: Vec<(usize, AccountId)> = Vec::new();
     let mut acc_ids: Vec<AccountId> = Vec::new();
     for &i in &missing {
@@ -3530,7 +3727,7 @@ pub(crate) fn resolve_operator_accounts(
         .iter()
         .flat_map(|(_, acc, list)| list.iter().map(move |addr| (acc.clone(), addr.clone())))
         .collect();
-    let results = check_operator_nodes_batch(&tasks);
+    let results = check_operator_nodes_batch(state, &tasks, route);
     let mut pos = 0usize;
     for (i, account_hex, list) in chosen {
         let checks: Vec<OperatorNodeStatus> = results[pos..pos + list.len()].to_vec();
@@ -3619,7 +3816,8 @@ pub fn resolve_operator_badges(
     state: tauri::State<AppState>,
 ) -> Result<Vec<OperatorAccountStatus>, String> {
     let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
-    let out = resolve_operator_accounts(&state, &accounts, force);
+    let route = NetRoute::capture(&state)?;
+    let out = resolve_operator_accounts(&state, &accounts, force, route);
     if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
         return Err(social::ACCOUNT_SWITCHED.into());
     }
@@ -3634,6 +3832,7 @@ pub fn list_operator_directory(
     state: tauri::State<AppState>,
 ) -> Result<Vec<OperatorDirectoryEntry>, String> {
     let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
+    let route = NetRoute::capture(&state)?;
     let self_hex = with_client(&state, |c| Ok(hex_encode(&c.account().account_id())))?;
     let mut candidates: Vec<String> = vec![self_hex.clone()];
     let manual_nodes: Vec<String>;
@@ -3667,7 +3866,7 @@ pub fn list_operator_directory(
             }
         }
     }
-    let statuses = resolve_operator_accounts(&state, &candidates, force);
+    let statuses = resolve_operator_accounts(&state, &candidates, force, route);
     if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
         return Err(social::ACCOUNT_SWITCHED.into());
     }
@@ -3708,6 +3907,7 @@ pub fn add_node(addr: String, state: tauri::State<AppState>) -> Result<bool, Str
         return Err("ノードアドレスは IP:ポート 形式で指定してください".into());
     }
     let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
+    let route = NetRoute::capture(&state)?;
     let has_node = |nodes: &[String]| {
         nodes
             .iter()
@@ -3732,7 +3932,7 @@ pub fn add_node(addr: String, state: tauri::State<AppState>) -> Result<bool, Str
     }
     // メールボックス登録はネットワーク I/O なのでロックを手放して行う。
     let reg = with_client(&state, |c| mailbox_registration(c, &canonical))?;
-    register_mailbox_at(&state, &reg)?;
+    register_mailbox_at(&state, &reg, route)?;
     let added = {
         let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
         if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
@@ -3874,6 +4074,7 @@ pub fn set_nodes(nodes: Vec<String>, state: tauri::State<AppState>) -> Result<()
     reject_onion_nodes(&nodes)?;
     // メールボックス登録はクライアントの読み取りだけでできる。登録値はロック下で
     // 導き、ネットワーク処理はロックを手放してから行う(受信・送信を止めない)。
+    let route = NetRoute::capture(&state)?;
     let mut first_err: Option<String> = None;
     // 利用者が明示的に設定したノードは、記録に関係なくすぐに試す。
     with_app_data(&state, |d| {
@@ -3888,7 +4089,7 @@ pub fn set_nodes(nodes: Vec<String>, state: tauri::State<AppState>) -> Result<()
             .collect()
     })?;
     for reg in &regs {
-        if let Err(e) = register_mailbox_at(&state, reg) {
+        if let Err(e) = register_mailbox_at(&state, reg, route) {
             if first_err.is_none() {
                 first_err = Some(format!("{}: {e}", reg.addr));
             }
@@ -4049,15 +4250,21 @@ pub(crate) fn publish_identity_with(
     // 世代・保存済みの内容・接続先は、アカウント差し替えと同じ persist_lock の下で
     // 一緒に読む(新しい世代と古いアカウントのデータを組み合わせないように)。
     let own = own_node_addrs(state);
-    let (gen, nodes, revoked) = {
+    let (gen, nodes, revoked, route) = {
         let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
         let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
-        let (nodes, revoked) = state
+        let (nodes, revoked, route) = state
             .app_data
             .lock()
             .map_err(|_| "lock poisoned")
-            .map(|d| (effective_nodes(&d, &own), d.device_revoked))?;
-        (gen, nodes, revoked)
+            .map(|d| {
+                (
+                    effective_nodes(&d, &own),
+                    d.device_revoked,
+                    NetRoute::from_data(&d),
+                )
+            })?;
+        (gen, nodes, revoked, route)
     };
     if revoked {
         return Err("device revoked".into());
@@ -4091,14 +4298,14 @@ pub(crate) fn publish_identity_with(
     let (via_tor, direct): (Vec<String>, Vec<String>) = nodes
         .iter()
         .cloned()
-        .partition(|a| routes_via_tor(state, a));
+        .partition(|a| routes_via_tor(route, a));
     let mut direct_checked = false;
     for addr in direct.iter().chain(via_tor.iter()) {
         // Standard/Relay モードでは、直通ノードで現行版を観測できたら .onion 接続を待たない。
         if direct_checked && !direct.is_empty() && via_tor.contains(addr) {
             break;
         }
-        if let Ok(mut conn) = connect_node(state, addr) {
+        if let Ok(mut conn) = connect_node(state, addr, route) {
             if let Ok(Some(p)) = Client::fetch_profile_full(&mut conn, &own_aid, &own_rvk) {
                 direct_checked |= !via_tor.contains(addr);
                 observed = Some(observed.map_or(p.version, |cur| cur.max(p.version)));
@@ -4303,7 +4510,7 @@ pub(crate) fn publish_identity_with(
                 break;
             }
             let r = (|| -> Result<(), String> {
-                let mut conn = connect_node(state, &reg.addr)?;
+                let mut conn = connect_node(state, &reg.addr, route)?;
                 // 端末リスト・プロフィール等の公開をメールボックス登録(PoW あり)より先に行う。
                 // スマホ等での PoW が長引いたり失敗しても、新しい端末の DeviceList が
                 // 確実にノードへ届き、他ユーザーから投稿が見えるようにする。
@@ -4602,7 +4809,7 @@ fn run_republish(state: &AppState) {
 /// どのノードからも応答が無ければ Err(公開の有無を判断できない)。
 fn own_published_profile(state: &AppState, gen: u64) -> Result<Option<(String, String)>, ()> {
     let own = own_node_addrs(state);
-    let nodes = {
+    let (nodes, route) = {
         let _persist = state.persist_lock.lock().map_err(|_| ())?;
         if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
             return Err(());
@@ -4610,7 +4817,7 @@ fn own_published_profile(state: &AppState, gen: u64) -> Result<Option<(String, S
         state
             .app_data
             .lock()
-            .map(|d| effective_nodes(&d, &own))
+            .map(|d| (effective_nodes(&d, &own), NetRoute::from_data(&d)))
             .map_err(|_| ())?
     };
     let (aid, rvk) = with_same_client(state, gen, |c| {
@@ -4620,7 +4827,7 @@ fn own_published_profile(state: &AppState, gen: u64) -> Result<Option<(String, S
     let mut answered = false;
     let mut best: Option<(u64, String, String)> = None;
     for addr in &nodes {
-        let Ok(mut conn) = connect_node(state, addr) else {
+        let Ok(mut conn) = connect_node(state, addr, route) else {
             continue;
         };
         match Client::fetch_profile(&mut conn, &aid, &rvk) {
@@ -4669,10 +4876,10 @@ fn refresh_own_posts_impl(
     // 世代と接続先は、アカウント差し替えと同じ persist_lock の下で一緒に読む
     // (別アカウントのノードへ投稿を置かないように)。
     let own = own_node_addrs(state);
-    let (gen, nodes, cursor, deleted) = {
+    let (gen, nodes, cursor, deleted, route) = {
         let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
         let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
-        let (nodes, cursor, deleted) =
+        let (nodes, cursor, deleted, route) =
             state
                 .app_data
                 .lock()
@@ -4682,9 +4889,10 @@ fn refresh_own_posts_impl(
                         effective_nodes(&d, &own),
                         d.post_refresh_cursor,
                         extras::own_deleted_keys(&d),
+                        NetRoute::from_data(&d),
                     )
                 })?;
-        (gen, nodes, cursor, deleted)
+        (gen, nodes, cursor, deleted, route)
     };
     if nodes.is_empty() {
         return Err("no nodes configured".into());
@@ -4716,13 +4924,14 @@ fn refresh_own_posts_impl(
     fn call<R>(
         state: &AppState,
         slot: &mut Slot,
+        route: NetRoute,
         mut f: impl FnMut(&mut BoxedNodeClient) -> Result<R, kamelio_net::client::NetError>,
     ) -> Result<R, kamelio_net::client::NetError> {
         if slot.dead {
             return Err(kamelio_net::client::NetError::BadResponse);
         }
         if slot.conn.is_none() {
-            slot.conn = connect_node(state, &slot.addr).ok();
+            slot.conn = connect_node(state, &slot.addr, route).ok();
             slot.dead = slot.conn.is_none();
         }
         let Some(c) = slot.conn.as_mut() else {
@@ -4731,7 +4940,7 @@ fn refresh_own_posts_impl(
         match f(c) {
             Err(kamelio_net::client::NetError::Io(_))
             | Err(kamelio_net::client::NetError::BadResponse) => {
-                slot.conn = connect_node(state, &slot.addr).ok();
+                slot.conn = connect_node(state, &slot.addr, route).ok();
                 slot.dead = slot.conn.is_none();
                 let c = slot
                     .conn
@@ -4745,7 +4954,7 @@ fn refresh_own_posts_impl(
     let mut slots: Vec<Slot> = nodes
         .iter()
         .map(|addr| {
-            let conn = connect_node(state, addr).ok();
+            let conn = connect_node(state, addr, route).ok();
             Slot {
                 addr: addr.clone(),
                 dead: conn.is_none(),
@@ -4807,7 +5016,7 @@ fn refresh_own_posts_impl(
                     before_commit();
                     ensure_generation_current(state, gen)?;
                 }
-                if call(state, slot, |c| {
+                if call(state, slot, route, |c| {
                     c.put_object(
                         kamelio_net::protocol::objkind::POST,
                         &key,
@@ -4833,7 +5042,7 @@ fn refresh_own_posts_impl(
             if slot.dead {
                 continue;
             }
-            let b = match call(state, slot, |c| {
+            let b = match call(state, slot, route, |c| {
                 c.get_object(kamelio_net::protocol::objkind::POST, &key)
             }) {
                 Ok(Some((_v, b))) => b,
@@ -4891,7 +5100,7 @@ fn refresh_own_posts_impl(
                 before_commit();
                 ensure_generation_current(state, gen)?;
             }
-            match call(state, slot, |c| {
+            match call(state, slot, route, |c| {
                 c.put_object(
                     kamelio_net::protocol::objkind::POST,
                     &key,
@@ -4965,11 +5174,11 @@ pub(crate) fn add_contact_core(state: &AppState, account_hex: &str) -> Result<()
     // 招待リンクのノードは、相手を探す先として「この回だけ」使う。実際にそこで相手を
     // 見つけられたときだけ、発見済みノードの末尾に足す(到達と相手の存在を確かめた
     // ものだけを保存する。知らない人のリンクで自分の接続先・配送先を変えさせない)。
-    let mut nodes = state
+    let (mut nodes, route) = state
         .app_data
         .lock()
         .map_err(|_| "lock poisoned")
-        .map(|d| search_nodes(&d, &own))?;
+        .map(|d| (search_nodes(&d, &own), NetRoute::from_data(&d)))?;
     for n in &invite_nodes {
         if !is_own_node(n, &own) && !nodes.contains(n) {
             nodes.push(n.clone());
@@ -4985,7 +5194,7 @@ pub(crate) fn add_contact_core(state: &AppState, account_hex: &str) -> Result<()
     let mut last_err = String::new();
     for addr in &nodes {
         let r = (|| -> Result<Option<Found>, String> {
-            let mut conn = connect_node(state, addr)?;
+            let mut conn = connect_node(state, addr, route)?;
             let Some((list, root_vk)) = fetch_device_list_fresh(state, &mut conn, &account)? else {
                 return Ok(None);
             };
@@ -5195,6 +5404,7 @@ fn discover_peer_devices(
     nodes: &[String],
     account: &AccountId,
     now: u64,
+    route: NetRoute,
 ) -> Result<Vec<PeerJob>, String> {
     // 相手を探すときは、探索専用のノード(招待リンクで相手を見つけた場所)も当たる。
     let mut nodes = nodes.to_vec();
@@ -5210,7 +5420,7 @@ fn discover_peer_devices(
     let mut discovery_err = String::new();
     'outer: for addr in nodes {
         let r = (|| -> Result<(), String> {
-            let mut conn = connect_node(state, addr)?;
+            let mut conn = connect_node(state, addr, route)?;
             let (list, root_vk) = match fetch_device_list_fresh(state, &mut conn, account)
                 .map_err(|_| "discovery failed".to_string())?
             {
@@ -5296,11 +5506,17 @@ fn bind_job_session_vks(c: &mut Client, jobs: &[PeerJob]) {
 }
 
 /// 暗号文の預け入れ(冗長配送)。届いた箇所数を返す。
-fn deposit_to_dests(state: &AppState, dests: &[Destination], blob: &[u8], expires: u64) -> usize {
+fn deposit_to_dests(
+    state: &AppState,
+    dests: &[Destination],
+    blob: &[u8],
+    expires: u64,
+    route: NetRoute,
+) -> usize {
     let mut delivered = 0usize;
     for dest in dests {
         let addr = String::from_utf8_lossy(&dest.node_id).to_string();
-        if let Ok(mut conn) = connect_node(state, &addr) {
+        if let Ok(mut conn) = connect_node(state, &addr, route) {
             if conn.deposit(&dest.mailbox_id, blob, expires).is_ok() {
                 delivered += 1;
             }
@@ -5420,10 +5636,15 @@ fn invite_to_group_core_impl(
     let own = own_node_addrs(state);
     // 世代・接続先・解除状態・現在の名簿を同じ persist_lock の下で確定する。
     // 名簿変更は発見後の critical section まで行わない。
-    let (gen, nodes, existing_accounts, roster_before) = {
+    let (gen, nodes, existing_accounts, roster_before, route) = {
         let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
         let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
         let nodes = send_gate_locked(state, &own)?;
+        let route = state
+            .app_data
+            .lock()
+            .map_err(|_| "lock poisoned")
+            .map(|d| NetRoute::from_data(&d))?;
         let (existing, roster) = with_same_client(state, gen, |c| {
             if !c.is_group_creator(&gid) {
                 return Err("グループの作成者だけが招待できます".to_string());
@@ -5442,17 +5663,17 @@ fn invite_to_group_core_impl(
             roster.sort();
             Ok((existing, roster))
         })?;
-        (gen, nodes, existing, roster)
+        (gen, nodes, existing, roster, route)
     };
     let now = now();
 
     // 1. 新メンバーと既存メンバーの発見を、名簿変更より先に全部行う。
     //    新メンバーを発見できない招待は何も変えずに失敗する。
-    let jobs = discover_peer_devices(state, &nodes, &account, now)?;
+    let jobs = discover_peer_devices(state, &nodes, &account, now, route)?;
     let mut existing_jobs: Vec<PeerJob> = Vec::new();
     let mut missing_discovery = false;
     for acc in &existing_accounts {
-        match discover_peer_devices(state, &nodes, acc, now) {
+        match discover_peer_devices(state, &nodes, acc, now, route) {
             Ok(found) => existing_jobs.extend(found),
             Err(_) => missing_discovery = true,
         }
@@ -5534,7 +5755,7 @@ fn invite_to_group_core_impl(
     let mut delivered_jobs = 0usize;
     let mut delivery_incomplete = false;
     for (dests, blob) in &prepared {
-        if deposit_to_dests(state, dests, blob, expires) > 0 {
+        if deposit_to_dests(state, dests, blob, expires, route) > 0 {
             delivered_jobs += 1;
         } else {
             delivery_incomplete = true;
@@ -5565,18 +5786,18 @@ fn process_pending_seed_distributions(state: &AppState) {
 fn process_pending_seed_distributions_impl(state: &AppState, mut before_critical: impl FnMut()) {
     let own = own_node_addrs(state);
     // 保留の読み出し・世代・接続先・解除状態を同じ persist_lock の下で確定する。
-    let read = (|| -> Result<(u64, Vec<String>, Vec<PendingSeedDist>), String> {
+    let read = (|| -> Result<(u64, Vec<String>, Vec<PendingSeedDist>, NetRoute), String> {
         let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
         let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
         let nodes = send_gate_locked(state, &own)?;
-        let pending = state
+        let (pending, route) = state
             .app_data
             .lock()
             .map_err(|_| "lock poisoned")
-            .map(|d| d.pending_seed_groups.clone())?;
-        Ok((gen, nodes, pending))
+            .map(|d| (d.pending_seed_groups.clone(), NetRoute::from_data(&d)))?;
+        Ok((gen, nodes, pending, route))
     })();
-    let Ok((gen, nodes, pending)) = read else {
+    let Ok((gen, nodes, pending, route)) = read else {
         return;
     };
     if pending.is_empty() {
@@ -5645,7 +5866,7 @@ fn process_pending_seed_distributions_impl(state: &AppState, mut before_critical
         let mut jobs: Vec<PeerJob> = Vec::new();
         let mut all_found = true;
         for acc in &accounts {
-            match discover_peer_devices(state, &nodes, acc, now) {
+            match discover_peer_devices(state, &nodes, acc, now, route) {
                 Ok(found) => jobs.extend(found),
                 Err(_) => all_found = false,
             }
@@ -5732,7 +5953,7 @@ fn process_pending_seed_distributions_impl(state: &AppState, mut before_critical
         let mut all_delivered = true;
         let mut covered_accounts: std::collections::HashSet<AccountId> = std::collections::HashSet::new();
         for (account, dests, blob) in &prepared {
-            if deposit_to_dests(state, dests, blob, expires) == 0 {
+            if deposit_to_dests(state, dests, blob, expires, route) == 0 {
                 all_delivered = false;
             } else {
                 covered_accounts.insert(*account);
@@ -5893,7 +6114,7 @@ fn send_group_envelope_with_gen(
     let gid = hex_to_32(group_hex.trim()).ok_or("invalid group id")?;
     let own = own_node_addrs(state);
     // 世代・接続先・名簿の最初の読み取りは、アカウント差し替えと同じ persist_lock の下で行う。
-    let (gen, nodes, members) = {
+    let (gen, nodes, members, route) = {
         let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
         let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
         if expect_gen.is_some_and(|g| g != gen) {
@@ -5903,6 +6124,11 @@ fn send_group_envelope_with_gen(
             return Err(READ_RECEIPTS_DISABLED.into());
         }
         let nodes = send_gate_locked(state, &own)?;
+        let route = state
+            .app_data
+            .lock()
+            .map_err(|_| "lock poisoned")
+            .map(|d| NetRoute::from_data(&d))?;
         let members = with_same_client(state, gen, |c| {
             let mine = c.account().account_id();
             Ok(c.group_members(&gid)
@@ -5910,7 +6136,7 @@ fn send_group_envelope_with_gen(
                 .filter(|m| m.account != mine)
                 .collect::<Vec<_>>())
         })?;
-        (gen, nodes, members)
+        (gen, nodes, members, route)
     };
     let now = now();
 
@@ -5920,7 +6146,7 @@ fn send_group_envelope_with_gen(
     accounts.dedup();
     let mut jobs: Vec<PeerJob> = Vec::new();
     for acc in &accounts {
-        if let Ok(found) = discover_peer_devices(state, &nodes, acc, now) {
+        if let Ok(found) = discover_peer_devices(state, &nodes, acc, now, route) {
             jobs.extend(found);
         }
     }
@@ -5984,7 +6210,7 @@ fn send_group_envelope_with_gen(
     let mut delivered_jobs = 0usize;
     let mut delivery_failed = 0usize;
     for (dests, blob) in &prepared {
-        if deposit_to_dests(state, dests, blob, expires) > 0 {
+        if deposit_to_dests(state, dests, blob, expires, route) > 0 {
             delivered_jobs += 1;
         } else {
             delivery_failed += 1;
@@ -6883,28 +7109,28 @@ fn send_dm_core_impl(
     // 世代・自分のアカウント/端末・接続先・解除状態を、差し替えと同じ
     // persist_lock の下で確定する。長いピア発見の後に「現在のアカウント」を
     // 読み直さず、この確定した主体のまま暗号化・永続化する。
-    let (gen, nodes, has_other_devices, self_acc, own_dev) = {
+    let (gen, nodes, has_other_devices, self_acc, own_dev, route) = {
         let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
         let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
         let nodes = send_gate_locked(state, &own)?;
-        let has_other_devices = state
+        let (has_other_devices, route) = state
             .app_data
             .lock()
             .map_err(|_| "lock poisoned")
-            .map(|d| !d.own_devices.is_empty())?;
+            .map(|d| (!d.own_devices.is_empty(), NetRoute::from_data(&d)))?;
         let (self_acc, own_dev) = with_same_client(state, gen, |c| {
             Ok((c.account().account_id(), c.account().device().device_id()))
         })?;
-        (gen, nodes, has_other_devices, self_acc, own_dev)
+        (gen, nodes, has_other_devices, self_acc, own_dev, route)
     };
 
     // 1. ピアを再発見する(新しいバンドルで最新のプレキーを使い、
     //    配送先も最新のものを得る)。ネットワーク待ちはロックの外。
     let now = now();
-    let jobs = discover_peer_devices(state, &nodes, &account, now)?;
+    let jobs = discover_peer_devices(state, &nodes, &account, now, route)?;
     // 自分の別端末(§18)にも写しを送る(会話の履歴を揃える)。見つからなくても送信は続ける。
     let own_jobs: Vec<PeerJob> = if has_other_devices {
-        discover_peer_devices(state, &nodes, &self_acc, now)
+        discover_peer_devices(state, &nodes, &self_acc, now, route)
             .map(|js| {
                 js.into_iter()
                     .filter(|j| j.peer.device_id != own_dev)
@@ -7009,10 +7235,10 @@ fn send_dm_core_impl(
     let expires = now + 30 * 86400;
     let mut delivered = 0usize;
     for (dests, blob) in &prepared {
-        delivered += deposit_to_dests(state, dests, blob, expires);
+        delivered += deposit_to_dests(state, dests, blob, expires, route);
     }
     for (dests, blob) in &copies {
-        deposit_to_dests(state, dests, blob, expires);
+        deposit_to_dests(state, dests, blob, expires, route);
     }
     if delivered > 0 {
         // 相手側の少なくとも 1 つの配送先に置けたので送信済みに確かめる。
@@ -7108,11 +7334,11 @@ pub fn poll_messages(
 pub(crate) fn poll_messages_core(state: &AppState) -> Result<PollResult, String> {
     let notif_before = state.app_data.lock().ok().map(|d| notif_fingerprint(&d));
     let own = own_node_addrs(state);
-    let nodes = state
+    let (nodes, route) = state
         .app_data
         .lock()
         .map_err(|_| "lock poisoned")
-        .map(|d| effective_nodes(&d, &own))?;
+        .map(|d| (effective_nodes(&d, &own), NetRoute::from_data(&d)))?;
     if nodes.is_empty() {
         return Ok(PollResult {
             received: 0,
@@ -7163,7 +7389,7 @@ pub(crate) fn poll_messages_core(state: &AppState) -> Result<PollResult, String>
     let same_session = || state.session_gen.load(std::sync::atomic::Ordering::SeqCst) == gen;
     let fetch_batch = |batch: &[ReadTarget]| -> Vec<Fetched> {
         nodes::par_map(batch, |t| -> Option<Fetched> {
-            let mut conn = connect_node(state, &t.addr).ok()?;
+            let mut conn = connect_node(state, &t.addr, route).ok()?;
             let r = (|| -> Result<Fetched, kamelio_net::client::NetError> {
                 let (ch, exp) = conn.challenge()?;
                 let proof = mailbox::prove(&t.cap, &t.mbox, &mailbox::ProofRequest::Read, &ch, exp);
@@ -7961,7 +8187,7 @@ pub(crate) fn poll_messages_core(state: &AppState) -> Result<PollResult, String>
             };
         let acked = nodes::par_map(&acks, |(f, ack_cap)| -> bool {
             (|| -> Result<(), String> {
-                let mut conn = connect_node(state, &f.addr)?;
+                let mut conn = connect_node(state, &f.addr, route)?;
                 let (ch, exp) = conn
                     .challenge()
                     .map_err(|_| "challenge failed".to_string())?;
@@ -8041,7 +8267,7 @@ pub(crate) fn poll_messages_core(state: &AppState) -> Result<PollResult, String>
 /// 永続化規律: 補充した秘密鍵を永続化してから公開する(公開した鍵の秘密を失わない)。
 fn refresh_bundle_if_consumed(state: &AppState) -> Result<(), String> {
     let own = own_node_addrs(state);
-    let (gen, nodes, epoch) = {
+    let (gen, nodes, epoch, route) = {
         let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
         let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
         let mut d = state.app_data.lock().map_err(|_| "lock poisoned")?;
@@ -8050,6 +8276,7 @@ fn refresh_bundle_if_consumed(state: &AppState) -> Result<(), String> {
             return Ok(());
         }
         let nodes = effective_nodes(&d, &own);
+        let route = NetRoute::from_data(&d);
         drop(d);
         let replenished = with_same_client(state, gen, |c| {
             c.ensure_prekey_stock(PREKEY_STOCK, PREKEY_STOCK)
@@ -8063,7 +8290,7 @@ fn refresh_bundle_if_consumed(state: &AppState) -> Result<(), String> {
         let epoch = d.bundle_epoch;
         drop(d);
         crate::persist_vault_locked(state)?;
-        (gen, nodes, epoch)
+        (gen, nodes, epoch, route)
     };
     let now = now();
     let expires = now + 60 * 86400;
@@ -8081,7 +8308,7 @@ fn refresh_bundle_if_consumed(state: &AppState) -> Result<(), String> {
     })?;
     let mut published = 0usize;
     for addr in &nodes {
-        if let Ok(mut conn) = connect_node(state, addr) {
+        if let Ok(mut conn) = connect_node(state, addr, route) {
             if conn
                 .put_object(
                     kamelio_net::protocol::objkind::BUNDLE,
@@ -8302,7 +8529,7 @@ pub(crate) fn fetch_timeline_core(state: &AppState) -> Result<Vec<PostInfo>, Str
             hex_encode(&c.account().device().device_id()),
         ))
     })?;
-    let (nodes, mut authors, cursors) = {
+    let (nodes, mut authors, cursors, route) = {
         let d = state.app_data.lock().map_err(|_| "lock poisoned")?;
         let mut a: Vec<String> = d
             .contacts
@@ -8314,7 +8541,12 @@ pub(crate) fn fetch_timeline_core(state: &AppState) -> Result<Vec<PostInfo>, Str
             .collect();
         a.sort();
         a.dedup();
-        (search_nodes(&d, &own), a, d.feed_cursors.clone())
+        (
+            search_nodes(&d, &own),
+            a,
+            d.feed_cursors.clone(),
+            NetRoute::from_data(&d),
+        )
     };
     drop(_persist);
     if !authors.contains(&self_hex) {
@@ -8339,6 +8571,7 @@ pub(crate) fn fetch_timeline_core(state: &AppState) -> Result<Vec<PostInfo>, Str
             now,
             want_profiles,
             &self_hex,
+            route,
         );
         // 同期の結果を手元に反映する(変化があったときだけ永続化する)。開始後に
         // アカウントが切り替わっていたら、結果は捨てる。
@@ -8791,6 +9024,8 @@ fn advance_feed(
 pub(crate) struct NodeConns<'a> {
     state: &'a AppState,
     addrs: &'a [String],
+    /// この回の接続経路(操作開始時のスナップショット)。
+    route: NetRoute,
     conns: Vec<Option<BoxedNodeClient>>,
     /// この回は使わない(接続できなかった、または途中で切れた)。
     dead: Vec<bool>,
@@ -8805,10 +9040,11 @@ pub(crate) struct NodeConns<'a> {
 type VerifyFn<'a, T> = &'a dyn Fn(&[u8], &[u8]) -> Option<T>;
 
 impl<'a> NodeConns<'a> {
-    fn new(state: &'a AppState, addrs: &'a [String]) -> Self {
+    fn new(state: &'a AppState, addrs: &'a [String], route: NetRoute) -> Self {
         NodeConns {
             state,
             addrs,
+            route,
             conns: addrs.iter().map(|_| None).collect(),
             dead: addrs.iter().map(|_| false).collect(),
             dropped: addrs.iter().map(|_| false).collect(),
@@ -8821,7 +9057,7 @@ impl<'a> NodeConns<'a> {
             return None;
         }
         if self.conns[i].is_none() {
-            match connect_node(self.state, &self.addrs[i]) {
+            match connect_node(self.state, &self.addrs[i], self.route) {
                 Ok(c) => self.conns[i] = Some(c),
                 Err(_) => {
                     self.dead[i] = true;
@@ -9234,7 +9470,7 @@ impl<'a> NodeConns<'a> {
             }
             // 既に clearnet ノードから応答を得ているときは、2 軒目のために
             // 廃止済みの .onion アドレスを待たない。
-            if answered >= 1 && routes_via_tor(self.state, &self.addrs[i]) {
+            if answered >= 1 && is_onion_node_addr(&self.addrs[i]) {
                 break;
             }
             // ページは生のキーで進める(正しい形でないキー — 第三者のごみ — ばかりの
@@ -10334,7 +10570,71 @@ mod tests {
             )]))
             .unwrap();
             assert_eq!(app_data_from_cbor(&payload).comm_mode, CommMode::Standard, "{legacy}");
+            assert!(!app_data_from_cbor(&payload).tor_enabled, "{legacy}");
         }
+    }
+
+    #[test]
+    fn tor_enabled_is_independent_of_comm_mode_and_default_false() {
+        let mut d = AppData::new();
+        assert!(!d.tor_enabled);
+        d.comm_mode = CommMode::Relay;
+        d.tor_enabled = true;
+        let back = app_data_from_cbor(&app_data_to_cbor(&d));
+        assert_eq!(back.comm_mode, CommMode::Relay);
+        // デスクトップ版(このテストのビルド)では保存した値が残る。
+        assert!(back.tor_enabled);
+        // 未知の値・旧データは false。
+        let legacy = kamelio_cbor::encode(&kamelio_cbor::Value::map(vec![(
+            "mode",
+            kamelio_cbor::Value::text("standard"),
+        )]))
+        .unwrap();
+        assert!(!app_data_from_cbor(&legacy).tor_enabled);
+    }
+
+    #[test]
+    fn tor_route_fails_closed_instead_of_connecting_directly() {
+        // Tor が止まっていても、Tor 経路のスナップショットは直通に落ちない。
+        crate::platform::tor_stop();
+        let dir = std::env::temp_dir().join(format!(
+            "kamelio-tor-route-test-{}",
+            std::process::id()
+        ));
+        let state = AppState::new(dir.clone(), dir.join("kamelio-vault.bin"), None);
+        let route = NetRoute { tor: true };
+        let err = match connect_node(&state, "127.0.0.1:9", route) {
+            Err(e) => e,
+            Ok(_) => panic!("must not fall back to a direct connection"),
+        };
+        assert!(
+            err == crate::platform::TOR_NOT_READY || err == crate::platform::TOR_UNAVAILABLE,
+            "{err}"
+        );
+        // 現在の設定が Tor 有効なら、古い直通スナップショットでも直通しない。
+        with_app_data(&state, |d| d.tor_enabled = true).unwrap();
+        let stale_direct = NetRoute { tor: false };
+        let err = match connect_node(&state, "127.0.0.1:9", stale_direct) {
+            Err(e) => e,
+            Ok(_) => panic!("must not fall back to a direct connection"),
+        };
+        assert!(
+            err == crate::platform::TOR_NOT_READY || err == crate::platform::TOR_UNAVAILABLE,
+            "{err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tor_enabled_query_fails_closed_while_locked() {
+        let dir = std::env::temp_dir().join(format!(
+            "kamelio-tor-locked-test-{}",
+            std::process::id()
+        ));
+        let state = AppState::new(dir.clone(), dir.join("kamelio-vault.bin"), None);
+        // ロック中は Tor 設定を読めないため、更新確認が直接通信しないよう有効扱い。
+        assert!(get_tor_enabled_core(&state));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

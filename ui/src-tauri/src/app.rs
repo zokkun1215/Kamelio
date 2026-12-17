@@ -218,6 +218,9 @@ fn clear_session_caches(state: &AppState) {
     if let Ok(mut op) = state.operator_cache.lock() {
         op.clear();
     }
+    // ロック・アカウント切り替え・端末変更で Tor のバックグラウンド通信も止める。
+    // 新しいアカウントで Tor が有効なら、アンロード後に改めて起動する。
+    crate::platform::tor_stop();
     state
         .unlocked_at
         .store(0, std::sync::atomic::Ordering::Relaxed);
@@ -857,6 +860,14 @@ fn install_unlocked_locked(
     state
         .unlocked_at
         .store(now(), std::sync::atomic::Ordering::Relaxed);
+    // このアカウントで Tor 接続が有効なら、アンロック直後からバックグラウンドで
+    // 準備を始める(通信そのものは各操作が Tor の準備完了を待つ)。Tor オフなら何もしない。
+    // persist_lock 保持中に Starting だけ確定する(実際の初期化は別スレッド)ので、
+    // 直後のアカウント切り替え・ロックと競合しても古い設定で起動しない。
+    let tor_enabled = state.app_data.lock().map(|d| d.tor_enabled).unwrap_or(false);
+    if crate::platform::TOR_SUPPORTED && tor_enabled {
+        crate::platform::tor_warmup(&state.vault_dir);
+    }
     Ok(())
 }
 

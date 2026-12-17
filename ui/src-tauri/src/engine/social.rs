@@ -1093,9 +1093,9 @@ struct PostDistribution {
 }
 
 /// 並行して各ノードに置き、置けたノードの数を返す(ブラウザ版は逐次)。
-fn distribute_to(state: &AppState, nodes: &[String], job: &PostDistribution) -> usize {
+fn distribute_to(state: &AppState, nodes: &[String], job: &PostDistribution, route: NetRoute) -> usize {
     let one = |addr: &String| -> bool {
-        connect_node(state, addr)
+        connect_node(state, addr, route)
             .ok()
             .map(|mut conn| {
                 Client::distribute_post(
@@ -1230,14 +1230,14 @@ fn publish_post_with_impl(
         let _ = publish_identity_core(state, None);
     }
     let now = now();
-    let (post_bytes, cached, account, device, seq, gen, nodes, targets, flying) = {
+    let (post_bytes, cached, account, device, seq, gen, nodes, targets, flying, route) = {
         let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
         let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
         if expect_gen.is_some_and(|g| g != gen) {
             return Err(ACCOUNT_SWITCHED.into());
         }
         // ノード・可視性はこのアカウントの設定から(世代を確かめた後、同じロックの下で読む)。
-        let (nodes, revoked, visibility) =
+        let (nodes, revoked, visibility, route) =
             state
                 .app_data
                 .lock()
@@ -1247,6 +1247,7 @@ fn publish_post_with_impl(
                         effective_nodes(&d, &own),
                         d.device_revoked,
                         listed_visibility(&d, body, &refs),
+                        NetRoute::from_data(&d),
                     )
                 })?;
         if revoked {
@@ -1334,7 +1335,7 @@ fn publish_post_with_impl(
         // 下で読むので、印より前に読まれて重ねて配られることがない)。
         let flying = begin_in_flight(&cached_key(&cached));
         (
-            bytes, cached, account, device, seq, gen, nodes, targets, flying,
+            bytes, cached, account, device, seq, gen, nodes, targets, flying, route,
         )
     };
     let key = cached_key(&cached);
@@ -1360,8 +1361,8 @@ fn publish_post_with_impl(
         expires: now + 60 * 86400,
     };
     let (via_tor, direct): (Vec<String>, Vec<String>) =
-        nodes.into_iter().partition(|a| routes_via_tor(state, a));
-    let mut distributed = distribute_to(state, &direct, &job);
+        nodes.into_iter().partition(|a| routes_via_tor(route, a));
+    let mut distributed = distribute_to(state, &direct, &job, route);
     if !via_tor.is_empty() {
         match app {
             Some(app) if distributed > 0 => {
@@ -1374,11 +1375,11 @@ fn publish_post_with_impl(
                         if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
                             break;
                         }
-                        let _ = distribute_to(&state, std::slice::from_ref(addr), &job);
+                        let _ = distribute_to(&state, std::slice::from_ref(addr), &job, route);
                     }
                 });
             }
-            _ => distributed += distribute_to(state, &via_tor, &job),
+            _ => distributed += distribute_to(state, &via_tor, &job, route),
         }
     }
     if distributed == 0 {
@@ -1442,7 +1443,7 @@ pub(crate) fn flush_pending_posts(state: &AppState) {
     }
     let _running = Running;
     let own = own_node_addrs(state);
-    let Ok((gen, nodes, pending, deleted, revoked)) =
+    let Ok((gen, nodes, pending, deleted, revoked, route)) =
         state.persist_lock.lock().map_err(|_| ()).and_then(|_p| {
             let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
             state
@@ -1455,6 +1456,7 @@ pub(crate) fn flush_pending_posts(state: &AppState) {
                         d.pending_posts.clone(),
                         extras::own_deleted_keys(&d),
                         d.device_revoked,
+                        NetRoute::from_data(&d),
                     )
                 })
                 .map_err(|_| ())
@@ -1467,7 +1469,7 @@ pub(crate) fn flush_pending_posts(state: &AppState) {
     }
     let all_nodes = nodes.clone();
     let (via_tor, direct): (Vec<String>, Vec<String>) =
-        nodes.into_iter().partition(|a| routes_via_tor(state, a));
+        nodes.into_iter().partition(|a| routes_via_tor(route, a));
     let mut tor_later: Vec<PostDistribution> = Vec::new();
     // 置けた削除の投稿(元の投稿を削除の印で置き換える。ノードは削除の投稿を確かめてから印を受け付ける)。
     let mut markers: Vec<(String, Vec<u8>)> = Vec::new();
@@ -1534,9 +1536,9 @@ pub(crate) fn flush_pending_posts(state: &AppState) {
                 bytes: p.bytes.clone(),
                 expires: now + 60 * 86400,
             };
-            let mut placed = distribute_to(state, &direct, &job);
+            let mut placed = distribute_to(state, &direct, &job, route);
             if placed == 0 {
-                placed = distribute_to(state, &via_tor, &job);
+                placed = distribute_to(state, &via_tor, &job, route);
             } else if !via_tor.is_empty() {
                 tor_later.push(job);
             }
@@ -1572,6 +1574,7 @@ pub(crate) fn flush_pending_posts(state: &AppState) {
                 &all_nodes,
                 &nk,
                 Some((key.as_str(), bytes.as_slice())),
+                route,
             );
         }
     }
@@ -1579,7 +1582,7 @@ pub(crate) fn flush_pending_posts(state: &AppState) {
         if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
             return;
         }
-        let _ = distribute_to(state, &via_tor, job);
+        let _ = distribute_to(state, &via_tor, job, route);
     }
 }
 
@@ -2440,8 +2443,9 @@ pub(crate) fn fetch_single_post(
     state: &AppState,
     nodes: &[String],
     k: &PostKey,
+    route: NetRoute,
 ) -> Option<CachedPost> {
-    let mut conns = NodeConns::new(state, nodes);
+    let mut conns = NodeConns::new(state, nodes, route);
     fetch_single_post_with_conns(state, &mut conns, k)
 }
 
@@ -2531,7 +2535,7 @@ pub(crate) fn get_post_core(state: &AppState, key: String) -> Result<Option<Post
                 .lock()
                 .map_err(|_| "lock poisoned")
                 .map(|d| search_nodes(&d, &own))?;
-            match fetch_single_post(state, &nodes, &k) {
+            match fetch_single_post(state, &nodes, &k, scope.route) {
                 Some(p) => {
                     remember_foreign_for_viewer(state, &scope, std::slice::from_ref(&p))?;
                     update_bookmark_from_post(state, &scope, &p);
@@ -2655,11 +2659,11 @@ pub(crate) fn fetch_user_core(state: &AppState, account: String) -> Result<UserV
     let scope = ViewerScope::capture(state)?;
     let self_hex = scope.viewer_hex.as_str();
     let own = own_node_addrs(state);
-    let mut nodes = state
+    let (mut nodes, route) = state
         .app_data
         .lock()
         .map_err(|_| "lock poisoned")
-        .map(|d| search_nodes(&d, &own))?;
+        .map(|d| (search_nodes(&d, &own), scope.route))?;
     for n in invite_nodes {
         if !nodes.contains(&n) && !is_own_node(&n, &own) {
             nodes.push(n);
@@ -2675,7 +2679,7 @@ pub(crate) fn fetch_user_core(state: &AppState, account: String) -> Result<UserV
     let mut ext: Option<kamelio_core::objects::ProfileExt> = None;
     let mut fetched: Vec<CachedPost> = Vec::new();
     if !nodes.is_empty() && !blocked {
-        let mut conns = NodeConns::new(state, &nodes);
+        let mut conns = NodeConns::new(state, &nodes, route);
         // プロフィールと拡張(ルート鍵で検証)。答えたノード 3 つまでから、それぞれ版の新しい方を
         // 使う(更新がまだ届いていないノードが先頭にあると、古いヘッダー・固定投稿を出してしまう)。
         // ルート鍵は自己証明(アカウント ID = 鍵のハッシュ)なので、一度得たら使い回す。
@@ -2687,7 +2691,7 @@ pub(crate) fn fetch_user_core(state: &AppState, account: String) -> Result<UserV
             if answered >= PROFILE_SOURCES {
                 break;
             }
-            if answered >= 1 && routes_via_tor(state, addr) {
+            if answered >= 1 && is_onion_node_addr(addr) {
                 break;
             }
             let Some(conn) = conns.get(i) else { continue };
@@ -2888,7 +2892,7 @@ pub(crate) fn fetch_user_core(state: &AppState, account: String) -> Result<UserV
     let view_muted = d.muted_accounts.contains(&hex);
     drop(d);
     let operator_status =
-        crate::engine::verify_declared_operator_nodes(state, &hex, &operator_nodes);
+        crate::engine::verify_declared_operator_nodes(state, &hex, &operator_nodes, scope.route);
     let operator_verified = operator_status.verified;
     let operator_statuses = operator_status.nodes;
     // ノードへの問い合わせ中にアカウントが切り替わっていたら、前の画面の結果を返さない。
@@ -3048,7 +3052,7 @@ pub(crate) fn send_app_meta_impl(
     let own = own_node_addrs(state);
     // 世代と送信設定を同じ persist_lock の下で読む。切り替え途中に旧世代の宛先を
     // 新しいアカウントのノードへ問い合わせない。
-    let (nodes, revoked, self_info) = {
+    let (nodes, revoked, self_info, route) = {
         let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
         if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
             return Err(ACCOUNT_SWITCHED.into());
@@ -3056,11 +3060,18 @@ pub(crate) fn send_app_meta_impl(
         if policy == SendPolicy::ReadReceipt && !read_receipts_enabled_locked(state)? {
             return Err(READ_RECEIPTS_DISABLED.into());
         }
-        let (nodes, revoked, has_other) = state
+        let (nodes, revoked, has_other, route) = state
             .app_data
             .lock()
             .map_err(|_| "lock poisoned")
-            .map(|d| (effective_nodes(&d, &own), d.device_revoked, !d.own_devices.is_empty()))?;
+            .map(|d| {
+                (
+                    effective_nodes(&d, &own),
+                    d.device_revoked,
+                    !d.own_devices.is_empty(),
+                    NetRoute::from_data(&d),
+                )
+            })?;
         // 自分の端末の情報は写しを送るときだけ読む(既読通知のたびにクライアントの
         // ロックを取らない)。
         let self_info = if copy_meta.is_some() && has_other {
@@ -3073,7 +3084,7 @@ pub(crate) fn send_app_meta_impl(
         } else {
             None
         };
-        (nodes, revoked, self_info)
+        (nodes, revoked, self_info, route)
     };
     if revoked || nodes.is_empty() {
         return Ok(MetaSendOutcome::NotSendable);
@@ -3082,14 +3093,14 @@ pub(crate) fn send_app_meta_impl(
     // 写しを送る用途では、相手の端末が見つからなくても自分の端末へは届けにいく
     // (自分の端末間の収束を相手の到達可能性に依存させない)。写しの無い用途
     // (既読通知など)では従来どおり相手の発見失敗 = 送信失敗。
-    let jobs = match discover_peer_devices(state, &nodes, account, now) {
+    let jobs = match discover_peer_devices(state, &nodes, account, now, route) {
         Ok(js) => js,
         Err(e) if copy_meta.is_none() => return Err(e),
         Err(_) => Vec::new(),
     };
     // 自分の別端末への写し(§18)。見つからなくても送信は続ける(DM と同じ扱い)。
     let own_jobs: Vec<PeerJob> = match (&copy_meta, self_info) {
-        (Some(_), Some((self_acc, own_dev))) => discover_peer_devices(state, &nodes, &self_acc, now)
+        (Some(_), Some((self_acc, own_dev))) => discover_peer_devices(state, &nodes, &self_acc, now, route)
             .map(|js| {
                 js.into_iter()
                     .filter(|j| j.peer.device_id != own_dev)
@@ -3149,11 +3160,11 @@ pub(crate) fn send_app_meta_impl(
     let expires = now + 30 * 86400;
     // 写しは相手への結果と独立して届けにいく(自分の端末間の収束は相手に依存しない)。
     for (dests, blob) in &copies {
-        deposit_to_dests(state, dests, blob, expires);
+        deposit_to_dests(state, dests, blob, expires, route);
     }
     let mut delivered = 0usize;
     for (dests, blob) in &prepared {
-        delivered += deposit_to_dests(state, dests, blob, expires);
+        delivered += deposit_to_dests(state, dests, blob, expires, route);
     }
     if prepared.is_empty() {
         return Err("notice not encrypted".into());
@@ -3298,16 +3309,22 @@ fn sender_in_device_list(
 pub(crate) struct ViewerScope {
     pub(crate) gen: u64,
     pub(crate) viewer_hex: String,
+    pub(crate) route: NetRoute,
 }
 
 impl ViewerScope {
     pub(crate) fn capture(state: &AppState) -> Result<Self, String> {
-        // アカウントの差し替えは persist_lock の下で行われる。同じロックの下で世代と
-        // viewer を一緒に読み、新しい世代に古い viewer を組み合わせない。
+        // アカウントの差し替えは persist_lock の下で行われる。同じロックの下で世代・
+        // viewer・通信経路を一緒に読み、新しい世代に古い viewer を組み合わせない。
         let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
         let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
         let viewer_hex = with_client(state, |c| Ok(hex_encode(&c.account().account_id())))?;
-        Ok(Self { gen, viewer_hex })
+        let route = state
+            .app_data
+            .lock()
+            .map(|d| NetRoute::from_data(&d))
+            .map_err(|_| "lock poisoned")?;
+        Ok(Self { gen, viewer_hex, route })
     }
 
     fn is_current(&self, state: &AppState) -> bool {
@@ -3861,6 +3878,7 @@ pub(crate) fn process_claims(state: &AppState) -> bool {
     if batch.is_empty() || nodes.is_empty() {
         return false;
     }
+    let route = scope.route;
     let ctx = ClaimCtx {
         state,
         gen: scope.gen,
@@ -3869,7 +3887,7 @@ pub(crate) fn process_claims(state: &AppState) -> bool {
     };
     // 接続はこの回を通して使い回す(つながらない・途中で切れたノードを通知ごとに張り直さない —
     // Tor の接続待ちを件数ぶん繰り返してポーリングを止めない)。
-    let mut conns = NodeConns::new(state, &nodes);
+    let mut conns = NodeConns::new(state, &nodes, route);
     // 待ち行列から外すもの(確かめた・無視してよい・置き換えられた・試行の上限に達した)。
     let mut done: Vec<Claim> = Vec::new();
     let mut expired_dm_tags: Vec<String> = Vec::new();
@@ -5089,6 +5107,7 @@ fn recent_page_core(
         let d = state.app_data.lock().map_err(|_| "lock poisoned")?;
         (effective_nodes(&d, &own), d.blocked.clone())
     };
+    let route = scope.route;
     // 続きは、最初のページを返したノードからだけ取る(実効ノードに無いものは使わない)。
     let before = match before {
         Some((pos, node)) => {
@@ -5100,7 +5119,7 @@ fn recent_page_core(
         }
         None => None,
     };
-    let mut conns = NodeConns::new(state, &nodes);
+    let mut conns = NodeConns::new(state, &nodes, route);
     // 一覧はノードごとに別物なので、最初に答えたノードのものを使う。答えはしたが要求を
     // 知らない(古い版の)ノードと、つながらなかったノードは区別する。
     let mut keys = None;
@@ -5437,19 +5456,22 @@ pub(crate) fn reaction_counts_core(
         return Ok(Vec::new());
     }
     let own = own_node_addrs(state);
-    let nodes = state
+    let (nodes, route) = state
         .app_data
         .lock()
         .map_err(|_| "lock poisoned")
-        .map(|d| effective_nodes(&d, &own))?;
-    // 直通のノードだけに聞く(数のために Tor の接続を待たせない)。
+        .map(|d| (effective_nodes(&d, &own), NetRoute::from_data(&d)))?;
+    // 直通のノードがあればそちらだけに聞く(数のために Tor の接続を待たせない)。
+    // Tor 接続のみの構成では Tor 経由で聞く(空のままにしない)。
     let direct: Vec<String> = nodes
-        .into_iter()
-        .filter(|a| !routes_via_tor(state, a))
+        .iter()
+        .filter(|a| !routes_via_tor(route, a))
+        .cloned()
         .collect();
+    let lookup = if direct.is_empty() { nodes } else { direct };
     let node_keys: Vec<Vec<u8>> = wanted.iter().map(|(_, k)| k.clone()).collect();
-    let mut conns = NodeConns::new(state, &direct);
-    for i in 0..direct.len() {
+    let mut conns = NodeConns::new(state, &lookup, route);
+    for i in 0..lookup.len() {
         let Some(c) = conns.get(i) else { continue };
         match c.reaction_counts(&node_keys) {
             Ok(got) => {
@@ -6581,6 +6603,7 @@ mod tests {
         let scope = ViewerScope {
             gen,
             viewer_hex: viewer.clone(),
+            route: NetRoute::from_data(&AppData::new()),
         };
         let found = "9f".repeat(32);
         let missed = "a0".repeat(32);
@@ -6620,6 +6643,7 @@ mod tests {
         let scope = ViewerScope {
             gen,
             viewer_hex: viewer.clone(),
+            route: NetRoute::from_data(&AppData::new()),
         };
         let target = post_key_str(&viewer, &"dd".repeat(16), 1, &"ee".repeat(32));
         let author = "22".repeat(32);

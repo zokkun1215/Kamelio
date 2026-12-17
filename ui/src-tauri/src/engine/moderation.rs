@@ -324,7 +324,7 @@ pub fn get_own_mod_list(state: tauri::State<AppState>) -> Result<OwnModListInfo,
 /// ノード上の自分の最新 ModList(ルート鍵署名検証済み)を取得し、手元より新しければ取り込む(複数端末同期)。
 pub(crate) fn sync_own_mod_list(state: &AppState) -> Result<bool, String> {
     let own = own_node_addrs(state);
-    let (gen, nodes, account, root_vk, local_seq) = {
+    let (gen, nodes, account, root_vk, local_seq, route) = {
         let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
         let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
         let d = state.app_data.lock().map_err(|_| "lock poisoned")?;
@@ -335,7 +335,14 @@ pub(crate) fn sync_own_mod_list(state: &AppState) -> Result<bool, String> {
                 c.own_mod_list().seq,
             ))
         })?;
-        (gen, effective_nodes(&d, &own), account, root_vk, local_seq)
+        (
+            gen,
+            effective_nodes(&d, &own),
+            account,
+            root_vk,
+            local_seq,
+            NetRoute::from_data(&d),
+        )
     };
     if nodes.is_empty() {
         return Ok(false);
@@ -345,7 +352,7 @@ pub(crate) fn sync_own_mod_list(state: &AppState) -> Result<bool, String> {
         if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
             return Err(social::ACCOUNT_SWITCHED.into());
         }
-        let Ok(mut conn) = connect_node(state, addr) else { continue };
+        let Ok(mut conn) = connect_node(state, addr, route) else { continue };
         let Ok(Some((list, _hash))) =
             Client::fetch_mod_list_with_root_raw(&mut conn, &account, &root_vk)
         else {
@@ -383,6 +390,7 @@ fn distribute_mod_list_object(
     object: &[u8],
     seq: u64,
     nodes: &[String],
+    route: NetRoute,
 ) -> usize {
     let expires = now() + 60 * 86400;
     let mut stored = 0usize;
@@ -393,7 +401,7 @@ fn distribute_mod_list_object(
         if stored == 0 && ensure_generation_current(state, gen).is_err() {
             break;
         }
-        let Ok(mut conn) = connect_node(state, addr) else {
+        let Ok(mut conn) = connect_node(state, addr, route) else {
             continue;
         };
         if Client::distribute_mod_list(&mut conn, &account, object, seq, expires).is_ok() {
@@ -440,7 +448,7 @@ fn update_own_mod_list(
     app: Option<&tauri::AppHandle>,
 ) -> Result<bool, String> {
     let own = own_node_addrs(state);
-    let (gen, nodes, object, account, seq) = {
+    let (gen, nodes, object, account, seq, route) = {
         let _publishing = state.publish_lock.lock().map_err(|_| "lock poisoned")?;
         let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
         let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
@@ -460,10 +468,11 @@ fn update_own_mod_list(
         };
         with_app_data(state, |d| d.mod_list_pending_publish = true)?;
         crate::persist_vault_locked(state)?;
-        (gen, nodes, object, account, seq)
+        let route = with_app_data(state, |d| NetRoute::from_data(d))?;
+        (gen, nodes, object, account, seq, route)
     };
     let distribute = std::sync::Arc::new(move |state: &AppState| {
-        let stored = distribute_mod_list_object(state, gen, account, &object, seq, &nodes);
+        let stored = distribute_mod_list_object(state, gen, account, &object, seq, &nodes, route);
         if stored > 0 {
             note_mod_list_published(state, gen, seq);
         }
@@ -542,7 +551,7 @@ pub(crate) fn mod_list_update_core(
 /// 変更が未公開でも、現状態全体を載せた新版なのでそれで公開を追いつかせる。
 pub(crate) fn refresh_own_mod_list(state: &AppState) -> Result<(), String> {
     let own = own_node_addrs(state);
-    let (gen, nodes, object, account, seq) = {
+    let (gen, nodes, object, account, seq, route) = {
         let _publishing = state.publish_lock.lock().map_err(|_| "lock poisoned")?;
         let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
         let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
@@ -555,9 +564,10 @@ pub(crate) fn refresh_own_mod_list(state: &AppState) -> Result<(), String> {
         })?;
         with_app_data(state, |d| d.mod_list_pending_publish = true)?;
         crate::persist_vault_locked(state)?;
-        (gen, nodes, object, account, seq)
+        let route = NetRoute::capture(state)?;
+        (gen, nodes, object, account, seq, route)
     };
-    let stored = distribute_mod_list_object(state, gen, account, &object, seq, &nodes);
+    let stored = distribute_mod_list_object(state, gen, account, &object, seq, &nodes, route);
     if stored == 0 {
         return Err("mod list publish failed".into());
     }
@@ -588,7 +598,7 @@ fn publish_flag_impl_with_hook(
     }
     let own = own_node_addrs(state);
     let now = now();
-    let (gen, nodes, object, account) = {
+    let (gen, nodes, object, account, route) = {
         let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
         let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
         let nodes = send_gate_locked(state, &own)?;
@@ -627,7 +637,8 @@ fn publish_flag_impl_with_hook(
         })?;
         // 不変オブジェクトで連鎖状態は進まないが、公開操作の順序は §15.7 に合わせる。
         crate::persist_vault_locked(state)?;
-        (gen, nodes, object, account)
+        let route = NetRoute::capture(state)?;
+        (gen, nodes, object, account, route)
     };
     before_network();
     ensure_generation_current(state, gen)?;
@@ -637,7 +648,7 @@ fn publish_flag_impl_with_hook(
         if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
             return Err(social::ACCOUNT_SWITCHED.into());
         }
-        let Ok(mut conn) = connect_node(state, addr) else {
+        let Ok(mut conn) = connect_node(state, addr, route) else {
             continue;
         };
         if kamelio_client::moderation::distribute_mod_flag(&mut conn, &account, &object, expires)
@@ -989,11 +1000,16 @@ pub fn list_mod_list_subscriptions(state: tauri::State<AppState>) -> Vec<ModList
 /// v1 は各版に累積操作が載るので、検証済みの最新版 1 件から現状態を再構成できる。
 pub(crate) fn sync_subscribed_mod_lists(state: &AppState) -> Result<bool, String> {
     let own = own_node_addrs(state);
-    let (gen, nodes, subs) = {
+    let (gen, nodes, subs, route) = {
         let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
         let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
         let d = state.app_data.lock().map_err(|_| "lock poisoned")?;
-        (gen, search_nodes(&d, &own), d.mod_list_subscriptions.clone())
+        (
+            gen,
+            search_nodes(&d, &own),
+            d.mod_list_subscriptions.clone(),
+            NetRoute::from_data(&d),
+        )
     };
     if subs.is_empty() {
         return Ok(false);
@@ -1009,7 +1025,7 @@ pub(crate) fn sync_subscribed_mod_lists(state: &AppState) -> Result<bool, String
         let mut best: Option<(kamelio_core::objects::ModList, [u8; 32])> = None;
         let mut conflict = false;
         for addr in &nodes {
-            let Ok(mut conn) = connect_node(state, addr) else { continue };
+            let Ok(mut conn) = connect_node(state, addr, route) else { continue };
             let Some(root) = cached_root_key(state, &mut conn, &account).ok().flatten() else {
                 continue;
             };

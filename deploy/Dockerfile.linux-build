@@ -34,7 +34,7 @@ RUN curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
     && apt-get install -y --no-install-recommends nodejs \
     && rm -rf /var/lib/apt/lists/*
 
-# Rust stable (rust-version >= 1.89)
+# Rust stable (rust-version >= 1.92; arti-client 0.49)
 RUN curl -fsSL https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --profile minimal \
     && rustc --version && cargo --version
 

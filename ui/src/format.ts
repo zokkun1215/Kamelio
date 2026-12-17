@@ -116,6 +116,10 @@ export function friendlyError(e: unknown, fallback = "問題が発生しまし�
     "deposit failed": "ノードへの送信に失敗しました。通信状況を確認してもう一度お試しください",
     "challenge failed": "ノードへの接続確認に失敗しました。しばらく待ってからもう一度お試しください",
     "fetch failed": "ノードからの受信に失敗しました。しばらく待ってからもう一度お試しください",
+    "tor not ready": "Tor に接続中です。接続が完了してからもう一度お試しください",
+    "tor unavailable":
+      "Tor ネットワークに接続できませんでした。通信状況を確認するか、設定の「Tor 経由で接続」をオフにして直接接続に切り替えてください",
+    "tor unsupported": "Tor 接続はデスクトップ版でのみ利用できます",
     "node unreachable": "ノードに接続できませんでした。通信状況を確認してもう一度お試しください",
     "no node reachable": "ノードに接続できませんでした。通信状況を確認してもう一度お試しください",
     "mod list subscription capacity": "購読できる共有ブロックリストの上限に達しました",
@@ -160,6 +164,15 @@ export function friendlyError(e: unknown, fallback = "問題が発生しまし�
   if (map[raw]) return map[raw];
   // ネットワーク系のエラーはノードのアドレスなどが前に付くことがあるので、部分一致で探す。
   const partial: [string, string][] = [
+    [
+      "tor not ready",
+      "Tor に接続中です。接続が完了してからもう一度お試しください",
+    ],
+    [
+      "tor unavailable",
+      "Tor ネットワークに接続できませんでした。通信状況を確認するか、設定の「Tor 経由で接続」をオフにして直接接続に切り替えてください",
+    ],
+    ["tor unsupported", "Tor 接続はデスクトップ版でのみ利用できます"],
     [
       "peer device list expired",
       "相手の端末情報の有効期限が切れています。相手がアプリを開いて情報が更新されるまで、送信・追加できません",

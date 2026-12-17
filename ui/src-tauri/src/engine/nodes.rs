@@ -439,7 +439,7 @@ pub(crate) fn discover_nodes_maybe(app: &tauri::AppHandle, _state: &AppState) {
 
 fn discover_nodes_run(state: &AppState, now: u64) {
     let own = own_node_addrs(state);
-    let Some((gen, known, announce, all_known)) = (|| {
+    let Some((gen, known, announce, all_known, route)) = (|| {
         let _persist = state.persist_lock.lock().ok()?;
         if !state.client.lock().map(|c| c.is_some()).unwrap_or(false) {
             return None;
@@ -459,7 +459,7 @@ fn discover_nodes_run(state: &AppState, now: u64) {
         all.extend(d.discovered_nodes.iter().cloned());
         all.extend(d.lookup_nodes.iter().cloned());
         all.extend(known.iter().cloned());
-        Some((gen, known, announce, all))
+        Some((gen, known, announce, all, NetRoute::from_data(&d)))
     })() else {
         return;
     };
@@ -471,7 +471,7 @@ fn discover_nodes_run(state: &AppState, now: u64) {
             if !same_session() {
                 return Vec::new();
             }
-            let Ok(mut conn) = connect_node(state, addr) else { return Vec::new() };
+            let Ok(mut conn) = connect_node(state, addr, route) else { return Vec::new() };
             if !announce.is_empty() {
                 let _ = conn.announce_nodes(&announce);
             }
@@ -507,7 +507,7 @@ fn discover_nodes_run(state: &AppState, now: u64) {
         if !same_session() {
             return false;
         }
-        connect_node(state, c)
+        connect_node(state, c, route)
             .ok()
             .is_some_and(|mut conn| conn.list_nodes().is_ok())
     });

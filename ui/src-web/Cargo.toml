@@ -25,7 +25,8 @@ kamelio-crypto = { path = "../../crates/kamelio-crypto" }
 kamelio-client = { path = "../../crates/kamelio-client" }
 kamelio-net = { path = "../../crates/kamelio-net" }
 kamelio-delivery = { path = "../../crates/kamelio-delivery" }
-# Tor(arti)は使わない: ブラウザは Tor に接続できない。通信モードの判定だけを使う。
+# Tor(arti)は使わない: ブラウザ版は Tor に接続できない(組み込み Tor はデスクトップ版のみ)。
+# 通信モードの判定だけを使う。
 kamelio-tor = { path = "../../crates/kamelio-tor" }
 zeroize = { version = "1", features = ["derive", "serde"] }
 unicode-segmentation = "=1.13.3"

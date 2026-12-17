@@ -18,6 +18,8 @@ import { getMutes, muteAccount, muteThread, setMutedWords,
   getReadReceipts,
   getLockOnClose,
   getListPublicly,
+  getTorStatus,
+  setTorEnabled,
   setDmOpen,
   setPublishFollows,
   setLockMins,
@@ -84,6 +86,7 @@ import { getMutes, muteAccount, muteThread, setMutedWords,
   type OperatorNodeStatus,
   type OwnModFlagInfo,
   type OwnModListInfo,
+  type TorStatusInfo,
   type ContactInfo,
   type DevicesView,
   type LinkStatus,
@@ -617,6 +620,119 @@ interface WebNodeMeta {
   objget?: boolean;
   advertise?: string;
   operator?: string;
+}
+
+function TorConnectionSection() {
+  const showToast = useUiStore((s) => s.showToast);
+  const [status, setStatus] = React.useState<TorStatusInfo | null>(null);
+  const [busy, setBusy] = React.useState(false);
+  const activeRef = React.useRef(true);
+  const refresh = React.useCallback(() => {
+    getTorStatus()
+      .then((s) => {
+        if (activeRef.current) setStatus(s);
+      })
+      .catch(logFailure("getTorStatus", "debug"));
+  }, []);
+  React.useEffect(() => {
+    activeRef.current = true;
+    refresh();
+    const timer = window.setInterval(refresh, 1500);
+    return () => {
+      activeRef.current = false;
+      window.clearInterval(timer);
+    };
+  }, [refresh]);
+  const change = async (next: boolean) => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await setTorEnabled(next);
+      refresh();
+      showToast(next ? "Tor 経由の接続を開始しています" : "直接接続に戻しました");
+    } catch (e) {
+      showToast(friendlyError(e));
+    } finally {
+      if (activeRef.current) setBusy(false);
+    }
+  };
+  if (status && !status.supported) return null;
+  const enabled = status?.enabled ?? false;
+  const phase = status?.phase ?? "disabled";
+  const percent = status?.percent ?? 0;
+  const starting = enabled && (phase === "starting" || phase === "stopped");
+  const bootstrapping = enabled && phase === "bootstrapping";
+  const ready = enabled && phase === "ready";
+  const failed = enabled && phase === "failed";
+  const statusText = !enabled
+    ? "現在はノードに直接接続しています。"
+    : ready
+      ? "Tor 経由でノードに接続できます。"
+      : failed
+        ? "Tor ネットワークに接続できませんでした。しばらくすると自動で再試行します。"
+        : bootstrapping
+          ? `Tor ネットワークに接続しています… ${percent}%`
+          : starting
+            ? "Tor を起動しています…"
+            : "Tor に接続しています…";
+  const statusColor = !enabled
+    ? "var(--text-secondary)"
+    : ready
+      ? "var(--green)"
+      : failed
+        ? "var(--red)"
+        : "var(--yellow)";
+  return (
+    <Section icon="shield" title="Tor 接続（デスクトップ版）">
+      <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 8 }}>
+        <strong style={{ fontSize: 14 }}>Tor 経由で接続</strong>
+        <Toggle
+          checked={enabled}
+          busy={busy}
+          label="Tor 経由でノードに接続するかの切り替え"
+          onChange={(next) => void change(next)}
+        />
+      </div>
+      <p style={muted}>
+        オンにすると、ノードへの接続をすべて組み込みの Tor（Arti）経由にします。ノードにはあなたの IP
+        アドレスではなく Tor の出口 IP が見えます。メッセージや投稿の暗号化は従来どおりです。初回は Tor
+        ネットワークへの接続に時間がかかることがあり、通信も遅くなります。
+      </p>
+      <p style={muted}>
+        Tor 接続中は、直接接続による IP 漏れを避けるためアプリの更新確認を停止します。ブラウザで開く外部リンクは
+        Tor 経由になりません。オフにすると直接接続に戻ります。
+      </p>
+      <div role="status" aria-live="polite" style={{ fontSize: 13, lineHeight: "19px", color: statusColor, fontWeight: 700 }}>
+        {statusText}
+      </div>
+      {(starting || bootstrapping) && (
+        <div style={{ marginTop: 8 }}>
+          <div
+            role="progressbar"
+            aria-label="Tor 接続の進捗"
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={bootstrapping ? percent : 0}
+            style={{ height: 6, borderRadius: 3, backgroundColor: "var(--surface)", overflow: "hidden" }}
+          >
+            <div
+              style={{
+                height: "100%",
+                width: `${bootstrapping ? Math.max(2, Math.min(100, percent)) : 4}%`,
+                backgroundColor: "var(--blue)",
+                transition: "width 0.2s",
+              }}
+            />
+          </div>
+        </div>
+      )}
+      {failed && (
+        <p style={{ ...muted, marginTop: 8, marginBottom: 0, fontSize: 12 }}>
+          Tor 接続をオフにすると、直接接続ですぐに利用できます。
+        </p>
+      )}
+    </Section>
+  );
 }
 
 function ConnectionDiagnosticsSection() {
@@ -1516,6 +1632,9 @@ export function SettingsScreen() {
     const result = await checkForUpdates();
     if (result === "latest") showToast("このバージョンは最新です");
     if (result === "failed") showToast("更新を確認できませんでした。後でもう一度お試しください");
+    if (result === "unsupported") {
+      showToast("Tor 接続中は更新確認を停止しています。Tor 接続をオフにしてから確認してください");
+    }
   };
 
   const doLogout = async () => {
@@ -1764,14 +1883,20 @@ export function SettingsScreen() {
                   ? "ダウンロードと署名の検証が終わっています。再起動すると適用されます。"
                   : updateState.phase === "downloading"
                     ? "バックグラウンドでダウンロードしています。"
-                    : "バックグラウンドで準備しています。"
+                    : updateState.error === "tor blocked"
+                      ? "Tor 接続中のため自動ダウンロードを停止しています。Tor 接続をオフして再度確認するか、ダウンロードページから入手してください。"
+                      : updateState.error === "download failed"
+                        ? "ダウンロードに失敗しました。再試行するか、ダウンロードページから入手してください。"
+                        : "バックグラウンドで準備しています。"
                 : "ダウンロードページから新しいバージョンを入手してください。"}
             </p>
           ) : (
             <p style={muted}>
               {updateState.lastResult === "latest"
                 ? "このバージョンは最新です。"
-                : "起動時と 1 時間ごとに自動で更新を確認します。"}
+                : updateState.lastResult === "unsupported" && runtime() === "desktop"
+                  ? "Tor 接続中は更新確認を停止しています。"
+                  : "起動時と 1 時間ごとに自動で更新を確認します。"}
             </p>
           )}
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
@@ -1784,7 +1909,12 @@ export function SettingsScreen() {
             {runtime() === "desktop" && !updateState.manualOnly && updateState.phase === "ready" && (
               <Button onClick={() => void installDownloadedUpdate().catch(() => {})}>再起動して適用</Button>
             )}
-            {updateState.version && (runtime() === "android" || updateState.manualOnly || updateState.error === "install failed") && (
+            {updateState.version &&
+              (runtime() === "android" ||
+                updateState.manualOnly ||
+                updateState.error === "install failed" ||
+                updateState.error === "download failed" ||
+                updateState.error === "tor blocked") && (
               <Button onClick={() => void openUpdateDownload().catch(logFailure("open update download"))}>ダウンロードページを開く</Button>
             )}
           </div>
@@ -2231,6 +2361,8 @@ export function SettingsScreen() {
           ))}
         </div>
       </Section>
+
+      {runtime() === "desktop" && tab === "network" && <TorConnectionSection />}
 
       </div>
 

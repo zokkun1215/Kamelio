@@ -104,6 +104,22 @@ pub const CONNECT_IS_LAZY: bool = false;
 /// 落ちたノードが 1 つ混ざるだけで操作のたびに待たされた)。
 const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6);
 
+/// この実行環境で組み込み Tor(Arti)を使えるか(デスクトップ版のみ)。
+pub const TOR_SUPPORTED: bool = cfg!(not(any(target_os = "android", target_os = "ios")));
+/// Tor の準備がまだできていない(起動中・ブートストラップ中)。ノードの失敗として数えない。
+pub const TOR_NOT_READY: &str = "tor not ready";
+/// Tor 自体が使えない(ブートストラップ失敗・停止中など)。ノードの失敗ではない。
+pub const TOR_UNAVAILABLE: &str = "tor unavailable";
+
+/// 組み込み Tor の実行状態(UI 表示用)。
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct TorRuntimeStatus {
+    /// "stopped" / "starting" / "bootstrapping" / "ready" / "failed" / "unsupported"
+    pub phase: String,
+    /// ブートストラップの進捗(0〜100)。
+    pub percent: u8,
+}
+
 /// clearnet(TCP 直通)でノードに接続する。
 pub fn connect_clearnet(addr: &str) -> Result<BoxedNodeClient, String> {
     kamelio_net::NodeClient::connect_timeout(addr, CONNECT_TIMEOUT)
@@ -114,6 +130,61 @@ pub fn connect_clearnet(addr: &str) -> Result<BoxedNodeClient, String> {
 /// 指定ノードの `/kamelio-node.json` を取得して運営者情報を返す(デスクトップ/Android)。
 pub fn fetch_node_info(addr: &str) -> Option<kamelio_net::http::NodeInfo> {
     kamelio_net::http::fetch_node_info(addr)
+}
+
+/// Tor クライアントを(必要なら)起動する。実際のブートストラップはバックグラウンド。
+pub fn tor_warmup(dir: &Path) {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    crate::tor::warmup(dir);
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    let _ = dir;
+}
+
+/// Tor を停止して Tor のバックグラウンド通信を止める(ロック・切替・無効化時)。
+pub fn tor_stop() {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    crate::tor::stop();
+}
+
+/// Tor の現在の実行状態。
+pub fn tor_status() -> TorRuntimeStatus {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        crate::tor::status()
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        TorRuntimeStatus {
+            phase: "unsupported".into(),
+            percent: 0,
+        }
+    }
+}
+
+/// Tor 経由でノードに接続する。Tor の準備ができるまでは接続せずエラーを返す。
+pub fn connect_tor(addr: &str, dir: &Path) -> Result<BoxedNodeClient, String> {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        crate::tor::connect_node(addr, dir)
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = (addr, dir);
+        Err(TOR_UNAVAILABLE.to_string())
+    }
+}
+
+/// Tor 経由でノードの `/kamelio-node.json` を取得する(運営者バッジ確認)。
+pub fn fetch_node_info_tor(addr: &str, dir: &Path) -> Option<kamelio_net::http::NodeInfo> {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        crate::tor::fetch_node_info(addr, dir)
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = (addr, dir);
+        None
+    }
 }
 
 /// データディレクトリのロックファイルを排他ロックする。

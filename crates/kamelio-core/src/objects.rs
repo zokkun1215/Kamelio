@@ -31,6 +31,11 @@ pub trait SignedPayload: Sized {
     fn decode_body(v: &Value) -> CoreResult<Self>;
     /// 単調増加 version(§17)。
     fn version(&self) -> u64;
+    /// 過去のクライアントが別の本体エンコードで署名したオブジェクトを検証するための
+    /// 互換候補(通常は空)。候補も署名対象の本体全体なので、改ざんは検証できない。
+    fn verify_body_variants(&self) -> Vec<CoreResult<Value>> {
+        Vec::new()
+    }
 }
 
 /// 署名済みオブジェクトのエンベロープ。
@@ -65,7 +70,22 @@ impl<P: SignedPayload> SignedObject<P> {
             return Err(CoreError::InvalidSignatureChain);
         }
         let body_bytes = signing_bytes(&self.payload)?;
-        vk.verify(P::LABEL, &body_bytes, &self.signature)
+        if vk.verify(P::LABEL, &body_bytes, &self.signature).is_ok() {
+            return Ok(());
+        }
+        // 過去のクライアントが別形式で本体をエンコードして署名したものも確かめる。
+        for variant in self.payload.verify_body_variants() {
+            let Ok(body) = variant else {
+                continue;
+            };
+            let Ok(bytes) = kamelio_cbor::encode(&body) else {
+                continue;
+            };
+            if vk.verify(P::LABEL, &bytes, &self.signature).is_ok() {
+                return Ok(());
+            }
+        }
+        Err(CoreError::InvalidSignature)
     }
 
     /// ワイヤ形式(単一 CBOR)にエンコードする。
@@ -1242,10 +1262,10 @@ fn decode_account_id_list(
     Ok(Some(out))
 }
 
-impl SignedPayload for ProfileExt {
-    const LABEL: &'static str = labels::LABEL_PROFILE_EXT;
-
-    fn encode_body(&self) -> CoreResult<Value> {
+impl ProfileExt {
+    /// 本体をエンコードする。`include_nodes_array` が偽のときは 0.2.11 以前の
+    /// `operator_node` 単一フィールド形式(単一ノードのときのみ)を再現する。
+    fn encode_body_variant(&self, include_nodes_array: bool) -> CoreResult<Value> {
         let mut entries = vec![
             ("account", Value::bytes(self.account.to_vec())),
             ("version", Value::Uint(self.version)),
@@ -1290,22 +1310,44 @@ impl SignedPayload for ProfileExt {
                     return Err(CoreError::MalformedObject("profile ext operator_node limit"));
                 }
             }
+            if !include_nodes_array && self.operator_nodes.len() != 1 {
+                return Err(CoreError::MalformedObject("profile ext legacy operator_node"));
+            }
             // 旧クライアント向けに先頭を旧フィールドにも載せ、新クライアントは配列を読む。
             entries.push((
                 "operator_node",
                 Value::text(self.operator_nodes[0].clone()),
             ));
-            entries.push((
-                "operator_nodes",
-                Value::Array(
-                    self.operator_nodes
-                        .iter()
-                        .map(|n| Value::text(n.clone()))
-                        .collect(),
-                ),
-            ));
+            if include_nodes_array {
+                entries.push((
+                    "operator_nodes",
+                    Value::Array(
+                        self.operator_nodes
+                            .iter()
+                            .map(|n| Value::text(n.clone()))
+                            .collect(),
+                    ),
+                ));
+            }
         }
         Ok(Value::map(entries))
+    }
+}
+
+impl SignedPayload for ProfileExt {
+    const LABEL: &'static str = labels::LABEL_PROFILE_EXT;
+
+    fn encode_body(&self) -> CoreResult<Value> {
+        self.encode_body_variant(true)
+    }
+
+    fn verify_body_variants(&self) -> Vec<CoreResult<Value>> {
+        // 0.2.11 以前は operator_node だけを本体に含めて署名していた。
+        if self.operator_nodes.len() == 1 {
+            vec![self.encode_body_variant(false)]
+        } else {
+            Vec::new()
+        }
     }
 
     fn decode_body(v: &Value) -> CoreResult<Self> {
@@ -2243,5 +2285,56 @@ mod tests {
             ),
         ]);
         assert!(<ProfileExt as SignedPayload>::decode_body(&too_many_decode).is_err());
+    }
+
+    #[test]
+    fn profile_ext_verifies_legacy_single_operator_node_signature() {
+        let root = HybridSigningKey::generate();
+        let account = [1u8; 32];
+        let legacy_body = Value::map(vec![
+            ("account", Value::bytes(account.to_vec())),
+            ("version", Value::Uint(1797433008)),
+            ("created_at", Value::Uint(1797433008)),
+            ("header", Value::text(String::new())),
+            ("pinned", Value::text(String::new())),
+            // 0.2.11 以前の本体は operator_node だけを持ち、operator_nodes を含まない。
+            ("operator_node", Value::text("168.138.222.165:9393".to_string())),
+        ]);
+        let body_bytes = kamelio_cbor::encode(&legacy_body).unwrap();
+        let sig = root.sign(labels::LABEL_PROFILE_EXT, &body_bytes).unwrap();
+        let envelope = Value::map(vec![
+            ("v", Value::Uint(1)),
+            ("suite", Value::Uint(SUITE_V1_ID as u64)),
+            ("signer", Value::bytes(root.verifying_key().key_id().to_vec())),
+            ("sig", Value::bytes(sig.to_bytes())),
+            ("body", legacy_body),
+        ]);
+        let env_bytes = kamelio_cbor::encode(&envelope).unwrap();
+        let decoded = SignedObject::<ProfileExt>::decode_envelope(&env_bytes).unwrap();
+        decoded.verify(&root.verifying_key()).unwrap();
+        assert_eq!(
+            decoded.payload.operator_nodes,
+            vec!["168.138.222.165:9393".to_string()]
+        );
+
+        // 本体を差し替えた別エンベロープに元の署名を流用しても通らないこと。
+        let tampered_body = Value::map(vec![
+            ("account", Value::bytes(account.to_vec())),
+            ("version", Value::Uint(1797433009)),
+            ("created_at", Value::Uint(1797433008)),
+            ("header", Value::text(String::new())),
+            ("pinned", Value::text(String::new())),
+            ("operator_node", Value::text("168.138.222.165:9393".to_string())),
+        ]);
+        let tampered_env = Value::map(vec![
+            ("v", Value::Uint(1)),
+            ("suite", Value::Uint(SUITE_V1_ID as u64)),
+            ("signer", Value::bytes(root.verifying_key().key_id().to_vec())),
+            ("sig", Value::bytes(sig.to_bytes())),
+            ("body", tampered_body),
+        ]);
+        let tampered_bytes = kamelio_cbor::encode(&tampered_env).unwrap();
+        let decoded = SignedObject::<ProfileExt>::decode_envelope(&tampered_bytes).unwrap();
+        assert!(decoded.verify(&root.verifying_key()).is_err());
     }
 }

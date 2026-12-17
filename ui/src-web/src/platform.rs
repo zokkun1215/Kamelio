@@ -8,7 +8,8 @@
 //! - 通信: ノードの HTTP 受け口(`POST /rpc`)へ同期 XHR(Worker 内なので許される)。
 //! - スレッド: 作れないので、`spawn` は後回しのキューに積み、コマンドの応答を返した
 //!   後に `run_deferred` が順に実行する。
-//! - Tor/onion: 廃止した(接続先は clearnet のみ)。
+//! - Tor: ブラウザ版は非対応(接続先は clearnet の直通/ゲートウェイのみ)。組み込み Tor(Arti)は
+//!   デスクトップ版(ui/src-tauri/src/tor.rs)だけが使う。
 
 use kamelio_net::BoxedNodeClient;
 use std::cell::RefCell;
@@ -487,6 +488,35 @@ pub fn fetch_node_info(addr: &str) -> Option<kamelio_net::http::NodeInfo> {
     let bytes = host_node_info(addr)?;
     let text = std::str::from_utf8(&bytes).ok()?;
     kamelio_net::http::parse_node_info_json(text)
+}
+
+/// この実行環境で組み込み Tor(Arti)を使えるか(ブラウザ版では常に false)。
+pub const TOR_SUPPORTED: bool = false;
+/// Tor の準備がまだできていない(ブラウザ版では未使用)。
+pub const TOR_NOT_READY: &str = "tor not ready";
+/// Tor 自体が使えない(ブラウザ版では常にこれ)。
+pub const TOR_UNAVAILABLE: &str = "tor unavailable";
+
+/// 組み込み Tor の実行状態(UI 表示用。ブラウザ版では未対応)。
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct TorRuntimeStatus {
+    pub phase: String,
+    pub percent: u8,
+}
+
+pub fn tor_warmup(_dir: &Path) {}
+pub fn tor_stop() {}
+pub fn tor_status() -> TorRuntimeStatus {
+    TorRuntimeStatus {
+        phase: "unsupported".into(),
+        percent: 0,
+    }
+}
+pub fn connect_tor(_addr: &str, _dir: &Path) -> Result<BoxedNodeClient, String> {
+    Err(TOR_UNAVAILABLE.to_string())
+}
+pub fn fetch_node_info_tor(_addr: &str, _dir: &Path) -> Option<kamelio_net::http::NodeInfo> {
+    None
 }
 
 #[cfg(test)]

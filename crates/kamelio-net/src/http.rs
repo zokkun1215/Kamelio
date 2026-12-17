@@ -468,6 +468,84 @@ pub fn parse_operator_from_node_json(body: &str) -> Option<String> {
     parse_node_info_json(body)?.operator
 }
 
+/// 任意の `Read + Write` ストリーム上で `/kamelio-node.json` を取得する
+/// (組み込み Tor クライアント経由の運営者確認用)。
+///
+/// HTTP/1.0 で Connection: close を送り、応答は 4 KiB まで読む。タイムアウトは
+/// ストリーム側(呼び出し側)が持つ。未信頼入力(ノードの応答)なので panic しない。
+pub fn fetch_node_info_over_stream<S: Read + Write>(
+    mut stream: S,
+    host: &str,
+) -> Option<NodeInfo> {
+    if host.is_empty()
+        || host.len() > 320
+        || host
+            .bytes()
+            .any(|b| b.is_ascii_control() || b == b' ' || b == b'\t')
+    {
+        return None;
+    }
+    let req = format!("GET /kamelio-node.json HTTP/1.0\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+    stream.write_all(req.as_bytes()).ok()?;
+    stream.flush().ok()?;
+    let mut buf = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 1024];
+    let mut header_end: Option<usize> = None;
+    let mut expected_total: Option<usize> = None;
+    let mut interrupted = 0u8;
+    while buf.len() < 4096 {
+        if let Some(total) = expected_total {
+            if buf.len() >= total {
+                break;
+            }
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if header_end.is_none() {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let body_start = pos + 4;
+                        header_end = Some(body_start);
+                        if let Ok(head_str) = std::str::from_utf8(&buf[..pos]) {
+                            for line in head_str.lines().skip(1) {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        if let Ok(len) = v.trim().parse::<usize>() {
+                                            expected_total = Some(body_start.saturating_add(len));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                interrupted = interrupted.saturating_add(1);
+                if interrupted > 8 {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let body_start = header_end?;
+    let head = std::str::from_utf8(&buf[..body_start - 4]).ok()?;
+    let mut status = head.lines().next()?.split_whitespace();
+    let version = status.next()?;
+    let code = status.next()?;
+    if !version.starts_with("HTTP/1.") || code != "200" {
+        return None;
+    }
+    let end = expected_total.map(|t| t.min(buf.len())).unwrap_or(buf.len());
+    if end < body_start {
+        return None;
+    }
+    let text = std::str::from_utf8(&buf[body_start..end]).ok()?;
+    parse_node_info_json(text)
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn fetch_node_json_body_from_sock(
     sock: std::net::SocketAddr,
@@ -1483,6 +1561,61 @@ mod tests {
         let info = parse_node_info_json(&body).expect("valid json");
         assert_eq!(info.operator.as_deref(), Some(real_op.as_str()));
         assert_eq!(info.advertise.as_deref(), Some("168.138.222.165:9393"));
+    }
+
+    #[test]
+    fn fetch_node_info_over_stream_parses_http_response() {
+        struct MemStream {
+            input: std::io::Cursor<Vec<u8>>,
+            output: Vec<u8>,
+        }
+        impl std::io::Read for MemStream {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.input.read(buf)
+            }
+        }
+        impl std::io::Write for MemStream {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.output.write(buf)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let acct = "ab".repeat(32);
+        let body = format!(
+            "{{\"kamelio\":1,\"operator\":\"{acct}\",\"advertise\":\"168.138.222.165:9393\"}}"
+        );
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let stream = MemStream {
+            input: std::io::Cursor::new(resp.into_bytes()),
+            output: Vec::new(),
+        };
+        let info = fetch_node_info_over_stream(stream, "168.138.222.165:9393").expect("node info");
+        assert_eq!(info.operator, Some(acct));
+        assert_eq!(info.advertise.as_deref(), Some("168.138.222.165:9393"));
+
+        let not_found = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
+        let stream = MemStream {
+            input: std::io::Cursor::new(not_found.to_vec()),
+            output: Vec::new(),
+        };
+        assert!(fetch_node_info_over_stream(stream, "168.138.222.165:9393").is_none());
+
+        let empty = MemStream {
+            input: std::io::Cursor::new(Vec::new()),
+            output: Vec::new(),
+        };
+        assert!(fetch_node_info_over_stream(empty, "168.138.222.165:9393").is_none());
+        let stream = MemStream {
+            input: std::io::Cursor::new(body.into_bytes()),
+            output: Vec::new(),
+        };
+        assert!(fetch_node_info_over_stream(stream, "1.2.3.4:9393\r\nX: y").is_none());
     }
 
     #[test]

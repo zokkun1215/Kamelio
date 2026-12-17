@@ -2,6 +2,9 @@ import { create } from "zustand";
 import { runtime } from "./transport";
 import { reportQuiet } from "./format";
 import type { Update } from "@tauri-apps/plugin-updater";
+import { canAutoInstallBundle } from "./updateBundle";
+import { torBlocksUpdate } from "./updateGate";
+import { getTorEnabled } from "./backend";
 
 export const UPDATE_PAGE_URL = "https://kamelio.top/updates/";
 export const UPDATE_MANIFEST_URL = `${UPDATE_PAGE_URL}latest.json`;
@@ -125,36 +128,72 @@ let inflight: Promise<UpdateCheckResult> | null = null;
 let downloading = false;
 
 function finishCheck(result: UpdateCheckResult): UpdateCheckResult {
-  useUpdateStore.setState({ lastResult: result, lastCheckedAt: Date.now() });
+  if (result !== "unsupported") {
+    useUpdateStore.setState({ lastResult: result, lastCheckedAt: Date.now() });
+  }
   return result;
+}
+
+async function desktopTorEnabled(): Promise<boolean> {
+  return torBlocksUpdate(runtime(), async () => {
+    try {
+      return await getTorEnabled();
+    } catch (e) {
+      reportQuiet("get tor enabled for update", e, "debug");
+      throw e;
+    }
+  });
+}
+
+function skipUpdateForTor(): UpdateCheckResult {
+  // 最後に確認できた時刻は進めない(Tor をオフにして戻ったとき、次に画面が
+  // 表示された機会にすぐ確認できるようにする)。
+  useUpdateStore.setState((s) => ({
+    lastResult: "unsupported",
+    phase: s.phase === "checking" ? "idle" : s.phase,
+  }));
+  return "unsupported";
 }
 
 async function startDesktopDownload(update: Update): Promise<void> {
   if (downloading) return;
   downloading = true;
-  useUpdateStore.setState({ phase: "downloading", downloaded: 0, total: null, error: "" });
   try {
-    await update.download((event) => {
-      if (event.event === "Started") {
-        useUpdateStore.setState({
-          total: typeof event.data.contentLength === "number" ? event.data.contentLength : null,
-        });
-      } else if (event.event === "Progress") {
-        useUpdateStore.setState((s) => ({ downloaded: s.downloaded + event.data.chunkLength }));
-      } else {
-        useUpdateStore.setState({ phase: "ready" });
-      }
-    });
-    useUpdateStore.setState({ phase: "ready" });
-  } catch (e) {
-    reportQuiet("update download", e, "debug");
-    useUpdateStore.setState({ phase: "available", error: "download failed" });
+    if (await desktopTorEnabled()) {
+      // Tor 接続中は自動ダウンロード(https://kamelio.top への直接通信)を行わない。
+      useUpdateStore.setState({
+        phase: "available",
+        downloaded: 0,
+        total: null,
+        error: "tor blocked",
+      });
+      return;
+    }
+    useUpdateStore.setState({ phase: "downloading", downloaded: 0, total: null, error: "" });
+    try {
+      await update.download((event) => {
+        if (event.event === "Started") {
+          useUpdateStore.setState({
+            total: typeof event.data.contentLength === "number" ? event.data.contentLength : null,
+          });
+        } else if (event.event === "Progress") {
+          useUpdateStore.setState((s) => ({ downloaded: s.downloaded + event.data.chunkLength }));
+        } else {
+          useUpdateStore.setState({ phase: "ready" });
+        }
+      });
+      useUpdateStore.setState({ phase: "ready" });
+    } catch (e) {
+      reportQuiet("update download", e, "debug");
+      useUpdateStore.setState({ phase: "available", error: "download failed" });
+    }
   } finally {
     downloading = false;
   }
 }
 
 async function checkManifestFallback(includeAndroidUrl: boolean): Promise<UpdateCheckResult> {
+  if (runtime() === "desktop" && (await desktopTorEnabled())) return skipUpdateForTor();
   const [{ getVersion }, response] = await Promise.all([
     import("@tauri-apps/api/app"),
     fetch(UPDATE_MANIFEST_URL, { cache: "no-store", signal: AbortSignal.timeout(15000) }),
@@ -164,6 +203,8 @@ async function checkManifestFallback(includeAndroidUrl: boolean): Promise<Update
   const remote = manifestUpdate(manifest);
   if (!remote) throw new Error("invalid update manifest");
   const current = await getVersion();
+  // 取得中に Tor 接続へ切り替わっていたら、結果を画面に出さない。
+  if (runtime() === "desktop" && (await desktopTorEnabled())) return skipUpdateForTor();
   if (compareSemver(remote.version, current) <= 0) {
     useUpdateStore.setState({ ...initialUpdateState, lastResult: "latest", lastCheckedAt: Date.now() });
     return "latest";
@@ -180,11 +221,33 @@ async function checkManifestFallback(includeAndroidUrl: boolean): Promise<Update
   return "update";
 }
 
+async function canAutoInstallDesktop(): Promise<boolean> {
+  try {
+    const { getBundleType } = await import("@tauri-apps/api/app");
+    return canAutoInstallBundle(await getBundleType());
+  } catch (e) {
+    reportQuiet("desktop bundle type check", e, "debug");
+    return false;
+  }
+}
+
 async function checkDesktop(): Promise<UpdateCheckResult> {
+  // .deb / .rpm / Flatpak などではプラグインが latest.json の linux-x86_64
+  // (AppImage) を拾って .deb としてインストールしようとし失敗するため、
+  // 自動更新が対応する形式のときだけプラグインを使う。
+  if (!(await canAutoInstallDesktop())) {
+    return checkManifestFallback(false);
+  }
+  if (await desktopTorEnabled()) return skipUpdateForTor();
   try {
     const mod = await import("@tauri-apps/plugin-updater");
     const update = await mod.check({ timeout: 15000 });
     if (update) {
+      // 確認中に Tor 接続へ切り替わっていたら、ダウンロードを始めない。
+      if (await desktopTorEnabled()) {
+        void update.close().catch((e) => reportQuiet("close update resource", e, "debug"));
+        return skipUpdateForTor();
+      }
       useUpdateStore.setState({
         ...initialUpdateState,
         phase: "available",
@@ -198,7 +261,7 @@ async function checkDesktop(): Promise<UpdateCheckResult> {
       return "update";
     }
   } catch (e) {
-    // .deb / Flatpak / macOS 未署名など Tauri updater が使えない環境はマニフェスト確認へフォールバック。
+    // 自動更新非対応のインストール形式・macOS 未署名などはマニフェスト確認へフォールバック。
     reportQuiet("desktop updater check fallback", e, "debug");
   }
   return checkManifestFallback(false);
@@ -211,6 +274,10 @@ async function checkAndroid(): Promise<UpdateCheckResult> {
 export async function checkForUpdates(): Promise<UpdateCheckResult> {
   const rt = runtime();
   if (rt !== "desktop" && rt !== "android") return "unsupported";
+  // Tor 接続中は更新確認(https://kamelio.top)を直接叩くと IP が漏れるため行わない。
+  // 読み取りに失敗したときも Tor 有効として扱い、直接通信しない(フェイルクローズ)。
+  // 解除後または直接接続へ切り替えた後に再開する。Android/Web には Tor 接続がない。
+  if (rt === "desktop" && (await desktopTorEnabled())) return skipUpdateForTor();
   const state = useUpdateStore.getState();
   if (state.phase === "downloading" || state.phase === "ready" || state.phase === "installing") {
     return "update";

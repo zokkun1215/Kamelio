@@ -121,7 +121,9 @@ cargo audit                               # 依存変更時(install: cargo insta
   `--advertise`/`--seed` に指定しても exit 2。ノードは clearnet の TCP のみ
 - `kamelio-tor` クレートは Arti 依存をすべて削除し、`addr::NodeAddr`(分類のみ)と
   `mode::CommMode`(Standard / Relay)だけになった(`policy` / `tor` モジュールは削除)。
-  `ui/src-tauri` と `ui/src-web` に Tor ランタイム・Tor ステータス・ホスティングは無い
+  `ui/src-web` に Tor ランタイムは無い。`ui/src-tauri/src/tor.rs` に 2026-12-17 追加した
+  デスクトップ版限定の組み込み Tor(Arti)クライアントがあり、通常の clearnet ノードへの
+  送信経路だけを任意で Tor 経由にする(下の「デスクトップ版の任意 Tor 接続」参照)
 - 通信モード: 旧 Vault の `"onion"` / `"strict"` は読み込み時に Standard へ。新規の
   `set_comm_mode` はその 2 値を拒否する。`.onion` ノードは `effective_nodes` で
   除外され、`connect_node` も明示的なエラーを返す(接続経路なし)
@@ -133,8 +135,33 @@ cargo audit                               # 依存変更時(install: cargo insta
   (`own_node_addrs` / `own-node.txt` / `effective_nodes(d, own)`)は旧埋め込みノードの
   名残として残しているが、過去の `.onion` アドレスはいずれにせよ実効ノードに入らない
 - ノードの `--seed`/`--advertise`/入力された .onion は UI でも拒否する。
-  `ui/src-tauri/src/engine/hosting.rs` と `get_node_hosting`/`set_node_hosting`/
-  `get_tor_status` コマンドは削除済み(ネイティブ・ブラウザ両方の handler からも除去)
+  `ui/src-tauri/src/engine/hosting.rs` と `get_node_hosting`/`set_node_hosting` は削除済み。
+  `get_tor_status` はノードホスティング用ではなくデスクトップ版クライアントの Tor 接続状態用として再追加した
+
+
+## デスクトップ版の任意 Tor 接続(Arti、2026-12-17 追加)
+
+- サーバー側の onion 公開・`.onion` ノード・PEX の onion 対応は引き続き廃止。デスクトップ版
+  だけが通常の clearnet ノードへの TCP 接続を組み込み Tor(Arti)経由にする
+- `ui/src-tauri` のデスクトップ依存に `arti-client =0.49.0`(tokio/rustls/compression/
+  static-sqlite)・`tor-rtcompat =0.49.0`・`tokio =1.54.1` を追加。Arti 0.49 の MSRV に合わせ
+  `ui/src-tauri` の rust-version は 1.92
+- `AppData.tor_enabled`(Vault CBOR キー `tor`、既定 false・通信モードとは別軸)。
+  Web/Android では読み込み時に false。端末リンク転送では引き継がない(端末ごとの通信経路)
+- `engine::connect_node` は Tor 有効かつ対応環境なら `platform::connect_tor`、それ以外は従来どおり
+  直通。Tor の起動待ち/失敗はノードの失敗として数えない。`routes_via_tor` は Tor モードでも true
+- 起動は遅延: 有効化・アンロック後・`get_tor_status`・接続時に `tor_warmup`。Tor の状態/キャッシュは
+  データディレクトリの `tor-state` / `tor-cache` のみ。ロック・アカウント切替・無効化で
+  `tor_stop`(専用ランタイムを破棄)
+- 非同期 Arti ストリームは専用 Tokio ランタイム上のタスクと標準チャネルでブロッキング
+  `Read+Write` に橋渡し。HTTP `/kamelio-node.json` 取得も Tor 経由(`fetch_node_info_over_stream`)
+- UI は設定→ネットワーク→「Tor 接続(デスクトップ版)」のみ(`runtime()==="desktop"`)。状態・進捗を
+  表示し、`get_tor_enabled`/`get_tor_status`/`set_tor_enabled` をネイティブ・ブラウザ両 handler に登録
+- Tor 接続中は更新確認(`kamelio.top`)を停止(直接接続による IP 漏れ防止)。自動更新チェックは
+  ロック解除後に開始(ロック中は Tor 設定を読めないため)。ブラウザで開く外部リンクは対象外
+- `cargo audit` は Arti 推移依存の rsa 0.9.10 (RUSTSEC-2023-0071) / crypto-bigint 0.5.5
+  (RUSTSEC-2026-0387) を検出する(Arti 0.49 最新でも未修正)。クライアント Tor 経路ではキー管理・
+  onion 機能を使っておらず実害は限定的と判断して受容し、Arti の更新を追跡する
 
 
 ## ノードの起動引数は厳格
@@ -1193,9 +1220,11 @@ advance_profile_version、端末リストは Vault 内で単調増加管理す�
   (`/rpc?to=IP:ポート`。中継先は公開 IP のみ、本文は Request として検査してから送る)。
   `GET /kamelio-node.json` で中継の可否・分離モード・`--advertise` のアドレスを知らせ、
   ブラウザ版は配信元ノードをシードにする
-- **Tor/onion は廃止済み**: ブラウザ版・ネイティブとも .onion ノードには接続せず、
-  通信モードは Standard / Relay のみ(旧 Vault の onion/strict は Standard に読み替え)。
-  アプリ埋め込みノード機能も削除した
+- **onion ノードは廃止済み(デスクトップ版のみ任意の Tor 経由接続あり)**: ブラウザ版・
+  ネイティブとも .onion ノードには接続せず、通信モードは Standard / Relay のみ(旧 Vault の
+  onion/strict は Standard に読み替え)。デスクトップ版の設定で Tor 接続をオンにすると、
+  通常の clearnet ノードへの通信だけが組み込み Arti 経由になる(web は非対応)。
+  アプリ埋め込みノード機能は削除した
 - 配信: `kamelio-node <addr> --web-root ui/dist-web [--gateway]`。本番は HTTPS の
   リバースプロキシの後ろに置く(OPFS と混在コンテンツの制約)。プロキシは同じホストに置く
   (送信元ごとの同時接続上限 16 はループバックだけ対象外。別ホストのプロキシだと全利用者が
@@ -1278,8 +1307,8 @@ advance_profile_version、端末リストは Vault 内で単調増加管理す�
   設定は隠れるたびに getLockMins で読み直す。desktop では Rust 側タイマーと併存する
   (どちらも冪等。最小化もカバーできる)。web/Android ではこれが唯一の経路。
   web ではタブを閉じれば Worker ごと鍵が消えるため、対象は「開いたまま放置」の露出
-- **Tor ステータス**: Tor 廃止に伴い `get_tor_status` コマンドと表示は削除済み
-  (ネイティブ・ブラウザ両方の handler から除去)
+- **Tor ステータス**: `get_tor_status` はデスクトップ版クライアントの任意 Tor 接続の状態表示に使う
+  (ノードホスティング用ではない)。ロック中・Tor 無効時は「無効」を返す
 - **コマンド登録は ui/src-tauri/src/lib.rs と ui/src-web/src/lib.rs の両方に要る**
   (忘れると wasm ビルドの dead_code 警告で気づくが、ブラウザ版では呼び出し時に失敗する)
 
@@ -1549,8 +1578,13 @@ advance_profile_version、端末リストは Vault 内で単調増加管理す�
 
 ## 自動更新とリリース
 
+- **自動更新は Windows NSIS と Linux AppImage だけ**: `getBundleType()` が `nsis` / `appimage` の
+  ときだけ updater プラグインを使う(`ui/src/updateBundle.ts`)。`.deb` / `.rpm` / Flatpak では
+  プラグインが `latest.json` の `linux-x86_64`(AppImage)へフォールバックして `.deb` として
+  インストールしようとし失敗するため、プラグインを呼ばずマニフェスト確認の手動ダウンロード案内へ
+  フォールバックする
 - **Windows デスクトップ**: `tauri-plugin-updater` を使う。`https://kamelio.top/updates/latest.json`
-  を起動時と 24 時間ごとに確認し、新しい版があればバックグラウンドでダウンロードと署名検証まで行う。
+  を起動時(ロック解除後)と 24 時間ごとに確認し、新しい版があればバックグラウンドでダウンロードと署名検証まで行う。
   インストールは利用者が「再起動して適用」を選んだときだけ。確認・ダウンロードの失敗は
   コンソールに debug レベルで残すだけで、利用者に出さない(次回の確認に委ねる)。UI は
   `ui/src/updates.ts` と `ui/src/components/UpdateNotice.tsx`、設定画面に現在版と「今すぐ確認」がある
@@ -1573,8 +1607,8 @@ advance_profile_version、端末リストは Vault 内で単調増加管理す�
 - 秘密鍵は既定 `~/.kamelio/kamelio.updater.key`(公開鍵は `.pub`)。パスワード付きで保管し、絶対に
   リポジトリへ入れない。`.gitignore` に `*.updater.key` / `*.updater.key.pub` / `ui/release-dist/` /
   `ui/release-input/` を登録済み。紛失すると既存利用者へ署名付き更新を配れない
-- 依存版は `ui/src-tauri` の `rust-version = "1.89"` を壊しにくい `tauri-plugin-updater 2.12.0` /
-  `tauri-plugin-opener 2.5.5` に固定する。updater は `default-features = false` + `rustls-tls` /
+- 依存版は `ui/src-tauri` の `rust-version = "1.92"`(Arti 0.49 の MSRV。以前は 1.89)を
+  壊しにくい `tauri-plugin-updater 2.12.0` / `tauri-plugin-opener 2.5.5` に固定する。updater は `default-features = false` + `rustls-tls` /
   `system-proxy` で、legacy zip 対応だけを外している(v2 の Windows 更新は zip ではなく署名済み
   installer 本体を配る。zip crate の既知脆弱性を依存に入れない)
 
@@ -1918,9 +1952,10 @@ release.mjs の公開確認が失敗する場合は、ファイルのアップ�
   ただし Android パッケージマネージャーの署名連続性強制により、別署名の APK で既存アプリを
   サイレント置換することはできない。案内のみの仕様として受容し、利用者が署名元を確認すべき旨を
   ダウンロードページに記載する方針とする
-- 更新チェックは通信モード(Standard/Relay)に関わらず kamelio.top へ直接接続する
-  (Tor は廃止済み)。更新確認通信はメッセージングとは別経路で、kamelio.top と経路途中には
-  その時刻・IP アドレスから利用者の更新確認が見えることをプライバシー上の注意として受容する
+- 更新チェックは直接接続モード(Standard/Relay)では kamelio.top へ直接接続する。デスクトップ版の
+  Tor 接続中は IP 漏れを避けるため更新確認を停止する(Tor をオフにすると再開)。更新確認通信は
+  メッセージングとは別経路で、kamelio.top と経路途中にはその時刻・IP アドレスから利用者の更新確認が
+  見えることを直接接続時のプライバシー上の注意として受容する
 
 - 招待を「断る」とトゥームストーンで以後の再招待も受け付けない(嫌がらせの再招待を
   防ぐライブラリ設計と一致)。UI に解除経路はない

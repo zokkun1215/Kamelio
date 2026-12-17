@@ -37,6 +37,7 @@ struct DevQuery {
 }
 
 /// 1 回分のタイムライン同期をフェーズ化して行い、著者ごとの結果を返す。
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn sync_round(
     state: &AppState,
     nodes: &[String],
@@ -45,8 +46,9 @@ pub(crate) fn sync_round(
     now: u64,
     want_profiles: bool,
     self_hex: &str,
+    route: NetRoute,
 ) -> Vec<AuthorSync> {
-    let mut conns = NodeConns::new(state, nodes);
+    let mut conns = NodeConns::new(state, nodes, route);
 
     // ---- フェーズ A: 端末リスト(とプロフィール)の一括取得 ----
     let setups = prefetch_device_lists(state, &mut conns, authors, now);
@@ -114,7 +116,7 @@ pub(crate) fn sync_round(
             });
         }
     }
-    let listings = prefetch_listings(state, &mut conns, &devs);
+    let listings = prefetch_listings(&mut conns, &devs);
 
     // ---- フェーズ C: 投稿オブジェクトの一括取得 ----
     // 端末ごとに「この回に検証しうるキー」の窓を決めてバッチ取得する。
@@ -986,7 +988,6 @@ fn prefetch_profiles(
 /// 和集合(従来の単発列挙と同じ冗長性)。バッチを知らないノードは従来の単発列挙に
 /// 落とす。どのノードからも応答が無かった端末は結果に載らない(従来の None と同じ)。
 fn prefetch_listings(
-    state: &AppState,
     conns: &mut NodeConns,
     devs: &[DevQuery],
 ) -> HashMap<(String, String), Vec<u64>> {
@@ -1000,7 +1001,7 @@ fn prefetch_listings(
         }
         // 既に clearnet ノードから応答を得ているときは、2 軒目のために
         // 廃止済みの .onion 接続を待たない。
-        if answered >= 1 && routes_via_tor(state, &conns.addrs[i]) {
+        if answered >= 1 && is_onion_node_addr(&conns.addrs[i]) {
             break;
         }
         let mut node_answered = false;

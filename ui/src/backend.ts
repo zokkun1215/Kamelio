@@ -382,6 +382,29 @@ export async function setCommMode(mode: string): Promise<void> {
   if (inTauri()) await invoke("set_comm_mode", { mode });
 }
 
+export interface TorStatusInfo {
+  supported: boolean;
+  enabled: boolean;
+  phase: "disabled" | "stopped" | "starting" | "bootstrapping" | "ready" | "failed" | "unsupported" | string;
+  percent: number;
+}
+
+/** 組み込み Tor(Arti)接続が有効か(デスクトップ版のみ)。 */
+export async function getTorEnabled(): Promise<boolean> {
+  if (inTauri()) return invoke<boolean>("get_tor_enabled");
+  return false;
+}
+
+export async function getTorStatus(): Promise<TorStatusInfo> {
+  if (inTauri()) return invoke<TorStatusInfo>("get_tor_status");
+  return { supported: false, enabled: false, phase: "disabled", percent: 0 };
+}
+
+export async function setTorEnabled(enabled: boolean): Promise<void> {
+  if (inTauri()) await invoke("set_tor_enabled", { enabled });
+  else if (enabled) throw new Error("tor unsupported");
+}
+
 // ---------------------------------------------------------------------------
 // 連絡先・フォロー・ブロック
 // ---------------------------------------------------------------------------
