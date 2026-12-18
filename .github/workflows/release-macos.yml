@@ -44,17 +44,33 @@ jobs:
         working-directory: ui
         run: npm ci
 
-      - name: Build universal macOS bundle (.dmg)
+      - name: Build universal macOS app bundle
         working-directory: ui
-        env:
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
-          if [ -n "$TAURI_SIGNING_PRIVATE_KEY" ]; then
-            npx tauri build --target universal-apple-darwin --bundles dmg
-          else
-            npx tauri build --target universal-apple-darwin --bundles dmg --config '{"bundle":{"createUpdaterArtifacts":false}}'
-          fi
+          npx tauri build --target universal-apple-darwin --bundles app --no-sign \
+            --config '{"bundle":{"createUpdaterArtifacts":false}}'
+
+      # macOS 26.5+ の kernel AMFI は大きいバイナリの 16KB ページ署名を読み込めず
+      # 起動直後に kill する。ad-hoc 署名を 4KB ページで明示的に付け直してから DMG 化する。
+      - name: Sign and package macOS DMG
+        working-directory: ui
+        run: |
+          set -euo pipefail
+          APP="src-tauri/target/universal-apple-darwin/release/bundle/macos/kamelio.app"
+          test -d "$APP"
+          codesign --force --sign - --options runtime --pagesize=4096 "$APP/Contents/MacOS/kamelio-app-host"
+          codesign --force --sign - --options runtime --pagesize=4096 "$APP"
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          VERSION="$(node -e "const fs=require('fs'); console.log(JSON.parse(fs.readFileSync('src-tauri/tauri.conf.json','utf8')).version)")"
+          DMG_DIR="src-tauri/target/universal-apple-darwin/release/bundle/dmg"
+          STAGE="$(mktemp -d)"
+          mkdir -p "$DMG_DIR"
+          cp -R "$APP" "$STAGE/"
+          ln -s /Applications "$STAGE/Applications"
+          hdiutil create -volname "kamelio" -srcfolder "$STAGE" -ov -format UDZO \
+            "$DMG_DIR/kamelio_${VERSION}_universal.dmg"
+          rm -rf "$STAGE"
+          ls -l "$DMG_DIR"
 
       - name: Upload macOS artifacts
         uses: actions/upload-artifact@v4
