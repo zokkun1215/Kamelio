@@ -91,11 +91,12 @@ kamelio read-posts 127.0.0.1:9711 <account-hex> <devvk-hex>
 cargo run -p kamelio-node --release -- \
   0.0.0.0:9393 \
   --advertise <外部から到達できるIP>:9393 \
+  --seed 168.138.222.165:9393 \
   --state /var/lib/kamelio/node-journal.bin
 ```
 
 - `--state`: 預かった暗号文や公開オブジェクトを保存し、再起動後に引き継ぎます。メールボックスの認証鍵を含むため、アクセス権を絞った場所に置いてください。
-- `--seed <ノード>`: 既存ピア網への参加を早めます（clearnet の IP:port のみ）。
+- `--seed 168.138.222.165:9393`: 公式ノードをシードとして指定します。公開ネットワークに参加する場合は指定してください。指定しないと他のノードとゴシップされず、アプリの自動発見（PEX）でノード一覧に追加されません（clearnet の IP:port のみ）。
 - `--onion` と `.onion` アドレスは廃止しました（指定するとエラーで終了します）。
 
 VPS での詳しい運用手順は [docs/official-node.md](docs/official-node.md) にまとめています。
