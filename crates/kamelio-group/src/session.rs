@@ -340,6 +340,16 @@ impl GroupMessage {
 #[derive(Debug)]
 pub struct RemovedSelf;
 
+/// 配布メッセージを適用した結果。
+#[derive(Debug)]
+pub struct AppliedDistribution {
+    /// 自分が名簿から外れた場合 Some。
+    pub removed_self: Option<RemovedSelf>,
+    /// 名簿またはエポックが更新された(作成者からのエポック更新)。
+    /// チェーンシードの配布だけを受理した場合は false。
+    pub roster_updated: bool,
+}
+
 /// 1 つのグループに関するメンバー視点の状態。
 pub struct GroupSession {
     pub group_id: [u8; 32],
@@ -465,6 +475,16 @@ impl GroupSession {
         &mut self,
         dist: &DistributionMessage,
     ) -> GroupResult<Option<RemovedSelf>> {
+        self.apply_distribution_detailed(dist).map(|r| r.removed_self)
+    }
+
+    /// `apply_distribution` と同じだが、名簿・エポックが更新されたかどうかも返す。
+    /// チェーンシードの配布だけを受けた呼び出し側が、名簿更新と取り違えて
+    /// 自分のシード配布を再開始しないようにするため。
+    pub fn apply_distribution_detailed(
+        &mut self,
+        dist: &DistributionMessage,
+    ) -> GroupResult<AppliedDistribution> {
         if dist.group_id != self.group_id {
             return Err(GroupError::UnknownGroupOrSender);
         }
@@ -558,10 +578,14 @@ impl GroupSession {
             .members
             .iter()
             .any(|m| m.account == self.own_account && m.device == self.own_device);
-        if !still_member {
-            return Ok(Some(RemovedSelf));
-        }
-        Ok(None)
+        Ok(AppliedDistribution {
+            removed_self: if still_member {
+                None
+            } else {
+                Some(RemovedSelf)
+            },
+            roster_updated: advancing_epoch,
+        })
     }
 
     /// メンバー追加(作成者のみ)。エポックを進めて名簿を更新する。

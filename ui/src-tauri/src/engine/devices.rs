@@ -1167,6 +1167,7 @@ fn transfer_app_data(d: &AppData, this_device: OwnDevice) -> Zeroizing<Vec<u8>> 
     t.pinned_post = d.pinned_post.clone();
     t.profile_header = d.profile_header.clone();
     t.profile_ext_version = d.profile_ext_version;
+    t.profile_ext_dirty = d.profile_ext_dirty;
     t.profile_lookup_done = true;
     t.blocked = d.blocked.clone();
     t.blocked_vks = d.blocked_vks.clone();

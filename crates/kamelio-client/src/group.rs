@@ -34,8 +34,10 @@ pub enum GroupEvent {
         group_id: [u8; 32],
         inviter: AccountId,
     },
-    /// 名簿が更新された。
+    /// 名簿が更新された(エポックが進み、名簿が変わった)。
     RosterUpdated { group_id: [u8; 32], epoch: u64 },
+    /// メンバーのチェーンシード配布だけを取り込んだ(名簿・エポックは不変)。
+    SeedInstalled { group_id: [u8; 32], epoch: u64 },
     /// グループから外された。
     Removed { group_id: [u8; 32] },
     /// グループメッセージを復号した。
@@ -536,10 +538,10 @@ impl Client {
                         }
                     }
                 };
-                gs.apply_distribution(&dist)
+                gs.apply_distribution_detailed(&dist)
             };
             return match applied {
-                Ok(Some(_removed)) => {
+                Ok(result) if result.removed_self.is_some() => {
                     // 追放されたグループの状態は以後使えないので破棄する
                     // (グループ数上限の枠を解放する)。墓標を残し、追放前の
                     // 配布が遅れて届いても再参加させない。
@@ -549,7 +551,11 @@ impl Client {
                     }
                     GroupEvent::Removed { group_id: gid }
                 }
-                Ok(None) => GroupEvent::RosterUpdated {
+                Ok(result) if result.roster_updated => GroupEvent::RosterUpdated {
+                    group_id: gid,
+                    epoch,
+                },
+                Ok(_) => GroupEvent::SeedInstalled {
                     group_id: gid,
                     epoch,
                 },

@@ -55,6 +55,9 @@ pub struct MessageContent {
 
 /// `app` フィールドの上限(添付参照が数件入る程度)。
 pub const MAX_APP_META_LEN: usize = 64 * 1024;
+/// 本文のバイト数上限。送信側の書記素上限(1000)とは別に、受信側でも
+/// 8192 バイトを超える本文を拒否する(旧クライアントの 1000 文字超は読める)。
+pub const MAX_BODY_BYTES: usize = 8192;
 
 impl Drop for MessageContent {
     fn drop(&mut self) {
@@ -148,11 +151,15 @@ impl MessageContent {
             Some(b) if !b.is_empty() && b.len() <= MAX_APP_META_LEN => Some(b.to_vec()),
             _ => None,
         };
+        let body = v.get_text("body").ok_or_else(err)?;
+        if body.len() > MAX_BODY_BYTES {
+            return Err(err());
+        }
         Ok(MessageContent {
             msg_id,
             seq: v.get_uint("seq").ok_or_else(err)?,
             created_at: v.get_uint("created_at").ok_or_else(err)?,
-            body: v.get_text("body").ok_or_else(err)?.to_string(),
+            body: body.to_string(),
             expire_after_secs,
             view_once,
             revoke_envelope,
@@ -441,5 +448,17 @@ mod cap_tests {
             r.accept(c);
         }
         assert!(r.pending_gap() <= MAX_AHEAD, "ahead must be bounded");
+    }
+
+    #[test]
+    fn oversized_body_is_rejected_on_decode() {
+        let mut c = content(0, 1);
+        c.body = "a".repeat(MAX_BODY_BYTES);
+        let ok = c.encode().unwrap();
+        assert_eq!(MessageContent::decode(&ok).unwrap().body.len(), MAX_BODY_BYTES);
+        // 受信側は 8192 バイトを超える本文を拒否する(送信側の上限と二重に守る)。
+        c.body = "a".repeat(MAX_BODY_BYTES + 1);
+        let too_big = c.encode().unwrap();
+        assert!(MessageContent::decode(&too_big).is_err());
     }
 }

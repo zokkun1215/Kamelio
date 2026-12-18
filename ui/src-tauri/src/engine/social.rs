@@ -47,6 +47,18 @@ const MAX_POST_BYTES: usize = 4096;
 const MAX_FOREIGN_POSTS: usize = 500;
 /// ユーザーページで 1 端末から取る投稿の数。
 const USER_PAGE_POSTS: usize = 20;
+/// ユーザーページで 1 端末について確認する最新キーの数(反応だけの投稿が続いても
+/// 投稿を見つけられるよう、投稿数の何倍かをまとめて取る)。
+const USER_PAGE_FETCH_KEYS: usize = 256;
+/// ユーザーページの投稿取得 1 回あたりのキー数(バッチ非対応の古いノードでは
+/// 1 件ずつの取得になるため、小さめに区切って増幅を抑える)。
+const USER_PAGE_FETCH_CHUNK: usize = 64;
+/// 自分のプロフィール用にノードから取得する過去投稿のキャッシュ(取得時刻からこの秒数)。
+const OWN_PROFILE_CACHE_SECS: u64 = 60;
+/// 自分のプロフィール用に取得する 1 端末あたりの最新キー数(反応投稿を含む)。
+const OWN_PROFILE_SEQS_PER_DEVICE: usize = 512;
+/// 自分のプロフィール用に取得するキー総数の上限(端末数で分配する)。
+const OWN_PROFILE_MAX_KEYS: usize = 4096;
 /// 「みんなの投稿」の 1 ページで表示名・アイコンを調べる投稿者の数(バッチ RPC 2 往復でまとめて取得)。
 const MAX_NAME_LOOKUPS: usize = 64;
 
@@ -122,12 +134,54 @@ pub(crate) fn cached_identity(p: &CachedPost) -> String {
     format!("{}.{}.{}", p.author_hex, p.device_hex, p.id)
 }
 
+/// 添付の Alt テキスト参照(`alt:<idx>:<説明文>`)として正しいか。
+/// 添付は 1 投稿 4 件までなので idx もその範囲。説明文は文字数と参照長の両方で抑える。
+fn valid_alt_ref(rest: &str) -> bool {
+    let Some((idx_s, text)) = rest.split_once(':') else {
+        return false;
+    };
+    if idx_s.is_empty()
+        || idx_s.len() > 4
+        || !idx_s.bytes().all(|c| c.is_ascii_digit())
+    {
+        return false;
+    }
+    let Ok(idx) = idx_s.parse::<usize>() else {
+        return false;
+    };
+    idx < MAX_ATTS_PER_ITEM
+        && !text.trim().is_empty()
+        && text.chars().count() <= MAX_ALT_CHARS
+}
+
+/// Alt テキスト参照を作る。文字数だけでなく参照全体のバイト長も MAX_REF_LEN に収める
+/// (絵文字など多バイト文字だけで 200 文字入れると他のクライアントで参照ごと捨てられる)。
+fn build_alt_ref(index: usize, text: &str) -> Option<String> {
+    let prefix = format!("{REF_ALT}{index}:");
+    let max_bytes = MAX_REF_LEN.saturating_sub(prefix.len());
+    let mut clean = String::new();
+    for ch in text.trim().chars().take(MAX_ALT_CHARS) {
+        if clean.len() + ch.len_utf8() > max_bytes {
+            break;
+        }
+        clean.push(ch);
+    }
+    if clean.is_empty() {
+        None
+    } else {
+        Some(format!("{prefix}{clean}"))
+    }
+}
+
 fn valid_ref(r: &str) -> bool {
     if r.len() > MAX_REF_LEN {
         return false;
     }
     if let Some(rest) = r.strip_prefix(REF_ATT) {
         return media::parse_ref(rest).is_some();
+    }
+    if let Some(rest) = r.strip_prefix(REF_ALT) {
+        return valid_alt_ref(rest);
     }
     if let Some(rest) = r.strip_prefix(REF_MENTION) {
         return hex_to_account(rest).is_some();
@@ -150,21 +204,40 @@ fn valid_ref(r: &str) -> bool {
     })
 }
 
-/// 相手由来の参照を検査して残す(形式違い・過大なものは捨てる。小文字に揃える)。
+/// 相手由来の参照を検査して残す(形式違い・過大なもの・重複は捨てる。16 進は小文字に揃える)。
+/// Alt テキストは表示文なので大文字小文字を変えない。
 pub(crate) fn sanitize_refs(refs: &[String]) -> Vec<String> {
-    refs.iter()
-        .take(MAX_REFS * 2)
-        .filter(|r| valid_ref(r))
-        .take(MAX_REFS)
-        .map(|r| {
-            // 添付参照(MIME を含む)以外は 16 進の大文字小文字を揃える。
-            if r.starts_with(REF_ATT) {
-                r.clone()
-            } else {
-                r.to_ascii_lowercase()
-            }
-        })
-        .collect()
+    let mut out: Vec<String> = Vec::new();
+    for r in refs.iter().take(MAX_REFS * 2) {
+        if !valid_ref(r) {
+            continue;
+        }
+        // 添付参照(MIME を含む)と Alt テキスト以外は 16 進の大文字小文字を揃える。
+        let normalized = if r.starts_with(REF_ATT) || r.starts_with(REF_ALT) {
+            r.clone()
+        } else {
+            r.to_ascii_lowercase()
+        };
+        if out.iter().any(|x| x == &normalized) {
+            continue;
+        }
+        out.push(normalized);
+        if out.len() >= MAX_REFS {
+            break;
+        }
+    }
+    out
+}
+
+/// 相手由来の CW を表示用の長さに収める(空・空白だけなら無し)。
+pub(crate) fn sanitize_cw(cw: Option<&str>) -> Option<String> {
+    cw.map(|x| {
+        x.trim()
+            .chars()
+            .take(crate::engine::MAX_MOD_CW_CHARS)
+            .collect::<String>()
+    })
+    .filter(|x| !x.is_empty())
 }
 
 /// vt: 参照の残り(`<投稿キー>:<選択>`)を形式だけで分ける。
@@ -594,6 +667,7 @@ pub(crate) fn aggregate(d: &AppData, self_hex: &str) -> Agg {
             continue;
         }
         let ord = (p.created_at, p.device_sequence);
+        let mut reply_targets: HashSet<String> = HashSet::new();
         for r in &p.refs {
             if let Some(t) = r.strip_prefix(REF_LIKE).map(identity_of_post_key) {
                 let e = like
@@ -632,7 +706,11 @@ pub(crate) fn aggregate(d: &AppData, self_hex: &str) -> Agg {
                     }
                 }
             } else if let Some(t) = r.strip_prefix(REF_REPLY).map(identity_of_post_key) {
-                *replies.entry(t).or_default() += 1;
+                // 同じ投稿に同じ相手への re: が複数あっても 1 件として数える
+                // (ノードの反応索引も投稿キーごとに 1 件。重複参照で数を水増しさせない)。
+                if reply_targets.insert(t.clone()) {
+                    *replies.entry(t).or_default() += 1;
+                }
             } else if let Some(rest) = r.strip_prefix(REF_VOTE) {
                 // vt: 単体の投稿だけを数える(vote_target_of と同じ規則。
                 // 数える側と検証する側がずれると対象ごとの枠を迂回できる)。
@@ -841,31 +919,297 @@ pub(crate) fn timeline_view(state: &AppState, self_hex: &str) -> Result<Vec<Post
 }
 
 /// 自分の投稿だけ(プロフィール画面)。
+///
+/// ローカルのタイムラインキャッシュは上限で古い自分の投稿を押し出すため、
+/// プロフィールではノードからも自分の過去投稿(署名検証済み)を取得して合わせる。
+/// 取得結果はセッション内だけキャッシュし、古い投稿を見返せるようにする。
 #[tauri::command(async)]
 pub fn my_posts(state: tauri::State<AppState>) -> Result<Vec<PostInfo>, String> {
-    let self_hex = with_client(&state, |c| Ok(hex_encode(&c.account().account_id())))?;
+    my_posts_core(&state)
+}
+
+pub(crate) fn my_posts_core(state: &AppState) -> Result<Vec<PostInfo>, String> {
+    let scope = ViewerScope::capture(state)?;
+    let self_hex = scope.viewer_hex.clone();
+    let fetched = own_profile_history(state, &scope).unwrap_or_default();
+    if !scope.is_current(state) {
+        return Err(ACCOUNT_SWITCHED.into());
+    }
+    if !fetched.is_empty() {
+        // 別端末でした削除がノードから取得できたら、手元の削除の記録にも入れる
+        // (期限延長で元の投稿を置き直さない・取消し済みの投票を戻さない)。
+        {
+            let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
+            if !scope.is_current(state) {
+                return Err(ACCOUNT_SWITCHED.into());
+            }
+            let changed = with_app_data(state, |d| {
+                extras::record_own_deletions(d, &self_hex, &fetched)
+            })?;
+            if changed {
+                crate::persist_vault_locked(state)?;
+            }
+        }
+        // プロフィールから開いた古い投稿を投票・ブックマーク・返信先取得でも
+        // 見つけられるように、セッション内の直近キャッシュにも入れる。
+        // 反応だけの投稿(いいね・削除・投票など)で枠を使わない。
+        let cacheable: Vec<CachedPost> = fetched
+            .iter()
+            .filter(|p| !is_reaction_only(p))
+            .cloned()
+            .collect();
+        if !cacheable.is_empty() {
+            let _ = remember_foreign_for_viewer(state, &scope, &cacheable);
+        }
+    }
     let d = state.app_data.lock().map_err(|_| "lock poisoned")?;
-    let agg = aggregate(&d, &self_hex);
+    let foreign = state.foreign_posts.lock().map_err(|_| "lock poisoned")?;
+    let mut agg = aggregate(&d, &self_hex);
+    for p in fetched.iter().chain(foreign.iter()) {
+        if p.author_hex != self_hex {
+            continue;
+        }
+        for t in p.refs.iter().filter_map(|r| r.strip_prefix(REF_DELETE)) {
+            if t.split('.').next() == Some(self_hex.as_str()) {
+                agg.deleted.insert(identity_of_post_key(t));
+            }
+        }
+    }
+    let mut seen: HashSet<(String, String)> = HashSet::new();
     let mut out: Vec<PostInfo> = d
         .timeline
         .iter()
-        .filter(|p| p.author_hex == self_hex && displayable(p, &agg))
+        .filter(|p| p.author_hex == self_hex)
+        .chain(foreign.iter().filter(|p| p.author_hex == self_hex))
+        .chain(fetched.iter())
+        .filter(|p| seen.insert((p.device_hex.clone(), p.id.clone())))
+        .filter(|p| displayable(p, &agg))
         .filter_map(|p| crate::engine::moderation::visible_post_info(&d, p, &self_hex, &agg))
         .collect();
     out.sort_by_key(|p| std::cmp::Reverse(p.at));
     Ok(out)
 }
 
+/// 自分のプロフィール用の過去投稿を返す(キャッシュが新しければ再利用し、
+/// 無ければノードから取り直す)。ネットワークに届かないときは None。
+fn own_profile_history(state: &AppState, scope: &ViewerScope) -> Option<Vec<CachedPost>> {
+    let t = now();
+    if let Ok(cache) = state.own_profile_cache.lock() {
+        if let Some((gen, at, posts)) = &*cache {
+            if *gen == scope.gen && t.saturating_sub(*at) < OWN_PROFILE_CACHE_SECS {
+                return Some(posts.clone());
+            }
+        }
+    }
+    let fetched = fetch_own_profile_history(state, scope)?;
+    if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) == scope.gen {
+        if let Ok(mut cache) = state.own_profile_cache.lock() {
+            // ネットワーク待ちの間にアカウントが切り替わっていたら書かない。
+            // 世代を持たせてあるので、切り替え直後に古い結果が入っても読み出しで捨てる。
+            if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) == scope.gen {
+                *cache = Some((scope.gen, t, fetched.clone()));
+            }
+        }
+    }
+    Some(fetched)
+}
+
+type OwnProfileDevice = ([u8; 16], HybridVerifyingKey, Option<u64>, Vec<u64>);
+
+/// 著者の端末ごとに「最大キー連番 + 1」の見込みを集める(新しい側のキーを取るため)。
+/// 同期位置・手元のキャッシュ・ブックマークから分かる範囲で。無い端末は載らない。
+fn author_device_hints(
+    d: &AppData,
+    foreign: &std::collections::VecDeque<CachedPost>,
+    author_hex: &str,
+) -> HashMap<[u8; 16], u64> {
+    let mut out: HashMap<[u8; 16], u64> = HashMap::new();
+    let mut bump = |device_hex: &str, next_key: u64| {
+        let Some(id) = hex_decode(device_hex)
+            .and_then(|b| <[u8; 16]>::try_from(b.as_slice()).ok())
+        else {
+            return;
+        };
+        let e = out.entry(id).or_insert(0);
+        *e = (*e).max(next_key);
+    };
+    for c in &d.feed_cursors {
+        if c.author_hex == author_hex {
+            bump(&c.device_hex, c.next_key);
+        }
+    }
+    for p in d.timeline.iter().chain(foreign.iter()) {
+        if p.author_hex == author_hex {
+            bump(&p.device_hex, p.key_seq.saturating_add(1));
+        }
+    }
+    for b in &d.bookmarks {
+        if let Some(k) = parse_post_key(&b.key) {
+            if hex_encode(&k.author) == author_hex {
+                bump(&hex_encode(&k.device), k.key_seq.saturating_add(1));
+            }
+        }
+    }
+    out
+}
+
+/// 端末のキー一覧を、新しい側を `window` 件ぶん覆う開始位置から列挙する。
+/// `hint` は最大キー連番 + 1 の見込み。無ければ先頭から `pages` ページたどる。
+/// (ノードの一覧は昇順で末尾からは取れないため、ヒントを使って末尾近くから読む)
+fn list_newest_seqs(
+    conns: &mut NodeConns,
+    prefix: &[u8],
+    hint: Option<u64>,
+    window: usize,
+    pages: usize,
+) -> Option<Vec<u64>> {
+    let start = hint
+        .filter(|h| *h > 0)
+        .map(|h| h.saturating_sub(window as u64))
+        .unwrap_or(0);
+    conns.list_seqs(prefix, start, pages)
+}
+
+/// ノードに保管された自分の投稿(有効な端末・引退端末の許可連番)をバッチ取得し、
+/// 署名を検証して返す。ローカルのタイムラインキャッシュから押し出された投稿も含む。
+pub(crate) fn fetch_own_profile_history(state: &AppState, scope: &ViewerScope) -> Option<Vec<CachedPost>> {
+    let acc = hex_to_account(&scope.viewer_hex)?;
+    let own = own_node_addrs(state);
+    let (own_device_id, own_feed_seq) = with_same_client(state, scope.gen, |c| {
+        Ok((c.account().device().device_id(), c.feed_sequence().0))
+    })
+    .ok()?;
+    let (nodes, route, mut hints) = {
+        let d = state.app_data.lock().ok()?;
+        let foreign = state.foreign_posts.lock().ok()?;
+        let hints = author_device_hints(&d, &foreign, &scope.viewer_hex);
+        (search_nodes(&d, &own), scope.route, hints)
+    };
+    if nodes.is_empty() {
+        return None;
+    }
+    let mut conns = NodeConns::new(state, &nodes, route);
+    let list = device_vk(state, &mut conns, &acc).filter(|l| now() < l.expires_at)?;
+    let mut targets: Vec<([u8; 16], HybridVerifyingKey, Option<u64>)> = list
+        .devices
+        .iter()
+        .take(MAX_DEVICES_PER_AUTHOR)
+        .filter_map(|d| {
+            HybridVerifyingKey::from_bytes(&d.verify_key)
+                .ok()
+                .map(|vk| (d.device_id, vk, None))
+        })
+        .collect();
+    for r in list
+        .retired_devices
+        .iter()
+        .take(kamelio_core::objects::MAX_RETIRED_DEVICES)
+    {
+        if r.max_sequence_exclusive == 0 || targets.iter().any(|(id, _, _)| *id == r.device_id) {
+            continue;
+        }
+        if let Ok(vk) = HybridVerifyingKey::from_bytes(&r.verify_key) {
+            targets.push((r.device_id, vk, Some(r.max_sequence_exclusive)));
+        }
+    }
+    if targets.is_empty() {
+        return None;
+    }
+    // 自分の現役端末は次に使う連番 = 最後に置いたキー連番、引退端末は許可連番が上限。
+    let own_next = own_feed_seq.saturating_add(1);
+    {
+        let e = hints.entry(own_device_id).or_insert(0);
+        *e = (*e).max(own_next);
+    }
+    for (device_id, _, max_seq) in &targets {
+        if let Some(m) = max_seq {
+            let e = hints.entry(*device_id).or_insert(0);
+            *e = (*e).max(m.saturating_add(1));
+        }
+    }
+    // 端末数が多いときも取得キーの総量を有界にする(各端末の新しい方から均等に取る)。
+    let per_device =
+        (OWN_PROFILE_MAX_KEYS / targets.len()).clamp(1, OWN_PROFILE_SEQS_PER_DEVICE);
+    let mut device_seqs: Vec<OwnProfileDevice> = Vec::new();
+    for (device_id, vk, max_seq) in targets {
+        let prefix = [&acc[..], &device_id[..]].concat();
+        let hint = hints.get(&device_id).copied();
+        let Some(seqs) = list_newest_seqs(&mut conns, &prefix, hint, per_device, MAX_LIST_PAGES)
+        else {
+            continue;
+        };
+        device_seqs.push((device_id, vk, max_seq, seqs));
+    }
+    if device_seqs.is_empty() {
+        return None;
+    }
+    let mut verify: HashMap<[u8; 16], (HybridVerifyingKey, Option<u64>)> = HashMap::new();
+    let mut keys: Vec<Vec<u8>> = Vec::new();
+    for (device_id, vk, max_seq, mut seqs) in device_seqs {
+        seqs.sort_unstable();
+        seqs.dedup();
+        for &seq in seqs.iter().rev().take(per_device) {
+            keys.push(kamelio_client::social::post_key(&acc, &device_id, seq));
+        }
+        verify.insert(device_id, (vk, max_seq));
+    }
+    if keys.is_empty() {
+        return Some(Vec::new());
+    }
+    let key_verify = |key: &[u8], bytes: &[u8]| -> Option<CachedPost> {
+        if key.len() != 56 {
+            return None;
+        }
+        let mut author = [0u8; 32];
+        author.copy_from_slice(&key[..32]);
+        if author != acc {
+            return None;
+        }
+        let mut device = [0u8; 16];
+        device.copy_from_slice(&key[32..48]);
+        let (vk, max_seq) = verify.get(&device)?;
+        let mut seq_bytes = [0u8; 8];
+        seq_bytes.copy_from_slice(&key[48..56]);
+        let seq = u64::from_be_bytes(seq_bytes);
+        let obj = SignedObject::<PublicPost>::decode_envelope(bytes).ok()?;
+        obj.verify(vk).ok()?;
+        if obj.payload.author_id != author
+            || obj.payload.device_id != device
+            || max_seq.is_some_and(|m| obj.payload.device_sequence >= m)
+            || !key_matches(seq, &obj.payload)
+        {
+            return None;
+        }
+        Some(to_cached(seq, &obj.payload))
+    };
+    let (posts, incomplete) = conns.fetch_objects_verified(
+        kamelio_net::protocol::objkind::POST,
+        &keys,
+        &key_verify,
+    );
+    if posts.is_empty() && incomplete {
+        return None;
+    }
+    Some(posts.into_values().collect())
+}
+
 /// 自分がいいねした投稿(手元にあるものだけ)。
 #[tauri::command(async)]
 pub fn liked_posts(state: tauri::State<AppState>) -> Result<Vec<PostInfo>, String> {
-    let self_hex = with_client(&state, |c| Ok(hex_encode(&c.account().account_id())))?;
+    liked_posts_core(&state)
+}
+
+pub(crate) fn liked_posts_core(state: &AppState) -> Result<Vec<PostInfo>, String> {
+    let self_hex = with_client(state, |c| Ok(hex_encode(&c.account().account_id())))?;
     let d = state.app_data.lock().map_err(|_| "lock poisoned")?;
     let agg = aggregate(&d, &self_hex);
     let foreign = state.foreign_posts.lock().map_err(|_| "lock poisoned")?;
     let mut out = Vec::new();
     for k in d.my_like_ops.iter().filter(|o| o.on).map(|o| &o.target) {
         if let Some(p) = find_cached(&d, &foreign, k) {
+            if !displayable(&p, &agg) {
+                continue;
+            }
             if let Some(info) =
                 crate::engine::moderation::visible_post_info(&d, &p, &self_hex, &agg)
             {
@@ -1293,8 +1637,8 @@ fn publish_post_with_impl(
                 created_at: obj.payload.created_at,
                 key_seq: seq,
                 device_sequence: obj.payload.device_sequence,
-                refs: refs.clone(),
-                cw: obj.payload.cw.clone(),
+                refs: sanitize_refs(&obj.payload.attachment_refs),
+                cw: sanitize_cw(obj.payload.cw.as_deref()),
                 poll: obj.payload.poll.clone(),
                 poll_known: true,
             };
@@ -1551,9 +1895,11 @@ pub(crate) fn flush_pending_posts(state: &AppState) {
                 cannot_place = true;
                 continue;
             }
-            if !deleted_node_keys(&p.bytes).is_empty() {
-                markers.push((p.key.clone(), p.bytes.clone()));
-            }
+        }
+        // 削除の投稿は置けた後も印の置き換えをやり直す(印の前にクラッシュ・切り替えで
+        // 中断していた場合に、通知待ちの間に印が置かれないままにならないように)。
+        if !deleted_node_keys(&p.bytes).is_empty() {
+            markers.push((p.key.clone(), p.bytes.clone()));
         }
         let targets: Vec<AccountId> = p.targets.iter().filter_map(|h| hex_to_account(h)).collect();
         let failed = send_notices(state, gen, &targets, &p.key);
@@ -1749,9 +2095,8 @@ pub fn publish_post_cmd(
     refs.extend(atts.iter().map(|a| format!("{REF_ATT}{a}")));
     if let Some(alts) = alt_texts {
         for (i, alt) in alts.into_iter().take(atts.len()).enumerate() {
-            let clean: String = alt.trim().chars().take(MAX_ALT_CHARS).collect();
-            if !clean.is_empty() {
-                refs.push(format!("{REF_ALT}{i}:{clean}"));
+            if let Some(r) = build_alt_ref(i, &alt) {
+                refs.push(r);
             }
         }
     }
@@ -2179,8 +2524,8 @@ pub(crate) fn merge_own_reaction_ops(d: &mut AppData, self_hex: &str) -> bool {
                 }
             }
             if let Some(rest) = r.strip_prefix(REF_VOTE) {
-                let single = p.refs.iter().filter(|x| x.starts_with(REF_VOTE)).count() == 1;
-                if p.body.is_empty() && single {
+                // vote_target_of と同じ規則: 本文なし・参照が vt: 1 件だけの投稿。
+                if p.body.is_empty() && p.refs.len() == 1 {
                     if let Some((target, text)) = split_vote_ref(rest) {
                         if let Some(choices) = parse_vote_choices(text) {
                             found_votes.push((
@@ -2285,6 +2630,10 @@ pub(crate) fn react_post_with_impl(
 /// ブックマークの切り替え(手元だけ。相手にもノードにも知られない)。戻り値は新しい状態。
 #[tauri::command(async)]
 pub fn toggle_bookmark(key: String, state: tauri::State<AppState>) -> Result<bool, String> {
+    toggle_bookmark_core(&state, key)
+}
+
+pub(crate) fn toggle_bookmark_core(state: &AppState, key: String) -> Result<bool, String> {
     let key = key.trim().to_ascii_lowercase();
     parse_post_key(&key).ok_or("bad post key")?;
     let on = {
@@ -2317,19 +2666,24 @@ pub fn toggle_bookmark(key: String, state: tauri::State<AppState>) -> Result<boo
             true
         }
     };
-    persist_vault(&state)?;
+    persist_vault(state)?;
     Ok(on)
 }
 
 #[tauri::command(async)]
 pub fn list_bookmarks(state: tauri::State<AppState>) -> Result<Vec<PostInfo>, String> {
-    let self_hex = with_client(&state, |c| Ok(hex_encode(&c.account().account_id())))?;
+    list_bookmarks_core(&state)
+}
+
+pub(crate) fn list_bookmarks_core(state: &AppState) -> Result<Vec<PostInfo>, String> {
+    let self_hex = with_client(state, |c| Ok(hex_encode(&c.account().account_id())))?;
     let d = state.app_data.lock().map_err(|_| "lock poisoned")?;
     let foreign = state.foreign_posts.lock().map_err(|_| "lock poisoned")?;
     let agg = aggregate(&d, &self_hex);
     Ok(d.bookmarks
         .iter()
         .filter_map(|b| find_cached(&d, &foreign, &b.key))
+        .filter(|p| displayable(p, &agg))
         .filter_map(|p| crate::engine::moderation::visible_post_info(&d, &p, &self_hex, &agg))
         .collect())
 }
@@ -2375,7 +2729,7 @@ fn to_cached(key_seq: u64, p: &PublicPost) -> CachedPost {
         key_seq,
         device_sequence: p.device_sequence,
         refs: sanitize_refs(&p.attachment_refs),
-        cw: p.cw.clone(),
+        cw: sanitize_cw(p.cw.as_deref()),
         poll: p.poll.clone(),
         poll_known: true,
     }
@@ -2537,6 +2891,8 @@ pub(crate) fn get_post_core(state: &AppState, key: String) -> Result<Option<Post
                 .map(|d| search_nodes(&d, &own))?;
             match fetch_single_post(state, &nodes, &k, scope.route) {
                 Some(p) => {
+                    let delete_targets = author_valid_delete_targets(&p);
+                    record_deletions_for_viewer(state, &scope, &delete_targets)?;
                     remember_foreign_for_viewer(state, &scope, std::slice::from_ref(&p))?;
                     update_bookmark_from_post(state, &scope, &p);
                     p
@@ -2659,11 +3015,23 @@ pub(crate) fn fetch_user_core(state: &AppState, account: String) -> Result<UserV
     let scope = ViewerScope::capture(state)?;
     let self_hex = scope.viewer_hex.as_str();
     let own = own_node_addrs(state);
-    let (mut nodes, route) = state
-        .app_data
-        .lock()
-        .map_err(|_| "lock poisoned")
-        .map(|d| (search_nodes(&d, &own), scope.route))?;
+    let (mut nodes, route, mut hints) = {
+        let d = state.app_data.lock().map_err(|_| "lock poisoned")?;
+        let foreign = state.foreign_posts.lock().map_err(|_| "lock poisoned")?;
+        (
+            search_nodes(&d, &own),
+            scope.route,
+            author_device_hints(&d, &foreign, &hex),
+        )
+    };
+    if hex == self_hex {
+        if let Ok((dev, seq)) = with_same_client(state, scope.gen, |c| {
+            Ok((c.account().device().device_id(), c.feed_sequence().0))
+        }) {
+            let e = hints.entry(dev).or_insert(0);
+            *e = (*e).max(seq.saturating_add(1));
+        }
+    }
     for n in invite_nodes {
         if !nodes.contains(&n) && !is_own_node(&n, &own) {
             nodes.push(n);
@@ -2678,6 +3046,7 @@ pub(crate) fn fetch_user_core(state: &AppState, account: String) -> Result<UserV
     let mut profile: Option<(String, String, String)> = None;
     let mut ext: Option<kamelio_core::objects::ProfileExt> = None;
     let mut fetched: Vec<CachedPost> = Vec::new();
+    let mut delete_refs: Vec<String> = Vec::new();
     if !nodes.is_empty() && !blocked {
         let mut conns = NodeConns::new(state, &nodes, route);
         // プロフィールと拡張(ルート鍵で検証)。答えたノード 3 つまでから、それぞれ版の新しい方を
@@ -2754,44 +3123,229 @@ pub(crate) fn fetch_user_core(state: &AppState, account: String) -> Result<UserV
                     continue;
                 };
                 let prefix = [&acc[..], &device_id[..]].concat();
-                let Some(seqs) = conns.list_seqs(&prefix, 0, 4) else {
+                // 引退端末は解除前の許可連番が上限。現役端末は同期位置・キャッシュから
+                // 最新キーの見込みを得て、そこから新しい側を取る(一覧は昇順なので、
+                // 先頭から数ページだけでは古い投稿しか取れない)。
+                if let Some(m) = max_seq {
+                    let e = hints.entry(device_id).or_insert(0);
+                    *e = (*e).max(m.saturating_add(1));
+                }
+                let hint = hints.get(&device_id).copied();
+                let Some(mut seqs) = list_newest_seqs(
+                    &mut conns,
+                    &prefix,
+                    hint,
+                    USER_PAGE_FETCH_KEYS,
+                    MAX_LIST_PAGES,
+                ) else {
                     continue;
                 };
-                let check = |b: &[u8]| -> Option<SignedObject<PublicPost>> {
-                    let obj = SignedObject::<PublicPost>::decode_envelope(b).ok()?;
+                seqs.sort_unstable();
+                seqs.dedup();
+                let keys: Vec<Vec<u8>> = seqs
+                    .iter()
+                    .rev()
+                    .take(USER_PAGE_FETCH_KEYS)
+                    .map(|&k| kamelio_client::social::post_key(&acc, &device_id, k))
+                    .collect();
+                let check = |key: &[u8], bytes: &[u8]| -> Option<CachedPost> {
+                    if key.len() != 56 {
+                        return None;
+                    }
+                    let mut k_author = [0u8; 32];
+                    k_author.copy_from_slice(&key[..32]);
+                    let mut k_device = [0u8; 16];
+                    k_device.copy_from_slice(&key[32..48]);
+                    let mut seq_bytes = [0u8; 8];
+                    seq_bytes.copy_from_slice(&key[48..56]);
+                    let seq = u64::from_be_bytes(seq_bytes);
+                    if k_author != acc || k_device != device_id {
+                        return None;
+                    }
+                    let obj = SignedObject::<PublicPost>::decode_envelope(bytes).ok()?;
                     obj.verify(&vk).ok()?;
-                    (obj.payload.author_id == acc
-                        && obj.payload.device_id == device_id
-                        && max_seq.is_none_or(|m| obj.payload.device_sequence < m))
-                        .then_some(obj)
+                    let p = &obj.payload;
+                    (p.author_id == acc
+                        && p.device_id == device_id
+                        && max_seq.is_none_or(|m| p.device_sequence < m)
+                        && key_matches(seq, p))
+                        .then(|| to_cached(seq, p))
                 };
                 let mut got = 0usize;
-                for (attempts, &k) in seqs.iter().rev().enumerate() {
-                    if got >= USER_PAGE_POSTS || attempts >= USER_PAGE_POSTS * 3 {
+                for (chunk_idx, chunk) in keys.chunks(USER_PAGE_FETCH_CHUNK).enumerate() {
+                    if got >= USER_PAGE_POSTS {
                         break;
                     }
-                    let key = kamelio_client::social::post_key(&acc, &device_id, k);
-                    if let Ok(Some(obj)) = conns.fetch_post(&key, &check) {
-                        if key_matches(k, &obj.payload) {
-                            fetched.push(to_cached(k, &obj.payload));
+                    let (found, incomplete) = conns.fetch_objects_verified(
+                        kamelio_net::protocol::objkind::POST,
+                        chunk,
+                        &check,
+                    );
+                    for key in chunk {
+                        let Some(p) = found.get(key) else { continue };
+                        // 反応だけの投稿(削除の dl: を含む)は一覧に出さないが、
+                        // 著者の削除参照は集計に効かせる。
+                        for t in p.refs.iter().filter_map(|r| r.strip_prefix(REF_DELETE)) {
+                            if t.split('.').next() == Some(hex.as_str()) {
+                                delete_refs.push(t.to_string());
+                            }
+                        }
+                        if !is_reaction_only(p) && got < USER_PAGE_POSTS {
+                            fetched.push(p.clone());
                             got += 1;
                         }
+                    }
+                    // 応答が途中で切れた・予算で省略された疑いがあるときは、これ以上
+                    // 古いキーへ進まず、取れた分だけを表示する(通信の増幅を抑える)。
+                    if incomplete && found.len() < chunk.len() {
+                        break;
+                    }
+                    // バッチ非対応の古いノードでは 1 件ずつの取得になるので、深追いしない。
+                    if chunk_idx >= 1 && conns.legacy.iter().any(|x| *x) {
+                        break;
+                    }
+                }
+            }
+        }
+        // 公開フォロー一覧の相手のうち、まだ名前を分かっていない人のプロフィールを
+        // まとめて取得する(取得しないと hex の短縮表示のままになる)。自分自身の
+        // プロフィールで拡張を取得できない場合も、手元の一覧を同じように解決する。
+        let lookup_ids: Vec<AccountId> = if let Some(e) = ext.as_ref() {
+            e.following
+                .iter()
+                .flatten()
+                .chain(e.followers.iter().flatten())
+                .copied()
+                .collect()
+        } else if hex == self_hex {
+            state
+                .app_data
+                .lock()
+                .map(|d| {
+                    let blocked: HashSet<&str> = d.blocked.iter().map(String::as_str).collect();
+                    let mut ids = extras::collect_follow_ids(
+                        self_hex,
+                        d.contacts
+                            .iter()
+                            .filter(|c| c.follow && !blocked.contains(c.account_hex.as_str()))
+                            .map(|c| c.account_hex.as_str()),
+                    );
+                    ids.extend(extras::collect_follow_ids(
+                        self_hex,
+                        d.followers
+                            .iter()
+                            .filter(|f| !blocked.contains(f.account_hex.as_str()))
+                            .map(|f| f.account_hex.as_str()),
+                    ));
+                    ids
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if !lookup_ids.is_empty() {
+            let (contacts_known, blocked_set) = state
+                .app_data
+                .lock()
+                .map(|d| {
+                    (
+                        d.contacts
+                            .iter()
+                            .map(|c| c.account_hex.clone())
+                            .collect::<HashSet<String>>(),
+                        d.blocked.iter().cloned().collect::<HashSet<String>>(),
+                    )
+                })
+                .unwrap_or_default();
+            let mut targets: Vec<(String, AccountId)> = Vec::new();
+            let mut looked: HashSet<String> = HashSet::new();
+            for id in lookup_ids {
+                if targets.len() >= MAX_NAME_LOOKUPS {
+                    break;
+                }
+                let h = hex_encode(&id);
+                if h == hex
+                    || blocked_set.contains(&h)
+                    || contacts_known.contains(&h)
+                    || !looked.insert(h.clone())
+                    || !extras::needs_name_lookup(self_hex, &h)
+                {
+                    continue;
+                }
+                targets.push((h, id));
+            }
+            if !targets.is_empty() {
+                let accounts: Vec<AccountId> = targets.iter().map(|(_, a)| *a).collect();
+                let roots = super::timeline::fetch_root_keys_batch(state, &mut conns, &accounts);
+                let profile_keys: Vec<Vec<u8>> =
+                    accounts.iter().map(|a| a.to_vec()).collect();
+                let (profiles, profiles_incomplete) = conns.fetch_objects_verified(
+                    kamelio_net::protocol::objkind::PROFILE,
+                    &profile_keys,
+                    &|key, bytes| {
+                        let account = <[u8; 32]>::try_from(key).ok()?;
+                        let root_vk = roots.get(&account)?;
+                        let signed: SignedObject<kamelio_core::objects::Profile> =
+                            SignedObject::decode_envelope(bytes).ok()?;
+                        signed.verify(root_vk).ok()?;
+                        if signed.payload.account != account {
+                            return None;
+                        }
+                        Some(signed.payload)
+                    },
+                );
+                for (h, account) in targets {
+                    match profiles.get(account.as_slice()) {
+                        Some(p) => {
+                            let name: String =
+                                p.display_name.chars().take(MAX_PROFILE_CHARS).collect();
+                            let avatar = p
+                                .avatar_ref
+                                .clone()
+                                .filter(|r| media::is_image_ref(r))
+                                .unwrap_or_default();
+                            remember_display_for_viewer(state, &scope, &h, &name, &avatar);
+                        }
+                        // 通信の一時障害・予算省略・ルート鍵未取得では空名を負キャッシュしない。
+                        None if !profiles_incomplete && roots.contains_key(&account) => {
+                            remember_display_for_viewer(state, &scope, &h, "", "");
+                        }
+                        None => {}
                     }
                 }
             }
         }
     }
+    let delete_targets: Vec<String> = delete_refs
+        .iter()
+        .map(|t| identity_of_post_key(t))
+        .collect();
+    if hex == self_hex {
+        if !delete_refs.is_empty() {
+            let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
+            if !scope.is_current(state) {
+                return Err(ACCOUNT_SWITCHED.into());
+            }
+            let changed = with_app_data(state, |d| {
+                extras::record_own_delete_refs(d, self_hex, &delete_refs)
+            })?;
+            if changed {
+                crate::persist_vault_locked(state)?;
+            }
+        }
+    } else {
+        record_deletions_for_viewer(state, &scope, &delete_targets)?;
+    }
     remember_foreign_for_viewer(state, &scope, &fetched)?;
+    if !scope.is_current(state) {
+        return Err(ACCOUNT_SWITCHED.into());
+    }
     let d = state.app_data.lock().map_err(|_| "lock poisoned")?;
     let mut agg = aggregate(&d, self_hex);
     // 取ってきた中にある本人の削除の投稿も効かせる(フォローしていない相手の削除は手元の
     // 集計に入っていない。削除の印に置き換わっていないノードから元の投稿を得ることがある)。
-    for p in &fetched {
-        for t in p.refs.iter().filter_map(|r| r.strip_prefix(REF_DELETE)) {
-            if t.split('.').next() == Some(hex.as_str()) {
-                agg.deleted.insert(identity_of_post_key(t));
-            }
-        }
+    for t in &delete_targets {
+        agg.deleted.insert(t.clone());
     }
     // 手元のキャッシュにある分も合わせる(同期済みの投稿・自分の投稿)。
     let mut seen = HashSet::new();
@@ -2828,6 +3382,38 @@ pub(crate) fn fetch_user_core(state: &AppState, account: String) -> Result<UserV
     } else {
         name
     };
+    let blocked_display: HashSet<&str> = d.blocked.iter().map(String::as_str).collect();
+    // ノードから拡張を取得できない自分のプロフィールでは、手元の一覧を表示する
+    // (ヘッダー・固定投稿のフォールバックと同じ)。
+    let local_follow_lists = (hex == self_hex).then(|| {
+        let following = extras::collect_follow_ids(
+            self_hex,
+            d.contacts
+                .iter()
+                .filter(|c| c.follow && !blocked_display.contains(c.account_hex.as_str()))
+                .map(|c| c.account_hex.as_str()),
+        );
+        let followers = extras::collect_follow_ids(
+            self_hex,
+            d.followers
+                .iter()
+                .filter(|f| !blocked_display.contains(f.account_hex.as_str()))
+                .map(|f| f.account_hex.as_str()),
+        );
+        (following, followers)
+    });
+    let following_ids: Option<&[AccountId]> =
+        match ext.as_ref().and_then(|e| e.following.as_deref()) {
+            Some(ids) => Some(ids),
+            None if ext.is_none() => local_follow_lists.as_ref().map(|(f, _)| f.as_slice()),
+            None => None,
+        };
+    let follower_ids: Option<&[AccountId]> =
+        match ext.as_ref().and_then(|e| e.followers.as_deref()) {
+            Some(ids) => Some(ids),
+            None if ext.is_none() => local_follow_lists.as_ref().map(|(_, f)| f.as_slice()),
+            None => None,
+        };
     let resolve_follow_list = |ids: Option<&[AccountId]>| -> Option<Vec<FollowListEntry>> {
         let ids = ids?;
         let mut seen = std::collections::HashSet::new();
@@ -2837,6 +3423,9 @@ pub(crate) fn fetch_user_core(state: &AppState, account: String) -> Result<UserV
                 continue;
             }
             let h = hex_encode(id);
+            if blocked_display.contains(h.as_str()) {
+                continue;
+            }
             let c = d.contacts.iter().find(|c| c.account_hex == h);
             let (entry_name, entry_avatar) = if h == self_hex {
                 (d.profile_name.clone(), d.profile_avatar.clone())
@@ -2865,8 +3454,8 @@ pub(crate) fn fetch_user_core(state: &AppState, account: String) -> Result<UserV
         }
         Some(out)
     };
-    let public_following = resolve_follow_list(ext.as_ref().and_then(|e| e.following.as_deref()));
-    let public_followers = resolve_follow_list(ext.as_ref().and_then(|e| e.followers.as_deref()));
+    let public_following = resolve_follow_list(following_ids);
+    let public_followers = resolve_follow_list(follower_ids);
     let mut operator_nodes = ext
         .as_ref()
         .map(|e| sanitize_operator_nodes(&e.operator_nodes))
@@ -3521,6 +4110,26 @@ pub(crate) fn record_deletions_pub(d: &mut AppData, targets: &[String]) -> bool 
     record_deletions_in(d, targets)
 }
 
+/// ネットワーク取得で確かめた著者の削除を、世代を確認して記録・永続化する。
+fn record_deletions_for_viewer(
+    state: &AppState,
+    scope: &ViewerScope,
+    targets: &[String],
+) -> Result<(), String> {
+    if targets.is_empty() {
+        return Ok(());
+    }
+    let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
+    if !scope.is_current(state) {
+        return Err(ACCOUNT_SWITCHED.into());
+    }
+    let changed = with_app_data(state, |d| record_deletions_in(d, targets))?;
+    if changed {
+        crate::persist_vault_locked(state)?;
+    }
+    Ok(())
+}
+
 fn author_valid_delete_targets(p: &CachedPost) -> Vec<String> {
     p.refs
         .iter()
@@ -3891,11 +4500,17 @@ pub(crate) fn process_claims(state: &AppState) -> bool {
     // 待ち行列から外すもの(確かめた・無視してよい・置き換えられた・試行の上限に達した)。
     let mut done: Vec<Claim> = Vec::new();
     let mut expired_dm_tags: Vec<String> = Vec::new();
+    let mut followers_changed = false;
     for (claim, earlier) in &batch {
         match process_claim(&ctx, &mut conns, claim, !earlier.is_empty()) {
             outcome @ (ClaimOutcome::Applied | ClaimOutcome::Ignored) => {
                 // 反映したフォロー・解除だけが、同じアカウントの前のものを置き換える(確かめずに
                 // 無視したもので前の本物を押し出させない)。
+                if outcome == ClaimOutcome::Applied
+                    && matches!(claim, Claim::Follow(..) | Claim::Unfollow(..))
+                {
+                    followers_changed = true;
+                }
                 let superseded: &[Claim] =
                     if outcome == ClaimOutcome::Applied && claim_follow_account(claim).is_some() {
                         earlier
@@ -3960,43 +4575,51 @@ pub(crate) fn process_claims(state: &AppState) -> bool {
         return false;
     }
     // 外す分を待ち行列から外し、反映した内容と一緒に永続化する。
-    let Ok(_persist) = state.persist_lock.lock() else {
-        return false;
-    };
-    if !ctx.same_session() {
-        return false; // 途中でアカウントが切り替わった(別アカウントの Vault に混ぜない)
-    }
-    let mut changed = !done.is_empty();
-    let mut read_advanced = false;
-    if let Ok((advanced, unverified_changed)) = with_app_data(state, |d| {
-        d.pending_claims.retain(|c| !done.contains(c));
-        // dm_open=false で一時保管したまま検証上限に達した未確認 DM は破棄する。
-        if !d.dm_open && !expired_dm_tags.is_empty() {
-            d.messages
-                .retain(|m| !expired_dm_tags.contains(&m.peer_hex));
+    let read_advanced = {
+        let Ok(_persist) = state.persist_lock.lock() else {
+            return false;
+        };
+        if !ctx.same_session() {
+            return false; // 途中でアカウントが切り替わった(別アカウントの Vault に混ぜない)
         }
-        let before = d.unverified_dm_reads.len();
-        let advanced = apply_verified_pending_dm_reads(d);
-        let pending_senders: Vec<(String, String)> = d
-            .pending_claims
-            .iter()
-            .filter_map(|c| match c {
-                Claim::DmSender(a, vk) => Some((a.clone(), vk.clone())),
-                _ => None,
-            })
-            .collect();
-        d.unverified_dm_reads.retain(|p| {
-            pending_senders
+        let mut changed = !done.is_empty();
+        let mut read_advanced = false;
+        if let Ok((advanced, unverified_changed)) = with_app_data(state, |d| {
+            d.pending_claims.retain(|c| !done.contains(c));
+            // dm_open=false で一時保管したまま検証上限に達した未確認 DM は破棄する。
+            if !d.dm_open && !expired_dm_tags.is_empty() {
+                d.messages
+                    .retain(|m| !expired_dm_tags.contains(&m.peer_hex));
+            }
+            let before = d.unverified_dm_reads.len();
+            let advanced = apply_verified_pending_dm_reads(d);
+            let pending_senders: Vec<(String, String)> = d
+                .pending_claims
                 .iter()
-                .any(|(a, vk)| *a == p.account_hex && unknown_tag_matches_vk(&p.tag, vk))
-        });
-        (advanced, before != d.unverified_dm_reads.len())
-    }) {
-        read_advanced = advanced;
-        changed |= unverified_changed;
-    }
-    if changed {
-        let _ = crate::persist_vault_locked(state);
+                .filter_map(|c| match c {
+                    Claim::DmSender(a, vk) => Some((a.clone(), vk.clone())),
+                    _ => None,
+                })
+                .collect();
+            d.unverified_dm_reads.retain(|p| {
+                pending_senders
+                    .iter()
+                    .any(|(a, vk)| *a == p.account_hex && unknown_tag_matches_vk(&p.tag, vk))
+            });
+            (advanced, before != d.unverified_dm_reads.len())
+        }) {
+            read_advanced = advanced;
+            changed |= unverified_changed;
+        }
+        if changed {
+            let _ = crate::persist_vault_locked(state);
+        }
+        read_advanced
+    };
+    if followers_changed && ctx.same_session() {
+        // フォロワー一覧が変わった。公開設定がオンならプロフィール拡張も出し直す
+        // (これをしないと、新しいフォロワーや解除が次の定期再公開まで反映されない)。
+        extras::spawn_refresh_follows_if_published(state, None);
     }
     read_advanced
 }
@@ -4429,6 +5052,7 @@ pub fn remove_contact(
     let (changed, was_following) = remove_contact_core(&state, &hex, gen)?;
     if changed && was_following {
         notify_unfollow_in_background(&app, gen, &hex);
+        extras::spawn_refresh_follows_if_published(&state, Some(&app));
     }
     Ok(())
 }
@@ -5680,6 +6304,46 @@ mod tests {
             ),
         ];
         assert_eq!(sanitize_refs(&refs).len(), 2);
+    }
+
+    #[test]
+    fn sanitize_refs_keeps_alt_text_case_and_rejects_malformed() {
+        let refs = vec![
+            "alt:0:Hello World".to_string(),
+            "alt:0:Hello World".to_string(),
+            "alt:4:too high index".to_string(),
+            "alt:1:".to_string(),
+            "alt:x:bad index".to_string(),
+            format!("alt:2:{}", "a".repeat(MAX_ALT_CHARS + 1)),
+        ];
+        assert_eq!(
+            sanitize_refs(&refs),
+            vec!["alt:0:Hello World".to_string()]
+        );
+        // 多バイト文字 200 個でも参照全体が MAX_REF_LEN に収まるよう切り詰める。
+        let long = build_alt_ref(1, &"あ".repeat(MAX_ALT_CHARS)).unwrap();
+        assert!(long.len() <= MAX_REF_LEN);
+        assert!(valid_ref(&long));
+        assert_eq!(build_alt_ref(2, "  Alt Text  ").as_deref(), Some("alt:2:Alt Text"));
+        assert_eq!(sanitize_cw(Some(&"注".repeat(MAX_ALT_CHARS * 2))).unwrap().chars().count(), crate::engine::MAX_MOD_CW_CHARS);
+        assert_eq!(sanitize_cw(Some("   ")), None);
+    }
+
+    #[test]
+    fn duplicate_reply_refs_count_once() {
+        let me = "11".repeat(32);
+        let a = "22".repeat(32);
+        let target = post_key_str(&me, &"dd".repeat(16), 1, &"ee".repeat(32));
+        let mut d = AppData::new();
+        d.timeline = vec![post(
+            "r1",
+            &a,
+            "重複した返信参照",
+            10,
+            vec![format!("re:{target}"), format!("re:{target}")],
+        )];
+        let agg = aggregate(&d, &me);
+        assert_eq!(agg.replies.get(&identity_of_post_key(&target)), Some(&1));
     }
 
     #[test]

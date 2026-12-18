@@ -66,3 +66,22 @@ else
   fi
   exit 1
 fi
+
+echo "== 6. 署名済みノードの自動更新(systemd timer・既定で有効)"
+# 明示的に無効化されている(masked / disable 済み)場合はその意図を尊重する。
+# ユニットを入れる前の状態を先に読む(未導入なら not-found/空 → 既定で有効化)。
+AUTO_UPDATE_PREV_STATE="$(systemctl is-enabled kamelio-node-update.timer 2>/dev/null || true)"
+if [[ "$AUTO_UPDATE_PREV_STATE" == "masked" ]]; then
+  echo "自動更新タイマーは masked のため変更しません"
+else
+  sudo install -m 0755 "$REPO_DIR/deploy/update-node-bin.sh" /usr/local/bin/kamelio-node-update
+  sudo install -m 0644 "$REPO_DIR/deploy/kamelio-node-update.service" /etc/systemd/system/kamelio-node-update.service
+  sudo install -m 0644 "$REPO_DIR/deploy/kamelio-node-update.timer" /etc/systemd/system/kamelio-node-update.timer
+  sudo systemctl daemon-reload
+  if [[ "$AUTO_UPDATE_PREV_STATE" == "disabled" ]]; then
+    echo "自動更新は無効に設定されているため、そのままにします(${AUTO_UPDATE_PREV_STATE})"
+  else
+    sudo systemctl enable --now kamelio-node-update.timer
+    echo "自動更新を有効にしました(6 時間ごと。無効にするには sudo systemctl disable --now kamelio-node-update.timer)"
+  fi
+fi

@@ -478,7 +478,10 @@ fn e2e_social_media_groups_and_device_link() {
     social::publish_post_core(
         &a.state,
         "はじめての投稿",
-        vec![format!("{}{r}", social::REF_ATT)],
+        vec![
+            format!("{}{r}", social::REF_ATT),
+            format!("{}0:夕焼けの海", social::REF_ALT),
+        ],
     )
     .unwrap();
     let tl = fetch_timeline_core(&b.state).unwrap();
@@ -489,6 +492,7 @@ fn e2e_social_media_groups_and_device_link() {
         .clone();
     assert_eq!(p.body, "はじめての投稿");
     assert_eq!(p.atts, vec![r.clone()]);
+    assert_eq!(p.alt_texts, vec!["夕焼けの海".to_string()]);
     assert_eq!(p.author_name, "Alice");
     let url = media::get_media_core(&b.state, r.clone()).unwrap();
     let (head, body) = url.split_once(',').unwrap();
@@ -3668,6 +3672,39 @@ fn withdraw_vote_after_many_revotes_removes_everything() {
     assert!(extras::withdraw_vote_core(&a.state, &key).is_err());
 }
 
+/// タイムラインのキャッシュから古い投票の投稿が押し出され、操作の記録も最新 4 件しか
+/// 残っていなくても、取り消しはノードに残る自分の過去投稿から古い票を探して全部消す。
+#[test]
+fn withdraw_vote_recovers_old_votes_evicted_from_timeline_cache() {
+    let node = start_node();
+    let a = device("voteevict", &node);
+    let _ = create_account(&a, &node, "VoteEvict");
+    let poll = kamelio_core::objects::Poll {
+        options: vec!["甲".into(), "乙".into(), "丙".into()],
+        end: now() + 86400,
+        multi: false,
+    };
+    let post = social::publish_poll_post_core(&a.state, "押し出された票のテスト", poll).unwrap();
+    let key = social::cached_key(&post);
+    for choice in [0u32, 1, 2, 0, 1, 2] {
+        social::vote_post_core(&a.state, key.clone(), vec![choice]).unwrap();
+    }
+    // 投票の投稿をローカルのタイムラインから消す(操作の記録は最新 4 件だけ残る)。
+    a.state
+        .app_data
+        .lock()
+        .unwrap()
+        .timeline
+        .retain(|p| !p.refs.iter().any(|r| r.starts_with(social::REF_VOTE)));
+    extras::withdraw_vote_core(&a.state, &key).unwrap();
+    // ノードから同期し直しても、古い票が残っていない。
+    let tl = fetch_timeline_core(&a.state).unwrap();
+    let seen = tl.iter().find(|p| p.key == key).expect("投票つき投稿");
+    let poll = seen.poll.as_ref().unwrap();
+    assert!(poll.my_votes.is_empty(), "古い票も全部取り消される");
+    assert_eq!(poll.total, 0);
+}
+
 /// 削除の通知が投票の通知より先に処理されても、対象が未知のうちは捨てずに
 /// 試し直し、投票が届いたあとで取消しが効く(通知の届く順序は決まっていない)。
 #[test]
@@ -4182,6 +4219,109 @@ fn e2e_publish_follows_survives_other_device_republish() {
     assert_eq!(fr[0].account, b_hex);
 }
 
+/// フォロー・フォロー解除・フォロワーの変化がプロフィール拡張へ反映され、
+/// 閲覧者が連絡先でない相手の名前もプロフィールから解決して表示できること。
+#[test]
+fn e2e_follow_lists_refresh_and_resolve_names() {
+    let node = start_node();
+    let alice = device("fr-alice", &node);
+    let bob = device("fr-bob", &node);
+    let viewer = device("fr-viewer", &node);
+    let a_hex = create_account(&alice, &node, "Alice");
+    let b_hex = create_account(&bob, &node, "Bob");
+    let _v_hex = create_account(&viewer, &node, "Viewer");
+
+    // フォローすると公開中のプロフィール拡張が更新され、相手の名前も解決される。
+    add_contact_core(&alice.state, &b_hex).unwrap();
+    extras::spawn_refresh_follows_if_published(&alice.state, None);
+    assert!(!alice.state.app_data.lock().unwrap().profile_ext_dirty);
+    let u = social::fetch_user_core(&viewer.state, a_hex.clone()).unwrap();
+    let f = u.public_following.as_ref().expect("following published");
+    assert_eq!(f.len(), 1);
+    assert_eq!(f[0].account, b_hex);
+    assert_eq!(f[0].name, "Bob", "連絡先でない相手の名前も表示名で出す");
+
+    // フォロー解除で一覧から消える。
+    let gen = gen_of(&alice.state);
+    assert!(social::unfollow_account_core(&alice.state, &b_hex, gen).unwrap());
+    extras::spawn_refresh_follows_if_published(&alice.state, None);
+    let u = social::fetch_user_core(&viewer.state, a_hex.clone()).unwrap();
+    assert!(u.public_following.as_ref().unwrap().is_empty());
+
+    // フォロー通知を確かめるとフォロワー一覧も再公開される。
+    add_contact_core(&bob.state, &a_hex).unwrap();
+    social::send_follow_notice(
+        &bob.state,
+        gen_of(&bob.state),
+        &hex_to_account(&a_hex).unwrap(),
+    )
+    .unwrap();
+    poll_messages_core(&alice.state).unwrap();
+    assert_eq!(alice.state.app_data.lock().unwrap().followers.len(), 1);
+    let u = social::fetch_user_core(&viewer.state, a_hex.clone()).unwrap();
+    let fr = u.public_followers.as_ref().expect("followers published");
+    assert_eq!(fr.len(), 1);
+    assert_eq!(fr[0].account, b_hex);
+    assert_eq!(fr[0].name, "Bob");
+
+    // 解除の通知でフォロワー一覧からも消える。
+    social::send_unfollow_notice(
+        &bob.state,
+        gen_of(&bob.state),
+        &hex_to_account(&a_hex).unwrap(),
+    )
+    .unwrap();
+    poll_messages_core(&alice.state).unwrap();
+    assert!(alice.state.app_data.lock().unwrap().followers.is_empty());
+    let u = social::fetch_user_core(&viewer.state, a_hex).unwrap();
+    assert!(u.public_followers.as_ref().unwrap().is_empty());
+}
+
+/// 再公開の印(profile_ext_dirty)が残っていれば、識別情報の再公開周期を待たずに
+/// 自動再公開の処理がプロフィール拡張を出し直すこと。
+#[test]
+fn e2e_profile_ext_dirty_is_retried_by_republish() {
+    let node = start_node();
+    let alice = device("dirty-alice", &node);
+    let bob = device("dirty-bob", &node);
+    let viewer = device("dirty-viewer", &node);
+    let a_hex = create_account(&alice, &node, "Alice");
+    let b_hex = create_account(&bob, &node, "Bob");
+    let _v_hex = create_account(&viewer, &node, "Viewer");
+
+    add_contact_core(&alice.state, &b_hex).unwrap();
+    // 直近の公開が失敗した等で、印だけが残っている状態を再現する。
+    alice.state.app_data.lock().unwrap().profile_ext_dirty = true;
+    run_republish(&alice.state);
+    assert!(!alice.state.app_data.lock().unwrap().profile_ext_dirty);
+    let u = social::fetch_user_core(&viewer.state, a_hex).unwrap();
+    let f = u.public_following.expect("dirty flag triggers publish");
+    assert_eq!(f.len(), 1);
+    assert_eq!(f[0].account, b_hex);
+}
+
+/// ノードからプロフィール拡張を取得できない自分のプロフィールでは、手元の
+/// フォロー一覧を表示する(ヘッダー・固定投稿と同じフォールバック)。
+#[test]
+fn e2e_self_profile_falls_back_to_local_follow_lists() {
+    let node = start_node();
+    let alice = device("fb-alice", &node);
+    let bob = device("fb-bob", &node);
+    let a_hex = create_account(&alice, &node, "Alice");
+    let b_hex = create_account(&bob, &node, "Bob");
+    add_contact_core(&alice.state, &b_hex).unwrap();
+    {
+        let mut d = alice.state.app_data.lock().unwrap();
+        d.nodes.clear();
+        d.discovered_nodes.clear();
+    }
+    let u = social::fetch_user_core(&alice.state, a_hex).unwrap();
+    let f = u.public_following.expect("local fallback");
+    assert_eq!(f.len(), 1);
+    assert_eq!(f[0].account, b_hex);
+    assert_eq!(f[0].name, "Bob");
+}
+
 #[test]
 fn e2e_pdq_mod_list_subscription_and_policy_persistence() {
     let node = start_node();
@@ -4350,6 +4490,128 @@ fn e2e_following_timeline_continues_across_rounds() {
     );
 }
 
+/// 自分のプロフィールはローカルのタイムラインキャッシュから押し出された古い投稿も
+/// ノードから取得して表示する(古い投稿がプロフィールから消える不具合の回帰テスト)。
+#[test]
+fn e2e_my_posts_recovers_old_posts_missing_from_local_timeline() {
+    let node = start_node();
+    let a = device("pa", &node);
+    let a_hex = create_account(&a, &node, "Alice");
+    let old = social::publish_post_core(&a.state, "古い投稿", Vec::new()).unwrap();
+    let old_key = social::cached_key(&old);
+    social::publish_post_core(&a.state, "新しい投稿", Vec::new()).unwrap();
+
+    // ローカルのタイムラインキャッシュから古い自分の投稿が押し出された状態を再現する。
+    a.state
+        .app_data
+        .lock()
+        .unwrap()
+        .timeline
+        .retain(|p| p.author_hex != a_hex || p.body == "新しい投稿");
+    assert!(!a
+        .state
+        .app_data
+        .lock()
+        .unwrap()
+        .timeline
+        .iter()
+        .any(|p| p.body == "古い投稿"));
+
+    let posts = social::my_posts_core(&a.state).unwrap();
+    assert!(
+        posts.iter().any(|p| p.key == old_key && p.body == "古い投稿"),
+        "古い投稿がノードから取得される: {:?}",
+        posts.iter().map(|p| p.body.as_str()).collect::<Vec<_>>()
+    );
+    assert!(posts.iter().any(|p| p.body == "新しい投稿"));
+}
+
+/// ユーザーページは最新のキーが反応だけの投稿(いいね・取り消しなど)でも、
+/// その下にある通常の投稿を表示する(反応だけを数えて打ち切らない)。
+#[test]
+fn e2e_user_page_skips_reaction_posts_when_listing() {
+    let node = start_node();
+    let a = device("up-a", &node);
+    let b = device("up-b", &node);
+    let a_hex = create_account(&a, &node, "Alice");
+    let _b_hex = create_account(&b, &node, "Bob");
+    let post = social::publish_post_core(&a.state, "プロフィールに見える投稿", Vec::new()).unwrap();
+    let post_key = social::cached_key(&post);
+    // A の最新キーを反応だけの投稿で埋める(旧実装は最新 20 件を反応だけで数え、
+    // 投稿を取らないまま打ち切っていた)。自分の投稿への反応にして通知の送信を避ける。
+    for i in 0..21 {
+        let action = if i % 2 == 0 { "like" } else { "unlike" };
+        social::react_post_core(&a.state, post_key.clone(), action.into()).unwrap();
+    }
+    let view = social::fetch_user_core(&b.state, a_hex.clone()).unwrap();
+    assert!(
+        view.posts
+            .iter()
+            .any(|p| p.key == post_key && p.body == "プロフィールに見える投稿"),
+        "反応だけの投稿が最新でも通常の投稿が見える: {:?}",
+        view.posts.iter().map(|p| p.body.as_str()).collect::<Vec<_>>()
+    );
+}
+
+/// ユーザーページで確かめた著者の削除は記録され、キャッシュ済みの元の投稿も
+/// 個別取得で表示されない。
+#[test]
+fn e2e_user_page_records_deletion_for_cached_posts() {
+    let node = start_node();
+    let a = device("ud-a", &node);
+    let b = device("ud-b", &node);
+    let a_hex = create_account(&a, &node, "Alice");
+    let _b_hex = create_account(&b, &node, "Bob");
+    let post = social::publish_post_core(&a.state, "あとで消す投稿", Vec::new()).unwrap();
+    let key = social::cached_key(&post);
+    let before = social::fetch_user_core(&b.state, a_hex.clone()).unwrap();
+    assert!(before.posts.iter().any(|p| p.key == key));
+    // Bob のキャッシュに元の投稿がある状態で Alice が削除する。
+    extras::delete_post_core(&a.state, key.clone()).unwrap();
+    let after = social::fetch_user_core(&b.state, a_hex.clone()).unwrap();
+    assert!(!after.posts.iter().any(|p| p.key == key));
+    assert!(
+        social::get_post_core(&b.state, key.clone()).unwrap().is_none(),
+        "キャッシュ済みでも削除を記録して出さない"
+    );
+}
+
+/// 削除された投稿は、いいね一覧・ブックマーク一覧にも表示しない。
+#[test]
+fn e2e_deleted_post_hidden_from_likes_and_bookmarks() {
+    let node = start_node();
+    let a = device("lb-a", &node);
+    let b = device("lb-b", &node);
+    let a_hex = create_account(&a, &node, "Alice");
+    let _b_hex = create_account(&b, &node, "Bob");
+    add_contact_core(&b.state, &a_hex).unwrap();
+    let post = social::publish_post_core(&a.state, "いいねとブックマークの対象", Vec::new()).unwrap();
+    let key = social::cached_key(&post);
+    let tl = fetch_timeline_core(&b.state).unwrap();
+    assert!(tl.iter().any(|p| p.key == key));
+    social::react_post_core(&b.state, key.clone(), "like".into()).unwrap();
+    assert!(social::toggle_bookmark_core(&b.state, key.clone()).unwrap());
+    assert!(social::liked_posts_core(&b.state)
+        .unwrap()
+        .iter()
+        .any(|p| p.key == key));
+    assert!(social::list_bookmarks_core(&b.state)
+        .unwrap()
+        .iter()
+        .any(|p| p.key == key));
+    // Alice が削除し、Bob が同期で受け取る。
+    extras::delete_post_core(&a.state, key.clone()).unwrap();
+    let _ = fetch_timeline_core(&b.state).unwrap();
+    assert!(
+        social::liked_posts_core(&b.state).unwrap().is_empty(),
+        "削除された投稿はいいね一覧に出さない"
+    );
+    assert!(
+        social::list_bookmarks_core(&b.state).unwrap().is_empty(),
+        "削除された投稿はブックマーク一覧に出さない"
+    );
+}
+
 /// 著者が投稿を消してから新しく投稿しても、フォロワーのタイムラインは進み続ける。
 /// 削除の印は恒久な欠落で配布途中ではない — 新しい投稿でリベースを待つと、
 /// 削除のたびに取り込みが止まりタイムラインが更新されなくなる(実ノードで再現した不具合)。
@@ -4406,7 +4668,7 @@ fn e2e_following_timeline_continues_after_author_deletes_posts() {
 /// 正直なノードに残る本物が勝って検閲にならないことのリグレッション。
 #[test]
 fn e2e_forged_tombstone_does_not_censor_genuine_posts() {
-    let node1 = start_node();
+    let (node1, node1_handle) = start_node_with_handle();
     let node2 = start_node();
     // Alice は node2(正直)だけに投稿を配る。Bob は node1(占拠された)を先に当たる。
     let a = device("da", &node2);
@@ -4421,22 +4683,28 @@ fn e2e_forged_tombstone_does_not_censor_genuine_posts() {
 
     // 攻撃者が node1 の投稿キー位置を偽の印で先に占拠する(版は 1 — 本物の投稿も
     // 版 1 で不変なので、先に置かれると版の床で本物が拒否される位置取り)。
+    // 現在のノードは版 1 の印を拒否する(node.rs の単体テスト)が、更新前のノードは
+    // 受け付けていたため、旧ノードを直接模擬してクライアント側の耐性を確かめる。
     let (acc, dev_id) = with_client(&a.state, |c| {
         Ok((c.account().account_id(), c.account().device().device_id()))
     })
     .unwrap();
     let expires = now() + 30 * 24 * 3600;
-    let mut conn = kamelio_net::NodeClient::connect(&node1).unwrap();
-    for pos in 0u64..8 {
-        let key = kamelio_client::social::post_key(&acc, &dev_id, pos);
-        conn.put_object(
-            kamelio_net::protocol::objkind::POST,
-            &key,
-            1,
-            extras::DELETED_MARKER,
-            expires,
-        )
-        .unwrap();
+    {
+        let mut n = node1_handle.lock().unwrap();
+        for pos in 0u64..8 {
+            let key = kamelio_client::social::post_key(&acc, &dev_id, pos);
+            n.objects
+                .put(
+                    kamelio_net::protocol::objkind::POST,
+                    &key,
+                    1,
+                    extras::DELETED_MARKER.to_vec(),
+                    expires,
+                    now(),
+                )
+                .unwrap();
+        }
     }
 
     // Alice の投稿は node2 にだけ載る(node1 は占拠で本物を置けない)。
@@ -5351,4 +5619,78 @@ fn e2e_vault_backup_export_import_roundtrip() {
         Zeroizing::new(PASSWORD.into()),
     );
     assert_eq!(again.unwrap_err(), "account exists");
+}
+
+/// メンバーのシード配布を名簿更新と取り違えない(配布の再送ループ回帰)。
+#[test]
+fn e2e_member_seed_distribution_does_not_restart_own_seed_distribution() {
+    let node = start_node();
+    let a = device("seedstorma", &node);
+    let b = device("seedstormb", &node);
+    let _a_hex = create_account(&a, &node, "SeedStormA");
+    let b_hex = create_account(&b, &node, "SeedStormB");
+    let (_gid, ghex) = accepted_group(&a, &b, &b_hex);
+    // accepted_group の最後で A は B のシード配布を受理している。
+    // これは名簿更新ではないので、A の再配布保留が立ってはいけない。
+    let a_pending = a
+        .state
+        .app_data
+        .lock()
+        .unwrap()
+        .pending_seed_groups
+        .iter()
+        .filter(|p| p.group_hex == ghex)
+        .count();
+    assert_eq!(
+        a_pending, 0,
+        "member seed distribution must not be treated as a roster update"
+    );
+    let r = poll_messages_core(&a.state).unwrap();
+    assert_eq!(r.received, 0, "A must not send another seed distribution");
+}
+
+/// 受信した本文が上限を超える DM は復号しても記録しない(保存領域の枯渇防止)。
+#[test]
+fn e2e_oversized_dm_body_is_dropped() {
+    let node = start_node();
+    let a = device("bigbodya", &node);
+    let b = device("bigbodyb", &node);
+    let _a_hex = create_account(&a, &node, "BigBodyA");
+    let b_hex = create_account(&b, &node, "BigBodyB");
+    add_contact_core(&a.state, &b_hex).unwrap();
+    let own = own_node_addrs(&a.state);
+    let nodes = a
+        .state
+        .app_data
+        .lock()
+        .map(|d| effective_nodes(&d, &own))
+        .unwrap();
+    let route = NetRoute::capture(&a.state).unwrap();
+    let account = hex_to_account(&b_hex).unwrap();
+    let jobs = discover_peer_devices(&a.state, &nodes, &account, now(), route).unwrap();
+    assert!(!jobs.is_empty());
+    let now_t = now();
+    let big = "x".repeat(MAX_MESSAGE_BYTES + 1);
+    let mut delivered = 0usize;
+    for job in &jobs {
+        let blob = with_client(&a.state, |c| {
+            let meta = social::AppMeta {
+                sacct: Some(hex_encode(&c.account().account_id())),
+                ..Default::default()
+            }
+            .encode();
+            c.send_text_with_app(&job.peer, &big, meta, now_t)
+                .map_err(|_| "send failed".to_string())
+        })
+        .unwrap();
+        delivered += deposit_to_dests(&a.state, &job.dests, &blob, now_t + 3600, route);
+    }
+    assert!(delivered > 0, "big DM must reach the node");
+    let r = poll_messages_core(&b.state).unwrap();
+    assert_eq!(r.received, 0, "oversized body must be dropped");
+    assert!(
+        messages(&b).is_empty(),
+        "oversized body must not be stored: {:?}",
+        messages(&b).iter().map(|m| m.body.len()).collect::<Vec<_>>()
+    );
 }

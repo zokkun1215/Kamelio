@@ -170,7 +170,7 @@ export function ComposeModal() {
     !pollEnabled ||
     (pollOptions.length >= 2 &&
       pollOptions.length <= 4 &&
-      pollOptions.every((o) => o.trim().length > 0 && countGraphemes(o.trim()) <= 50) &&
+      pollOptions.every((o) => o.trim().length > 0 && [...o.trim()].length <= 50) &&
       new Set(pollOptions.map((o) => o.trim())).size === pollOptions.length);
   const hasDraft = parts.some((t) => t.trim().length > 0) || media.length > 0 || (pollEnabled && pollOptions.some((o) => o.trim().length > 0));
   const canPost =
@@ -508,7 +508,7 @@ export function ComposeModal() {
                       <div style={{ display: "grid", gap: 4 }}>
                         <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12, color: "var(--text-secondary)" }}>
                           <span>画像 {editingAlt + 1} の説明 (ALT)</span>
-                          <span>{(mediaAlts[editingAlt] ?? "").length} / 200</span>
+                          <span>{[...(mediaAlts[editingAlt] ?? "")].length} / 200</span>
                         </div>
                         <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
                           <input
@@ -517,7 +517,7 @@ export function ComposeModal() {
                             value={mediaAlts[editingAlt] ?? ""}
                             disabled={!!posting}
                             onChange={(e) => {
-                              const val = e.target.value.slice(0, 200);
+                              const val = Array.from(e.target.value).slice(0, 200).join("");
                               setMediaAlts((xs) => xs.map((v, k) => (k === editingAlt ? val : v)));
                             }}
                             onKeyDown={(e) => {

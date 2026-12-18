@@ -544,3 +544,48 @@ fn unassociated_invites_cannot_exhaust_regular_slots_or_spoof_creator_quota() {
         GroupEvent::Invited { .. }
     ));
 }
+
+/// チェーンシードの配布だけを受理した場合を名簿更新(RosterUpdated)と区別する。
+/// 混同すると受信側が自分のシード配布を最初からやり直し、配布の再送が止まらなくなる。
+#[test]
+fn member_seed_distribution_emits_seed_installed_not_roster_updated() {
+    let alice = Account::create(1000).unwrap().account;
+    let carol = Account::create(1000).unwrap().account;
+    let mut bob = fresh_client();
+    let mut alice_gs = GroupSession::create(
+        alice.account_id(),
+        alice.device().device_id(),
+        &alice.device().verifying_key().to_bytes(),
+    );
+    alice_gs.add_member(client_entry(&bob)).unwrap();
+    let gid = alice_gs.group_id;
+    let invite = alice_gs
+        .distribution_for_self()
+        .encode_signed(alice.device().signing_key())
+        .unwrap();
+    let ev = bob.handle_group_control(&invite, &alice.account_id(), &alice.device().verifying_key());
+    assert!(matches!(ev, GroupEvent::Invited { group_id, .. } if group_id == gid), "{ev:?}");
+
+    // 同じエポックのシード配布(重複配送も含む)は名簿を変えない。
+    let seed = alice_gs
+        .distribution_for_self()
+        .encode_signed(alice.device().signing_key())
+        .unwrap();
+    let ev = bob.handle_group_control(&seed, &alice.account_id(), &alice.device().verifying_key());
+    assert!(
+        matches!(ev, GroupEvent::SeedInstalled { group_id, .. } if group_id == gid),
+        "seed-only distribution must not be reported as a roster update: {ev:?}"
+    );
+
+    // エポックを進める名簿更新だけが RosterUpdated になる。
+    alice_gs.add_member(entry_of(&carol)).unwrap();
+    let roster = alice_gs
+        .roster_update_distribution()
+        .encode_signed(alice.device().signing_key())
+        .unwrap();
+    let ev = bob.handle_group_control(&roster, &alice.account_id(), &alice.device().verifying_key());
+    assert!(
+        matches!(ev, GroupEvent::RosterUpdated { group_id, .. } if group_id == gid),
+        "epoch-advancing roster update must be reported as RosterUpdated: {ev:?}"
+    );
+}

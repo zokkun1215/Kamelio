@@ -362,7 +362,7 @@ pub(crate) fn sync_round(
                     key_seq: key,
                     device_sequence: p.device_sequence,
                     refs: social::sanitize_refs(&p.attachment_refs),
-                    cw: p.cw.clone(),
+                    cw: social::sanitize_cw(p.cw.as_deref()),
                     poll: p.poll.clone(),
                     poll_known: true,
                 });
@@ -1070,8 +1070,15 @@ fn prefetch_listings(
                     }
                     // ちょうど上限件数返ったものは続きがあるかもしれない
                     // (ページの上限までは開始キーを進めて取り直す)。
-                    if keys.len() >= MAX_MULTI_PER_PREFIX && pages + 1 < dq.max_pages {
-                        if let Some(last) = last_raw {
+                    // start は inclusive なので、次のページは最後のキーの直後(末尾に 0x00)から。
+                    // マルチ列挙は 1 ページ 64 件なので、単発列挙(512 件)と同じキー数を
+                    // 覆うようページ上限を換算する。
+                    let max_pages = dq
+                        .max_pages
+                        .saturating_mul(LIST_PAGE / MAX_MULTI_PER_PREFIX);
+                    if keys.len() >= MAX_MULTI_PER_PREFIX && pages + 1 < max_pages {
+                        if let Some(mut last) = last_raw {
+                            last.push(0);
                             next.push((*idx, last, pages + 1));
                         }
                     }
@@ -1124,6 +1131,7 @@ fn prefetch_listings(
                         break;
                     }
                     start_key = last_raw;
+                    start_key.push(0);
                 }
             }
         }

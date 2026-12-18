@@ -25,8 +25,31 @@ sudo bash deploy/update-node-bin.sh --check  # 更新があるか確認するだ
 - `kamelio-node --verify-minisig` が内蔵の公式公開鍵で `kamelio-node-SHA256SUMS.txt.minisig` を検証し、さらに `sha256sum` でバイナリの改ざんが無いことを確かめます。
 - 署名が無い・不正な場合は即座に中止し、入れ替え後にサービスが起動しなかった場合は自動で `.prev` へロールバックします。
 
-### 定期自動更新（systemd timer・任意）
-プロトコル更新時に放置で追従させたい場合は、6 時間ごと（最大 30 分のランダム遅延付き）に自動確認・更新するタイマーを有効にできます：
+### 定期自動更新（systemd timer・既定で有効）
+署名済みリリースを 6 時間ごと（最大 30 分のランダム遅延付き）に自動確認・更新するタイマーは、
+`deploy/setup-ubuntu.sh` および `deploy/update-node.sh` が**既定でオン**にします。
+更新できるのは GitHub Releases の署名済みビルド済みバイナリで、バージョンが現在より新しい場合だけです
+（ソースビルドの版や開発版を古いリリースでダウングレードしません）。
+
+無効にするには次のコマンドを実行します。以降の `deploy/update-node.sh` でも無効のまま維持されます。
+
+```sh
+sudo systemctl disable --now kamelio-node-update.timer
+```
+
+再有効化するには:
+
+```sh
+sudo systemctl enable --now kamelio-node-update.timer
+```
+
+初期セットアップ時から無効にしたい場合は、環境変数 `KAMELIO_NODE_AUTO_UPDATE=0` を付けて実行します。
+
+```sh
+sudo KAMELIO_NODE_AUTO_UPDATE=0 bash deploy/setup-ubuntu.sh 203.0.113.10
+```
+
+既存のサーバーに手動でユニットを導入する場合:
 
 ```sh
 sudo install -m755 deploy/update-node-bin.sh /usr/local/bin/kamelio-node-update
@@ -38,6 +61,7 @@ sudo systemctl enable --now kamelio-node-update.timer
 > **リリース担当者向け**: GitHub Actions で自動署名を有効にするには、リポジトリの Secrets に
 > `TAURI_SIGNING_PRIVATE_KEY`（`~/.kamelio/kamelio.updater.key` の中身）と
 > `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` を登録してください（デスクトップ自動更新と同じ鍵を使えます）。
+> 署名が無いリリースでは自動更新は検証で止まり、バイナリは入れ替わりません。
 
 ---
 

@@ -358,6 +358,57 @@ fn is_onion_addr(addr: &str) -> bool {
         .is_some_and(|(h, _)| h.to_ascii_lowercase().ends_with(".onion"))
 }
 
+fn is_public_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let o = ip.octets();
+    !(ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        || ip.is_documentation()
+        // 0.0.0.0/8(このネットワーク。Linux では 0/8 がループバックへ向かう)
+        || o[0] == 0
+        // 240.0.0.0/4(予約)
+        || o[0] >= 240
+        // 100.64.0.0/10(CGNAT)
+        || (o[0] == 100 && (o[1] & 0xc0) == 64)
+        // 192.0.0.0/24(IETF プロトコル割り当て)
+        || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+        // 198.18.0.0/15(ベンチマーク用)
+        || (o[0] == 198 && (o[1] & 0xfe) == 18)
+        // 192.88.99.0/24(廃止された 6to4 リレー)
+        || (o[0] == 192 && o[1] == 88 && o[2] == 99))
+}
+
+fn is_public_ipv6(ip: std::net::Ipv6Addr) -> bool {
+    let s = ip.segments();
+    !(ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        // ::/16(未指定・ループバック・IPv4 射影/互換 ::ffff:a.b.c.d を含む。
+        // IPv4 射影は IPv4 の非公開判定を迂回しうるので丸ごと拒否する)
+        || s[0] == 0
+        // fc00::/7(ULA)
+        || (s[0] & 0xfe00) == 0xfc00
+        // fe80::/10(リンクローカル)
+        || (s[0] & 0xffc0) == 0xfe80
+        // fec0::/10(旧サイトローカル)
+        || (s[0] & 0xffc0) == 0xfec0
+        // 100::/64(破棄専用)
+        || (s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0)
+        // 2001::/23(IETF プロトコル割り当て: Teredo・ORCHID・ベンチマーク等)
+        || (s[0] == 0x2001 && (s[1] & 0xfe00) == 0)
+        // 2001:db8::/32(ドキュメント)
+        || (s[0] == 0x2001 && s[1] == 0x0db8)
+        // 2002::/16(6to4。埋め込んだ IPv4 への中継に使われうる)
+        || s[0] == 0x2002
+        // 3fff::/20(ドキュメント、RFC 9637)
+        || (s[0] == 0x3fff && (s[1] & 0xf000) == 0)
+        // 64:ff9b::/96 と 64:ff9b:1::/48(NAT64。翻訳先が手元の IPv4 に届きうる)
+        || (s[0] == 0x0064 && s[1] == 0xff9b))
+}
+
 /// 自動発見(ピア交換)で受け取ったアドレスに接続してよいか。
 ///
 /// 第三者が教えたアドレスで、利用者やノードの手元のネットワーク(ループバック・
@@ -415,27 +466,8 @@ pub fn routable_discovered_addr(addr: &str) -> bool {
         return false;
     }
     match host.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V4(ip)) => {
-            !(ip.is_loopback()
-                || ip.is_private()
-                || ip.is_link_local()
-                || ip.is_unspecified()
-                || ip.is_broadcast()
-                || ip.is_multicast()
-                || ip.is_documentation()
-                || ip.octets()[0] == 100 && (ip.octets()[1] & 0xc0) == 64) // CGNAT 100.64/10
-        }
-        Ok(std::net::IpAddr::V6(ip)) => {
-            let seg0 = ip.segments()[0];
-            !(ip.is_loopback()
-                || ip.is_unspecified()
-                || ip.is_multicast()
-                || (seg0 & 0xfe00) == 0xfc00 // ULA fc00::/7
-                || (seg0 & 0xffc0) == 0xfe80 // link-local fe80::/10
-                || ip.to_ipv4_mapped().is_some_and(|v4| {
-                    v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified()
-                }))
-        }
+        Ok(std::net::IpAddr::V4(ip)) => is_public_ipv4(ip),
+        Ok(std::net::IpAddr::V6(ip)) => is_public_ipv6(ip),
         Err(_) => true, // ホスト名(.onion は先頭で拒否済み)
     }
 }
@@ -1234,10 +1266,20 @@ impl MailboxNode {
         // put が失敗したときに戻す保管中の版・期限(下の版の付け替えはジャーナルに残らないので、
         // 失敗したままメモリだけ変えておくと再起動の前後で食い違う)。
         let mut revert: Option<(u64, u64)> = None;
+        // 更新前のノードが置いた版 1 の印を、著者の削除を確かめて版 2 に正規化するときは
+        // `put_immutable` の「同じ内容なら版を変えない」近道を通さず版を上げる。
+        let mut force_version_put = false;
+        let mut force_expires = expires_at;
         // 版 0 の投稿は受け付けない(版 1 だけを扱う「みんなの投稿」・検索・反応の数から外れる。
         // 他人の投稿を同じ中身の版 0 で先に置かれると、著者の版 1 の put は同じ内容の再 put として
         // 期限の延長になり、版 0 のまま載らなくなる)。
         if is_post && version == 0 {
+            return Err(DeliveryError::ProofInvalid);
+        }
+        // 削除の印は版 2 以上でだけ置ける(クライアントは版 2 以上で送る)。版 1 で
+        // 印を先に置かれると、そのキーの正当な版 1 投稿が版の巻き戻しとして拒否され、
+        // 第三者が将来の投稿キーを塞げる(印の中身は投稿としてデコードできない)。
+        if is_post && object.as_slice() == DELETED_MARKER && version < DELETED_MARKER_VERSION {
             return Err(DeliveryError::ProofInvalid);
         }
         if is_post && version > 1 {
@@ -1254,13 +1296,18 @@ impl MailboxNode {
                 )
             });
             match stored {
-                // 既に保管中の印の再 put(期限の延長だけ)は確かめ直さない(再起動で削除の索引から
-                // 外れても、著者が印を延長できるように)。
-                Some((v, true, _)) => version = v,
+                // 既に保管中の正規の印(版 2 以上)の再 put(期限の延長だけ)は確かめ直さない
+                // (再起動で削除の索引から外れても、著者が印を延長できるように)。更新前の
+                // ノードが受け付けていた版 1 の印は正規のものとは限らない(誰でも置けた)ので、
+                // 著者の削除を確かめ直すまで延長させない。
+                Some((v, true, _)) if v >= DELETED_MARKER_VERSION => version = v,
                 _ => {
                     if !self.reactions.author_deleted(key) {
                         return Err(DeliveryError::ProofInvalid);
                     }
+                    let legacy_marker = stored.is_some_and(|(v, marker, _)| {
+                        marker && v < DELETED_MARKER_VERSION
+                    });
                     // 著者の削除を確かめた投稿は、保管中の版に関係なく印で置き換える(以前の
                     // `put_immutable` は同じ内容の無認証の再 put で版を上げていたので、版 2 では
                     // 置き換えられない投稿が残っている)。
@@ -1273,6 +1320,12 @@ impl MailboxNode {
                         Some((v, _, _)) => (v + 1).max(DELETED_MARKER_VERSION),
                         None => DELETED_MARKER_VERSION,
                     };
+                    if legacy_marker {
+                        force_version_put = true;
+                        if let Some((_, _, e)) = stored {
+                            force_expires = expires_at.max(e);
+                        }
+                    }
                 }
             }
         }
@@ -1292,10 +1345,14 @@ impl MailboxNode {
                 && !self.reactions.author_deleted(key)
                 && self.objects.stored(kind, key).is_some_and(|o| o.version != 1 && o.object == object)
                 && kamelio_core::objects::SignedObject::<kamelio_core::objects::PublicPost>::decode_envelope(&object).is_ok();
-            if let Err(e) = self
-                .objects
-                .put_immutable(kind, key, version, object, expires_at, now)
-            {
+            let put_result = if force_version_put {
+                self.objects
+                    .put(kind, key, version, object.clone(), force_expires, now)
+            } else {
+                self.objects
+                    .put_immutable(kind, key, version, object, expires_at, now)
+            };
+            if let Err(e) = put_result {
                 if let Some((v, exp)) = revert {
                     self.objects.restore_meta(kind, key, v, exp);
                 }
@@ -2277,11 +2334,25 @@ mod tests {
             "172.16.0.1:9393",
             "169.254.1.1:9393",
             "0.0.0.0:9393",
+            "0.1.2.3:9393",
+            "240.0.0.1:9393",
+            "255.255.255.255:9393",
+            "192.0.0.1:9393",
+            "198.18.0.1:9393",
+            "192.88.99.1:9393",
             "100.64.0.1:9393",
             "[::1]:9393",
             "[fe80::1]:9393",
             "[fd00::1]:9393",
+            "[fec0::1]:9393",
             "[::ffff:127.0.0.1]:9393",
+            "[::ffff:100.64.0.1]:9393",
+            "[::ffff:224.0.0.1]:9393",
+            "[::ffff:8.8.8.8]:9393",
+            "[2001:db8::1]:9393",
+            "[2002:7f00:1::]:9393",
+            "[64:ff9b::7f00:1]:9393",
+            "[100::1]:9393",
             "localhost:9393",
             "localhost.:9393",
             "printer.local:631",
@@ -2302,6 +2373,7 @@ mod tests {
             "8.8.8.8:9393",
             "node.example.com:9393",
             "[2001:4860::1]:9393",
+            "[2606:4700:4700::1111]:9393",
             "cafe.be:9393",
             "deadbeef.example:9393",
         ] {
@@ -2336,6 +2408,130 @@ mod tests {
             .list_peers()
             .iter()
             .any(|a| a.eq_ignore_ascii_case("abc.example:9393")));
+    }
+
+    #[test]
+    fn deleted_marker_cannot_be_placed_at_version_one() {
+        let mut node = MailboxNode::new();
+        let key = [7u8; 56];
+        // 版 1 の印は拒否し、正当な投稿のキーを塞がせない。
+        assert_eq!(
+            node.put_object(
+                4,
+                &key,
+                1,
+                DELETED_MARKER.to_vec(),
+                2000,
+                1000,
+                true,
+            ),
+            Err(DeliveryError::ProofInvalid)
+        );
+        node.put_object(4, &key, 1, b"post".to_vec(), 2000, 1000, true)
+            .unwrap();
+        assert_eq!(
+            node.objects.get(4, &key, 1000).unwrap().1,
+            b"post".to_vec()
+        );
+        // 著者の削除を確かめていない版 2 の印も拒否する。
+        assert_eq!(
+            node.put_object(
+                4,
+                &key,
+                2,
+                DELETED_MARKER.to_vec(),
+                2000,
+                1000,
+                true,
+            ),
+            Err(DeliveryError::ProofInvalid)
+        );
+        // 更新前のノードに置かれていた版 1 の印は、正規のものとは限らないので
+        // 著者の削除を確かめずに版 2 へ延長させない。
+        let legacy_key = [8u8; 56];
+        node.objects
+            .put(4, &legacy_key, 1, DELETED_MARKER.to_vec(), 2000, 1000)
+            .unwrap();
+        assert_eq!(
+            node.put_object(
+                4,
+                &legacy_key,
+                2,
+                DELETED_MARKER.to_vec(),
+                3000,
+                1000,
+                true,
+            ),
+            Err(DeliveryError::ProofInvalid)
+        );
+        // 正規の版 2 の印(著者の削除を確かめたもの)の再 put は期限だけ延長する。
+        let legit_key = [9u8; 56];
+        node.objects
+            .put(4, &legit_key, 2, DELETED_MARKER.to_vec(), 2000, 1000)
+            .unwrap();
+        node.put_object(
+            4,
+            &legit_key,
+            2,
+            DELETED_MARKER.to_vec(),
+            3000,
+            1000,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            node.objects.get(4, &legit_key, 1000).unwrap(),
+            (2, DELETED_MARKER.to_vec())
+        );
+        assert_eq!(
+            node.objects.stored(4, &legit_key).unwrap().expires_at,
+            3000
+        );
+        // 更新前のノードに置かれていた版 1 の印でも、著者の削除を確かめられれば
+        // 版 2 に正規化して受け付ける(版 1 のままでは「みんなの投稿」の版 1 判定や
+        // 再起動後の索引から外れない)。
+        let mut target_key = Vec::new();
+        target_key.extend_from_slice(&[5u8; 32]);
+        target_key.extend_from_slice(&[6u8; 16]);
+        target_key.extend_from_slice(&1u64.to_be_bytes());
+        let target_ref = format!("{}.{}.1.{}", "05".repeat(32), "06".repeat(16), "01".repeat(32));
+        let tomb_post = kamelio_core::objects::PublicPost {
+            post_id: [2u8; 32],
+            author_id: [5u8; 32],
+            device_id: [6u8; 16],
+            device_sequence: 5,
+            previous_hash: [0u8; 32],
+            created_at: 1000,
+            visibility: "public".into(),
+            content: String::new(),
+            attachment_refs: vec![format!("dl:{target_ref}")],
+            revision: 1,
+            cw: None,
+            poll: None,
+            extra_fields: Vec::new(),
+        };
+        node.reactions.apply(&[3u8; 56], &tomb_post);
+        node.objects
+            .put(4, &target_key, 1, DELETED_MARKER.to_vec(), 2000, 1000)
+            .unwrap();
+        node.put_object(
+            4,
+            &target_key,
+            2,
+            DELETED_MARKER.to_vec(),
+            3000,
+            1000,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            node.objects.get(4, &target_key, 1000).unwrap(),
+            (2, DELETED_MARKER.to_vec())
+        );
+        assert_eq!(
+            node.objects.stored(4, &target_key).unwrap().expires_at,
+            3000
+        );
     }
 
     #[test]

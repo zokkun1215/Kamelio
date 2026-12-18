@@ -7,7 +7,8 @@
 #   sudo bash deploy/update-node-bin.sh --check          # 更新があるか確認するだけ
 #   sudo bash deploy/update-node-bin.sh --version v0.2.10 # 指定バージョンへ更新
 #
-# 自動更新(systemd timer)を有効にする場合:
+# 自動更新(systemd timer)は setup-ubuntu.sh / update-node.sh が既定で有効にする。
+# 手動で有効にする場合:
 #   sudo install -m755 deploy/update-node-bin.sh /usr/local/bin/kamelio-node-update
 #   sudo cp deploy/kamelio-node-update.service deploy/kamelio-node-update.timer /etc/systemd/system/
 #   sudo systemctl daemon-reload
@@ -62,14 +63,72 @@ if ! [[ "$TARGET_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
   exit 1
 fi
 
+# $1 が $2 より新しい semver か(v なし、core は X.Y.Z、-pre 形式)。
+semver_gt() {
+  local a="$1" b="$2"
+  local a_core="${a%%-*}" b_core="${b%%-*}"
+  local a_pre="" b_pre=""
+  [[ "$a" == *-* ]] && a_pre="${a#*-}"
+  [[ "$b" == *-* ]] && b_pre="${b#*-}"
+  local -a ac bc
+  IFS=. read -r -a ac <<< "$a_core"
+  IFS=. read -r -a bc <<< "$b_core"
+  local i
+  for ((i = 0; i < 3; i++)); do
+    if ((10#${ac[i]:-0} != 10#${bc[i]:-0})); then
+      ((10#${ac[i]:-0} > 10#${bc[i]:-0}))
+      return
+    fi
+  done
+  if [[ -z "$a_pre" && -z "$b_pre" ]]; then return 1; fi
+  if [[ -z "$a_pre" ]]; then return 0; fi
+  if [[ -z "$b_pre" ]]; then return 1; fi
+  local -a ap bp
+  IFS=. read -r -a ap <<< "$a_pre"
+  IFS=. read -r -a bp <<< "$b_pre"
+  local len=${#ap[@]}
+  (( ${#bp[@]} > len )) && len=${#bp[@]}
+  for ((i = 0; i < len; i++)); do
+    local x="${ap[i]:-}" y="${bp[i]:-}"
+    [[ -z "$x" ]] && return 1
+    [[ -z "$y" ]] && return 0
+    if [[ "$x" =~ ^[0-9]+$ && "$y" =~ ^[0-9]+$ ]]; then
+      if ((10#$x != 10#$y)); then
+        ((10#$x > 10#$y))
+        return
+      fi
+    elif [[ "$x" =~ ^[0-9]+$ ]]; then
+      return 1
+    elif [[ "$y" =~ ^[0-9]+$ ]]; then
+      return 0
+    elif [[ "$x" != "$y" ]]; then
+      [[ "$x" > "$y" ]]
+      return
+    fi
+  done
+  return 1
+}
+
 CURRENT_VER="none"
 if [[ -x "$BIN" ]]; then
   CURRENT_VER="$("$BIN" --version 2>/dev/null | awk '{print $2}' || echo "unknown")"
 fi
 
-if [[ "$CURRENT_VER" == "$TARGET_TAG" ]]; then
+# リリースビルドは "v0.2.14"、ソースビルドは "0.2.14" のように v の有無が異なる。
+# 同じ版を別表記とみなして更新扱いせず、ソースビルドや開発版を古いリリースで
+# 上書き(ダウングレード)しないよう、正規化して比較する。
+CURRENT_NORM="${CURRENT_VER#v}"
+TARGET_NORM="${TARGET_TAG#v}"
+if [[ "$CURRENT_NORM" == "$TARGET_NORM" ]]; then
   echo "kamelio-node is already up to date ($CURRENT_VER)"
   exit 0
+fi
+if [[ "$CURRENT_NORM" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ \
+      && "$TARGET_NORM" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+  if ! semver_gt "$TARGET_NORM" "$CURRENT_NORM"; then
+    echo "kamelio-node is already up to date ($CURRENT_VER >= $TARGET_TAG)"
+    exit 0
+  fi
 fi
 
 echo "kamelio-node update available: ${CURRENT_VER} -> ${TARGET_TAG} (${ARCH})"

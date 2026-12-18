@@ -55,7 +55,24 @@ sed -e "s/203\.0\.113\.10/$PUBLIC_IP/" \
 systemctl daemon-reload
 systemctl enable --now kamelio-node
 
-echo "== 5. OS のファイアウォール(Oracle の Ubuntu イメージは既定で REJECT が入っている)"
+echo "== 5. 署名済みノードの自動更新(systemd timer・既定で有効)"
+install -m 0755 "$REPO_DIR/deploy/update-node-bin.sh" /usr/local/bin/kamelio-node-update
+install -m 0644 "$REPO_DIR/deploy/kamelio-node-update.service" /etc/systemd/system/kamelio-node-update.service
+install -m 0644 "$REPO_DIR/deploy/kamelio-node-update.timer" /etc/systemd/system/kamelio-node-update.timer
+systemctl daemon-reload
+AUTO_UPDATE="${KAMELIO_NODE_AUTO_UPDATE:-1}"
+case "${AUTO_UPDATE,,}" in
+  0|false|no|off)
+    systemctl disable --now kamelio-node-update.timer >/dev/null 2>&1 || true
+    echo "自動更新は無効にしました(KAMELIO_NODE_AUTO_UPDATE=0)"
+    ;;
+  *)
+    systemctl enable --now kamelio-node-update.timer
+    echo "自動更新を有効にしました(6 時間ごと。無効にするには sudo systemctl disable --now kamelio-node-update.timer)"
+    ;;
+esac
+
+echo "== 6. OS のファイアウォール(Oracle の Ubuntu イメージは既定で REJECT が入っている)"
 if ! iptables -C INPUT -p tcp --dport "$PORT" -m state --state NEW -j ACCEPT 2>/dev/null; then
   # 最初の REJECT 規則より前に入れる(無ければ先頭)。
   POS=$(iptables -L INPUT --line-numbers -n | awk '$2=="REJECT"{print $1; exit}')

@@ -450,16 +450,29 @@ pub(crate) fn add_pending_targets(state: &AppState, gen: u64, key: &str, targets
 /// キャッシュから押し出された後も、投稿を書いた端末が期限延長で元の投稿を置き直さないように。
 /// 記録が増えたら true。
 pub(crate) fn record_own_deletions(d: &mut AppData, self_hex: &str, posts: &[CachedPost]) -> bool {
+    let refs: Vec<String> = posts
+        .iter()
+        .filter(|p| p.author_hex == self_hex)
+        .flat_map(|p| {
+            p.refs
+                .iter()
+                .filter_map(|r| r.strip_prefix(social::REF_DELETE))
+                .map(str::to_string)
+        })
+        .collect();
+    record_own_delete_refs(d, self_hex, &refs)
+}
+
+/// 削除の投稿の `dl:` 参照から、自分の削除として記録する。
+pub(crate) fn record_own_delete_refs(d: &mut AppData, self_hex: &str, refs: &[String]) -> bool {
     let mut changed = false;
-    for p in posts.iter().filter(|p| p.author_hex == self_hex) {
-        for t in p.refs.iter().filter_map(|r| r.strip_prefix(social::REF_DELETE)) {
-            if t.split('.').next() == Some(self_hex)
-                && social::parse_post_key(t).is_some()
-                && !d.deleted_posts.iter().any(|x| x == t)
-            {
-                d.deleted_posts.push(t.to_string());
-                changed = true;
-            }
+    for t in refs {
+        if t.split('.').next() == Some(self_hex)
+            && social::parse_post_key(t).is_some()
+            && !d.deleted_posts.iter().any(|x| x == t)
+        {
+            d.deleted_posts.push(t.to_string());
+            changed = true;
         }
     }
     if d.deleted_posts.len() > MAX_DELETED {
@@ -511,6 +524,7 @@ pub(crate) fn encode(d: &AppData) -> Vec<(&'static str, Value)> {
         ("pin", Value::text(d.pinned_post.clone())),
         ("phd", Value::text(d.profile_header.clone())),
         ("pxv", Value::Uint(d.profile_ext_version)),
+        ("pxd", Value::Uint(d.profile_ext_dirty as u64)),
         ("mtw", texts(&d.muted_words)),
         ("mta", texts(&d.muted_accounts)),
         ("mthr", texts(&d.muted_threads)),
@@ -627,6 +641,13 @@ pub(crate) fn decode(v: &Value, out: &mut AppData) {
         out.profile_header.clear();
     }
     out.profile_ext_version = v.get_uint("pxv").unwrap_or(0);
+    out.profile_ext_dirty = v.get_uint("pxd").unwrap_or(0) != 0;
+    // 旧版(0.2.5/6 の既定オフ時代)の Vault は、公開設定が新既定のオンへ移ったことを
+    // まだノードへ反映していない場合がある(プロフィール拡張に一覧が無いままになる)。
+    // 新キー pf2g/pf2r が無ければ一度だけ再公開の対象にする。
+    if v.get_uint("pf2g").is_none() || v.get_uint("pf2r").is_none() {
+        out.profile_ext_dirty = true;
+    }
     out.muted_words = ad_texts(v, "mtw");
     out.muted_words.retain(|w| !w.trim().is_empty() && w.chars().count() <= MAX_MUTED_WORD_CHARS);
     out.muted_words.truncate(MAX_MUTED_WORDS);
@@ -1377,7 +1398,7 @@ fn delete_post_with_gen(
         }
         // 確定済みの削除の投稿(記録の前に落ちた場合や、同期した別の端末のもの)。
         // あれば出し直さず、記録と後始末だけを行う。
-        let tomb = d
+        let mut tomb = d
             .timeline
             .iter()
             .find(|p| {
@@ -1395,9 +1416,29 @@ fn delete_post_with_gen(
             .find(|p| social::cached_identity(p) == del_id)
             .map(social::notice_targets);
         // 確定済みの削除の投稿がまだ配布待ちなら、その中身(印の前に置く)。
-        let tomb_bytes = tomb
+        let mut tomb_bytes = tomb
             .as_ref()
             .and_then(|t| d.pending_posts.iter().find(|p| &p.key == t).map(|p| p.bytes.clone()));
+        // タイムラインのキャッシュから押し出されていても、配布待ちの削除の投稿が
+        // 残っていればそれを使う(同じ削除の投稿を二重に作らない)。
+        if tomb.is_none() {
+            if let Some(p) = d.pending_posts.iter().find(|p| {
+                kamelio_core::objects::SignedObject::<kamelio_core::objects::PublicPost>::decode_envelope(
+                    &p.bytes,
+                )
+                .ok()
+                .is_some_and(|o| {
+                    o.payload.author_id == self_acc
+                        && o.payload.attachment_refs.iter().any(|r| {
+                            r.strip_prefix(social::REF_DELETE)
+                                .is_some_and(|t| social::identity_of_post_key(t) == del_id)
+                        })
+                })
+            }) {
+                tomb = Some(p.key.clone());
+                tomb_bytes = Some(p.bytes.clone());
+            }
+        }
         (targets, (tomb, tomb_bytes), effective_nodes(&d, &own), NetRoute::from_data(&d))
     };
     let (existing_tomb, existing_bytes) = existing_tomb;
@@ -1510,11 +1551,10 @@ fn withdraw_vote_with(state: &AppState, target: &str, app: Option<&tauri::AppHan
     // ロック順序の規律(app_data を持ったまま client を取らない)に従い、
     // アカウントは先に確かめる。途中で切り替わったら delete_post_with が
     // それぞれの世代確認で止まる。
-    let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
-    let self_hex = crate::engine::with_same_client(state, gen, |c| {
-        Ok(hex_encode(&c.account().account_id()))
-    })?;
-    let (keys, ended) = {
+    let scope = social::ViewerScope::capture(state)?;
+    let gen = scope.gen;
+    let self_hex = scope.viewer_hex.clone();
+    let (mut keys, ended, maybe_more) = {
         // アカウント切り替えは persist_lock を持って行われるので、先にそれを
         // 取ってから世代とデータを読む — 読み取りの途中で切り替わって
         // 世代とデータの裂けた組合せを見ない。
@@ -1534,6 +1574,16 @@ fn withdraw_vote_with(state: &AppState, target: &str, app: Option<&tauri::AppHan
         {
             keys.push(o.post_key.clone());
         }
+        // 操作の記録が枠いっぱいなら、枠から溢れた古い票があるかもしれない。
+        // ノードの自分の過去投稿からも探す(タイムラインのキャッシュから
+        // 押し出された古い票を取りこぼすと、取り消し後も他の端末で古い票が
+        // 最新として復活する)。
+        let maybe_more = d
+            .my_vote_ops
+            .iter()
+            .filter(|o| social::identity_of_post_key(&o.target) == id)
+            .count()
+            >= social::MAX_VOTE_OPS_PER_TARGET;
         // 操作の枠から溢れた分も、タイムライン・通知のキャッシュから拾う。
         // 5 回以上投票し直したあとでも、古い票が残って取消しが効かない
         // 状態にならないように。
@@ -1558,10 +1608,43 @@ fn withdraw_vote_with(state: &AppState, target: &str, app: Option<&tauri::AppHan
         let ended = social::find_cached_full_pub(&d, &foreign, &target)
             .and_then(|(p, _)| p.poll)
             .is_some_and(|poll| crate::engine::now() > poll.end);
-        (keys, ended)
+        (keys, ended, maybe_more)
     };
     if ended {
         return Err("終了した投票は取り消せません".into());
+    }
+    if maybe_more {
+        if let Some(history) = social::fetch_own_profile_history(state, &scope) {
+            let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
+            if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
+                return Err(social::ACCOUNT_SWITCHED.into());
+            }
+            let changed = with_app_data(state, |d| record_own_deletions(d, &self_hex, &history))?;
+            if changed {
+                crate::persist_vault_locked(state)?;
+            }
+            let d = state.app_data.lock().map_err(|_| "lock poisoned")?;
+            let id = social::identity_of_post_key(&target);
+            for p in &history {
+                if p.author_hex != self_hex {
+                    continue;
+                }
+                let Some(t) = social::vote_target_of_pub(p) else {
+                    continue;
+                };
+                if social::identity_of_post_key(&t) != id {
+                    continue;
+                }
+                let key = social::cached_key(p);
+                if !social::vote_op_deleted(&d, &key)
+                    && !keys.iter().any(|k| {
+                        social::identity_of_post_key(k) == social::identity_of_post_key(&key)
+                    })
+                {
+                    keys.push(key);
+                }
+            }
+        }
     }
     if keys.is_empty() {
         return Err("取り消す投票がありません".into());
@@ -1704,7 +1787,7 @@ pub(crate) enum ExtChange {
     OperatorNodes(Vec<String>),
 }
 
-fn collect_follow_ids<'a>(
+pub(crate) fn collect_follow_ids<'a>(
     self_hex: &str,
     iter: impl Iterator<Item = &'a str>,
 ) -> Vec<kamelio_core::keys::AccountId> {
@@ -1873,22 +1956,33 @@ pub(crate) fn publish_profile_ext_with(
                     && !d.publish_followers
                     && d.operator_nodes.is_empty())
             {
+                // 再公開の必要が無い(非公開のまま等)ので、保留の印は解く。
+                if matches!(update, None | Some(ExtChange::RefreshFollows)) {
+                    d.profile_ext_dirty = false;
+                }
                 return None;
             }
             d.profile_ext_version = now.max(d.profile_ext_version.max(seen_version).saturating_add(1));
+            // この版を公開する。通信に失敗したら下で印を戻す(次の自動再公開でやり直す)。
+            // ここを同じロック内で消すことで、公開中に別の変化が印を立てた場合は消さない。
+            d.profile_ext_dirty = false;
+            let blocked: HashSet<&str> = d.blocked.iter().map(String::as_str).collect();
             let following_ids = d.publish_following.then(|| {
                 collect_follow_ids(
                     &self_hex,
                     d.contacts
                         .iter()
-                        .filter(|c| c.follow)
+                        .filter(|c| c.follow && !blocked.contains(c.account_hex.as_str()))
                         .map(|c| c.account_hex.as_str()),
                 )
             });
             let followers_ids = d.publish_followers.then(|| {
                 collect_follow_ids(
                     &self_hex,
-                    d.followers.iter().map(|f| f.account_hex.as_str()),
+                    d.followers
+                        .iter()
+                        .filter(|f| !blocked.contains(f.account_hex.as_str()))
+                        .map(|f| f.account_hex.as_str()),
                 )
             });
             Some((
@@ -1962,6 +2056,26 @@ pub(crate) fn publish_profile_ext_with(
         }
     }
     if ok == 0 {
+        // 公開できなかったので再公開の印を戻す(新しい版が既に別の公開で進んでいれば
+        // そちらが現在の内容を出しているので触らない)。
+        let _ = (|| -> Result<(), String> {
+            let _publishing = state.publish_lock.lock().map_err(|_| "lock poisoned")?;
+            let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
+            if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
+                return Ok(());
+            }
+            let marked = with_app_data(state, |d| {
+                if d.profile_ext_version > version {
+                    return false;
+                }
+                d.profile_ext_dirty = true;
+                true
+            })?;
+            if marked {
+                crate::persist_vault_locked(state)?;
+            }
+            Ok(())
+        })();
         return Err("どのノードにも公開できませんでした".into());
     }
     Ok(())
@@ -2040,16 +2154,29 @@ pub(crate) fn spawn_refresh_follows_if_published(
     state: &AppState,
     app: Option<&tauri::AppHandle>,
 ) {
-    let (on, gen) = match state.app_data.lock() {
-        Ok(d) => (
-            d.publish_following || d.publish_followers,
-            state.session_gen.load(std::sync::atomic::Ordering::SeqCst),
-        ),
-        Err(_) => return,
+    // 先に再公開の印を永続化しておく。起動中に通信が失敗したり、直後に終了しても
+    // 次のポーリングの自動再公開(run_republish)が拾ってやり直せる。
+    let gen = {
+        let Ok(_persist) = state.persist_lock.lock() else {
+            return;
+        };
+        let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
+        let on = with_app_data(state, |d| {
+            if !d.publish_following && !d.publish_followers {
+                return false;
+            }
+            d.profile_ext_dirty = true;
+            true
+        })
+        .unwrap_or(false);
+        if !on {
+            return;
+        }
+        if crate::persist_vault_locked(state).is_err() {
+            return;
+        }
+        gen
     };
-    if !on {
-        return;
-    }
     if let Some(app) = app {
         let app = app.clone();
         crate::platform::spawn("kamelio-follows-ext", move || {

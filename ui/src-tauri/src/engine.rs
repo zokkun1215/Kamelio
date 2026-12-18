@@ -633,9 +633,9 @@ pub struct AppData {
     pub public_hide_replies: bool,
     /// 連絡先でない相手からの DM を受け付けるか(既定でオン)。
     pub dm_open: bool,
-    /// フォロー中一覧をプロフィール拡張(PROFILE_EXT)で公開するか(既定でオフ・プライバシー保護)。
+    /// フォロー中一覧をプロフィール拡張(PROFILE_EXT)で公開するか(既定でオン)。
     pub publish_following: bool,
-    /// フォロワー一覧をプロフィール拡張(PROFILE_EXT)で公開するか(既定でオフ・プライバシー保護)。
+    /// フォロワー一覧をプロフィール拡張(PROFILE_EXT)で公開するか(既定でオン)。
     pub publish_followers: bool,
     /// このアカウントが運営している公開ノードのアドレス一覧(任意・空 = 未設定)。
     pub operator_nodes: Vec<String>,
@@ -681,6 +681,9 @@ pub struct AppData {
     pub profile_header: String,
     /// プロフィールの拡張の公開版(単調増加)。
     pub profile_ext_version: u64,
+    /// フォロー・フォロワー一覧の変化などでプロフィール拡張の再公開が必要
+    /// (公開に成功したら消す。失敗しても次の自動再公開でやり直す)。
+    pub profile_ext_dirty: bool,
     /// ミュートした語句・アカウント・スレッド(手元だけ)。
     pub muted_words: Vec<String>,
     pub muted_accounts: Vec<String>,
@@ -850,6 +853,7 @@ impl AppData {
             pinned_post: String::new(),
             profile_header: String::new(),
             profile_ext_version: 0,
+            profile_ext_dirty: false,
             muted_words: Vec::new(),
             muted_accounts: Vec::new(),
             muted_threads: Vec::new(),
@@ -4682,7 +4686,12 @@ fn republish_maybe(app: &tauri::AppHandle, state: &AppState) {
         let id_due = !never_published
             && now.saturating_sub(d.last_identity_publish) >= IDENTITY_REFRESH_SECS;
         let posts_due = now.saturating_sub(d.last_post_refresh) >= POST_REFRESH_SECS;
-        if id_due || posts_due {
+        // フォロー・フォロワー一覧の変化などで保留になったプロフィール拡張の再公開。
+        let ext_due = d.profile_ext_dirty
+            && (d.publish_following || d.publish_followers)
+            && d.last_identity_publish > 0
+            && !d.device_revoked;
+        if id_due || posts_due || ext_due {
             d.last_republish_attempt = now;
             true
         } else {
@@ -4734,6 +4743,7 @@ fn run_republish(state: &AppState) {
     else {
         return;
     };
+    let mut ext_republished = false;
     if now.saturating_sub(last_id) >= IDENTITY_REFRESH_SECS {
         if name_empty && !lookup_done {
             // 自動再公開の導入前に公開したアカウントは表示名が保存されていない。
@@ -4773,6 +4783,19 @@ fn run_republish(state: &AppState) {
             .unwrap_or(false);
         if has_name {
             let _ = publish_identity_core(state, None);
+            let _ = extras::publish_profile_ext_core(state);
+            ext_republished = true;
+        }
+    }
+    // フォロー・フォロワー一覧の変化などで保留になっているプロフィール拡張を、
+    // 識別情報の再公開周期を待たずに裏で反映する(失敗したら印が残るので次回再試行)。
+    if !ext_republished {
+        let ext_dirty = state
+            .app_data
+            .lock()
+            .map(|d| d.profile_ext_dirty && (d.publish_following || d.publish_followers))
+            .unwrap_or(false);
+        if ext_dirty {
             let _ = extras::publish_profile_ext_core(state);
         }
     }
@@ -9638,6 +9661,8 @@ pub fn block_account(account_hex: String, state: tauri::State<AppState>) -> Resu
             return Err("block list full".to_string());
         }
         d.blocked.push(hex.clone());
+        // 公開するフォロー・フォロワー一覧からも外す(次の自動再公開でノードへ反映する)。
+        d.profile_ext_dirty = true;
         // 端末鍵も覚える(あとで連絡先から外しても、その端末からの DM を捨てられるように)。
         let vks: Vec<String> = d
             .contacts
@@ -9670,7 +9695,11 @@ pub fn unblock_account(account_hex: String, state: tauri::State<AppState>) -> Re
         let before = d.blocked.len();
         d.blocked.retain(|b| *b != hex);
         d.blocked_vks.retain(|(a, _)| *a != hex);
-        d.blocked.len() != before
+        let changed = d.blocked.len() != before;
+        if changed {
+            d.profile_ext_dirty = true;
+        }
+        changed
     })?;
     if changed {
         persist_vault(&state)?;
