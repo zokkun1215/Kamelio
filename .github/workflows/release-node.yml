@@ -21,22 +21,12 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install cross-compilation toolchain and minisign
+      - name: Install minisign
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross
           curl -fsSL https://github.com/jedisct1/minisign/releases/download/0.11/minisign-0.11-linux.tar.gz -o /tmp/minisign.tar.gz
           tar -xzf /tmp/minisign.tar.gz -C /tmp
           sudo install -m755 /tmp/minisign-linux/x86_64/minisign /usr/local/bin/minisign
           minisign -v
-
-      - name: Setup Rust (x86_64 + aarch64)
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-unknown-linux-gnu,aarch64-unknown-linux-gnu
-
-      - name: Cache Cargo dependencies
-        uses: swatinem/rust-cache@v2
 
       - name: Determine release version
         id: ver
@@ -50,13 +40,32 @@ jobs:
           fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
-      - name: Build kamelio-node (linux x86_64 & aarch64)
+      - name: Build kamelio-node in Ubuntu 20.04 container (glibc 2.31 compatible)
         env:
           KAMELIO_BUILD_VERSION: ${{ steps.ver.outputs.tag }}
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
         run: |
-          cargo build --release -p kamelio-node --target x86_64-unknown-linux-gnu
-          cargo build --release -p kamelio-node --target aarch64-unknown-linux-gnu
+          docker run --rm \
+            -v "$PWD:/workspace" \
+            -w /workspace \
+            -e KAMELIO_BUILD_VERSION \
+            -e HOST_UID="$(id -u)" \
+            -e HOST_GID="$(id -g)" \
+            ubuntu:20.04 bash -c '
+              set -euo pipefail
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update
+              apt-get install -y --no-install-recommends \
+                build-essential ca-certificates curl gcc-aarch64-linux-gnu \
+                libc6-dev-arm64-cross pkg-config
+              curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs \
+                | sh -s -- -y --default-toolchain stable --profile minimal
+              . "$HOME/.cargo/env"
+              rustup target add x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu
+              export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
+              cargo build --release -p kamelio-node --target x86_64-unknown-linux-gnu
+              cargo build --release -p kamelio-node --target aarch64-unknown-linux-gnu
+              chown -R "${HOST_UID}:${HOST_GID}" target
+            '
 
       - name: Package tarballs and generate SHA256SUMS
         env:
