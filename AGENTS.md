@@ -35,7 +35,7 @@ ADR: `docs/adr/`、セキュリティレビュー: `docs/reviews/`。
   Tor・アプリ埋め込みノードを削除したことで、デスクトップ版(`ui/src-tauri`)は web 版と同じ
   機能セットの軽量クライアントになった。リリース運用は次の通り:
   - Web 版・Windows 版・Linux 版(AppImage/deb/rpm/Flatpak): ローカルからビルド＆デプロイ
-  - macOS 版(Universal `.dmg`): `.github/workflows/release-macos.yml` で `v*` タグプッシュ時に自動ビルド＆GitHub Releases 添付
+  - macOS 版(Universal `.dmg`): `.github/workflows/release-macos.yml` で `v*` タグプッシュ時に自動ビルド＆GitHub Releases 添付。**ad-hoc コード署名(4KB ページサイズ)が必須**(下の「macOS 成果物の署名」参照)
   - デスクトップ版専用の独自機能は原則増やさず、Web 版と共通のコードで保守コストを抑える
   web 版で失われるものと緩和策:
   - 内蔵 Tor(接続先への IP 秘匿)→ onion 廃止に伴い系統だった代替は無い。利用者の
@@ -1678,6 +1678,30 @@ advance_profile_version、端末リストは Vault 内で単調増加管理す�
 6. アップロードは SSH で `/tmp` に送り、`/opt/kamelio/updates` を丸ごと入れ替える
    (前の版は `/opt/kamelio/updates.prev`)。接続情報は deploy.mjs と同じく
    `ui/scripts/deploy.local.json` / `KAMELIO_SSH` / `KAMELIO_SSH_KEY`
+
+### macOS 成果物の署名(必須)
+
+macOS 版は **必ずアプリバンドルと実行ファイルに ad-hoc コード署名し、4KB ページサイズ
+(`--pagesize=4096`)で署名してから DMG 化する**。2026-12-18 の 0.2.15 で、署名なしの
+`--bundles dmg` をそのまま配布したところ、起動時に macOS のダイアログ
+「問題が起きたため kamelio を開けません。開発者に “kamelio” がこのバージョンの macOS で
+動作することを確認してください。」が出て起動できなかった(修正: コミット `5b4be74`)。
+
+- `ui/src-tauri/tauri.conf.json` の `bundle.macOS.signingIdentity` は `"-"`(ad-hoc)にする。
+  これが無いと `.app` バンドルに `_CodeSignature/CodeResources` が付かず未署名になる
+- `.github/workflows/release-macos.yml` は `tauri build --target universal-apple-darwin --bundles app --no-sign`
+  で `.app` を作り、`codesign --force --sign - --options runtime --pagesize=4096` を
+  `Contents/MacOS/kamelio-app-host` と `kamelio.app` の両方に実行し、`codesign --verify --deep --strict` で
+  確認してから `hdiutil create -format UDZO` で DMG を作る
+- ページサイズが 16KB のままだと、macOS 26.5 以降の kernel AMFI が大きなバイナリ
+  (~30MB 以上)の署名を読み込めず起動直後に kill する。ユニバーサル化で x86_64 スライスが
+  未署名になる問題もあるため、**`tauri build --bundles dmg` の出力をそのまま配布しないこと**
+- リリース後(または既存リリースを `workflow_dispatch` で差し替えた後)は、配布 DMG を展開して
+  `Contents/_CodeSignature/CodeResources` の存在と、arm64 / x86_64 両スライスの
+  CodeDirectory のページサイズが 4096(指数 12)であることを確認する
+- Apple Developer ID での公証(notarization)は行っていないため、初回起動時に Gatekeeper の
+  「開発元を検証できない」警告が出る場合は右クリック→「開く」/システム設定の許可が必要。
+  これはドキュメント上も利用者向けに案内する
 
 ### Linux 成果物のビルド(docker)
 
