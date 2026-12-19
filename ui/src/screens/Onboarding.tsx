@@ -64,7 +64,7 @@ function LinkStepBar({ active }: { active: 1 | 2 | 3 }) {
               fontWeight: current ? 700 : 500,
               textAlign: "center",
               padding: "6px 4px",
-              borderRadius: 8,
+              borderRadius: "var(--radius-control)",
               backgroundColor: current ? "var(--blue)" : "var(--surface)",
               color: current ? "#fff" : done ? "var(--green)" : "var(--text-secondary)",
             }}
@@ -107,11 +107,11 @@ function BackButton({ onClick }: { onClick: () => void }) {
   );
 }
 
-const heading: React.CSSProperties = { fontSize: 23, fontWeight: 800, margin: "0 0 8px" };
+const heading: React.CSSProperties = { fontSize: 23, fontWeight: 700, margin: "0 0 8px" };
 const lead: React.CSSProperties = {
   color: "var(--text-secondary)",
   fontSize: 15,
-  lineHeight: "22px",
+  lineHeight: 1.6,
   margin: "0 0 16px",
 };
 
@@ -436,9 +436,9 @@ export function OnboardingScreen() {
             <div style={{ display: "flex", justifyContent: "center" }}>
               <Logo size={72} />
             </div>
-            <h1 style={{ fontSize: 31, fontWeight: 800, margin: "24px 0 8px" }}>kamelio</h1>
+            <h1 style={{ fontSize: 31, fontWeight: 700, lineHeight: 1.2, margin: "24px 0 8px" }}>kamelio</h1>
             <p style={{ ...lead, textAlign: "center" }}>
-              分散型のエンドツーエンド暗号化 SNS。
+              投稿もメッセージも、あなたと相手の間だけ暗号化。
               <br />
               アカウントを管理できるのは、あなただけです。
             </p>
@@ -489,7 +489,7 @@ export function OnboardingScreen() {
                 style={{
                   marginTop: 20,
                   padding: 12,
-                  borderRadius: 12,
+                  borderRadius: "var(--radius-card)",
                   border: "1px solid var(--border)",
                   textAlign: "left",
                 }}
@@ -497,7 +497,7 @@ export function OnboardingScreen() {
                 <div style={{ fontWeight: 700, fontSize: 13, marginBottom: 4 }}>
                   バックアップファイルから復元（ブラウザ版）
                 </div>
-                <p style={{ fontSize: 12, color: "var(--text-secondary)", margin: "0 0 8px", lineHeight: "17px" }}>
+                <p style={{ fontSize: 12, color: "var(--text-secondary)", margin: "0 0 8px", lineHeight: 1.5 }}>
                   設定画面で保存した暗号化バックアップ（.bin）から、アカウントとデータを復元します。
                 </p>
                 <input
@@ -813,7 +813,7 @@ export function OnboardingScreen() {
                   既存の端末に表示された検証コードと、下のコードが 12 組すべて一致することを確かめてください。
                   一致しない場合は、第三者が割り込んでいます。この画面を閉じて中止してください。
                 </p>
-                <div style={{ display: "grid", gridTemplateColumns: "repeat(4, minmax(0, 1fr))", gap: "8px 12px", fontFamily: "ui-monospace, Consolas, monospace", fontSize: 19, fontWeight: 700, textAlign: "center", backgroundColor: "var(--surface)", borderRadius: "var(--radius-card)", padding: 16, marginBottom: 12 }}>
+                <div style={{ display: "grid", gridTemplateColumns: "repeat(4, minmax(0, 1fr))", gap: "8px 12px", fontFamily: "ui-monospace, Consolas, monospace", fontSize: 20, fontWeight: 700, textAlign: "center", backgroundColor: "var(--surface)", borderRadius: "var(--radius-card)", padding: 16, marginBottom: 12 }}>
                   {linkStatus.code.map((g, i) => (
                     <span key={i}>{g}</span>
                   ))}

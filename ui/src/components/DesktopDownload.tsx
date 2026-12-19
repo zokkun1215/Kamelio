@@ -47,13 +47,13 @@ export function DesktopDownloadLink() {
         marginTop: 24,
         padding: "14px 16px",
         border: "1px solid var(--border)",
-        borderRadius: 12,
+        borderRadius: "var(--radius-card)",
         maxWidth: 360,
         textAlign: "left",
       }}
     >
       <div style={{ fontSize: 14, fontWeight: 700 }}>デスクトップ版もあります（Win / Linux / macOS）</div>
-      <p style={{ fontSize: 12, color: "var(--text-secondary)", margin: "4px 0 10px", lineHeight: "17px" }}>
+      <p style={{ fontSize: 12, color: "var(--text-secondary)", margin: "4px 0 10px", lineHeight: 1.5 }}>
         ブラウザのデータ削除でアカウント情報が消える心配がなく、ノードへの直接接続やデスクトップ通知も使えます。
       </p>
       <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
@@ -65,7 +65,7 @@ export function DesktopDownloadLink() {
             display: "inline-block",
             background: "var(--blue)",
             color: "#fff",
-            borderRadius: 9999,
+            borderRadius: "var(--radius-pill)",
             padding: "8px 16px",
             fontSize: 13,
             fontWeight: 700,
@@ -82,7 +82,7 @@ export function DesktopDownloadLink() {
             display: "inline-block",
             border: "1px solid var(--border)",
             color: "var(--text-primary)",
-            borderRadius: 9999,
+            borderRadius: "var(--radius-pill)",
             padding: "7px 14px",
             fontSize: 13,
             fontWeight: 700,
@@ -92,7 +92,7 @@ export function DesktopDownloadLink() {
           macOS (.dmg・プレビュー版)
         </a>
       </div>
-      <p style={{ fontSize: 11, color: "var(--text-secondary)", margin: "8px 0 0", lineHeight: "16px" }}>
+      <p style={{ fontSize: 11, color: "var(--text-secondary)", margin: "8px 0 0", lineHeight: 1.5 }}>
         ※ macOS 版は実機での十分なテストが行えていないためプレビュー版です（未署名）。
       </p>
     </div>

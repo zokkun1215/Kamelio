@@ -98,7 +98,7 @@ export function ProfileScreen() {
 
   return (
     <div>
-      <ScreenHeader title={name} subtitle={tab === "posts" && list ? `${list.length} 件の投稿` : undefined} />
+      <ScreenHeader title="プロフィール" subtitle={tab === "posts" && list ? `${list.length} 件の投稿` : undefined} />
       <ProfileBanner headerRef={me?.header} />
       <div style={{ padding: "0 16px", borderBottom: "1px solid var(--border)" }}>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 8 }}>
@@ -111,67 +111,71 @@ export function ProfileScreen() {
             </Button>
           </div>
         </div>
-        <div style={{ marginTop: 8, fontSize: 20, fontWeight: 800, display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+        <div style={{ marginTop: 12, fontSize: 23, fontWeight: 700, lineHeight: 1.3, display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
           {name}
           <OperatorBadge account={me?.account} iconSize={18} fontSize={12} />
         </div>
-        {me && <div style={{ color: "var(--text-secondary)", fontSize: 15 }}>@{shortId(me.account)}</div>}
-        {me?.bio && <div style={{ fontSize: 15, marginTop: 12, lineHeight: "20px", whiteSpace: "pre-wrap" }}>{me.bio}</div>}
+        {me && <div style={{ color: "var(--text-secondary)", fontSize: 14, lineHeight: 1.4, marginTop: 2 }}>@{shortId(me.account)}</div>}
+        {me?.bio && <div style={{ fontSize: 15, marginTop: 12, lineHeight: 1.6, whiteSpace: "pre-wrap" }}>{me.bio}</div>}
         {me && !me.published && (
-          <p role="alert" style={{ marginTop: 12, padding: 12, borderRadius: 12, backgroundColor: "var(--surface)", fontSize: 13, color: "var(--text-secondary)" }}>
-            まだプロフィールを公開していません。「プロフィールを編集」で表示名を決めて公開すると、相手があなたを見つけて
-            メッセージを送れるようになります。
+          <p role="alert" className="notice">
+            まだプロフィールを公開していません。「プロフィールを編集」から表示名を決めて公開すると、相手から見つけてもらえるようになります。
           </p>
         )}
         {me?.device_revoked && (
-          <p role="alert" style={{ marginTop: 12, padding: 12, borderRadius: 12, backgroundColor: "var(--surface)", fontSize: 13, color: "var(--red)" }}>
+          <p role="alert" className="notice notice-danger">
             この端末は、同じアカウントの別の端末から解除されました。投稿・送信・公開はできません。
           </p>
         )}
 
-        <div style={{ marginTop: 12, padding: 12, borderRadius: 12, backgroundColor: "var(--surface)", fontSize: 13 }}>
-          <div style={{ display: "flex", alignItems: "center", gap: 6, color: "var(--text-secondary)" }}>
-            <Icon name="key" size={14} />
-            アカウント ID(相手に伝えると、あなたを見つけて検証できます)
-          </div>
-          <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 6 }}>
-            <code style={{ flex: 1, minWidth: 0, fontSize: 12, overflowWrap: "anywhere", color: "var(--text-primary)", lineHeight: "16px" }}>
-              {me ? me.account : "読み込み中…"}
-            </code>
-            <Button variant="secondary" onClick={() => void copyId()} disabled={!me} style={{ height: 32, fontSize: 13, flexShrink: 0 }}>
-              コピー
+        <details className="disclosure" style={{ marginTop: 12 }}>
+          <summary>
+            アカウント情報
+            <span className="disclosure-hint">ID・招待リンク</span>
+          </summary>
+          <div className="disclosure-body">
+            <div style={{ color: "var(--text-secondary)", fontSize: 13, lineHeight: 1.5 }}>
+              アカウント ID を伝えると、相手があなたを見つけて検証できます。
+            </div>
+            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <code style={{ flex: 1, minWidth: 0, fontFamily: "ui-monospace, Consolas, monospace", fontSize: 12, overflowWrap: "anywhere", color: "var(--text-primary)", lineHeight: 1.6 }}>
+                {me ? me.account : "読み込み中…"}
+              </code>
+              <Button variant="secondary" size="sm" onClick={() => void copyId()} disabled={!me}>
+                コピー
+              </Button>
+            </div>
+            <Button variant="secondary" size="sm" onClick={() => void copyInvite()} disabled={!me} style={{ justifySelf: "start" }}>
+              招待リンクをコピー
             </Button>
           </div>
-          <Button variant="secondary" onClick={() => void copyInvite()} disabled={!me} style={{ height: 32, fontSize: 13, marginTop: 8 }}>
-            招待リンクをコピー
-          </Button>
-        </div>
+        </details>
 
-        <div style={{ display: "flex", gap: 16, margin: "12px 0" }}>
+        <div className="profile-stats">
           <button
             type="button"
+            className="profile-stat"
             onClick={() => navigate("/follows?tab=following")}
-            style={{ background: "none", border: "none", padding: 0, color: "inherit", fontSize: 15, cursor: "pointer" }}
           >
-            <strong>{me?.following ?? 0}</strong> <span style={{ color: "var(--text-secondary)" }}>フォロー中</span>
+            <strong>{me?.following ?? 0}</strong>フォロー中
           </button>
           <button
             type="button"
+            className="profile-stat"
             onClick={() => navigate("/follows?tab=followers")}
-            style={{ background: "none", border: "none", padding: 0, color: "inherit", fontSize: 15, cursor: "pointer" }}
           >
-            <strong>{me?.followers ?? 0}</strong> <span style={{ color: "var(--text-secondary)" }}>フォロワー</span>
+            <strong>{me?.followers ?? 0}</strong>フォロワー
           </button>
           <button
             type="button"
+            className="profile-stat profile-stat-accent"
             onClick={() => navigate("/lists")}
-            style={{ background: "none", border: "none", padding: 0, color: "var(--blue)", fontSize: 15, cursor: "pointer", marginLeft: "auto" }}
           >
             リスト
           </button>
         </div>
       </div>
-      <div role="tablist" style={{ display: "flex", borderBottom: "1px solid var(--border)", overflowX: "auto" }}>
+      <div role="tablist" className="tabs">
         {(
           [
             ["posts", "投稿"],
@@ -185,24 +189,9 @@ export function ProfileScreen() {
             role="tab"
             aria-selected={tab === key}
             onClick={() => setTab(key)}
-            className="row-hover"
-            style={{
-              flex: "1 0 auto",
-              background: "none",
-              border: "none",
-              padding: "16px 10px",
-              fontSize: 15,
-              fontWeight: tab === key ? 700 : 500,
-              color: tab === key ? "var(--text-primary)" : "var(--text-secondary)",
-              cursor: "pointer",
-              position: "relative",
-              whiteSpace: "nowrap",
-            }}
+            className="tab"
           >
             {label}
-            {tab === key && (
-              <span style={{ position: "absolute", bottom: 0, left: "50%", transform: "translateX(-50%)", width: 56, height: 4, borderRadius: 2, backgroundColor: "var(--blue)" }} />
-            )}
           </button>
         ))}
       </div>
@@ -215,22 +204,22 @@ export function ProfileScreen() {
           {tab === "posts" ? (
             <>
               <strong>まだ投稿がありません</strong>
-              投稿には署名が付き、本人の投稿であることを誰でも確認できます。
+              最初の投稿を書くと、ここに表示されます。
             </>
           ) : tab === "replies" ? (
             <>
               <strong>返信はありません</strong>
-              投稿への返信がここに表示されます。
+              投稿への返信がここに並びます。
             </>
           ) : tab === "likes" ? (
             <>
               <strong>いいねした投稿はありません</strong>
-              ハートを押した投稿がここに表示されます。
+              気になる投稿にいいねすると、ここから見返せます。
             </>
           ) : (
             <>
-              <strong>ブックマークはありません</strong>
-              ブックマークはこの端末にだけ保存され、相手やノードには知られません。
+              <strong>ブックマークした投稿はありません</strong>
+              保存した投稿はこの端末にだけ残ります。
             </>
           )}
         </div>
@@ -322,10 +311,10 @@ function EditProfileModal({ onClose }: { onClose: () => void }) {
         aria-modal="true"
         aria-label="プロフィールを編集"
         onClick={(e) => e.stopPropagation()}
-        style={{ backgroundColor: "var(--black)", borderRadius: "var(--radius-card)", width: "100%", maxWidth: 520, padding: 16, boxShadow: "0 0 0 1px rgba(255,255,255,0.15)", animation: "modal-enter 0.15s ease-out" }}
+        style={{ backgroundColor: "var(--black)", borderRadius: "var(--radius-card)", width: "100%", maxWidth: 520, padding: 16, boxShadow: "var(--shadow-overlay)", animation: "modal-enter 0.15s ease-out" }}
       >
         <div style={{ display: "flex", alignItems: "center", gap: 16, marginBottom: 16 }}>
-          <button type="button" aria-label="閉じる" onClick={onClose} disabled={busy} className="nav-item" style={{ background: "none", border: "none", color: "var(--text-primary)", cursor: "pointer", padding: 8, display: "flex", borderRadius: 999 }}>
+          <button type="button" aria-label="閉じる" onClick={onClose} disabled={busy} className="nav-item" style={{ background: "none", border: "none", color: "var(--text-primary)", cursor: "pointer", padding: 8, display: "flex", borderRadius: "var(--radius-pill)" }}>
             <Icon name="close" size={20} />
           </button>
           <h2 style={{ fontSize: 20, fontWeight: 700, margin: 0, flex: 1 }}>プロフィールを編集</h2>
@@ -333,18 +322,18 @@ function EditProfileModal({ onClose }: { onClose: () => void }) {
             {busy ? "公開中…" : "保存して公開"}
           </Button>
         </div>
-        <div style={{ position: "relative", marginBottom: 12, borderRadius: 12, overflow: "hidden" }}>
+        <div style={{ position: "relative", marginBottom: 12, borderRadius: "var(--radius-card)", overflow: "hidden" }}>
           <ProfileBanner headerRef={header === "" ? null : me?.header} src={header || null} />
           <div style={{ position: "absolute", right: 8, bottom: 8, display: "flex", gap: 8 }}>
             <input ref={headerRef} type="file" accept="image/png,image/jpeg,image/gif,image/webp" hidden onChange={(e) => {
               void pickHeader(e.target.files?.[0]);
               e.target.value = "";
             }} />
-            <Button variant="secondary" style={{ height: 32, fontSize: 13 }} onClick={() => headerRef.current?.click()} disabled={busy}>
+            <Button variant="secondary" size="sm" onClick={() => headerRef.current?.click()} disabled={busy}>
               ヘッダーを選ぶ
             </Button>
             {(me?.header || header) && header !== "" && (
-              <Button variant="secondary" style={{ height: 32, fontSize: 13 }} onClick={() => setHeader("")} disabled={busy}>
+              <Button variant="secondary" size="sm" onClick={() => setHeader("")} disabled={busy}>
                 外す
               </Button>
             )}
@@ -361,11 +350,11 @@ function EditProfileModal({ onClose }: { onClose: () => void }) {
               void pick(e.target.files?.[0]);
               e.target.value = "";
             }} />
-            <Button variant="secondary" style={{ height: 32, fontSize: 13 }} onClick={() => fileRef.current?.click()} disabled={busy}>
+            <Button variant="secondary" size="sm" onClick={() => fileRef.current?.click()} disabled={busy}>
               アイコンを選ぶ
             </Button>
             {(me?.avatar || avatar) && avatar !== "" && (
-              <Button variant="secondary" style={{ height: 32, fontSize: 13 }} onClick={() => setAvatar("")} disabled={busy}>
+              <Button variant="secondary" size="sm" onClick={() => setAvatar("")} disabled={busy}>
                 アイコンを外す
               </Button>
             )}
@@ -385,9 +374,8 @@ function EditProfileModal({ onClose }: { onClose: () => void }) {
           </div>
           <textarea className="text-input" rows={3} value={bio} onChange={(e) => setBio(e.target.value)} style={{ resize: "none" }} />
         </label>
-        <p style={{ color: "var(--text-secondary)", fontSize: 13, lineHeight: "18px", margin: 0 }}>
-          表示名・自己紹介・アイコン・ヘッダーはルート鍵で署名してノードに公開され、あなたのアカウント ID を知る人なら誰でも見られます。
-          画像は暗号化して保存されますが、復号鍵もプロフィールに載るため公開情報です。
+        <p style={{ color: "var(--text-secondary)", fontSize: 13, lineHeight: 1.55, margin: 0 }}>
+          表示名・自己紹介・アイコン・ヘッダーは公開情報です。アカウント ID を知っている人なら誰でも見られます。
         </p>
       </div>
     </div>

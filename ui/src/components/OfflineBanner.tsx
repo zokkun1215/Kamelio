@@ -47,15 +47,15 @@ export function OfflineBanner() {
             borderRadius: "var(--radius-card)",
             border: "1px solid var(--border)",
             backgroundColor: "var(--elevated)",
-            boxShadow: "0 6px 20px rgba(0,0,0,0.4)",
+            boxShadow: "var(--shadow-menu)",
             color: "var(--text-primary)",
             fontSize: 13,
-            lineHeight: "18px",
+            lineHeight: 1.5,
           }}
         >
           <span
             aria-hidden
-            style={{ width: 8, height: 8, borderRadius: 999, backgroundColor: "var(--yellow)", flexShrink: 0 }}
+            style={{ width: 8, height: 8, borderRadius: "var(--radius-pill)", backgroundColor: "var(--yellow)", flexShrink: 0 }}
           />
           <span>オフラインです。接続が回復すると自動で同期します。</span>
         </div>

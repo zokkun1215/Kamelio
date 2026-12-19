@@ -257,9 +257,9 @@ function RealConversation({ account }: { account: string }) {
                 background: "var(--elevated)",
                 color: disappearSecs > 0 ? "var(--blue)" : "var(--text-primary)",
                 border: "1px solid var(--border)",
-                borderRadius: 999,
+                borderRadius: "var(--radius-pill)",
                 padding: "4px 10px",
-                fontSize: 12.5,
+                fontSize: 12,
                 cursor: "pointer",
               }}
             >
@@ -343,7 +343,7 @@ function RealConversation({ account }: { account: string }) {
                 backgroundColor: m.from_me ? "var(--blue)" : "var(--surface)",
                 color: m.from_me ? "#fff" : "var(--text-primary)",
                 fontSize: 15,
-                lineHeight: "20px",
+                lineHeight: 1.5,
                 whiteSpace: "pre-wrap",
                 overflowWrap: "anywhere",
                 minWidth: m.atts.length > 0 ? 200 : undefined,
@@ -374,14 +374,14 @@ function RealConversation({ account }: { account: string }) {
       {images.length > 0 && (
         <div style={{ display: "flex", gap: 8, padding: "8px 16px 0" }}>
           {images.map((src, i) => (
-            <div key={i} style={{ position: "relative", width: 64, height: 64, borderRadius: 12, overflow: "hidden" }}>
+            <div key={i} style={{ position: "relative", width: 64, height: 64, borderRadius: "var(--radius-card)", overflow: "hidden" }}>
               <MediaPreview src={src} />
               <button
                 type="button"
                 aria-label="画像を外す"
                 disabled={sending}
                 onClick={() => setImages((xs) => xs.filter((_, j) => j !== i))}
-                style={{ position: "absolute", top: 2, right: 2, background: "rgba(15,20,25,0.75)", border: "none", borderRadius: 999, padding: 3, color: "#fff", cursor: sending ? "default" : "pointer", display: "flex", opacity: sending ? 0.5 : 1 }}
+                style={{ position: "absolute", top: 2, right: 2, background: "rgba(15,20,25,0.75)", border: "none", borderRadius: "var(--radius-pill)", padding: 3, color: "#fff", cursor: sending ? "default" : "pointer", display: "flex", opacity: sending ? 0.5 : 1 }}
               >
                 <Icon name="close" size={12} />
               </button>
@@ -470,13 +470,13 @@ export function VerifyDialog({
       style={{ position: "fixed", inset: 0, zIndex: 550, display: "flex", alignItems: "center", justifyContent: "center", backgroundColor: "rgba(91,112,131,0.4)", padding: 16 }}
       onClick={onClose}
     >
-      <div style={{ backgroundColor: "var(--black)", borderRadius: 16, padding: 20, maxWidth: 420, width: "100%", border: "1px solid var(--border)" }} onClick={(e) => e.stopPropagation()}>
-        <h2 style={{ fontSize: 18, fontWeight: 800, margin: "0 0 8px" }}>相互検証コード</h2>
-        <p style={{ color: "var(--text-secondary)", fontSize: 13, lineHeight: "18px", margin: "0 0 12px" }}>
+      <div style={{ backgroundColor: "var(--black)", borderRadius: "var(--radius-card)", padding: 20, maxWidth: 420, width: "100%", border: "1px solid var(--border)" }} onClick={(e) => e.stopPropagation()}>
+        <h2 style={{ fontSize: 17, fontWeight: 700, margin: "0 0 8px" }}>相互検証コード</h2>
+        <p style={{ color: "var(--text-secondary)", fontSize: 13, lineHeight: 1.55, margin: "0 0 12px" }}>
           相手と会うか通話しながら読み上げて照合します。12 組すべてが相手の画面と一致すれば、
           間に第三者がいないことが確認できます。一致しなければ連絡を止めてください。
         </p>
-        <div style={{ display: "grid", gridTemplateColumns: "repeat(4, minmax(0, 1fr))", gap: "8px 12px", fontFamily: "ui-monospace, Consolas, monospace", fontSize: 19, fontWeight: 700, letterSpacing: 1, textAlign: "center" }}>
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(4, minmax(0, 1fr))", gap: "8px 12px", fontFamily: "ui-monospace, Consolas, monospace", fontSize: 20, fontWeight: 700, letterSpacing: 1, textAlign: "center" }}>
           {codes.map((g, i) => (
             <span key={i}>{g}</span>
           ))}

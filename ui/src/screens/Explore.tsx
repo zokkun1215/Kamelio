@@ -106,9 +106,9 @@ export function ExploreScreen() {
             style={{ background: "none", border: "none", outline: "none", color: "var(--text-primary)", fontSize: 15, width: "100%", minWidth: 0 }}
           />
         </div>
-        <p style={{ color: "var(--text-secondary)", fontSize: 13, margin: "8px 4px 0", lineHeight: "18px" }}>
-          kamelio には中央の検索サーバーがありません。名前や本文は、手元の投稿・連絡先と、接続中の
-          ノードの「みんなの投稿」から探します。知らない相手は、アカウント ID か招待リンクを貼り付けるとノードから直接見つけられます。
+        <p style={{ color: "var(--text-secondary)", fontSize: 13, margin: "8px 4px 0", lineHeight: 1.55 }}>
+          中央の検索サーバーはありません。手元の投稿・連絡先と、接続中のノードの「みんなの投稿」から探します。
+          相手のアカウント ID や招待リンクを貼り付けると、その人を直接開けます。
         </p>
       </div>
 
@@ -183,8 +183,8 @@ export function ExploreScreen() {
                   <div className="skeleton" style={{ height: 56 }} />
                 </div>
               ) : pub.error ? (
-                <p role="alert" style={{ color: "var(--text-secondary)", fontSize: 13, padding: "8px 16px" }}>
-                  「みんなの投稿」を検索できませんでした({pub.error})。
+                <p role="alert" style={{ color: "var(--text-secondary)", fontSize: 13, padding: "8px 16px" }} title={pub.error}>
+                  「みんなの投稿」を検索できませんでした。
                 </p>
               ) : !pub.supported ? (
                 <p style={{ color: "var(--text-secondary)", fontSize: 13, padding: "8px 16px" }}>

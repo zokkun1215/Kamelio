@@ -160,7 +160,7 @@ export function Badge({ count }: { count: number }) {
         minWidth: 18,
         height: 18,
         padding: "0 5px",
-        borderRadius: 9,
+        borderRadius: "var(--radius-pill)",
         backgroundColor: "var(--blue)",
         color: "#fff",
         fontSize: 11,

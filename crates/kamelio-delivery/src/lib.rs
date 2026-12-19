@@ -19,7 +19,7 @@ pub mod reactions;
 pub mod recent;
 
 pub use node::{
-    resolve_routable, routable_discovered_addr, valid_node_addr, Caps, DeliveryError, DeliveryResult, Envelope,
-    MailboxNode, RestoredAuthorBacklog, RestoredPost,
+    is_onion_addr, resolve_routable, routable_discovered_addr, valid_node_addr, Caps, DeliveryError,
+    DeliveryResult, Envelope, MailboxNode, RestoredAuthorBacklog, RestoredPost,
 };
 pub use objects::ObjectStore;

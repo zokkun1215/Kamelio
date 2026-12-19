@@ -496,7 +496,7 @@ export default function App() {
         {runtime() === "web" &&
           (confirmReset ? (
             <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 12, maxWidth: 420 }}>
-              <span style={{ color: "var(--text-secondary)", fontSize: 14, lineHeight: "20px" }}>
+              <span style={{ color: "var(--text-secondary)", fontSize: 14, lineHeight: 1.5 }}>
                 保存領域を初期化すると、このブラウザに保存されたアカウントのデータはすべて消えます。
                 元のアカウントを使い続けるにはリカバリーフレーズが必要です。よろしいですか？
               </span>

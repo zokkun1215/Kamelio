@@ -269,6 +269,7 @@ pub fn run() {
             take_pending_deep_link,
             reset_device,
             engine::get_nodes,
+            engine::notify_network_restored,
             engine::get_connection_diagnostics,
             engine::get_operator_node,
             engine::set_operator_node,

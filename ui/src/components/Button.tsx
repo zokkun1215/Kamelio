@@ -1,46 +1,12 @@
 import React from "react";
 
-// DESIGN.md §4 Buttons: pill-shaped, 36px 高さ、primary は X Blue
+// DESIGN.md: ボタンは pill 形状。primary はアクセント色、secondary は輪郭線。
 type Variant = "primary" | "secondary" | "danger" | "large";
-
-const styles: Record<Variant, React.CSSProperties> = {
-  primary: {
-    backgroundColor: "var(--blue)",
-    color: "#fff",
-    border: "none",
-    height: 36,
-    fontSize: 15,
-    padding: "0 16px",
-  },
-  secondary: {
-    backgroundColor: "transparent",
-    color: "var(--text-primary)",
-    border: "1px solid #536471",
-    height: 36,
-    fontSize: 15,
-    padding: "0 16px",
-  },
-  danger: {
-    backgroundColor: "var(--red)",
-    color: "#fff",
-    border: "none",
-    height: 36,
-    fontSize: 15,
-    padding: "0 16px",
-  },
-  large: {
-    backgroundColor: "var(--blue)",
-    color: "#fff",
-    border: "none",
-    height: 52,
-    fontSize: 17,
-    padding: "0 32px",
-    width: "100%",
-  },
-};
+type Size = "md" | "sm";
 
 export function Button({
   variant = "primary",
+  size = "md",
   children,
   onClick,
   disabled,
@@ -49,6 +15,7 @@ export function Button({
   type,
 }: {
   variant?: Variant;
+  size?: Size;
   children: React.ReactNode;
   onClick?: () => void;
   disabled?: boolean;
@@ -56,32 +23,15 @@ export function Button({
   style?: React.CSSProperties;
   type?: "button" | "submit";
 }) {
-  const [hover, setHover] = React.useState(false);
-  const base = styles[variant];
-  const hoverBg =
-    variant === "primary" || variant === "large"
-      ? "var(--blue-hover)"
-      : variant === "danger"
-        ? "#c81e28"
-        : "rgba(239, 243, 244, 0.1)";
+  const classes = ["btn", `btn-${variant}`];
+  if (variant !== "large") classes.push(size === "sm" ? "btn-sm" : "btn-md");
   return (
     <button
       type={type ?? "button"}
+      className={classes.join(" ")}
       onClick={onClick}
       disabled={disabled}
-      onMouseEnter={() => setHover(true)}
-      onMouseLeave={() => setHover(false)}
-      style={{
-        ...base,
-        fontWeight: 700,
-        borderRadius: "var(--radius-pill)",
-        cursor: disabled ? "not-allowed" : "pointer",
-        opacity: disabled ? 0.5 : 1,
-        transition: "background-color 0.2s, border-color 0.2s",
-        backgroundColor: hover && !disabled ? hoverBg : base.backgroundColor,
-        width: fullWidth ? "100%" : base.width,
-        ...style,
-      }}
+      style={{ ...(fullWidth ? { width: "100%" } : null), ...style }}
     >
       {children}
     </button>

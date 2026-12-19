@@ -276,7 +276,7 @@ function Lightbox({ url, alt, onClose }: { url: string; alt?: string; onClose: (
         type="button"
         aria-label="閉じる"
         onClick={onClose}
-        style={{ position: "absolute", top: 12, left: 12, background: "rgba(0,0,0,0.6)", border: "none", borderRadius: 999, padding: 8, color: "#fff", cursor: "pointer", display: "flex" }}
+        style={{ position: "absolute", top: 12, left: 12, background: "rgba(0,0,0,0.6)", border: "none", borderRadius: "var(--radius-pill)", padding: 8, color: "#fff", cursor: "pointer", display: "flex" }}
       >
         <Icon name="close" size={20} />
       </button>
@@ -290,7 +290,7 @@ function Lightbox({ url, alt, onClose }: { url: string; alt?: string; onClose: (
             maxHeight: "25vh",
             overflowY: "auto",
             padding: "8px 14px",
-            borderRadius: 10,
+            borderRadius: "var(--radius-card)",
             backgroundColor: "rgba(22, 24, 28, 0.92)",
             color: "#e7e9ea",
             fontSize: 13,
@@ -377,7 +377,7 @@ function MediaTile({ refStr, alt, height, moderate }: { refStr: string; alt?: st
           padding: 12,
           textAlign: "center",
           color: "var(--text-secondary)",
-          fontSize: 12.5,
+          fontSize: 12,
         }}
       >
         <Icon name="shield" size={20} />
@@ -395,7 +395,7 @@ function MediaTile({ refStr, alt, height, moderate }: { refStr: string; alt?: st
             表示する
           </button>
         ) : (
-          <div style={{ fontSize: 11.5, opacity: 0.75 }}>モデレーション設定により非表示</div>
+          <div style={{ fontSize: 12, opacity: 0.75 }}>モデレーション設定により非表示</div>
         )}
       </div>
     );
@@ -452,13 +452,12 @@ function MediaTile({ refStr, alt, height, moderate }: { refStr: string; alt?: st
               left: 8,
               bottom: 8,
               padding: "2px 6px",
-              borderRadius: 4,
+              borderRadius: "var(--radius-control)",
               border: "none",
               background: "rgba(15, 20, 25, 0.8)",
               color: "#fff",
               fontSize: 11,
               fontWeight: 700,
-              letterSpacing: "0.04em",
               cursor: "pointer",
             }}
           >
@@ -538,7 +537,7 @@ export function MediaGrid({
         display: "grid",
         gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))`,
         gap: 2,
-        borderRadius: 16,
+        borderRadius: "var(--radius-card)",
         overflow: "hidden",
         border: "1px solid var(--border)",
         marginTop: 12,

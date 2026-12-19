@@ -353,9 +353,17 @@ impl PeerInfo {
     }
 }
 
-fn is_onion_addr(addr: &str) -> bool {
-    addr.rsplit_once(':')
-        .is_some_and(|(h, _)| h.to_ascii_lowercase().ends_with(".onion"))
+/// 廃止した onion アドレスか。ホスト名の末尾ドット(`x.onion.:9393`)でも
+/// すり抜けないよう、ホスト部分を正規化してから判定する。
+pub fn is_onion_addr(addr: &str) -> bool {
+    let Some((host, _)) = addr.rsplit_once(':') else {
+        return false;
+    };
+    let host = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.');
+    host.to_ascii_lowercase().ends_with(".onion")
 }
 
 fn is_public_ipv4(ip: std::net::Ipv4Addr) -> bool {
@@ -2610,6 +2618,9 @@ mod tests {
         assert!(valid_node_addr("[::1]:9393"));
         assert!(valid_node_addr("x.onion:9393"));
         assert!(!routable_discovered_addr("x.onion:9393"));
+        assert!(!routable_discovered_addr("x.onion.:9393"));
+        assert!(!routable_discovered_addr("X.ONION.:9393"));
+        assert!(!routable_discovered_addr("[x.onion]:9393"));
         assert!(!valid_node_addr("no-port"));
         assert!(!valid_node_addr("has space:9000"));
         assert!(!valid_node_addr("a:notaport"));
@@ -2706,19 +2717,22 @@ mod tests {
         node.announce_peers(
             vec![
                 "abcdef.onion:9393".to_string(),
+                "trailing.onion.:9393".to_string(),
                 "c.example.com:1".to_string(),
             ],
             10,
         );
-        // 告知で onion は保留にも入れない。
-        assert!(!node.gossip_targets(0, 100, |_| true).1.iter().any(|a| a.contains(".onion:")));
+        // 告知で onion は保留にも入れない(末尾ドット付きも含む)。
+        assert!(!node.gossip_targets(0, 100, |_| true).1.iter().any(|a| a.contains(".onion")));
         // 運用者の指定や確認済みとして登録しても、一覧とゴシップ対象からは外す。
         node.add_trusted_peers(vec!["trusted.onion:9393".to_string()], 10);
+        node.add_trusted_peers(vec!["trusted.onion.:9393".to_string()], 10);
         node.peer_reachable("reachable.onion:9393", 11);
+        node.peer_reachable("reachable.onion.:9393", 11);
         node.peer_reachable("c.example.com:1", 11);
         assert_eq!(node.list_peers(), vec!["c.example.com:1".to_string()]);
-        assert!(node.gossip_targets(100, 100, |_| true).0.iter().all(|a| !a.contains(".onion:")));
-        assert!(node.gossip_targets(100, 100, |_| true).1.iter().all(|a| !a.contains(".onion:")));
+        assert!(node.gossip_targets(100, 100, |_| true).0.iter().all(|a| !a.contains(".onion")));
+        assert!(node.gossip_targets(100, 100, |_| true).1.iter().all(|a| !a.contains(".onion")));
     }
 
     use super::*;

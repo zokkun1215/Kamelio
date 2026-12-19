@@ -19,6 +19,7 @@ declare module "kamelio:web-engine" {
 declare module "kamelio:wasm" {
   export default function init(input?: { module_or_path?: unknown }): Promise<unknown>;
   export function kamelio_start(isolated: boolean, seed: string): void;
+  export function kamelio_configure_platform(isolated: boolean, seed: string): void;
   export function kamelio_invoke(cmd: string, argsJson: string): string;
   export function kamelio_run_deferred(): void;
   /** 復号済みメディアの平文をバイト列で取り出す(無ければ空)。 */

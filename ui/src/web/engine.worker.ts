@@ -7,7 +7,7 @@
 // - 通信: ノードの HTTP 受け口へ同期 XHR(Worker 内では許される)。
 // - コマンドは 1 つずつ順に実行し、応答を返した後に後回しの処理を実行する。
 
-import init, { kamelio_decrypt_media, kamelio_import_vault_backup, kamelio_invoke, kamelio_run_deferred, kamelio_start, kamelio_take_media, kamelio_take_vault_backup } from "kamelio:wasm";
+import init, { kamelio_configure_platform, kamelio_decrypt_media, kamelio_import_vault_backup, kamelio_invoke, kamelio_run_deferred, kamelio_start, kamelio_take_media, kamelio_take_vault_backup } from "kamelio:wasm";
 
 interface SyncHandle {
   getSize(): number;
@@ -23,6 +23,8 @@ let gateway: string | null = null;
 let relay = false;
 /** 配信元ノードのアドレス(中継せず直接 /rpc を呼ぶ)。 */
 let selfAddr: string | null = null;
+let latestIsolated = false;
+let started = false;
 let dead: string | null = null;
 
 const post = (m: unknown) => (self as unknown as Worker).postMessage(m);
@@ -213,12 +215,15 @@ self.onmessage = async (e: MessageEvent) => {
         gateway = typeof m.base === "string" ? m.base : null;
         relay = m.relay === true;
         selfAddr = typeof m.seed === "string" ? m.seed : null;
+        latestIsolated = m.isolated === true;
         await Promise.all([openStorage(), init()]);
         if (resetting) {
           closeAllHandles();
           return;
         }
-        kamelio_start(m.isolated === true, selfAddr ?? "");
+        // init の待機中に配信元設定の更新が届いていれば、そちらを反映する。
+        kamelio_start(latestIsolated, selfAddr ?? "");
+        started = true;
         post({ type: "ready" });
       } catch (err) {
         if (!resetting) {
@@ -228,6 +233,21 @@ self.onmessage = async (e: MessageEvent) => {
     };
     initPromise = runInit();
     await initPromise;
+    return;
+  }
+  // 配信元ノードの設定更新(起動時に取得できなかった場合の遅延取得)。
+  if (m?.type === "gateway") {
+    gateway = typeof m.base === "string" ? m.base : null;
+    relay = m.relay === true;
+    selfAddr = typeof m.seed === "string" ? m.seed : null;
+    latestIsolated = m.isolated === true;
+    if (started && !dead) {
+      try {
+        kamelio_configure_platform(latestIsolated, selfAddr ?? "");
+      } catch (err) {
+        crashed(err);
+      }
+    }
     return;
   }
   // 保存領域の初期化: 同期ハンドルを閉じる。ハンドルを保持したままだとブラウザの

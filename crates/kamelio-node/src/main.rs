@@ -188,7 +188,6 @@ fn main() {
     let mut deny_path: Option<std::path::PathBuf> = None;
     let mut register_pow: u8 = 0;
     let mut http = kamelio_net::HttpOptions::default();
-    let connector: Connector = tcp_connector(Vec::new());
 
     let mut args = std::env::args().skip(1);
     let mut positional_taken = false;
@@ -333,11 +332,18 @@ fn main() {
     }
 
     // onion(Tor)は廃止した。.onion を告知・シードに指定されても配れないので、
-    // 黙って無効にならないよう明示的に拒否する。
+    // 黙って無効にならないよう明示的に拒否する。アドレス形式の不正も起動時に拒否する
+    // (タイプミスのまま起動すると、告知もゴシップもされず発見されないノードになる)。
     for a in advertise.iter().chain(seeds.iter()) {
-        if a.to_ascii_lowercase().contains(".onion:") {
+        if kamelio_delivery::is_onion_addr(a) {
             eprintln!(
                 "kamelio-node: .onion address is no longer supported ({a}); use a clearnet IP:port"
+            );
+            std::process::exit(2);
+        }
+        if !kamelio_delivery::valid_node_addr(a) {
+            eprintln!(
+                "kamelio-node: invalid address in --advertise/--seed: {a} (expected IP:port or host:port)"
             );
             std::process::exit(2);
         }
@@ -431,6 +437,7 @@ fn main() {
     // ゴシップスレッド: 確認済みのピアを順に巡回してアドレスを交換し、未確認のアドレスを
     // 並行して確かめる。確認済みのピアは一時障害で外さないよう、続けて 6 回つながらない
     // ときだけ外す(未確認のものは 2 回)。
+    let connector: Connector = tcp_connector(seeds.clone());
     {
         let node = Arc::clone(&node);
         std::thread::spawn(move || loop {
@@ -441,7 +448,7 @@ fn main() {
             let usable = |p: &str| {
                 advertise.as_deref() != Some(p)
                     && (seeds.iter().any(|s| s == p) || kamelio_delivery::routable_discovered_addr(p))
-                    && !p.to_ascii_lowercase().contains(".onion:")
+                    && !kamelio_delivery::is_onion_addr(p)
             };
             let (verified, pending) = match node.lock() {
                 Ok(n) => n.gossip_targets(GOSSIP_FANOUT, VERIFY_PER_ROUND, usable),
@@ -470,5 +477,22 @@ fn main() {
     if let Err(e) = server.serve(&listen) {
         eprintln!("kamelio-node: error: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn configured_seeds_are_trusted_for_direct_connect() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        // 明示的に --seed で指定したアドレスは、手元のネットワークでも接続を試す。
+        let trusted = tcp_connector(vec![addr.clone()]);
+        assert!(trusted(&addr).is_some());
+        // PEX で学んだだけの同じアドレスは、ループバックなので接続を拒否する。
+        let untrusted = tcp_connector(Vec::new());
+        assert!(untrusted(&addr).is_none());
     }
 }

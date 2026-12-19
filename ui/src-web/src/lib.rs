@@ -37,6 +37,7 @@ fn handler() -> tauri::Handler {
             take_pending_deep_link,
             reset_device,
             engine::get_nodes,
+            engine::notify_network_restored,
             engine::get_connection_diagnostics,
             engine::get_operator_node,
             engine::set_operator_node,
@@ -189,6 +190,14 @@ pub fn kamelio_start(isolated: bool, seed: &str) -> Result<(), JsValue> {
         return Err(JsValue::from_str("already started"));
     }
     Ok(())
+}
+
+/// 起動後に配信元ノードの設定(公式シードを使わない isolated と、配信元ノードのシード)を
+/// 更新する。起動時に `/kamelio-node.json` を取得できずフォールバックで起動した場合に、
+/// 取得でき次第呼ばれる(エンジンは platform::extra_seeds / isolated_mode を都度読む)。
+#[wasm_bindgen]
+pub fn kamelio_configure_platform(isolated: bool, seed: &str) {
+    platform::configure(isolated, (!seed.is_empty()).then(|| seed.to_owned()));
 }
 
 /// コマンドを実行する。成功なら結果の JSON、失敗なら理由の文字列を投げる。

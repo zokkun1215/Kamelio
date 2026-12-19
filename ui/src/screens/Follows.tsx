@@ -38,7 +38,7 @@ export function FollowsScreen() {
   return (
     <div>
       <ScreenHeader title={me?.name || "フォロー"} showBack />
-      <div role="tablist" style={{ display: "flex", borderBottom: "1px solid var(--border)" }}>
+      <div role="tablist" className="tabs">
         {(
           [
             ["followers", "フォロワー"],
@@ -50,13 +50,9 @@ export function FollowsScreen() {
             role="tab"
             aria-selected={tab === key}
             onClick={() => setParams({ tab: key }, { replace: true })}
-            className="row-hover"
-            style={{ flex: 1, background: "none", border: "none", padding: "16px 0", fontSize: 15, fontWeight: tab === key ? 700 : 500, color: tab === key ? "var(--text-primary)" : "var(--text-secondary)", cursor: "pointer", position: "relative" }}
+            className="tab"
           >
             {label}
-            {tab === key && (
-              <span style={{ position: "absolute", bottom: 0, left: "50%", transform: "translateX(-50%)", width: 56, height: 4, borderRadius: 2, backgroundColor: "var(--blue)" }} />
-            )}
           </button>
         ))}
       </div>

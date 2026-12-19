@@ -119,7 +119,7 @@ export function GroupsScreen() {
           新しいグループ
         </Button>
       </ScreenHeader>
-      <div style={{ display: "flex", alignItems: "center", gap: 6, padding: "8px 16px", color: "var(--text-secondary)", fontSize: 13, borderBottom: "1px solid var(--border)", lineHeight: "18px" }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 6, padding: "8px 16px", color: "var(--text-secondary)", fontSize: 13, borderBottom: "1px solid var(--border)", lineHeight: 1.5 }}>
         <Icon name="shield" size={13} />
         グループのメッセージはエンドツーエンドで暗号化され、ノードからはグループの存在も見えません
       </div>
@@ -130,7 +130,7 @@ export function GroupsScreen() {
             margin: "12px 16px 0",
             padding: "12px",
             backgroundColor: "var(--surface)",
-            borderRadius: 16,
+            borderRadius: "var(--radius-card)",
             border: `1px solid ${inv.verified ? "var(--blue)" : "var(--red)"}`,
           }}
         >
@@ -149,7 +149,7 @@ export function GroupsScreen() {
                   : `${inv.inviter_name} を名乗る未確認の相手からの招待です。参加すると以降のメッセージを送受信できます。`}
               </div>
               {!inv.verified && (
-                <div role="alert" style={{ color: "var(--red)", fontSize: 12, marginTop: 4, lineHeight: "16px", fontWeight: 600 }}>
+                <div role="alert" style={{ color: "var(--red)", fontSize: 12, marginTop: 4, lineHeight: 1.5, fontWeight: 600 }}>
                   なりすましの可能性があります(送信者の本人確認が完了していません)。心当たりがない場合は必ず断ってください。
                 </div>
               )}
@@ -439,9 +439,9 @@ function GroupConversation({
                 background: "var(--elevated)",
                 color: disappearSecs > 0 ? "var(--blue)" : "var(--text-primary)",
                 border: "1px solid var(--border)",
-                borderRadius: 999,
+                borderRadius: "var(--radius-pill)",
                 padding: "4px 10px",
-                fontSize: 12.5,
+                fontSize: 12,
                 cursor: "pointer",
               }}
             >
@@ -499,7 +499,7 @@ function GroupConversation({
               </Button>
             )}
           </div>
-          <p style={{ color: "var(--text-secondary)", fontSize: 12, margin: "8px 0 0", lineHeight: "16px" }}>
+          <p style={{ color: "var(--text-secondary)", fontSize: 12, margin: "8px 0 0", lineHeight: 1.5 }}>
             メンバーの追加・削除ができるのは作成者だけです。作成者が外したメンバーは、以降のメッセージを読めなくなります。
           </p>
         </section>
@@ -537,10 +537,10 @@ function GroupConversation({
                 maxWidth: "100%",
                 backgroundColor: mine ? "var(--blue)" : "var(--surface)",
                 color: mine ? "#fff" : "var(--text-primary)",
-                borderRadius: 14,
+                borderRadius: "var(--radius-card)",
                 padding: "8px 12px",
                 fontSize: 15,
-                lineHeight: "20px",
+                lineHeight: 1.55,
                 overflowWrap: "anywhere",
                 whiteSpace: "pre-wrap",
               }}
@@ -553,7 +553,7 @@ function GroupConversation({
                     marginBottom: 6,
                     opacity: 0.88,
                     fontSize: 13,
-                    lineHeight: "17px",
+                    lineHeight: 1.5,
                   }}
                 >
                   <div style={{ fontWeight: 700 }}>{senderLabel(m.reply.sender)}</div>

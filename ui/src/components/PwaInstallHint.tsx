@@ -50,13 +50,13 @@ export function PwaInstallHint() {
         marginTop: 24,
         padding: "14px 16px",
         border: "1px solid var(--text-secondary)",
-        borderRadius: 12,
+        borderRadius: "var(--radius-card)",
         maxWidth: 340,
         textAlign: "left",
       }}
     >
       <div style={{ fontSize: 14, fontWeight: 700 }}>ホーム画面に追加できます</div>
-      <p style={{ fontSize: 12, color: "var(--text-secondary)", margin: "4px 0 10px", lineHeight: "17px" }}>{body}</p>
+      <p style={{ fontSize: 12, color: "var(--text-secondary)", margin: "4px 0 10px", lineHeight: 1.5 }}>{body}</p>
       {installable && (
         <button
           type="button"
@@ -72,7 +72,7 @@ export function PwaInstallHint() {
             background: "var(--blue)",
             color: "#fff",
             border: "none",
-            borderRadius: 9999,
+            borderRadius: "var(--radius-pill)",
             padding: "8px 18px",
             fontSize: 14,
             fontWeight: 700,

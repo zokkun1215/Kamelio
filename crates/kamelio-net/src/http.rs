@@ -313,7 +313,7 @@ fn node_info_json(opts: &HttpOptions) -> String {
         .as_deref()
         .filter(|a| {
             kamelio_delivery::valid_node_addr(a)
-                && !a.to_ascii_lowercase().contains(".onion:")
+                && !kamelio_delivery::is_onion_addr(a)
                 && a.bytes().all(|c| c.is_ascii_graphic() && c != b'"' && c != b'\\')
         });
     let operator = opts
@@ -453,7 +453,7 @@ pub fn parse_node_info_json(body: &str) -> Option<NodeInfo> {
     let advertise = json_string_field(trimmed, "advertise")
         .filter(|v| {
             kamelio_delivery::valid_node_addr(v)
-                && !v.to_ascii_lowercase().contains(".onion:")
+                && !kamelio_delivery::is_onion_addr(v)
                 && v.bytes().all(|c| c.is_ascii_graphic() && c != b'"' && c != b'\\')
         })
         .map(str::to_string);
@@ -1396,6 +1396,15 @@ mod tests {
             ..Default::default()
         };
         assert!(!node_info_json(&onion).contains("advertise"), "廃止した onion は告知しない");
+        let onion_dot = HttpOptions {
+            advertise: Some("htglwukw33liftvyseuypeaseutwacxpucgru27n2slxu3z27bu2hrad.onion.:9393".into()),
+            ..Default::default()
+        };
+        assert!(!node_info_json(&onion_dot).contains("advertise"), "末尾ドット付き onion も告知しない");
+        assert!(parse_node_info_json(r#"{"kamelio":1,"advertise":"x.onion.:9393"}"#)
+            .unwrap()
+            .advertise
+            .is_none());
     }
 
     #[test]

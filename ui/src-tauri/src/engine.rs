@@ -1077,7 +1077,14 @@ pub(crate) const MAX_STORED_MOD_LIST_TARGETS_TOTAL: usize = 8192;
 /// onion(Tor)は廃止した。`.onion:port` を接続先・シード・リンクに使わない
 /// (形式としては残っていても、実効ノード・接続・追加のいずれでも拒否する)。
 fn is_onion_node_addr(addr: &str) -> bool {
-    addr.to_ascii_lowercase().contains(".onion:")
+    let Some((host, _)) = addr.rsplit_once(':') else {
+        return false;
+    };
+    let host = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.');
+    host.to_ascii_lowercase().ends_with(".onion")
 }
 
 /// 利用者が追加・保存しようとしているノードに廃止済みの `.onion` が含まれていないか。
@@ -3983,6 +3990,18 @@ pub fn get_nodes(state: tauri::State<AppState>) -> Vec<String> {
         .lock()
         .map(|d| d.nodes.clone())
         .unwrap_or_default()
+}
+
+/// OS がオンライン復帰を検知したとき(スマホの回線切替・圏外復帰)、ノードの一時的な
+/// 失敗記録とバックオフを解除する。次のポーリングから待ち時間なしで接続を試す。
+#[tauri::command(async)]
+pub fn notify_network_restored(state: tauri::State<AppState>) -> Result<(), String> {
+    let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
+    let changed = with_app_data(&state, |d| nodes::note_network_restored(d, now()))?;
+    if changed {
+        crate::persist_vault_locked(&state)?;
+    }
+    Ok(())
 }
 
 /// 接続診断に出すノード情報(応答速度・最終成否)。
@@ -10494,9 +10513,12 @@ mod tests {
     fn onion_nodes_are_rejected_in_settings() {
         assert!(is_onion_node_addr("x.onion:9393"));
         assert!(is_onion_node_addr("X.ONION:9393"));
+        assert!(is_onion_node_addr("x.onion.:9393"));
+        assert!(is_onion_node_addr("X.ONION.:9393"));
         assert!(!is_onion_node_addr("1.2.3.4:9393"));
         assert!(reject_onion_nodes(&["1.2.3.4:9393".to_string()]).is_ok());
         assert!(reject_onion_nodes(&["1.2.3.4:9393".to_string(), "x.onion:9393".to_string()]).is_err());
+        assert!(reject_onion_nodes(&["x.onion.:9393".to_string()]).is_err());
     }
 
     #[test]

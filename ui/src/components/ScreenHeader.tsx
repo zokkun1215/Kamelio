@@ -2,7 +2,7 @@ import React from "react";
 import { useNavigate } from "react-router-dom";
 import { Icon } from "./Icon";
 
-// DESIGN.md §6: sticky header は blur つき半透明
+// DESIGN.md: 画面上端に固定する見出し。背景は不透明の黒にして本文に集中させる。
 export function ScreenHeader({
   title,
   subtitle,
@@ -23,8 +23,7 @@ export function ScreenHeader({
         position: "sticky",
         top: 0,
         zIndex: 200,
-        backgroundColor: "rgba(0,0,0,0.65)",
-        backdropFilter: "blur(12px)",
+        backgroundColor: "rgba(0,0,0,0.94)",
         borderBottom: "1px solid var(--border)",
         padding: "calc(4px + env(safe-area-inset-top, 0px)) 16px 4px",
         minHeight: "calc(53px + env(safe-area-inset-top, 0px))",
@@ -59,7 +58,7 @@ export function ScreenHeader({
       )}
       {leading}
       <div style={{ flex: 1, minWidth: 0 }}>
-        <h1 className="truncate" style={{ fontSize: 20, fontWeight: 700, lineHeight: "24px", margin: 0 }}>
+        <h1 className="truncate" style={{ fontSize: 20, fontWeight: 700, lineHeight: 1.3, margin: 0 }}>
           {title}
         </h1>
         {subtitle && (

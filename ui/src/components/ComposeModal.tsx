@@ -25,13 +25,13 @@ const MAX_THREAD = 10;
 /** 返信先・引用元を小さく出す。 */
 function QuotedPost({ post }: { post: PostInfo }) {
   return (
-    <div style={{ marginTop: 8, padding: 12, border: "1px solid var(--border)", borderRadius: 16 }}>
+    <div style={{ marginTop: 8, padding: 12, border: "1px solid var(--border)", borderRadius: "var(--radius-card)" }}>
       <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, fontSize: 14 }}>
         <Avatar name={post.author_name} seed={post.author} avatarRef={post.author_avatar} size={20} />
         <strong className="truncate">{post.author_name}</strong>
         <span style={{ color: "var(--text-secondary)", flexShrink: 0 }}>· {reltime(post.at)}</span>
       </div>
-      <div style={{ fontSize: 15, lineHeight: "20px", whiteSpace: "pre-wrap", overflowWrap: "anywhere", marginTop: 4, maxHeight: 120, overflow: "hidden" }}>
+      <div style={{ fontSize: 15, lineHeight: 1.55, whiteSpace: "pre-wrap", overflowWrap: "anywhere", marginTop: 4, maxHeight: 120, overflow: "hidden" }}>
         {post.body || (post.atts.length > 0 ? "(添付)" : "")}
       </div>
     </div>
@@ -60,7 +60,7 @@ function MentionPicker({ onPick, onClose, exclude }: { onPick: (u: UserHit) => v
     .filter((p) => !ql || p.name.toLowerCase().includes(ql) || p.account.startsWith(ql))
     .slice(0, 20);
   return (
-    <div style={{ marginTop: 8, border: "1px solid var(--border)", borderRadius: 12, overflow: "hidden" }}>
+    <div style={{ marginTop: 8, border: "1px solid var(--border)", borderRadius: "var(--radius-card)", overflow: "hidden" }}>
       <div style={{ display: "flex", alignItems: "center", gap: 8, padding: "8px 12px", borderBottom: "1px solid var(--border)" }}>
         <Icon name="at" size={16} />
         <input
@@ -345,7 +345,7 @@ export function ComposeModal() {
           maxHeight: "90vh",
           overflowY: "auto",
           padding: 16,
-          boxShadow: "0 0 0 1px rgba(255,255,255,0.15)",
+          boxShadow: "var(--shadow-overlay)",
           animation: "modal-enter 0.15s ease-out",
         }}
       >
@@ -368,7 +368,7 @@ export function ComposeModal() {
                 <strong>{replyTo.author_name}</strong>
                 <span style={{ color: "var(--text-secondary)" }}> · {reltime(replyTo.at)}</span>
               </div>
-              <div style={{ fontSize: 15, lineHeight: "20px", whiteSpace: "pre-wrap", overflowWrap: "anywhere", color: "var(--text-primary)" }}>
+              <div style={{ fontSize: 15, lineHeight: 1.55, whiteSpace: "pre-wrap", overflowWrap: "anywhere", color: "var(--text-primary)" }}>
                 {replyTo.body || (replyTo.atts.length > 0 ? "(添付)" : "")}
               </div>
               <div style={{ color: "var(--text-secondary)", fontSize: 14, marginTop: 8 }}>
@@ -403,7 +403,7 @@ export function ComposeModal() {
                         void submit();
                       }
                     }}
-                    placeholder={i > 0 ? "続きを書く" : replyTo ? "返信を書く" : quote ? "コメントを付ける" : "いまどうしてる？"}
+                    placeholder={i > 0 ? "続きを書く" : replyTo ? "返信を書く" : quote ? "コメントを付ける" : "何を書きましょうか"}
                     rows={i === 0 ? 4 : 2}
                     style={{
                       flex: 1,
@@ -414,7 +414,7 @@ export function ComposeModal() {
                       resize: "none",
                       color: "var(--text-primary)",
                       fontSize: i === 0 ? 20 : 17,
-                      lineHeight: "24px",
+                      lineHeight: 1.5,
                       fontFamily: "inherit",
                       paddingTop: 8,
                     }}
@@ -441,7 +441,7 @@ export function ComposeModal() {
                     {mentions.map((m) => (
                       <span
                         key={m.account}
-                        style={{ display: "inline-flex", alignItems: "center", gap: 4, padding: "2px 4px 2px 10px", borderRadius: 999, backgroundColor: "var(--surface)", fontSize: 13, color: "var(--blue)" }}
+                        style={{ display: "inline-flex", alignItems: "center", gap: 4, padding: "2px 4px 2px 10px", borderRadius: "var(--radius-pill)", backgroundColor: "var(--surface)", fontSize: 13, color: "var(--blue)" }}
                       >
                         @{m.name}
                         <button
@@ -463,7 +463,7 @@ export function ComposeModal() {
                   <div style={{ display: "grid", gap: 8, marginTop: 8 }}>
                     <div style={{ display: "grid", gridTemplateColumns: `repeat(${Math.min(media.length, 2)}, minmax(0, 1fr))`, gap: 8 }}>
                       {media.map((src, j) => (
-                        <div key={j} style={{ position: "relative", borderRadius: 16, overflow: "hidden", height: media.length === 1 ? 280 : 140 }}>
+                        <div key={j} style={{ position: "relative", borderRadius: "var(--radius-card)", overflow: "hidden", height: media.length === 1 ? 280 : 140 }}>
                           <MediaPreview src={src} />
                           <button
                             type="button"
@@ -474,7 +474,7 @@ export function ComposeModal() {
                               setMediaAlts((xs) => xs.filter((_, k) => k !== j));
                               setEditingAlt((cur) => (cur === j ? null : cur !== null && cur > j ? cur - 1 : cur));
                             }}
-                            style={{ position: "absolute", top: 6, left: 6, background: "rgba(15,20,25,0.75)", border: "none", borderRadius: 999, padding: 6, color: "#fff", cursor: "pointer", display: "flex" }}
+                            style={{ position: "absolute", top: 6, left: 6, background: "rgba(15,20,25,0.75)", border: "none", borderRadius: "var(--radius-pill)", padding: 6, color: "#fff", cursor: "pointer", display: "flex" }}
                           >
                             <Icon name="close" size={16} />
                           </button>
@@ -490,7 +490,7 @@ export function ComposeModal() {
                                 left: 6,
                                 background: mediaAlts[j]?.trim() ? "var(--blue)" : "rgba(15,20,25,0.78)",
                                 border: editingAlt === j ? "2px solid #fff" : "none",
-                                borderRadius: 6,
+                                borderRadius: "var(--radius-control)",
                                 padding: "3px 8px",
                                 color: "#fff",
                                 fontSize: 11,
@@ -530,7 +530,7 @@ export function ComposeModal() {
                             style={{
                               flex: 1,
                               padding: "8px 10px",
-                              borderRadius: 8,
+                              borderRadius: "var(--radius-control)",
                               border: "1px solid var(--border)",
                               background: "none",
                               color: "var(--text-primary)",
@@ -551,7 +551,7 @@ export function ComposeModal() {
             </div>
           );
         })}
-        <div style={{ margin: "10px 0 0 52px", padding: 10, border: "1px solid var(--border)", borderRadius: 12 }}>
+        <div style={{ margin: "10px 0 0 52px", padding: 10, border: "1px solid var(--border)", borderRadius: "var(--radius-card)" }}>
           <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 14, fontWeight: 700, cursor: "pointer" }}>
             <input type="checkbox" checked={cwEnabled} disabled={!!posting} onChange={(e) => setCwEnabled(e.target.checked)} />
             閲覧注意を付ける
@@ -563,12 +563,12 @@ export function ComposeModal() {
               disabled={!!posting}
               onChange={(e) => setCwText(e.target.value.slice(0, 280))}
               placeholder="理由や内容のヒント（例: ネタバレなど）"
-              style={{ width: "100%", boxSizing: "border-box", marginTop: 8, padding: "8px 10px", borderRadius: 8, border: "1px solid var(--border)", background: "none", color: "var(--text-primary)", outline: "none", fontSize: 14 }}
+              style={{ width: "100%", boxSizing: "border-box", marginTop: 8, padding: "8px 10px", borderRadius: "var(--radius-control)", border: "1px solid var(--border)", background: "none", color: "var(--text-primary)", outline: "none", fontSize: 14 }}
             />
           )}
         </div>
         {!replyTo && !quote && pollEnabled && (
-          <div style={{ margin: "10px 0 0 52px", padding: 10, border: "1px solid var(--border)", borderRadius: 12 }}>
+          <div style={{ margin: "10px 0 0 52px", padding: 10, border: "1px solid var(--border)", borderRadius: "var(--radius-card)" }}>
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
               <strong style={{ fontSize: 14 }}>投票</strong>
               <button type="button" aria-label="投票を外す" onClick={() => setPollEnabled(false)} style={{ background: "none", border: "none", color: "var(--text-secondary)", cursor: "pointer", display: "flex" }}>
@@ -583,7 +583,7 @@ export function ComposeModal() {
                   disabled={!!posting}
                   onChange={(e) => setPollOptions((os) => os.map((o, j) => (j === i ? e.target.value : o)))}
                   placeholder={`選択肢 ${i + 1}`}
-                  style={{ flex: 1, minWidth: 0, padding: "8px 10px", borderRadius: 8, border: "1px solid var(--border)", background: "none", color: "var(--text-primary)", outline: "none", fontSize: 14 }}
+                  style={{ flex: 1, minWidth: 0, padding: "8px 10px", borderRadius: "var(--radius-control)", border: "1px solid var(--border)", background: "none", color: "var(--text-primary)", outline: "none", fontSize: 14 }}
                 />
                 {pollOptions.length > 2 && (
                   <button type="button" aria-label={`選択肢 ${i + 1} を外す`} onClick={() => setPollOptions((os) => os.filter((_, j) => j !== i))} style={{ background: "none", border: "none", color: "var(--text-secondary)", cursor: "pointer", display: "flex" }}>
@@ -598,7 +598,7 @@ export function ComposeModal() {
               )}
               <label style={{ display: "flex", alignItems: "center", gap: 5 }}>
                 期限
-                <select aria-label="投票の期限" value={pollDays} onChange={(e) => setPollDays(Number(e.target.value))} style={{ background: "var(--black)", color: "var(--text-primary)", border: "1px solid var(--border)", borderRadius: 8, padding: "4px 6px" }}>
+                <select aria-label="投票の期限" value={pollDays} onChange={(e) => setPollDays(Number(e.target.value))} style={{ background: "var(--black)", color: "var(--text-primary)", border: "1px solid var(--border)", borderRadius: "var(--radius-control)", padding: "4px 6px" }}>
                   <option value={1}>1 日</option><option value={3}>3 日</option><option value={7}>7 日</option>
                 </select>
               </label>
@@ -618,7 +618,7 @@ export function ComposeModal() {
           <div
             role="alertdialog"
             aria-label="下書きの破棄"
-            style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, marginTop: 12, padding: 12, borderRadius: 12, backgroundColor: "var(--surface)", fontSize: 15 }}
+            style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, marginTop: 12, padding: 12, borderRadius: "var(--radius-card)", backgroundColor: "var(--surface)", fontSize: 15 }}
           >
             <span>下書きを破棄しますか？</span>
             <span style={{ display: "flex", gap: 8 }}>
@@ -651,7 +651,7 @@ export function ComposeModal() {
               disabled={media.length >= MAX_MEDIA || !!posting}
               onClick={() => fileRef.current?.click()}
               className="nav-item"
-              style={{ background: "none", border: "none", color: "var(--blue)", cursor: "pointer", padding: 8, borderRadius: 999, display: "flex", opacity: media.length >= MAX_MEDIA ? 0.4 : 1 }}
+              style={{ background: "none", border: "none", color: "var(--blue)", cursor: "pointer", padding: 8, borderRadius: "var(--radius-pill)", display: "flex", opacity: media.length >= MAX_MEDIA ? 0.4 : 1 }}
             >
               <Icon name="image" size={20} />
             </button>
@@ -662,7 +662,7 @@ export function ComposeModal() {
               disabled={!!posting || mentions.length >= MAX_MENTIONS}
               onClick={() => setPicking((v) => !v)}
               className="nav-item"
-              style={{ background: "none", border: "none", color: "var(--blue)", cursor: "pointer", padding: 8, borderRadius: 999, display: "flex", opacity: mentions.length >= MAX_MENTIONS ? 0.4 : 1 }}
+              style={{ background: "none", border: "none", color: "var(--blue)", cursor: "pointer", padding: 8, borderRadius: "var(--radius-pill)", display: "flex", opacity: mentions.length >= MAX_MENTIONS ? 0.4 : 1 }}
             >
               <Icon name="at" size={20} />
             </button>
@@ -674,7 +674,7 @@ export function ComposeModal() {
                 disabled={!!posting}
                 onClick={() => setPollEnabled((v) => !v)}
                 className="nav-item"
-                style={{ background: "none", border: "none", color: "var(--blue)", cursor: "pointer", padding: "8px 6px", borderRadius: 999, fontWeight: 800, opacity: pollEnabled ? 1 : 0.75 }}
+                style={{ background: "none", border: "none", color: "var(--blue)", cursor: "pointer", padding: "8px 6px", borderRadius: "var(--radius-pill)", fontWeight: 700, opacity: pollEnabled ? 1 : 0.75 }}
               >
                 投票
               </button>
@@ -689,7 +689,7 @@ export function ComposeModal() {
                 setFocus(parts.length);
               }}
               className="nav-item"
-              style={{ background: "none", border: "none", color: "var(--blue)", cursor: "pointer", padding: 8, borderRadius: 999, display: "flex", opacity: parts.length >= MAX_THREAD ? 0.4 : 1 }}
+              style={{ background: "none", border: "none", color: "var(--blue)", cursor: "pointer", padding: 8, borderRadius: "var(--radius-pill)", display: "flex", opacity: parts.length >= MAX_THREAD ? 0.4 : 1 }}
             >
               <Icon name="plus" size={20} />
             </button>

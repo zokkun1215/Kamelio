@@ -7,7 +7,7 @@ import { UpdateNotice } from "./UpdateNotice";
 import { OfflineBanner } from "./OfflineBanner";
 import { Icon } from "./Icon";
 import { useUiStore } from "../store";
-import { pollMessages, runtime } from "../backend";
+import { notifyNetworkRestored, pollMessages, runtime } from "../backend";
 import { reportQuiet } from "../format";
 
 // DESIGN.md §5/§8: 3カラムレイアウトとレスポンシブ分岐
@@ -117,6 +117,7 @@ export function AppLayout() {
       }
     };
     let lastWakeAt = 0;
+    let hiddenAt = 0;
     const wake = () => {
       if (!alive) return;
       const now = Date.now();
@@ -124,19 +125,40 @@ export function AppLayout() {
       lastWakeAt = now;
       void runPoll();
     };
-    const onVisibility = () => {
-      if (document.visibilityState === "visible") wake();
+    // 回線切替・バックグラウンド復帰では、ノードの失敗バックオフを解除してから即巡回する
+    // (長時間のバックオフが残っていると、接続が戻っていても「接続できない」ままになる)。
+    const wakeFreshNetwork = () => {
+      if (!alive) return;
+      void notifyNetworkRestored().finally(() => {
+        if (!alive) return;
+        lastWakeAt = 0;
+        wake();
+      });
     };
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") {
+        hiddenAt = Date.now();
+        return;
+      }
+      const away = hiddenAt > 0 ? Date.now() - hiddenAt : 0;
+      hiddenAt = 0;
+      if (away >= 15_000) wakeFreshNetwork();
+      else wake();
+    };
+    const onOnline = () => wakeFreshNetwork();
+    const onGatewayReady = () => wake();
     document.addEventListener("visibilitychange", onVisibility);
     window.addEventListener("focus", wake);
-    window.addEventListener("online", wake);
+    window.addEventListener("online", onOnline);
+    window.addEventListener("kamelio:gateway-ready", onGatewayReady);
     void runPoll();
     return () => {
       alive = false;
       if (timer !== undefined) clearTimeout(timer);
       document.removeEventListener("visibilitychange", onVisibility);
       window.removeEventListener("focus", wake);
-      window.removeEventListener("online", wake);
+      window.removeEventListener("online", onOnline);
+      window.removeEventListener("kamelio:gateway-ready", onGatewayReady);
     };
   }, [showToast, refreshBadges, bumpDm, bumpNotifications]);
 
@@ -182,8 +204,7 @@ export function AppLayout() {
               display: "flex",
               justifyContent: "space-around",
               alignItems: "center",
-              backgroundColor: "rgba(0,0,0,0.85)",
-              backdropFilter: "blur(12px)",
+              backgroundColor: "var(--black)",
               borderTop: "1px solid var(--border)",
               zIndex: 300,
             }}

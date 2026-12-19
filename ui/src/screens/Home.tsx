@@ -260,7 +260,7 @@ export function HomeScreen() {
     <div>
       <ScreenHeader
         title="ホーム"
-        subtitle={tab === "following" ? "フォロー中のアカウントの投稿(新しい順)" : "「みんな」への掲載を許可した投稿(接続中のノードに届いたもの)"}
+        subtitle={tab === "following" ? "フォロー中の人の新着投稿" : "「みんな」に掲載された投稿"}
         leading={
           mobile ? (
             <button
@@ -280,15 +280,8 @@ export function HomeScreen() {
             aria-label="タイムライン内を絞り込み"
             aria-pressed={filterOpen || !!trimmedQuery}
             title="タイムライン内を絞り込み"
-            style={{
-              background: "none",
-              border: "none",
-              color: filterOpen || trimmedQuery ? "var(--blue)" : "var(--text-secondary)",
-              cursor: "pointer",
-              padding: 8,
-              borderRadius: "var(--radius-pill)",
-              display: "flex",
-            }}
+            className="icon-button"
+            style={{ color: filterOpen || trimmedQuery ? "var(--blue)" : undefined }}
           >
             <Icon name="search" size={20} />
           </button>
@@ -297,16 +290,8 @@ export function HomeScreen() {
             disabled={refreshing}
             aria-label="新着を確認"
             title="新着を確認"
-            style={{
-              background: "none",
-              border: "none",
-              color: refreshing ? "var(--text-secondary)" : "var(--blue)",
-              cursor: refreshing ? "default" : "pointer",
-              padding: 8,
-              marginRight: -8,
-              borderRadius: "var(--radius-pill)",
-              display: "flex",
-            }}
+            className="icon-button"
+            style={{ marginRight: -8 }}
           >
             <span className={refreshing ? "spinning" : undefined} style={{ display: "flex" }}>
               <Icon name="refresh" size={20} />
@@ -315,7 +300,7 @@ export function HomeScreen() {
         </div>
       </ScreenHeader>
 
-      <div role="tablist" style={{ display: "flex", borderBottom: "1px solid var(--border)" }}>
+      <div role="tablist" className="tabs">
         {(
           [
             ["following", "フォロー中"],
@@ -327,30 +312,16 @@ export function HomeScreen() {
             role="tab"
             aria-selected={tab === key}
             onClick={() => setTab(key)}
-            className="row-hover"
-            style={{
-              flex: 1,
-              background: "none",
-              border: "none",
-              padding: "16px 0",
-              fontSize: 15,
-              fontWeight: tab === key ? 700 : 500,
-              color: tab === key ? "var(--text-primary)" : "var(--text-secondary)",
-              cursor: "pointer",
-              position: "relative",
-            }}
+            className="tab"
           >
             {label}
-            {tab === key && (
-              <span style={{ position: "absolute", bottom: 0, left: "50%", transform: "translateX(-50%)", width: 56, height: 4, borderRadius: 2, backgroundColor: "var(--blue)" }} />
-            )}
           </button>
         ))}
       </div>
 
       {tab === "public" && (
         <div style={{ display: "flex", justifyContent: "flex-end", padding: "8px 16px", borderBottom: "1px solid var(--border)" }}>
-          <div role="group" aria-label="返信の表示" style={{ display: "flex", padding: 2, borderRadius: "var(--radius-pill)", backgroundColor: "var(--surface)", border: "1px solid var(--border)" }}>
+          <div role="group" aria-label="返信の表示" className="segmented">
             {(
               [
                 [false, "すべて"],
@@ -362,16 +333,7 @@ export function HomeScreen() {
                 type="button"
                 aria-pressed={hidePublicReplies === hide}
                 onClick={() => togglePublicReplies(hide)}
-                style={{
-                  border: "none",
-                  borderRadius: "var(--radius-pill)",
-                  padding: "4px 10px",
-                  fontSize: 12,
-                  fontWeight: hidePublicReplies === hide ? 700 : 500,
-                  color: hidePublicReplies === hide ? "var(--text-primary)" : "var(--text-secondary)",
-                  backgroundColor: hidePublicReplies === hide ? "var(--black)" : "transparent",
-                  cursor: "pointer",
-                }}
+                className="segmented-option"
               >
                 {label}
               </button>
@@ -427,7 +389,7 @@ export function HomeScreen() {
                       border: `1px solid ${active ? "var(--blue)" : "var(--border)"}`,
                       background: active ? "rgba(29, 155, 240, 0.14)" : "none",
                       color: active ? "var(--blue)" : "var(--text-secondary)",
-                      fontSize: 12.5,
+                      fontSize: 12,
                       cursor: "pointer",
                     }}
                   >
@@ -440,7 +402,7 @@ export function HomeScreen() {
         </div>
       )}
 
-      {/* インラインコンポーザ(DESIGN.md §5: What's happening?) */}
+      {/* インラインコンポーザ */}
       <button
         onClick={() => openCompose()}
         className="row-hover"
@@ -458,20 +420,20 @@ export function HomeScreen() {
         }}
       >
         <Avatar name={myName} seed={me?.account} avatarRef={me?.avatar} size={40} />
-        <span style={{ color: "var(--text-secondary)", fontSize: 20 }}>いまどうしてる？</span>
+        <span style={{ color: "var(--text-secondary)", fontSize: 15, fontWeight: 500 }}>投稿を書く…</span>
       </button>
 
       {tab === "public" && modOmitted && (
-        <div style={{ padding: "8px 16px", color: "var(--text-secondary)", fontSize: 13, borderBottom: "1px solid var(--border)" }}>
+        <div className="inline-notice">
           モデレーション設定により非表示になっている投稿があります。
         </div>
       )}
 
       {error && (
-        <div role="alert" style={{ padding: "8px 16px", color: "var(--text-secondary)", fontSize: 13, borderBottom: "1px solid var(--border)" }}>
+        <div role="alert" className="inline-notice" title={error}>
           {tab === "following"
-            ? `新着を取得できませんでした(${error})。手元に保存済みの投稿を表示しています。`
-            : `投稿を取得できませんでした(${error})。`}
+            ? "新着を取得できませんでした。保存済みの投稿を表示しています。"
+            : "投稿を取得できませんでした。"}
         </div>
       )}
 
@@ -484,13 +446,13 @@ export function HomeScreen() {
       ) : tab === "public" && !supported ? (
         <div className="empty-state">
           <strong>「みんな」に対応したノードにつながっていません</strong>
-          接続中のノードが古いバージョンのため、一覧を取得できません。「フォロー中」タブは引き続き使えます。
+          接続中のノードが古いため一覧を取得できません。「フォロー中」はそのまま使えます。
         </div>
       ) : posts.length === 0 ? (
         tab === "following" ? (
           <div className="empty-state">
             <strong>まだ投稿がありません</strong>
-            アカウントをフォローすると、ここに投稿が表示されます。「検索」画面に相手のアカウント ID や招待リンクを貼り付けるか、「みんな」タブから探してみてください。
+            フォローした人の投稿がここに表示されます。
             <div style={{ display: "flex", gap: 8, justifyContent: "center", marginTop: 12, flexWrap: "wrap" }}>
               <Button variant="secondary" onClick={() => setTab("public")}>
                 「みんな」を見る
@@ -503,7 +465,7 @@ export function HomeScreen() {
         ) : (
           <div className="empty-state">
             <strong>まだ投稿がありません</strong>
-            「みんな」への掲載を許可した新しい投稿が、ここに表示されます。
+            「みんな」に掲載された投稿がここに表示されます。
           </div>
         )
       ) : (
@@ -561,7 +523,7 @@ export function HomeScreen() {
         }}
       >
         <Icon name="lock" size={14} />
-        投稿は署名で本人確認され、メッセージはエンドツーエンドで暗号化されます
+        投稿は署名で本人確認され、メッセージはエンドツーエンドで暗号化されます。
       </p>
     </div>
   );

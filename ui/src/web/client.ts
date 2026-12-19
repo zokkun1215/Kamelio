@@ -4,6 +4,8 @@
 // 配信元が kamelio のノード(`/kamelio-node.json` に応答する)なら、そのノードを
 // 中継口として使う(HTTPS のページから http:// のノードを直接は呼べないため)。
 
+import { classifyGatewayResponse } from "./gateway";
+
 type Pending = { resolve: (v: unknown) => void; reject: (e: unknown) => void };
 type QueuedCall =
   | { kind: "call"; id: number; cmd: string; args: string; low: boolean }
@@ -27,6 +29,13 @@ const LOW_PRIORITY_CMDS = new Set([
 let worker: Worker | null = null;
 let seq = 0;
 let workerBusy = false;
+// 配信元ノードの設定取得。オフライン起動でも Worker はフォールバック設定で起動し、
+// 取得でき次第 Worker に設定を送り直す(初回取得失敗のまま再接続不能になるのを防ぐ)。
+let gatewaySettled = false;
+let gatewayProbePending = false;
+let gatewayAttempt = 0;
+let gatewayTimer: ReturnType<typeof setTimeout> | undefined;
+let gatewayInitSent = false;
 const highQueue: QueuedCall[] = [];
 const lowQueue: QueuedCall[] = [];
 const pending = new Map<number, Pending>();
@@ -49,31 +58,113 @@ interface GatewayConfig {
 }
 
 const IP_PORT = /^(\d{1,3}(\.\d{1,3}){3}|\[[0-9a-fA-F:]+\]):\d{1,5}$/;
+const GATEWAY_PROBE_TIMEOUT_MS = 4_000;
+const GATEWAY_RETRY_MS = [1_000, 2_000, 5_000, 10_000, 20_000, 30_000] as const;
 
-async function gatewayConfig(): Promise<GatewayConfig> {
-  const devIsolated = import.meta.env.VITE_KAMELIO_ISOLATED === "1";
-  try {
-    const r = await fetch(new URL("kamelio-node.json", location.href), { cache: "no-store" });
-    if (r.ok) {
-      const j = await r.json();
-      if (j && j.kamelio === 1) {
-        const advertise = typeof j.advertise === "string" ? j.advertise : null;
-        return {
-          base: new URL(".", location.href).href,
-          relay: j.gateway === true,
-          isolated: j.isolated === true || devIsolated,
-          seed: advertise ?? (IP_PORT.test(location.host) ? location.host : null),
-        };
-      }
-    }
-  } catch {
-    // ノードから配信されていない(開発サーバー・静的ホスティング)。
+function fallbackGatewayConfig(): GatewayConfig {
+  return {
+    base: null,
+    relay: false,
+    isolated: import.meta.env.VITE_KAMELIO_ISOLATED === "1",
+    seed: null,
+  };
+}
+
+async function probeGatewayConfig(): Promise<{ cfg: GatewayConfig; transient: boolean }> {
+  if (typeof navigator !== "undefined" && navigator.onLine === false) {
+    return { cfg: fallbackGatewayConfig(), transient: true };
   }
-  return { base: null, relay: false, isolated: devIsolated, seed: null };
+  const devIsolated = import.meta.env.VITE_KAMELIO_ISOLATED === "1";
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), GATEWAY_PROBE_TIMEOUT_MS);
+  try {
+    const r = await fetch(new URL("kamelio-node.json", location.href), {
+      cache: "no-store",
+      signal: ctl.signal,
+    });
+    const text = await r.text();
+    const cls = classifyGatewayResponse(r.status, r.ok, text);
+    if (cls.kind === "retry") {
+      return { cfg: fallbackGatewayConfig(), transient: true };
+    }
+    if (cls.kind === "none") {
+      // ノードから配信されていない(開発サーバー・静的ホスティング)。
+      return { cfg: fallbackGatewayConfig(), transient: false };
+    }
+    return {
+      cfg: {
+        base: new URL(".", location.href).href,
+        relay: cls.relay,
+        isolated: cls.isolated || devIsolated,
+        seed: cls.advertise ?? (IP_PORT.test(location.host) ? location.host : null),
+      },
+      transient: false,
+    };
+  } catch {
+    // オフライン・タイムアウト・回線切替中。再試行する。
+    return { cfg: fallbackGatewayConfig(), transient: true };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function scheduleGatewayRetry() {
+  if (gatewaySettled || gatewayTimer !== undefined || fatal) return;
+  const delay = GATEWAY_RETRY_MS[Math.min(gatewayAttempt, GATEWAY_RETRY_MS.length - 1)];
+  gatewayAttempt += 1;
+  gatewayTimer = setTimeout(() => {
+    gatewayTimer = undefined;
+    void probeAndApplyGateway();
+  }, delay);
+}
+
+async function probeAndApplyGateway(): Promise<void> {
+  if (gatewayProbePending || gatewaySettled || !worker || fatal) return;
+  gatewayProbePending = true;
+  let res: { cfg: GatewayConfig; transient: boolean };
+  try {
+    res = await probeGatewayConfig();
+  } catch {
+    res = { cfg: fallbackGatewayConfig(), transient: true };
+  } finally {
+    gatewayProbePending = false;
+  }
+  if (!worker || fatal) return;
+  if (res.transient) {
+    if (!gatewayInitSent) {
+      // 取得できるまで起動を待たせない(オフラインでも Vault を開いてキャッシュを読める)。
+      gatewayInitSent = true;
+      mediaGatewayBase = res.cfg.base;
+      worker.postMessage({ type: "init", ...res.cfg });
+    }
+    scheduleGatewayRetry();
+    return;
+  }
+  gatewaySettled = true;
+  gatewayAttempt = 0;
+  if (gatewayTimer !== undefined) {
+    clearTimeout(gatewayTimer);
+    gatewayTimer = undefined;
+  }
+  mediaGatewayBase = res.cfg.base;
+  if (!gatewayInitSent) {
+    gatewayInitSent = true;
+    worker.postMessage({ type: "init", ...res.cfg });
+  } else {
+    // Worker はフォールバック設定で起動済み。中継口・シード・isolated を更新する。
+    worker.postMessage({ type: "gateway", ...res.cfg });
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(new Event("kamelio:gateway-ready"));
+    }
+  }
 }
 
 function fail(reason: string) {
   fatal = reason;
+  if (gatewayTimer !== undefined) {
+    clearTimeout(gatewayTimer);
+    gatewayTimer = undefined;
+  }
   workerBusy = false;
   highQueue.length = 0;
   lowQueue.length = 0;
@@ -226,10 +317,23 @@ function start() {
   } catch {
     // 非対応
   }
-  void gatewayConfig().then((cfg) => {
-    mediaGatewayBase = cfg.base;
-    worker?.postMessage({ type: "init", ...cfg });
-  });
+  void probeAndApplyGateway();
+  // オンライン復帰・タブ復帰時は、次のバックオフを待たずに配信元設定を取り直す。
+  if (typeof window !== "undefined") {
+    const retryNow = () => {
+      if (gatewaySettled || fatal) return;
+      if (gatewayTimer !== undefined) {
+        clearTimeout(gatewayTimer);
+        gatewayTimer = undefined;
+      }
+      gatewayAttempt = 0;
+      void probeAndApplyGateway();
+    };
+    window.addEventListener("online", retryNow);
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible") retryNow();
+    });
+  }
 }
 
 export async function webInvoke(cmd: string, args?: Record<string, unknown>): Promise<unknown> {

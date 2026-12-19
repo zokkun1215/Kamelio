@@ -88,7 +88,7 @@ function PostPreview({ postKey, preview }: { postKey: string; preview: string })
         borderLeft: "3px solid var(--border)",
         color: "var(--text-secondary)",
         fontSize: 14,
-        lineHeight: "18px",
+        lineHeight: 1.5,
         whiteSpace: "pre-wrap",
         overflowWrap: "anywhere",
         display: "-webkit-box",
@@ -253,7 +253,7 @@ export function NotificationsScreen() {
             </div>
             <div style={{ flex: 1, minWidth: 0 }}>
               {n.actor && <Avatar name={n.actor_name || "?"} seed={n.actor} avatarRef={n.actor_avatar} size={32} />}
-              <div style={{ marginTop: n.actor ? 8 : 0, fontSize: 15, lineHeight: "20px", overflowWrap: "anywhere" }}>{describe(n)}</div>
+              <div style={{ marginTop: n.actor ? 8 : 0, fontSize: 15, lineHeight: 1.55, overflowWrap: "anywhere" }}>{describe(n)}</div>
               {(n.kind === "like" || n.kind === "repost") && n.post_key && (
                 <PostPreview postKey={n.post_key} preview={n.post_preview ?? ""} />
               )}

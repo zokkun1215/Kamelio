@@ -374,9 +374,9 @@ export function QrCodeSvg({ value, size = 196, label = "QR コード" }: { value
       style={{
         display: "inline-flex",
         padding: 10,
-        borderRadius: 12,
+        borderRadius: "var(--radius-card)",
         backgroundColor: "#ffffff",
-        boxShadow: "0 1px 4px rgba(0,0,0,0.25)",
+        boxShadow: "var(--shadow-menu)",
       }}
     >
       <svg
@@ -527,7 +527,7 @@ export function QrCameraScanner({
 
   return (
     <div style={{ marginTop: 8, marginBottom: 8 }}>
-      <div style={{ position: "relative", borderRadius: 12, overflow: "hidden", backgroundColor: "#000", maxWidth: 320 }}>
+      <div style={{ position: "relative", borderRadius: "var(--radius-card)", overflow: "hidden", backgroundColor: "#000", maxWidth: 320 }}>
         <video
           ref={videoRef}
           playsInline

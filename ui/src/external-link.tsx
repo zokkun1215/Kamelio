@@ -139,15 +139,15 @@ export function useExternalLinkWarning(): {
       <div
         style={{
           background: "var(--surface)",
-          borderRadius: 16,
+          borderRadius: "var(--radius-card)",
           padding: 20,
           maxWidth: 420,
           width: "100%",
         }}
         onClick={(e) => e.stopPropagation()}
       >
-        <h2 style={{ fontSize: 17, fontWeight: 800, margin: "0 0 8px" }}>外部サイトを開きますか？</h2>
-        <p style={{ fontSize: 13, color: "var(--text-secondary)", margin: "0 0 12px", lineHeight: "18px" }}>
+        <h2 style={{ fontSize: 17, fontWeight: 700, margin: "0 0 8px" }}>外部サイトを開きますか？</h2>
+        <p style={{ fontSize: 13, color: "var(--text-secondary)", margin: "0 0 12px", lineHeight: 1.5 }}>
           このリンクは kamelio の外のサイトへ移動します。開く前に URL を確認してください。
         </p>
         <p
@@ -156,7 +156,7 @@ export function useExternalLinkWarning(): {
             fontFamily: "ui-monospace, Consolas, monospace",
             overflowWrap: "anywhere",
             background: "var(--black)",
-            borderRadius: 8,
+            borderRadius: "var(--radius-control)",
             padding: "8px 10px",
             margin: "0 0 16px",
             color: "var(--blue)",
@@ -178,7 +178,7 @@ export function useExternalLinkWarning(): {
               background: "none",
               border: "1px solid var(--text-secondary)",
               color: "var(--text-primary)",
-              borderRadius: 9999,
+              borderRadius: "var(--radius-pill)",
               padding: "6px 16px",
               fontSize: 14,
               cursor: "pointer",
@@ -194,7 +194,7 @@ export function useExternalLinkWarning(): {
               background: "var(--blue)",
               border: "none",
               color: "#fff",
-              borderRadius: 9999,
+              borderRadius: "var(--radius-pill)",
               padding: "6px 16px",
               fontSize: 14,
               fontWeight: 700,

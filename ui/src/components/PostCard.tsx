@@ -1,6 +1,7 @@
 import React from "react";
 import { useNavigate } from "react-router-dom";
 import { Avatar } from "./Avatar";
+import { Button } from "./Button";
 import { Icon } from "./Icon";
 import { isVideoRef, loadMediaUrl, MediaGrid, useInView } from "./Media";
 import { computePdqForImageUrl, invalidateAutoModerationCache, PDQ_MIN_QUALITY } from "../moderation/imageSafety";
@@ -131,7 +132,7 @@ function ModListShareCard({
       style={{
         marginTop: 8,
         padding: "10px 12px",
-        borderRadius: 12,
+        borderRadius: "var(--radius-card)",
         border: "1px solid var(--border)",
         backgroundColor: "var(--surface)",
         display: "flex",
@@ -178,7 +179,7 @@ function ModListShareCard({
             background: subscribed ? "none" : "var(--blue)",
             border: subscribed ? "1px solid var(--border)" : "none",
             color: subscribed ? "var(--text-primary)" : "#fff",
-            borderRadius: 9999,
+            borderRadius: "var(--radius-pill)",
             padding: "6px 12px",
             fontSize: 12,
             fontWeight: 700,
@@ -322,46 +323,21 @@ function ActionButton({
   label: string;
   onClick?: () => void;
 }) {
-  const [hover, setHover] = React.useState(false);
+  const vars = { "--action-color": color, "--action-bg": `${color}1a` } as React.CSSProperties;
   return (
     <button
       type="button"
       aria-label={label}
       aria-pressed={active === undefined ? undefined : active}
       title={label}
+      className="action-button"
+      style={vars}
       onClick={(e) => {
         e.stopPropagation();
         onClick?.();
       }}
-      onMouseEnter={() => setHover(true)}
-      onMouseLeave={() => setHover(false)}
-      style={{
-        display: "flex",
-        alignItems: "center",
-        gap: 4,
-        background: "none",
-        border: "none",
-        padding: 0,
-        cursor: "pointer",
-        color: active || hover ? color : "var(--text-secondary)",
-        fontSize: 13,
-        transition: "color 0.2s",
-        minWidth: 0,
-      }}
     >
-      <span
-        style={{
-          width: 34.75,
-          height: 34.75,
-          borderRadius: "var(--radius-pill)",
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "center",
-          backgroundColor: hover ? `${color}1a` : "transparent",
-          transition: "background-color 0.2s",
-          flexShrink: 0,
-        }}
-      >
+      <span className="action-icon">
         <Icon name={icon} size={18} />
       </span>
       {count !== undefined && count > 0 && <span>{count}</span>}
@@ -458,7 +434,7 @@ function PollView({ post, onChanged }: { post: PostInfo; onChanged?: () => void 
       role="group"
       aria-label="投票"
       onClick={(e) => e.stopPropagation()}
-      style={{ marginTop: 10, padding: 10, border: "1px solid var(--border)", borderRadius: 14 }}
+      style={{ marginTop: 10, padding: 10, border: "1px solid var(--border)", borderRadius: "var(--radius-card)" }}
     >
       <div style={{ display: "grid", gap: 8 }}>
         {poll.options.map((option, i) => {
@@ -481,9 +457,9 @@ function PollView({ post, onChanged }: { post: PostInfo; onChanged?: () => void 
               style={{
                 width: "100%",
                 textAlign: "left",
-                padding: "9px 12px",
+                padding: "10px 12px",
                 border: `1px solid ${marked ? "var(--blue)" : "var(--border)"}`,
-                borderRadius: 10,
+                borderRadius: "var(--radius-card)",
                 background: marked ? "rgba(29,155,240,0.10)" : "none",
                 color: "var(--text-primary)",
                 cursor: busy || ended ? "default" : "pointer",
@@ -496,8 +472,8 @@ function PollView({ post, onChanged }: { post: PostInfo; onChanged?: () => void 
               </div>
               {showResults && (
                 <>
-                  <div style={{ height: 4, borderRadius: 999, background: "var(--border)", marginTop: 8, overflow: "hidden" }}>
-                    <div style={{ width: `${pct}%`, height: "100%", background: "var(--blue)", borderRadius: 999 }} />
+                  <div style={{ height: 4, borderRadius: "var(--radius-pill)", background: "var(--border)", marginTop: 8, overflow: "hidden" }}>
+                    <div style={{ width: `${pct}%`, height: "100%", background: "var(--blue)", borderRadius: "var(--radius-pill)" }} />
                   </div>
                   <div style={{ color: "var(--text-secondary)", fontSize: 12, marginTop: 4 }}>{count} 票</div>
                 </>
@@ -516,7 +492,7 @@ function PollView({ post, onChanged }: { post: PostInfo; onChanged?: () => void 
               background: "var(--blue)",
               border: "none",
               color: "#fff",
-              borderRadius: 999,
+              borderRadius: "var(--radius-pill)",
               padding: "6px 14px",
               cursor: "pointer",
               fontWeight: 700,
@@ -563,12 +539,12 @@ function EmbeddedPost({ postKey }: { postKey: string }) {
   const p = usePost(postKey, inView);
   const navigate = useNavigate();
   if (p === undefined) {
-    return <div ref={ref} className="skeleton" style={{ height: 64, marginTop: 12, borderRadius: 16 }} />;
+    return <div ref={ref} className="skeleton" style={{ height: 64, marginTop: 12, borderRadius: "var(--radius-card)" }} />;
   }
   if (p === null) {
     return (
-      <div ref={ref} style={{ marginTop: 12, padding: 12, border: "1px solid var(--border)", borderRadius: 16, color: "var(--text-secondary)", fontSize: 14 }}>
-        元の投稿を表示できません(削除されたか、期限切れか、ノードに見つかりません)
+      <div ref={ref} style={{ marginTop: 12, padding: 12, border: "1px solid var(--border)", borderRadius: "var(--radius-card)", color: "var(--text-secondary)", fontSize: 14 }}>
+        元の投稿を表示できません（削除・期限切れ、またはノードに見つかりません）
       </div>
     );
   }
@@ -582,7 +558,7 @@ function EmbeddedPost({ postKey }: { postKey: string }) {
         navigate(postPath(p.key));
       }}
       onKeyDown={(e) => e.key === "Enter" && navigate(postPath(p.key))}
-      style={{ marginTop: 12, padding: 12, border: "1px solid var(--border)", borderRadius: 16, cursor: "pointer" }}
+      style={{ marginTop: 12, padding: 12, border: "1px solid var(--border)", borderRadius: "var(--radius-card)", cursor: "pointer" }}
     >
       <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
         <Avatar name={p.author_name} seed={p.author} avatarRef={p.author_avatar} size={20} />
@@ -600,7 +576,7 @@ function EmbeddedPost({ postKey }: { postKey: string }) {
       ) : (
         <>
           {p.body && (
-            <div style={{ fontSize: 15, lineHeight: "20px", whiteSpace: "pre-wrap", overflowWrap: "anywhere", marginTop: 4 }}>
+            <div style={{ fontSize: 15, lineHeight: 1.55, whiteSpace: "pre-wrap", overflowWrap: "anywhere", marginTop: 4 }}>
               <RichText text={p.body} mentions={p.mentions} />
             </div>
           )}
@@ -682,8 +658,8 @@ function PopMenu({
           minWidth: 220,
           maxWidth: "min(280px, calc(100vw - 32px))",
           backgroundColor: "var(--black)",
-          borderRadius: 12,
-          boxShadow: "0 0 15px rgba(255,255,255,0.2), 0 0 3px 1px rgba(255,255,255,0.15)",
+          borderRadius: "var(--radius-dropdown)",
+          boxShadow: "var(--shadow-menu)",
           overflow: "hidden",
         }}
       >
@@ -703,8 +679,8 @@ function PopMenu({
               background: "none",
               border: "none",
               color: it.danger ? "var(--red)" : "var(--text-primary)",
-              fontSize: 15,
-              fontWeight: 700,
+              fontSize: 14,
+              fontWeight: 600,
               cursor: "pointer",
               textAlign: "left",
             }}
@@ -1048,15 +1024,8 @@ function PostBody({
 
   return (
     <article
-      className="row-hover"
+      className={`post-card row-hover${borderless || threadLine ? " post-card-borderless" : ""}`}
       onClick={() => navigate(postPath(state.key))}
-      style={{
-        borderBottom: borderless || threadLine ? "none" : "1px solid var(--border)",
-        padding: "12px 16px",
-        display: "flex",
-        flexDirection: "column",
-        cursor: "pointer",
-      }}
     >
       {pinned && (
         <div style={{ display: "flex", alignItems: "center", gap: 8, padding: "0 0 4px 28px", color: "var(--text-secondary)", fontSize: 13, fontWeight: 700 }}>
@@ -1072,7 +1041,7 @@ function PostBody({
         {threadLine && <div style={{ width: 2, flex: 1, backgroundColor: "var(--border)", marginTop: 4, marginBottom: -12 }} />}
       </div>
       <div style={{ flex: 1, minWidth: 0 }}>
-        <div style={{ display: "flex", alignItems: "center", gap: 4, minWidth: 0, position: "relative" }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, position: "relative" }}>
           <button
             type="button"
             onClick={toUser}
@@ -1083,18 +1052,19 @@ function PostBody({
           </button>
           {state.verified && (
             <span style={{ color: "var(--blue)", display: "inline-flex", flexShrink: 0 }} title="相互検証済み" aria-label="相互検証済み">
-              <Icon name="verified" size={18} />
+              <Icon name="verified" size={16} />
             </span>
           )}
-          <OperatorBadge account={state.author} iconSize={15} fontSize={11} />
-          <span className="truncate" style={{ color: "var(--text-secondary)", fontSize: 15, flexShrink: 2, minWidth: 0 }}>
+          <OperatorBadge account={state.author} iconSize={13} fontSize={11} />
+          <span className="truncate post-meta" style={{ flexShrink: 2, minWidth: 0 }}>
             @{state.author.slice(0, 8)}
           </span>
-          <span style={{ color: "var(--text-secondary)", fontSize: 15, flexShrink: 0 }}>·</span>
+          <span className="post-meta" style={{ flexShrink: 0 }}>·</span>
           <time
             dateTime={new Date(state.at * 1000).toISOString()}
             title={fullDateTime(state.at)}
-            style={{ color: "var(--text-secondary)", fontSize: 15, flexShrink: 0, whiteSpace: "nowrap" }}
+            className="post-meta"
+            style={{ flexShrink: 0, whiteSpace: "nowrap" }}
           >
             {reltime(state.at)}
           </time>
@@ -1107,8 +1077,8 @@ function PostBody({
               e.stopPropagation();
               setMenu(menu ? null : "more");
             }}
-            className="nav-item"
-            style={{ background: "none", border: "none", color: "var(--text-secondary)", cursor: "pointer", padding: 4, borderRadius: 999, display: "flex", flexShrink: 0 }}
+            className="icon-button"
+            style={{ padding: 4, flexShrink: 0 }}
           >
             <Icon name="more" size={18} />
           </button>
@@ -1123,41 +1093,46 @@ function PostBody({
               e.stopPropagation();
               navigate(postPath(state.reply_to!));
             }}
-            style={{ background: "none", border: "none", padding: 0, color: "var(--text-secondary)", fontSize: 14, cursor: "pointer" }}
+            className="post-meta"
+            style={{ background: "none", border: "none", padding: 0, cursor: "pointer" }}
           >
             返信先: <span style={{ color: "var(--blue)" }}>@{keyAuthor(state.reply_to).slice(0, 8)} の投稿</span>
           </button>
         )}
         {flagging && (
-          <div onClick={(e) => e.stopPropagation()} style={{ marginTop: 8, padding: 12, border: "1px solid var(--border)", borderRadius: 12 }}>
+          <div onClick={(e) => e.stopPropagation()} style={{ marginTop: 8, padding: 12, border: "1px solid var(--border)", borderRadius: "var(--radius-card)" }}>
             <div style={{ fontWeight: 700, fontSize: 15 }}>この投稿を報告する</div>
             <div style={{ color: "var(--text-secondary)", fontSize: 13, marginTop: 4 }}>
               報告内容は公開され、あなたのアカウントからの報告であることが誰でも確認できます。
             </div>
-            <select aria-label="報告の種類" value={flagCategory} disabled={flagBusy} onChange={(e) => setFlagCategory(Number(e.target.value))} style={{ width: "100%", marginTop: 8, padding: 8, background: "var(--black)", color: "var(--text-primary)", border: "1px solid var(--border)", borderRadius: 8 }}>
+            <select aria-label="報告の種類" value={flagCategory} disabled={flagBusy} onChange={(e) => setFlagCategory(Number(e.target.value))} style={{ width: "100%", marginTop: 8, padding: 8, background: "var(--black)", color: "var(--text-primary)", border: "1px solid var(--border)", borderRadius: "var(--radius-control)" }}>
               {[1, 2, 3, 4, 5].map((n) => <option key={n} value={n}>{categoryName(n)}</option>)}
             </select>
-            <textarea aria-label="報告のコメント(任意)" value={flagComment} disabled={flagBusy} onChange={(e) => setFlagComment(e.target.value.slice(0, 140))} placeholder="コメント（任意・140 文字まで）" rows={2} style={{ width: "100%", boxSizing: "border-box", marginTop: 8, padding: 8, background: "none", color: "var(--text-primary)", border: "1px solid var(--border)", borderRadius: 8, resize: "none", fontFamily: "inherit" }} />
+            <textarea aria-label="報告のコメント(任意)" value={flagComment} disabled={flagBusy} onChange={(e) => setFlagComment(e.target.value.slice(0, 140))} placeholder="コメント（任意・140 文字まで）" rows={2} style={{ width: "100%", boxSizing: "border-box", marginTop: 8, padding: 8, background: "none", color: "var(--text-primary)", border: "1px solid var(--border)", borderRadius: "var(--radius-control)", resize: "none", fontFamily: "inherit" }} />
             <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 8 }}>
-              <button type="button" disabled={flagBusy} onClick={() => setFlagging(false)} style={{ background: "none", border: "1px solid var(--border)", color: "var(--text-primary)", borderRadius: 999, padding: "6px 14px", cursor: "pointer" }}>キャンセル</button>
-              <button type="button" disabled={flagBusy} onClick={() => void sendFlag()} style={{ background: "var(--blue)", border: "none", color: "#fff", borderRadius: 999, padding: "6px 14px", cursor: flagBusy ? "default" : "pointer", fontWeight: 700, opacity: flagBusy ? 0.6 : 1 }}>{flagBusy ? "送信中…" : "公開する"}</button>
+              <Button type="button" variant="secondary" size="sm" disabled={flagBusy} onClick={() => setFlagging(false)}>
+                キャンセル
+              </Button>
+              <Button type="button" size="sm" disabled={flagBusy} onClick={() => void sendFlag()}>
+                {flagBusy ? "送信中…" : "公開する"}
+              </Button>
             </div>
           </div>
         )}
         {mod && (
           <button
             type="button"
+            className="mod-fold"
             onClick={(e) => {
               e.stopPropagation();
               setOpened((v) => !v);
             }}
-            style={{ marginTop: 6, padding: 10, border: "1px solid var(--border)", borderRadius: 12, background: "var(--surface)", color: "var(--text-primary)", cursor: "pointer", textAlign: "left", fontSize: 14 }}
           >
             {foldText} — {folded ? "表示する" : "隠す"}
           </button>
         )}
         {!folded && state.body && (
-          <div style={{ fontSize: 15, lineHeight: "20px", whiteSpace: "pre-wrap", wordBreak: "break-word", overflowWrap: "anywhere", marginTop: 2 }}>
+          <div className="post-body">
             <RichText text={state.body} mentions={state.mentions} />
           </div>
         )}
@@ -1167,7 +1142,7 @@ function PostBody({
         {!folded && state.poll && <PollView post={state} onChanged={onChanged} />}
         {!folded && <MediaGrid atts={state.atts} alts={state.alt_texts} />}
         {!folded && quote && <EmbeddedPost postKey={quote} />}
-        {!folded && <div style={{ display: "flex", justifyContent: "space-between", maxWidth: 425, marginTop: 8, marginLeft: -8 }}>
+        {!folded && <div className="post-actions">
           <ActionButton icon="reply" count={state.reply_count} color="#1d9bf0" label="返信" onClick={() => openCompose(state)} />
           <span style={{ position: "relative" }}>
             <ActionButton

@@ -143,8 +143,11 @@ pub(crate) fn update(d: &mut AppData, addr: &str, ev: Event, now: u64, network_u
         h.hung = false;
     };
     let fail = |h: &mut NodeHealth| {
-        h.last_fail = now;
+        // ネットワーク自体が落ちている間の失敗は数えない。既存のバックオフ期限も
+        // 延ばさない(オフライン中に試すたびに期限が後ろへずれ続け、復帰直後も
+        // 待たされるのを防ぐ)。
         if network_up {
+            h.last_fail = now;
             if h.fails == 0 {
                 h.fail_since = now;
             }
@@ -183,6 +186,23 @@ pub(crate) fn record(state: &AppState, addr: &str, ev: Event) {
     if let Ok(mut d) = state.app_data.lock() {
         update(&mut d, addr, ev, now, network_up);
     }
+}
+
+/// OS がネットワーク復帰を検知したとき、全ノードの失敗記録とバックオフを解除し、
+/// ネットワークが上がっているものとして失敗計数をやり直せるようにする。
+/// スマホの Wi-Fi / モバイル切替で長時間のバックオフが残るのを防ぐ。変化があれば true。
+pub(crate) fn note_network_restored(d: &mut AppData, now: u64) -> bool {
+    let mut changed = false;
+    for h in &mut d.node_health {
+        if h.fails != 0 || h.fail_since != 0 || h.hung {
+            h.fails = 0;
+            h.fail_since = 0;
+            h.hung = false;
+            changed = true;
+        }
+    }
+    LAST_ANY_OK.store(now, Ordering::Relaxed);
+    changed
 }
 
 /// 利用者が明示的に設定したノードは、記録に関係なくすぐに試す。
@@ -577,6 +597,10 @@ mod tests {
         assert!(backed_off(&d, a, 202));
         assert!(!backed_off(&d, a, 201 + 60));
         assert_eq!(health(&d, a).map(|h| h.fail_since), Some(200));
+        // オフライン中の失敗は既存のバックオフ期限を後ろへずらさない。
+        assert!(backed_off(&d, a, 202));
+        update(&mut d, a, Event::ConnectFailed, 230, false);
+        assert!(!backed_off(&d, a, 262), "オフライン失敗で期限を延長しない");
         update(&mut d, a, Event::Connected(40), 300, true);
         assert!(!backed_off(&d, a, 301));
         assert_eq!(rank(&d, a), (0, 40));
@@ -595,6 +619,21 @@ mod tests {
         // 記録の対象でないアドレス(候補)は記録しない。
         update(&mut d, "9.9.9.9:1", Event::ConnectFailed, 300, true);
         assert!(health(&d, "9.9.9.9:1").is_none());
+    }
+
+    #[test]
+    fn network_restore_clears_backoff_immediately() {
+        let mut d = data();
+        let a = "2.2.2.2:1";
+        update(&mut d, a, Event::ConnectFailed, 100, true);
+        update(&mut d, a, Event::ConnectFailed, 101, true);
+        assert!(backed_off(&d, a, 102));
+        assert!(note_network_restored(&mut d, 103));
+        assert!(!backed_off(&d, a, 103), "復帰後はバックオフを待たずに再接続できる");
+        assert_eq!(health(&d, a).map(|h| h.fails), Some(0));
+        assert_eq!(LAST_ANY_OK.load(Ordering::Relaxed), 103);
+        // 失敗記録が無ければ変化なし(余分な Vault 書き込みを避ける)。
+        assert!(!note_network_restored(&mut d, 104));
     }
 
     #[test]

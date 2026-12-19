@@ -109,7 +109,7 @@ export function UnlockScreen() {
         <div style={{ color: "var(--blue)", display: "flex", justifyContent: "center" }}>
           <Icon name="lock" size={48} />
         </div>
-        <h1 style={{ fontSize: 23, fontWeight: 800, margin: "16px 0 8px", lineHeight: 1.3 }}>kamelio はロックされています</h1>
+        <h1 style={{ fontSize: 23, fontWeight: 700, margin: "16px 0 8px", lineHeight: 1.3 }}>kamelio はロックされています</h1>
         <p style={{ color: "var(--text-secondary)", fontSize: 15, margin: "0 0 24px" }}>
           この端末で設定したパスワードを入力してください
         </p>
@@ -132,7 +132,7 @@ export function UnlockScreen() {
                       alignItems: "center",
                       gap: 8,
                       padding: "8px 12px",
-                      borderRadius: 12,
+                      borderRadius: "var(--radius-card)",
                       border: on ? "1px solid var(--blue)" : "1px solid var(--border)",
                       backgroundColor: on ? "var(--surface)" : "transparent",
                       color: "var(--text-primary)",
@@ -227,11 +227,11 @@ export function UnlockScreen() {
             style={{
               marginTop: 24,
               padding: 16,
-              borderRadius: 12,
+              borderRadius: "var(--radius-card)",
               backgroundColor: "var(--surface)",
               textAlign: "left",
               fontSize: 13,
-              lineHeight: "18px",
+              lineHeight: 1.5,
             }}
           >
             <p style={{ margin: "0 0 8px" }}>

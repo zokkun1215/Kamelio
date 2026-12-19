@@ -57,7 +57,7 @@ export function UpdateNotice() {
           backgroundColor: "var(--elevated)",
           border: "1px solid var(--border)",
           borderRadius: "var(--radius-card)",
-          boxShadow: "0 8px 28px rgba(0,0,0,0.45)",
+          boxShadow: "var(--shadow-menu)",
           padding: 12,
           display: "flex",
           alignItems: "center",
@@ -85,16 +85,16 @@ export function UpdateNotice() {
                     : "ダウンロードページから入手できます"}
           </div>
         </div>
-        <Button variant="secondary" style={{ height: 32, fontSize: 13, flexShrink: 0 }} onClick={() => setDetailsOpen(true)}>
+        <Button variant="secondary" size="sm" style={{ flexShrink: 0 }} onClick={() => setDetailsOpen(true)}>
           詳細
         </Button>
         {ready && (
-          <Button style={{ height: 32, fontSize: 13, flexShrink: 0 }} onClick={() => void installDownloadedUpdate().catch(() => {})}>
+          <Button size="sm" style={{ flexShrink: 0 }} onClick={() => void installDownloadedUpdate().catch(() => {})}>
             再起動して適用
           </Button>
         )}
         {!autoInstallable && (
-          <Button style={{ height: 32, fontSize: 13, flexShrink: 0 }} onClick={() => void openUpdateDownload().catch(logFailure("open update download"))}>
+          <Button size="sm" style={{ flexShrink: 0 }} onClick={() => void openUpdateDownload().catch(logFailure("open update download"))}>
             ダウンロード
           </Button>
         )}
@@ -117,11 +117,11 @@ export function UpdateNotice() {
           onClick={() => setDetailsOpen(false)}
         >
           <div
-            style={{ backgroundColor: "var(--black)", borderRadius: "var(--radius-card)", width: "100%", maxWidth: 520, padding: 16, boxShadow: "0 0 0 1px rgba(255,255,255,0.15)", animation: "modal-enter 0.15s ease-out" }}
+            style={{ backgroundColor: "var(--black)", borderRadius: "var(--radius-card)", width: "100%", maxWidth: 520, padding: 16, boxShadow: "var(--shadow-overlay)", animation: "modal-enter 0.15s ease-out" }}
             onClick={(e) => e.stopPropagation()}
           >
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, marginBottom: 12 }}>
-              <h2 style={{ fontSize: 18, fontWeight: 700, margin: 0 }}>アプリの更新</h2>
+              <h2 style={{ fontSize: 17, fontWeight: 700, margin: 0 }}>アプリの更新</h2>
               <button type="button" aria-label="閉じる" onClick={() => setDetailsOpen(false)} style={{ background: "none", border: "none", color: "var(--text-secondary)", cursor: "pointer", display: "flex" }}>
                 <Icon name="close" size={18} />
               </button>
@@ -131,7 +131,7 @@ export function UpdateNotice() {
               {state.date ? ` (${state.date})` : ""}
             </p>
             {state.notes && (
-              <div style={{ maxHeight: 220, overflowY: "auto", border: "1px solid var(--border)", borderRadius: 12, padding: 12, marginBottom: 12, whiteSpace: "pre-wrap", overflowWrap: "anywhere", color: "var(--text-secondary)", fontSize: 14 }}>
+              <div style={{ maxHeight: 220, overflowY: "auto", border: "1px solid var(--border)", borderRadius: "var(--radius-card)", padding: 12, marginBottom: 12, whiteSpace: "pre-wrap", overflowWrap: "anywhere", color: "var(--text-secondary)", fontSize: 14 }}>
                 {state.notes}
               </div>
             )}
@@ -142,7 +142,7 @@ export function UpdateNotice() {
                 </p>
                 {downloading && (
                   <div style={{ marginBottom: 12 }}>
-                    <div style={{ height: 6, borderRadius: 3, backgroundColor: "var(--surface)", overflow: "hidden" }}>
+                    <div style={{ height: 6, borderRadius: "var(--radius-pill)", backgroundColor: "var(--surface)", overflow: "hidden" }}>
                       <div style={{ height: "100%", width: state.total ? `${Math.min(100, (state.downloaded / state.total) * 100)}%` : "30%", backgroundColor: "var(--blue)", transition: "width 0.2s" }} />
                     </div>
                     <div style={{ color: "var(--text-secondary)", fontSize: 13, marginTop: 6 }}>{progressText(state.downloaded, state.total)}</div>

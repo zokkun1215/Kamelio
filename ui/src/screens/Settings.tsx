@@ -1,6 +1,6 @@
 import React from "react";
 import { ScreenHeader } from "../components/ScreenHeader";
-import { Icon, type IconName } from "../components/Icon";
+import { Icon } from "../components/Icon";
 import { invalidateAutoModerationCache } from "../moderation/imageSafety";
 import { Button } from "../components/Button";
 import { Toggle } from "../components/Toggle";
@@ -134,22 +134,15 @@ const COMM_MODES: { id: CommModeOption; label: string; desc: string }[] = [
 ];
 
 function Section({
-  icon,
   title,
   children,
 }: {
-  icon: IconName;
   title: string;
   children: React.ReactNode;
 }) {
   return (
-    <section style={{ borderBottom: "1px solid var(--border)", padding: 16 }}>
-      <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 12 }}>
-        <span style={{ color: "var(--blue)", display: "inline-flex" }}>
-          <Icon name={icon} size={20} />
-        </span>
-        <h2 style={{ fontSize: 17, fontWeight: 700, margin: 0 }}>{title}</h2>
-      </div>
+    <section className="settings-section">
+      <h2 className="section-heading">{title}</h2>
       {children}
     </section>
   );
@@ -158,7 +151,7 @@ function Section({
 const muted: React.CSSProperties = {
   color: "var(--text-secondary)",
   fontSize: 13,
-  lineHeight: "18px",
+  lineHeight: 1.5,
   margin: "0 0 12px",
 };
 
@@ -190,7 +183,7 @@ function OperatorCheckStep({
         style={{
           width: 22,
           height: 22,
-          borderRadius: 9999,
+          borderRadius: "var(--radius-pill)",
           display: "inline-flex",
           alignItems: "center",
           justifyContent: "center",
@@ -207,7 +200,7 @@ function OperatorCheckStep({
         <div style={{ fontSize: 13, fontWeight: 700, color: done ? "var(--text-primary)" : "var(--text-secondary)" }}>
           {title}
         </div>
-        <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: "18px", marginTop: 2 }}>
+        <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.5, marginTop: 2 }}>
           {children}
         </div>
       </div>
@@ -313,9 +306,9 @@ function ModerationSettings() {
   };
   const pdqPresets = [16, 24, 31, 40, 48];
   const kindLabel = (k: string) => (k === "account" ? "アカウント" : k === "pdq" ? "画像" : "投稿");
-  const inputStyle: React.CSSProperties = { width: "100%", boxSizing: "border-box", padding: "9px 10px", borderRadius: 8, border: "1px solid var(--border)", background: "none", color: "var(--text-primary)", fontSize: 14 };
+  const inputStyle: React.CSSProperties = { width: "100%", boxSizing: "border-box", padding: "8px 12px", borderRadius: "var(--radius-control)", border: "1px solid var(--border)", background: "none", color: "var(--text-primary)", fontSize: 14 };
   return (
-    <Section icon="shield" title="モデレーション">
+    <Section title="モデレーション">
       <p style={muted}>
         信頼できる人の「共有ブロックリスト」を使うと、その人がブロックした迷惑アカウント・投稿・画像を自動で非表示にできます。
         自分の共有ブロックリストも作って友達に共有でき、ユーザーページや投稿の「…」メニューから簡単に追加できます。
@@ -324,9 +317,9 @@ function ModerationSettings() {
       <strong style={{ fontSize: 15 }}>表示設定（この端末）</strong>
       <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 8, marginTop: 8, marginBottom: 14 }}>
         <label style={{ fontSize: 13, color: "var(--text-secondary)" }}>
-          アカウント報告のしきい値
+          折りたたむ報告の件数
           <select
-            aria-label="アカウント報告のしきい値"
+            aria-label="折りたたむ報告の件数"
             disabled={policyBusy}
             value={policy.account_threshold}
             onChange={(e) => void savePolicy({ ...policy, account_threshold: Number(e.target.value) })}
@@ -353,28 +346,28 @@ function ModerationSettings() {
         </label>
       </div>
 
-      <strong style={{ fontSize: 15 }}>画像の自動モデレーション（この端末・オフライン）</strong>
+      <strong style={{ fontSize: 15 }}>画像の自動判定（この端末内）</strong>
       <p style={{ ...muted, marginTop: 4, marginBottom: 8 }}>
-        公開投稿の添付画像・アバター・ヘッダー画像のみを端末内で判定します。メッセージ（DM）の添付には適用されず、画像が外部に送信されることもありません。
+        公開投稿の画像・アバター・ヘッダーを端末内で判定します。DM の添付は対象外で、画像が外部に送られることもありません。
       </p>
       <div style={{ display: "grid", gap: 10, marginBottom: 16 }}>
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, fontSize: 14 }}>
           <span>
-            AI による不適切画像の自動判定
+            不適切な画像を AI で自動判定
             <span style={{ display: "block", fontSize: 12, color: "var(--text-secondary)" }}>
-              既定ではオフです。オンにすると端末内の AI で性的・グロテスクな画像を検出し、上の表示設定に従って扱います
+              既定ではオフです。オンにすると端末内の AI が性的・グロテスクな画像を見つけ、上の表示設定に従って扱います
             </span>
           </span>
           <Toggle
             checked={policy.image_safety_enabled}
             disabled={policyBusy}
-            label="AI による不適切画像の自動判定の切り替え"
+            label="不適切な画像の自動判定の切り替え"
             onChange={(next) => void savePolicy({ ...policy, image_safety_enabled: next })}
           />
         </div>
         {policy.image_safety_enabled && (
           <div style={{ display: "grid", gap: 8, paddingLeft: 14, borderLeft: "2px solid var(--border)" }}>
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, fontSize: 13.5 }}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, fontSize: 14 }}>
               <span>
                 性的な画像（成人向け）を対象にする
                 <span style={{ display: "block", fontSize: 12, color: "var(--text-secondary)" }}>
@@ -388,7 +381,7 @@ function ModerationSettings() {
                 onChange={(next) => void savePolicy({ ...policy, image_nsfw_enabled: next })}
               />
             </div>
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, fontSize: 13.5 }}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, fontSize: 14 }}>
               <span>
                 グロテスク・衝撃的な画像を対象にする
                 <span style={{ display: "block", fontSize: 12, color: "var(--text-secondary)" }}>
@@ -488,13 +481,13 @@ function ModerationSettings() {
         </div>
       </details>
       {confirmAdd && validHex(targetId) && (
-        <div style={{ marginTop: 8, padding: 10, border: "1px solid var(--border)", borderRadius: 10 }}>
+        <div style={{ marginTop: 8, padding: 10, border: "1px solid var(--border)", borderRadius: "var(--radius-card)" }}>
           <div style={{ fontSize: 14, fontWeight: 700 }}>公開リストに追加しますか？</div>
           <div style={{ ...muted, marginTop: 4 }}>
             追加・削除の記録はあなたの署名つきで公開され、誰が追加したか誰でも確認できます。
           </div>
           <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 8 }}>
-            <button type="button" disabled={busy} onClick={() => setConfirmAdd(false)} style={{ background: "none", border: "1px solid var(--border)", color: "var(--text-primary)", borderRadius: 999, padding: "6px 14px", cursor: "pointer" }}>キャンセル</button>
+            <button type="button" disabled={busy} onClick={() => setConfirmAdd(false)} style={{ background: "none", border: "1px solid var(--border)", color: "var(--text-primary)", borderRadius: "var(--radius-pill)", padding: "6px 14px", cursor: "pointer" }}>キャンセル</button>
             <Button disabled={busy} onClick={() => {
               const id = targetId.trim().toLowerCase();
               setConfirmAdd(false);
@@ -564,7 +557,7 @@ function ModerationSettings() {
                 <button type="button" disabled={busy} onClick={() => void run(() => unsubscribeModList(x.account), "購読を解除しました")} style={{ background: "none", border: "none", color: "var(--red)", cursor: "pointer", fontWeight: 700, flexShrink: 0 }}>解除</button>
               </div>
               {isExpanded && (
-                <div style={{ marginTop: 8, padding: "8px 10px", backgroundColor: "var(--surface)", borderRadius: 8, display: "grid", gap: 4 }}>
+                <div style={{ marginTop: 8, padding: "8px 10px", backgroundColor: "var(--surface)", borderRadius: "var(--radius-control)", display: "grid", gap: 4 }}>
                   {x.targets.map((t) => (
                     <div key={`${t.kind}:${t.id}`} style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12 }}>
                       <span style={{ color: "var(--text-secondary)", width: 64, flexShrink: 0 }}>{kindLabel(t.kind)}</span>
@@ -683,7 +676,7 @@ function TorConnectionSection() {
         ? "var(--red)"
         : "var(--yellow)";
   return (
-    <Section icon="shield" title="Tor 接続（デスクトップ版）">
+    <Section title="Tor 接続（デスクトップ版）">
       <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 8 }}>
         <strong style={{ fontSize: 14 }}>Tor 経由で接続</strong>
         <Toggle
@@ -702,7 +695,7 @@ function TorConnectionSection() {
         Tor 接続中は、直接接続による IP 漏れを避けるためアプリの更新確認を停止します。ブラウザで開く外部リンクは
         Tor 経由になりません。オフにすると直接接続に戻ります。
       </p>
-      <div role="status" aria-live="polite" style={{ fontSize: 13, lineHeight: "19px", color: statusColor, fontWeight: 700 }}>
+      <div role="status" aria-live="polite" style={{ fontSize: 13, lineHeight: 1.5, color: statusColor, fontWeight: 700 }}>
         {statusText}
       </div>
       {(starting || bootstrapping) && (
@@ -713,7 +706,7 @@ function TorConnectionSection() {
             aria-valuemin={0}
             aria-valuemax={100}
             aria-valuenow={bootstrapping ? percent : 0}
-            style={{ height: 6, borderRadius: 3, backgroundColor: "var(--surface)", overflow: "hidden" }}
+            style={{ height: 6, borderRadius: "var(--radius-pill)", backgroundColor: "var(--surface)", overflow: "hidden" }}
           >
             <div
               style={{
@@ -792,7 +785,7 @@ function ConnectionDiagnosticsSection() {
     };
   }, [fetchDiagnostics, online]);
   return (
-    <Section icon="refresh" title="接続診断">
+    <Section title="接続診断">
       <p style={muted}>
         接続中のノードの応答状況、送信待ちのデータ、最終公開時刻を表示します。値はこの端末が確認したものです。
       </p>
@@ -803,7 +796,7 @@ function ConnectionDiagnosticsSection() {
             alignItems: "center",
             gap: 5,
             padding: "2px 8px",
-            borderRadius: 9999,
+            borderRadius: "var(--radius-pill)",
             backgroundColor: "var(--surface)",
             color: online ? "var(--green)" : "var(--yellow)",
             fontSize: 12,
@@ -812,7 +805,7 @@ function ConnectionDiagnosticsSection() {
         >
           <span
             aria-hidden
-            style={{ width: 7, height: 7, borderRadius: 999, backgroundColor: online ? "var(--green)" : "var(--yellow)" }}
+            style={{ width: 7, height: 7, borderRadius: "var(--radius-pill)", backgroundColor: online ? "var(--green)" : "var(--yellow)" }}
           />
           {online ? "オンライン" : "オフライン"}
         </span>
@@ -830,10 +823,10 @@ function ConnectionDiagnosticsSection() {
         <div
           style={{
             padding: "8px 10px",
-            borderRadius: 10,
+            borderRadius: "var(--radius-card)",
             backgroundColor: "var(--surface)",
             fontSize: 12,
-            lineHeight: "18px",
+            lineHeight: 1.5,
             marginBottom: 10,
           }}
         >
@@ -906,7 +899,7 @@ function ConnectionDiagnosticsSection() {
                   style={{
                     width: 8,
                     height: 8,
-                    borderRadius: 999,
+                    borderRadius: "var(--radius-pill)",
                     flexShrink: 0,
                     backgroundColor:
                       n.last_ok > 0 && n.last_ok >= n.last_fail
@@ -1015,7 +1008,7 @@ function WebStorageSection() {
   };
 
   return (
-    <Section icon="key" title="保存領域とバックアップ">
+    <Section title="保存領域とバックアップ">
       <p style={muted}>
         アカウントのデータはこのブラウザの保存領域（OPFS）に暗号化して保存されます。ブラウザのデータ削除や端末の掃除で消えることがあるため、
         大切なデータはバックアップを保存してください。バックアップには現在のアカウントの鍵・連絡先・投稿・設定などが含まれ、保存したときのパスワードで暗号化されています。
@@ -1025,11 +1018,11 @@ function WebStorageSection() {
           role="note"
           style={{
             padding: "10px 12px",
-            borderRadius: 12,
+            borderRadius: "var(--radius-card)",
             border: "1px solid var(--yellow)",
             color: "var(--text-primary)",
             fontSize: 13,
-            lineHeight: "19px",
+            lineHeight: 1.5,
             marginBottom: 12,
             backgroundColor: "var(--surface)",
           }}
@@ -1045,7 +1038,7 @@ function WebStorageSection() {
           gap: 10,
           flexWrap: "wrap",
           padding: "8px 10px",
-          borderRadius: 10,
+          borderRadius: "var(--radius-card)",
           backgroundColor: "var(--surface)",
           marginBottom: 12,
         }}
@@ -1685,7 +1678,7 @@ export function SettingsScreen() {
   return (
     <div>
       <ScreenHeader title="設定" />
-      <div role="tablist" style={{ display: "flex", borderBottom: "1px solid var(--border)", overflowX: "auto" }}>
+      <div role="tablist" className="tabs">
         {(
           [
             ["general", "一般"],
@@ -1699,19 +1692,15 @@ export function SettingsScreen() {
             role="tab"
             aria-selected={tab === key}
             onClick={() => setParams(key === "general" ? {} : { tab: key }, { replace: true })}
-            className="row-hover"
-            style={{ flex: "1 0 auto", background: "none", border: "none", padding: "14px 10px", fontSize: 14, fontWeight: tab === key ? 700 : 500, color: tab === key ? "var(--text-primary)" : "var(--text-secondary)", cursor: "pointer", position: "relative", whiteSpace: "nowrap" }}
+            className="tab"
           >
             {label}
-            {tab === key && (
-              <span style={{ position: "absolute", bottom: 0, left: "50%", transform: "translateX(-50%)", width: 56, height: 4, borderRadius: 2, backgroundColor: "var(--blue)" }} />
-            )}
           </button>
         ))}
       </div>
 
       <div style={{ display: tab === "general" ? undefined : "none" }}>
-      <Section icon="profile" title="アカウント">
+      <Section title="アカウント">
         <p style={muted}>
           この端末に追加されているアカウントです。切り替えにはパスワードが必要です。
         </p>
@@ -1720,7 +1709,7 @@ export function SettingsScreen() {
             key={a.file}
             style={{
               backgroundColor: "var(--surface)",
-              borderRadius: 12,
+              borderRadius: "var(--radius-card)",
               padding: "8px 12px",
               marginBottom: 8,
               fontSize: 14,
@@ -1843,7 +1832,7 @@ export function SettingsScreen() {
       </Section>
 
       {runtime() === "desktop" && (
-        <Section icon="devices" title="デスクトップ起動">
+        <Section title="デスクトップ起動">
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
             <div>
               <div style={{ fontSize: 15, fontWeight: 700 }}>OS 起動時に自動で起動する</div>
@@ -1871,7 +1860,7 @@ export function SettingsScreen() {
       )}
 
       {(runtime() === "desktop" || runtime() === "android") && (
-        <Section icon="refresh" title="アプリの更新">
+        <Section title="アプリの更新">
           <p style={muted}>
             現在のバージョン: {currentVersion ?? "確認しています…"}
           </p>
@@ -1931,7 +1920,7 @@ export function SettingsScreen() {
       </div>
 
       <div style={{ display: tab === "network" ? undefined : "none" }}>
-      <Section icon="devices" title="ノード運営者バッジ（任意）">
+      <Section title="ノード運営者バッジ（任意）">
         <p style={muted}>
           自分で公開ノード（<code>kamelio-node</code>）を運営している場合、次の 3 ステップでプロフィールに
           「ノード運営者」バッジが表示され、他の人が 1 タップであなたのノードに接続できるようになります。
@@ -1944,7 +1933,7 @@ export function SettingsScreen() {
                 display: "block",
                 marginTop: 4,
                 padding: "6px 8px",
-                borderRadius: 8,
+                borderRadius: "var(--radius-control)",
                 backgroundColor: "var(--surface)",
                 fontFamily: "ui-monospace, Consolas, monospace",
                 fontSize: 11,
@@ -1982,7 +1971,7 @@ export function SettingsScreen() {
                   alignItems: "center",
                   gap: 8,
                   padding: "6px 10px",
-                  borderRadius: 10,
+                  borderRadius: "var(--radius-card)",
                   backgroundColor: "var(--surface)",
                   marginBottom: 6,
                 }}
@@ -2117,7 +2106,7 @@ export function SettingsScreen() {
 
       <ConnectionDiagnosticsSection />
 
-      <Section icon="devices" title="ノード">
+      <Section title="ノード">
         <p style={muted}>
           メッセージの預け入れ・受け取りに使うノードです（IPアドレス:ポート）。
           接続できるノードが 1 つでもあれば、ノード同士の情報交換で他のノードが自動的に見つかります。
@@ -2130,7 +2119,7 @@ export function SettingsScreen() {
               justifyContent: "space-between",
               alignItems: "center",
               backgroundColor: "var(--surface)",
-              borderRadius: 12,
+              borderRadius: "var(--radius-card)",
               padding: "8px 12px",
               marginBottom: 8,
               fontSize: 14,
@@ -2175,7 +2164,7 @@ export function SettingsScreen() {
                 key={n}
                 style={{
                   backgroundColor: "var(--surface)",
-                  borderRadius: 12,
+                  borderRadius: "var(--radius-card)",
                   padding: "6px 12px",
                   marginBottom: 6,
                   fontSize: 13,
@@ -2198,7 +2187,7 @@ export function SettingsScreen() {
       </div>
 
       <div style={{ display: tab === "general" ? undefined : "none" }}>
-      <Section icon="profile" title="公開プロフィール">
+      <Section title="公開プロフィール">
         <p style={muted}>
           表示名・自己紹介・アイコンを公開すると、あなたのアカウント ID を知る相手が、ノード経由であなたを
           見つけてメッセージを送れるようになります。配送先(メールボックス)も公開されます。
@@ -2293,7 +2282,7 @@ export function SettingsScreen() {
         </div>
       </Section>
 
-      <Section icon="messages" title="メッセージと通知">
+      <Section title="メッセージと通知">
         <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 8 }}>
           <strong style={{ fontSize: 14 }}>既読を送る</strong>
           <Toggle
@@ -2333,7 +2322,7 @@ export function SettingsScreen() {
       </div>
 
       <div style={{ display: tab === "network" ? undefined : "none" }}>
-      <Section icon="shield" title="通信モード">
+      <Section title="通信モード">
         <div role="radiogroup" aria-label="通信モード">
           {COMM_MODES.map((m) => (
             <label
@@ -2355,7 +2344,7 @@ export function SettingsScreen() {
               />
               <div>
                 <div style={{ fontWeight: 700, fontSize: 15 }}>{m.label}</div>
-                <div style={{ color: "var(--text-secondary)", fontSize: 13, lineHeight: "18px" }}>{m.desc}</div>
+                <div style={{ color: "var(--text-secondary)", fontSize: 13, lineHeight: 1.5 }}>{m.desc}</div>
               </div>
             </label>
           ))}
@@ -2367,7 +2356,7 @@ export function SettingsScreen() {
       </div>
 
       <div style={{ display: tab === "security" ? undefined : "none" }}>
-      <Section icon="lock" title="ロック">
+      <Section title="ロック">
         <p style={muted}>
           アプリをロックすると、鍵はメモリから消去されます。再開するにはパスワードが必要です。
         </p>
@@ -2430,7 +2419,7 @@ export function SettingsScreen() {
 
 
       <div style={{ display: tab === "security" ? undefined : "none" }}>
-      <Section icon="shield" title="使用している暗号方式">
+      <Section title="使用している暗号方式">
         <dl style={{ margin: 0 }}>
           {[
             ["暗号化", "Camellia-256/GCM、X25519 と ML-KEM-1024 のハイブリッド鍵共有"],
@@ -2438,7 +2427,7 @@ export function SettingsScreen() {
             ["鍵の保管", "Argon2id でパスワードから鍵を導出し、端末内で暗号化"],
             ["メッセージ", "KIKA v2 + Double Ratchet(前方秘匿性)"],
           ].map(([k, v]) => (
-            <div key={k} style={{ display: "flex", gap: 12, padding: "6px 0", fontSize: 14, lineHeight: "20px" }}>
+            <div key={k} style={{ display: "flex", gap: 12, padding: "6px 0", fontSize: 14, lineHeight: 1.5 }}>
               <dt style={{ color: "var(--text-secondary)", width: 88, flexShrink: 0 }}>{k}</dt>
               <dd style={{ margin: 0, minWidth: 0 }}>{v}</dd>
             </div>
@@ -2549,7 +2538,7 @@ function MuteSection() {
     }
   };
   return (
-    <Section icon="mute" title="ミュート">
+    <Section title="ミュート">
       <p style={muted}>
         ミュートした語句を含む投稿と、ミュートしたアカウントの投稿・通知を表示しません。この端末だけの設定で、
         相手やノードには知られません。
@@ -2578,7 +2567,7 @@ function MuteSection() {
       {words.length > 0 && (
         <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 12 }}>
           {words.map((w) => (
-            <span key={w} style={{ display: "inline-flex", alignItems: "center", gap: 4, padding: "4px 6px 4px 12px", borderRadius: 999, backgroundColor: "var(--surface)", fontSize: 14 }}>
+            <span key={w} style={{ display: "inline-flex", alignItems: "center", gap: 4, padding: "4px 6px 4px 12px", borderRadius: "var(--radius-pill)", backgroundColor: "var(--surface)", fontSize: 14 }}>
               {w}
               <button
                 type="button"
@@ -2613,7 +2602,7 @@ function MuteSection() {
                 type="button"
                 onClick={() => navigate(`/post/${encodeURIComponent(k)}`)}
                 className="truncate"
-                style={{ background: "none", border: "none", padding: 0, color: "var(--blue)", cursor: "pointer", fontSize: 12.5, textAlign: "left", flex: 1, minWidth: 0 }}
+                style={{ background: "none", border: "none", padding: 0, color: "var(--blue)", cursor: "pointer", fontSize: 12, textAlign: "left", flex: 1, minWidth: 0 }}
               >
                 スレッドを見る ({k.slice(0, 8)}…)
               </button>
@@ -2647,7 +2636,7 @@ function BlockedSection() {
     }
   };
   return (
-    <Section icon="shield" title="ブロック中のアカウント">
+    <Section title="ブロック中のアカウント">
       {blocked.length === 0 ? (
         <p style={muted}>ブロックしているアカウントはありません。会話画面の「ブロック」から追加できます。</p>
       ) : (
@@ -2656,7 +2645,7 @@ function BlockedSection() {
             <button
               type="button"
               onClick={() => navigate(`/u/${hex}`)}
-              style={{ background: "none", border: "none", padding: 0, color: "var(--blue)", cursor: "pointer", fontSize: 12.5, textAlign: "left", overflowWrap: "anywhere" }}
+              style={{ background: "none", border: "none", padding: 0, color: "var(--blue)", cursor: "pointer", fontSize: 12, textAlign: "left", overflowWrap: "anywhere" }}
             >
               {`${hex.slice(0, 8)}…${hex.slice(-8)}`}
             </button>
@@ -2700,7 +2689,7 @@ function VerificationSection() {
     }
   };
   return (
-    <Section icon="key" title="相互検証">
+    <Section title="相互検証">
       <p style={muted}>
         {"相手と会うか通話しながら、検証コードを読み上げて照合します。" +
           "すべて一致すれば、間に第三者が入っていない(なりすましや中間者攻撃がない)ことを確認できます。" +
@@ -2952,7 +2941,7 @@ function DevicesSection() {
     !status || status.phase === "expired" ? 1 : status.phase === "waiting" ? 2 : 3;
 
   return (
-    <Section icon="devices" title="リンク済みの端末">
+    <Section title="リンク済みの端末">
       <p style={muted}>
         同じアカウントを最大 5 台の端末で使えます。リンクした端末はルート鍵で署名された端末リストに載り、
         相手からのメッセージは全端末に届きます。あなたが送ったメッセージも他の端末に写しが届きます。
@@ -2966,7 +2955,7 @@ function DevicesSection() {
         const displayName = d.label || (d.this ? "この端末" : "リンク済みの端末");
         const isEditing = editingDevice === d.device;
         return (
-          <div key={d.device} style={{ backgroundColor: "var(--surface)", borderRadius: 12, padding: "8px 12px", marginBottom: 8 }}>
+          <div key={d.device} style={{ backgroundColor: "var(--surface)", borderRadius: "var(--radius-card)", padding: "8px 12px", marginBottom: 8 }}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
               <div style={{ minWidth: 0 }}>
                 <div style={{ fontWeight: 700, fontSize: 15, display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
@@ -3076,7 +3065,7 @@ function DevicesSection() {
           新しい端末をリンク
         </Button>
       ) : (
-        <div style={{ backgroundColor: "var(--surface)", borderRadius: 12, padding: 12 }}>
+        <div style={{ backgroundColor: "var(--surface)", borderRadius: "var(--radius-card)", padding: 12 }}>
           <div style={{ display: "flex", gap: 6, marginBottom: 10 }}>
             {([
               [1, "1. コード入力"],
@@ -3094,7 +3083,7 @@ function DevicesSection() {
                     fontWeight: current ? 700 : 500,
                     textAlign: "center",
                     padding: "4px 2px",
-                    borderRadius: 6,
+                    borderRadius: "var(--radius-control)",
                     backgroundColor: current ? "var(--blue)" : "var(--black)",
                     color: current ? "#fff" : done ? "var(--green)" : "var(--text-secondary)",
                   }}
@@ -3186,7 +3175,7 @@ function DevicesSection() {
                 新しい端末に表示されている検証コードと、下のコードが 12 組すべて一致することを確かめてください。
                 一致しない場合は、第三者が割り込んでいます。リンクせずに中止してください。
               </p>
-              <div style={{ display: "grid", gridTemplateColumns: "repeat(4, minmax(0, 1fr))", gap: "8px 12px", fontFamily: "ui-monospace, Consolas, monospace", fontSize: 18, fontWeight: 700, textAlign: "center", margin: "8px 0 12px" }}>
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(4, minmax(0, 1fr))", gap: "8px 12px", fontFamily: "ui-monospace, Consolas, monospace", fontSize: 20, fontWeight: 700, textAlign: "center", margin: "8px 0 12px" }}>
                 {status.code.map((g, i) => (
                   <span key={i}>{g}</span>
                 ))}
@@ -3271,13 +3260,13 @@ function RecoverySection() {
   };
 
   return (
-    <Section icon="key" title="リカバリーフレーズ">
+    <Section title="リカバリーフレーズ">
       <p style={muted}>
         アカウントを復元できる 24 語です。表示・保存にはパスワードの再入力が必要です。周りに人がいないことを確かめてください。
       </p>
       {phrase ? (
         <>
-          <ol style={{ backgroundColor: "var(--surface)", borderRadius: 12, padding: 12, display: "grid", gridTemplateColumns: "repeat(3, minmax(0, 1fr))", gap: "6px 12px", fontSize: 14, fontFamily: "ui-monospace, Consolas, monospace", margin: "0 0 12px", listStyle: "none" }}>
+          <ol style={{ backgroundColor: "var(--surface)", borderRadius: "var(--radius-card)", padding: 12, display: "grid", gridTemplateColumns: "repeat(3, minmax(0, 1fr))", gap: "6px 12px", fontSize: 14, fontFamily: "ui-monospace, Consolas, monospace", margin: "0 0 12px", listStyle: "none" }}>
             {phrase.split(/\s+/).map((w, i) => (
               <li key={i} style={{ whiteSpace: "nowrap" }}>
                 <span style={{ color: "var(--text-secondary)", display: "inline-block", minWidth: "2.2em" }}>{i + 1}.</span>

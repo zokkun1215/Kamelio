@@ -100,7 +100,7 @@ export function ListsScreen() {
             onClick={() => navigate(`/lists/${l.id}`)}
             style={{ display: "flex", alignItems: "center", gap: 12, width: "100%", padding: "12px 16px", background: "none", border: "none", borderBottom: "1px solid var(--border)", color: "inherit", cursor: "pointer", textAlign: "left" }}
           >
-            <span style={{ width: 40, height: 40, borderRadius: 8, backgroundColor: "var(--surface)", display: "flex", alignItems: "center", justifyContent: "center", color: "var(--blue)", flexShrink: 0 }}>
+            <span style={{ width: 40, height: 40, borderRadius: "var(--radius-control)", backgroundColor: "var(--surface)", display: "flex", alignItems: "center", justifyContent: "center", color: "var(--blue)", flexShrink: 0 }}>
               <Icon name="list" size={20} />
             </span>
             <div style={{ flex: 1, minWidth: 0 }}>
@@ -264,7 +264,7 @@ export function ListScreen() {
           </>
         )}
       </div>
-      <div role="tablist" style={{ display: "flex", borderBottom: "1px solid var(--border)" }}>
+      <div role="tablist" className="tabs">
         {(
           [
             ["posts", "投稿"],
@@ -276,13 +276,9 @@ export function ListScreen() {
             role="tab"
             aria-selected={tab === key}
             onClick={() => setTab(key)}
-            className="row-hover"
-            style={{ flex: 1, background: "none", border: "none", padding: "16px 0", fontSize: 15, fontWeight: tab === key ? 700 : 500, color: tab === key ? "var(--text-primary)" : "var(--text-secondary)", cursor: "pointer", position: "relative" }}
+            className="tab"
           >
             {label}
-            {tab === key && (
-              <span style={{ position: "absolute", bottom: 0, left: "50%", transform: "translateX(-50%)", width: 56, height: 4, borderRadius: 2, backgroundColor: "var(--blue)" }} />
-            )}
           </button>
         ))}
       </div>

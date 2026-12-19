@@ -28,7 +28,7 @@ export function Toggle({
       style={{
         width: 40,
         height: 22,
-        borderRadius: 11,
+        borderRadius: "var(--radius-pill)",
         border: "none",
         cursor: busy ? "wait" : disabled ? "default" : "pointer",
         backgroundColor: checked ? "var(--blue)" : "var(--text-secondary)",
@@ -46,7 +46,7 @@ export function Toggle({
           left: checked ? 21 : 3,
           width: 16,
           height: 16,
-          borderRadius: 8,
+          borderRadius: "var(--radius-control)",
           backgroundColor: "#fff",
           transition: "left 0.15s",
         }}

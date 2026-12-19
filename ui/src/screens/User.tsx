@@ -69,7 +69,7 @@ function ListPicker({ account, onClose }: { account: string; onClose: () => void
     }
   };
   return (
-    <div style={{ marginTop: 8, border: "1px solid var(--border)", borderRadius: 12, overflow: "hidden" }}>
+    <div style={{ marginTop: 8, border: "1px solid var(--border)", borderRadius: "var(--radius-card)", overflow: "hidden" }}>
       <div style={{ display: "flex", alignItems: "center", padding: "8px 12px", borderBottom: "1px solid var(--border)", fontWeight: 700, fontSize: 15 }}>
         <span style={{ flex: 1 }}>リストに追加</span>
         <button type="button" aria-label="閉じる" onClick={onClose} style={{ background: "none", border: "none", color: "var(--text-secondary)", cursor: "pointer", display: "flex" }}>
@@ -429,7 +429,7 @@ export function UserScreen() {
 
   return (
     <div>
-      <ScreenHeader title={user.name} subtitle={`${user.posts.length} 件の投稿`} showBack />
+      <ScreenHeader title="アカウント" subtitle={`${user.posts.length} 件の投稿`} showBack />
       <ProfileBanner headerRef={user.header} />
       <div style={{ padding: "0 16px", borderBottom: "1px solid var(--border)" }}>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 8 }}>
@@ -454,7 +454,7 @@ export function UserScreen() {
             )}
           </div>
         </div>
-        <div style={{ marginTop: 8, fontSize: 20, fontWeight: 800, display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+        <div style={{ marginTop: 12, fontSize: 23, fontWeight: 700, lineHeight: 1.3, display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
           {user.name}
           {user.verified && (
             <span style={{ color: "var(--blue)", display: "inline-flex" }} title="相互検証済み" aria-label="相互検証済み">
@@ -472,108 +472,98 @@ export function UserScreen() {
           type="button"
           onClick={() => void copyId()}
           title="アカウント ID をコピー"
-          style={{ background: "none", border: "none", padding: 0, color: "var(--text-secondary)", fontSize: 15, cursor: "pointer" }}
+          style={{ background: "none", border: "none", padding: 0, color: "var(--text-secondary)", fontSize: 14, lineHeight: 1.4, marginTop: 2, cursor: "pointer" }}
         >
           @{shortId(user.account)}
         </button>
         {user.follows_you && (
-          <span style={{ marginLeft: 8, padding: "2px 6px", borderRadius: 4, backgroundColor: "var(--surface)", color: "var(--text-secondary)", fontSize: 12 }}>
+          <span style={{ marginLeft: 8, padding: "2px 6px", borderRadius: "var(--radius-control)", backgroundColor: "var(--surface)", color: "var(--text-secondary)", fontSize: 12 }}>
             フォローされています
           </span>
         )}
-        {user.bio && <div style={{ fontSize: 15, marginTop: 12, lineHeight: "20px", whiteSpace: "pre-wrap" }}>{user.bio}</div>}
+        {user.bio && <div style={{ fontSize: 15, marginTop: 12, lineHeight: 1.6, whiteSpace: "pre-wrap" }}>{user.bio}</div>}
         {visibleOperatorNodes.length > 0 && (
-          <div
-            style={{
-              marginTop: 10,
-              padding: "10px 12px",
-              borderRadius: 12,
-              border: "1px solid var(--border)",
-              backgroundColor: "var(--surface)",
-              display: "flex",
-              flexDirection: "column",
-              gap: 8,
-            }}
-          >
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-              <div style={{ fontSize: 13, fontWeight: 700, color: "var(--text-secondary)" }}>
-                稼働確認済みの運営ノード
-              </div>
-            </div>
-            {visibleOperatorNodes.map((node) => {
-              const connected = connectedNodes.includes(node.address);
-              const busy = connectBusy === node.address;
-              return (
-                <div
-                  key={node.address}
-                  style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}
-                >
-                  <div style={{ flex: 1, minWidth: 160 }}>
-                    <div style={{ fontSize: 12, color: "var(--text-secondary)", fontFamily: "ui-monospace, Consolas, monospace", overflowWrap: "anywhere" }}>
-                      {node.address}
+          <details className="disclosure" style={{ marginTop: 12 }}>
+            <summary>
+              運営ノード
+              <span className="disclosure-hint">稼働確認済み {visibleOperatorNodes.length} 件</span>
+            </summary>
+            <div className="disclosure-body">
+              {visibleOperatorNodes.map((node) => {
+                const connected = connectedNodes.includes(node.address);
+                const busy = connectBusy === node.address;
+                return (
+                  <div
+                    key={node.address}
+                    style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}
+                  >
+                    <div style={{ flex: 1, minWidth: 160 }}>
+                      <div style={{ fontSize: 12, color: "var(--text-secondary)", fontFamily: "ui-monospace, Consolas, monospace", overflowWrap: "anywhere" }}>
+                        {node.address}
+                      </div>
                     </div>
+                    {node.verified && (
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        disabled={!connectedNodesReady || connected || busy}
+                        onClick={() => void connectOperatorNode(node.address)}
+                      >
+                        {!connectedNodesReady ? "確認中…" : connected ? "接続済み" : busy ? "接続中…" : "この人のノードに接続"}
+                      </Button>
+                    )}
                   </div>
-                  {node.verified && (
-                    <Button
-                      variant="secondary"
-                      disabled={!connectedNodesReady || connected || busy}
-                      style={{ height: 30, fontSize: 12 }}
-                      onClick={() => void connectOperatorNode(node.address)}
-                    >
-                      {!connectedNodesReady ? "確認中…" : connected ? "接続済み" : busy ? "接続中…" : "この人のノードに接続"}
-                    </Button>
-                  )}
-                </div>
-              );
-            })}
-            {connectFeedback && (
-              <div
-                role="status"
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  gap: 8,
-                  flexWrap: "wrap",
-                  fontSize: 12,
-                  color: "var(--text-secondary)",
-                  borderTop: "1px solid var(--border)",
-                  paddingTop: 8,
-                }}
-              >
-                <span>
-                  {connectFeedback.added
-                    ? `${connectFeedback.address} を接続先ノードに追加しました。`
-                    : `${connectFeedback.address} はすでに接続済みです。`}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => navigate("/settings?tab=network")}
-                  style={{ background: "none", border: "none", padding: 0, color: "var(--blue)", fontWeight: 700, cursor: "pointer", fontSize: 12 }}
+                );
+              })}
+              {connectFeedback && (
+                <div
+                  role="status"
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 8,
+                    flexWrap: "wrap",
+                    fontSize: 12,
+                    color: "var(--text-secondary)",
+                    borderTop: "1px solid var(--border)",
+                    paddingTop: 8,
+                  }}
                 >
-                  設定で確認
-                </button>
-              </div>
-            )}
-          </div>
+                  <span>
+                    {connectFeedback.added
+                      ? `${connectFeedback.address} を接続先ノードに追加しました。`
+                      : `${connectFeedback.address} はすでに接続済みです。`}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => navigate("/settings?tab=network")}
+                    style={{ background: "none", border: "none", padding: 0, color: "var(--blue)", fontWeight: 600, cursor: "pointer", fontSize: 12 }}
+                  >
+                    設定で確認
+                  </button>
+                </div>
+              )}
+            </div>
+          </details>
         )}
         {(user.public_following !== null || user.public_followers !== null) && (
-          <div style={{ display: "flex", gap: 16, marginTop: 10, fontSize: 14, flexWrap: "wrap" }}>
+          <div className="profile-stats" style={{ marginTop: 10 }}>
             {user.public_following !== null && (
               <button
                 type="button"
+                className="profile-stat"
                 onClick={() => setTab("following")}
-                style={{ background: "none", border: "none", padding: 0, cursor: "pointer", color: "var(--text-secondary)", font: "inherit" }}
               >
-                <strong style={{ color: "var(--text-primary)" }}>{user.public_following.length}</strong> フォロー中
+                <strong>{user.public_following.length}</strong>フォロー中
               </button>
             )}
             {user.public_followers !== null && (
               <button
                 type="button"
+                className="profile-stat"
                 onClick={() => setTab("followers")}
-                style={{ background: "none", border: "none", padding: 0, cursor: "pointer", color: "var(--text-secondary)", font: "inherit" }}
               >
-                <strong style={{ color: "var(--text-primary)" }}>{user.public_followers.length}</strong> フォロワー
+                <strong>{user.public_followers.length}</strong>フォロワー
               </button>
             )}
           </div>
@@ -584,95 +574,90 @@ export function UserScreen() {
             別のノードを使っています(招待リンクを使うと見つかることがあります)。
           </p>
         )}
-        <div style={{ display: "flex", gap: 16, margin: "12px 0", alignItems: "center", flexWrap: "wrap" }}>
+        <div style={{ display: "flex", gap: 12, margin: "12px 0", alignItems: "center", flexWrap: "wrap" }}>
           {user.is_contact && (
             <span style={{ fontSize: 13, color: "var(--text-secondary)" }}>
               <Icon name="lock" size={12} /> 連絡先に登録済み{user.verified ? "・相互検証済み" : ""}
             </span>
           )}
-          <span style={{ flex: 1 }} />
-          {!user.blocked && (
-            <>
-              <button
-                type="button"
-                onClick={() => setListing((v) => !v)}
-                style={{ background: "none", border: "none", color: "var(--blue)", fontSize: 13, fontWeight: 700, cursor: "pointer" }}
-              >
-                リストに追加
-              </button>
-              <button
-                type="button"
-                onClick={() => void toggleMute()}
-                style={{ background: "none", border: "none", color: user.muted ? "var(--blue)" : "var(--text-secondary)", fontSize: 13, fontWeight: 700, cursor: "pointer" }}
-              >
-                {user.muted ? "ミュートを解除" : "ミュート"}
-              </button>
-              <button
-                type="button"
-                disabled={modBusy}
-                onClick={() => void toggleModSubscribe()}
-                style={{ background: "none", border: "none", color: modSubscribed ? "var(--blue)" : "var(--text-secondary)", fontSize: 13, fontWeight: 700, cursor: "pointer" }}
-              >
-                {modSubscribed
-                  ? `共有ブロックリスト使用中${user.mod_list_count ? ` (${user.mod_list_count}件)` : ""}`
-                  : "この人の共有ブロックリストを使う"}
-              </button>
-              <button
-                type="button"
-                disabled={modBusy}
-                onClick={() => void toggleOwnModList()}
-                style={{ background: "none", border: "none", color: inOwnModList ? "var(--red)" : "var(--text-secondary)", fontSize: 13, fontWeight: 700, cursor: "pointer" }}
-              >
-                {inOwnModList ? "自分の共有ブロックリストから削除" : "自分の共有ブロックリストに追加"}
-              </button>
-              <button
-                type="button"
-                disabled={modBusy}
-                onClick={() => setFlagging((v) => !v)}
-                style={{ background: "none", border: "none", color: "var(--text-secondary)", fontSize: 13, fontWeight: 700, cursor: "pointer" }}
-              >
-                報告
-              </button>
-            </>
-          )}
-          {confirmBlock ? (
-            <span style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 13 }}>
-              ブロックしますか？
-              <button type="button" onClick={() => setConfirmBlock(false)} style={{ background: "none", border: "none", color: "var(--text-secondary)", cursor: "pointer" }}>
-                キャンセル
-              </button>
-              <button type="button" onClick={() => void toggleBlock()} style={{ background: "none", border: "none", color: "var(--red)", fontWeight: 700, cursor: "pointer" }}>
-                ブロック
-              </button>
-            </span>
-          ) : (
-            <button
-              type="button"
-              onClick={() => (user.blocked ? void toggleBlock() : setConfirmBlock(true))}
-              style={{ background: "none", border: "none", color: user.blocked ? "var(--blue)" : "var(--red)", fontSize: 13, fontWeight: 700, cursor: "pointer" }}
-            >
-              {user.blocked ? "ブロックを解除" : "ブロック"}
+          {user.blocked && (
+            <button type="button" className="text-button text-button-accent" onClick={() => void toggleBlock()}>
+              ブロックを解除
             </button>
           )}
         </div>
+        {!user.blocked && (
+          <details className="disclosure" style={{ marginBottom: 12 }}>
+            <summary>
+              その他の操作
+              <span className="disclosure-hint">リスト・ミュート・報告・ブロック</span>
+            </summary>
+            <div className="disclosure-body">
+              <div className="action-list">
+                <button type="button" className="text-button" onClick={() => setListing((v) => !v)}>
+                  {listing ? "リスト追加を閉じる" : "リストに追加"}
+                </button>
+                <button type="button" className="text-button" onClick={() => void toggleMute()}>
+                  {user.muted ? "ミュートを解除" : "ミュート"}
+                </button>
+                <button
+                  type="button"
+                  disabled={modBusy}
+                  className={`text-button${modSubscribed ? " text-button-accent" : ""}`}
+                  onClick={() => void toggleModSubscribe()}
+                >
+                  {modSubscribed
+                    ? `共有ブロックリスト使用中${user.mod_list_count ? ` (${user.mod_list_count}件)` : ""}`
+                    : "この人の共有ブロックリストを使う"}
+                </button>
+                <button
+                  type="button"
+                  disabled={modBusy}
+                  className={`text-button${inOwnModList ? " text-button-danger" : ""}`}
+                  onClick={() => void toggleOwnModList()}
+                >
+                  {inOwnModList ? "自分の共有ブロックリストから削除" : "自分の共有ブロックリストに追加"}
+                </button>
+                <button type="button" disabled={modBusy} className="text-button" onClick={() => setFlagging((v) => !v)}>
+                  {flagging ? "報告を閉じる" : "報告"}
+                </button>
+                {confirmBlock ? (
+                  <span style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 13, padding: "4px" }}>
+                    ブロックしますか？
+                    <button type="button" className="text-button" onClick={() => setConfirmBlock(false)}>
+                      キャンセル
+                    </button>
+                    <button type="button" className="text-button text-button-danger" onClick={() => void toggleBlock()}>
+                      ブロック
+                    </button>
+                  </span>
+                ) : (
+                  <button type="button" className="text-button text-button-danger" onClick={() => setConfirmBlock(true)}>
+                    ブロック
+                  </button>
+                )}
+              </div>
+            </div>
+          </details>
+        )}
         {listing && (
           <div style={{ marginBottom: 12 }}>
             <ListPicker account={user.account} onClose={() => setListing(false)} />
           </div>
         )}
         {flagging && (
-          <div style={{ marginBottom: 12, padding: 12, border: "1px solid var(--border)", borderRadius: 12 }}>
+          <div style={{ marginBottom: 12, padding: 12, border: "1px solid var(--border)", borderRadius: "var(--radius-card)" }}>
             <div style={{ fontWeight: 700, fontSize: 14 }}>このアカウントを報告する</div>
             <div style={{ color: "var(--text-secondary)", fontSize: 12, marginTop: 4 }}>
               報告内容は公開され、設定画面からあとで取り消すこともできます。
             </div>
-            <select aria-label="報告の種類" value={flagCategory} disabled={modBusy} onChange={(e) => setFlagCategory(Number(e.target.value))} style={{ width: "100%", marginTop: 8, padding: 8, background: "var(--black)", color: "var(--text-primary)", border: "1px solid var(--border)", borderRadius: 8 }}>
+            <select aria-label="報告の種類" value={flagCategory} disabled={modBusy} onChange={(e) => setFlagCategory(Number(e.target.value))} style={{ width: "100%", marginTop: 8, padding: 8, background: "var(--black)", color: "var(--text-primary)", border: "1px solid var(--border)", borderRadius: "var(--radius-control)" }}>
               {[1, 2, 3, 4, 5].map((n) => <option key={n} value={n}>{categoryName(n)}</option>)}
             </select>
-            <textarea aria-label="報告のコメント(任意)" value={flagComment} disabled={modBusy} onChange={(e) => setFlagComment(e.target.value.slice(0, 140))} placeholder="コメント（任意・140 文字まで）" rows={2} style={{ width: "100%", boxSizing: "border-box", marginTop: 8, padding: 8, background: "none", color: "var(--text-primary)", border: "1px solid var(--border)", borderRadius: 8, resize: "none", fontFamily: "inherit" }} />
+            <textarea aria-label="報告のコメント(任意)" value={flagComment} disabled={modBusy} onChange={(e) => setFlagComment(e.target.value.slice(0, 140))} placeholder="コメント（任意・140 文字まで）" rows={2} style={{ width: "100%", boxSizing: "border-box", marginTop: 8, padding: 8, background: "none", color: "var(--text-primary)", border: "1px solid var(--border)", borderRadius: "var(--radius-control)", resize: "none", fontFamily: "inherit" }} />
             <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 8 }}>
-              <Button variant="secondary" disabled={modBusy} style={{ height: 32, fontSize: 13 }} onClick={() => setFlagging(false)}>キャンセル</Button>
-              <Button disabled={modBusy} style={{ height: 32, fontSize: 13 }} onClick={() => void sendAccountFlag()}>{modBusy ? "送信中…" : "公開する"}</Button>
+              <Button variant="secondary" size="sm" disabled={modBusy} onClick={() => setFlagging(false)}>キャンセル</Button>
+              <Button size="sm" disabled={modBusy} onClick={() => void sendAccountFlag()}>{modBusy ? "送信中…" : "公開する"}</Button>
             </div>
           </div>
         )}
@@ -684,7 +669,7 @@ export function UserScreen() {
         </div>
       ) : (
         <>
-          <div role="tablist" style={{ display: "flex", borderBottom: "1px solid var(--border)" }}>
+          <div role="tablist" className="tabs">
             {(
               [
                 ["posts", "投稿"],
@@ -698,23 +683,9 @@ export function UserScreen() {
                 role="tab"
                 aria-selected={tab === key}
                 onClick={() => setTab(key)}
-                className="row-hover"
-                style={{
-                  flex: 1,
-                  background: "none",
-                  border: "none",
-                  padding: "16px 0",
-                  fontSize: 15,
-                  fontWeight: tab === key ? 700 : 500,
-                  color: tab === key ? "var(--text-primary)" : "var(--text-secondary)",
-                  cursor: "pointer",
-                  position: "relative",
-                }}
+                className="tab"
               >
                 {label}
-                {tab === key && (
-                  <span style={{ position: "absolute", bottom: 0, left: "50%", transform: "translateX(-50%)", width: 56, height: 4, borderRadius: 2, backgroundColor: "var(--blue)" }} />
-                )}
               </button>
             ))}
           </div>
@@ -758,7 +729,7 @@ export function UserScreen() {
                         <div style={{ color: "var(--text-secondary)", fontSize: 13 }}>@{shortId(item.account)}</div>
                       </div>
                       {item.following && (
-                        <span style={{ fontSize: 12, color: "var(--text-secondary)", padding: "2px 8px", borderRadius: 999, border: "1px solid var(--border)" }}>
+                        <span style={{ fontSize: 12, color: "var(--text-secondary)", padding: "2px 8px", borderRadius: "var(--radius-pill)", border: "1px solid var(--border)" }}>
                           フォロー中
                         </span>
                       )}
@@ -772,12 +743,12 @@ export function UserScreen() {
               {tab === "posts" ? (
                 <>
                   <strong>投稿はまだありません</strong>
-                  {user.found ? "このアカウントの公開投稿はノードに見つかりませんでした。" : ""}
+                  {user.found ? "まだ公開された投稿がありません。" : ""}
                 </>
               ) : (
                 <>
                   <strong>返信はありません</strong>
-                  このアカウントの返信がここに表示されます。
+                  このアカウントの返信がここに並びます。
                 </>
               )}
             </div>

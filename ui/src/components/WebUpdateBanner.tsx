@@ -86,7 +86,7 @@ export function WebUpdateBanner() {
         backgroundColor: "var(--elevated)",
         border: "1px solid var(--border)",
         borderRadius: "var(--radius-card)",
-        boxShadow: "0 8px 28px rgba(0,0,0,0.45)",
+        boxShadow: "var(--shadow-menu)",
         padding: 12,
         display: "flex",
         alignItems: "center",

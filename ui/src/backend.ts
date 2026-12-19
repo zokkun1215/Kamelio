@@ -521,6 +521,16 @@ export interface PollResult {
   notifications_changed: boolean;
 }
 
+/** オンライン復帰時にノードの一時的な失敗バックオフを解除する(スマホの回線切替対策)。 */
+export async function notifyNetworkRestored(): Promise<void> {
+  if (!inTauri()) return;
+  try {
+    await invoke("notify_network_restored");
+  } catch (e) {
+    reportQuiet("notifyNetworkRestored", e, "debug");
+  }
+}
+
 export async function pollMessages(): Promise<PollResult> {
   if (inTauri()) return invoke<PollResult>("poll_messages");
   return { received: 0, errors: 0, read_receipts_advanced: false, notifications_changed: false };
