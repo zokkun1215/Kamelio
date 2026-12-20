@@ -16,6 +16,9 @@ port: 7880
 
 rtc:
   # WebRTC over TCP (fallback for UDP-blocked networks).
+  # On cloud firewalls that only expose 22/80/443 and the node port, use
+  # `tcp_port: 80` (the service needs CAP_NET_BIND_SERVICE and an HTTP server
+  # must not also listen on 80) and `udp_port: 7882` instead of the range below.
   tcp_port: 7881
   # WebRTC over UDP. Public deployments should open this range (or pin a
   # smaller range and match firewall rules).

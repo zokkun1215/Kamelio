@@ -129,6 +129,11 @@ kamelio-node 0.0.0.0:9393 --advertise <IP>:9393 \
 [docs/spaces.md](docs/spaces.md)、LiveKit 設定例は [deploy/livekit.yaml.example](deploy/livekit.yaml.example)
 を参照してください。
 
+2026-12-21 時点の公式ノード（kamelio.top）では音声スペースを有効化済みです。
+シグナリングは `wss://kamelio.top/lk`（Caddy 経由）、LiveKit は同じ VPS 上の systemd サービスとして動きます。
+ノードの資格情報は systemd の `EnvironmentFile=/etc/kamelio/space.env`（0600）で渡しています。
+本番構成の詳細とファイアウォール上の注意は [docs/spaces.md の「kamelio.top の本番構成」](docs/spaces.md#kameliotop-の本番構成2026-12-21) を参照してください。
+
 ## ビルドとテスト
 
 ```sh

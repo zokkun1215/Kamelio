@@ -195,6 +195,46 @@ Chrome / Edge（`chrome://settings/content/microphone` を許可）で `http://1
 6. 同一 VPS に LiveKit とノードを同居させる場合、LiveKit は CPU と帯域を別に使います。
    5 話者 × 30 リスナーの音声は小規模（下り合計 数 Mbps 程度）ですが、メモリ・UDP の余裕を確保してください。
 
+### kamelio.top の本番構成（2026-12-21）
+
+公式ノード（`168.138.222.165`、Ubuntu 20.04 arm64 / Oracle Cloud）で実際に稼働している構成です。
+クラウドのセキュリティリストで受信できる TCP ポートが **22 / 80 / 443 / 9393** に限られ、UDP の追加受信は
+できないため、次のように標準ポートを組み合わせています。
+
+- **LiveKit 1.9.9 (linux arm64)**
+  - `/usr/local/bin/livekit-server`（GitHub 公式 `checksums.txt` の SHA-256 を検証して配置）
+  - `/etc/livekit/livekit.yaml`（`0640 root:livekit`）
+    - `port: 7880`（HTTP/シグナリング。ループバック専用ではなく、外部からは iptables で遮断）
+    - `rtc.tcp_port: 80`（ICE/TCP。TCP 80 は公開済みなのでそのまま到達可能）
+    - `rtc.udp_port: 7882`（ICE/UDP 多重化。E2E で UDP 接続を確認済み）
+    - `rtc.node_ip: 168.138.222.165`、`use_external_ip: false`
+    - `room.max_participants: 35`、`auto_create: true`、`empty_timeout: 300`、録音・egress なし
+  - systemd: `/etc/systemd/system/livekit.service`（専用ユーザー `livekit`、`CAP_NET_BIND_SERVICE` のみ付与、
+    `RestrictAddressFamilies` に `AF_NETLINK` を含める。無いとルート探索に失敗して起動直後に終了する）
+- **シグナリング（WSS）**: `wss://kamelio.top/lk`
+  - `/etc/caddy/Caddyfile` に `handle_path /lk/* { reverse_proxy 127.0.0.1:7880 }` を追加。
+    クライアントは `wsUrl` に `/lk` を付けて `/lk/rtc/v1` へ接続し、Caddy が `/lk` を外して LiveKit に渡す。
+  - Cloudflare 経由の HTTPS/WSS はそのまま 443 → Caddy。
+- **HTTP→HTTPS リダイレクトと公開 80/tcp の共有**
+  - 公開 80/tcp は LiveKit の ICE/TCP が使用するため、Caddy の HTTP リダイレクトは 8080 で待ち受ける。
+  - Cloudflare の IPv4 送信元レンジ（`https://www.cloudflare.com/ips-v4` の 15 範囲）からの TCP 80 だけを
+    `iptables -t nat -A PREROUTING -s <CIDR> -p tcp --dport 80 -j REDIRECT --to-ports 8080` で Caddy に回し、
+    `INPUT` で同じ送信元レンジからの TCP 8080 を許可する。ルールは `netfilter-persistent save` で永続化。
+  - `http://kamelio.top` は 301 で `https://kamelio.top` にリダイレクトされる。
+  - Cloudflare 側で「Always Use HTTPS」を有効にすれば、この 8080 回避策は不要になる（有効化後も 301 は維持される）。
+  - バックアップ: `/etc/caddy/Caddyfile.bak-20261221`, `/etc/caddy/Caddyfile.bak-20261221-2`
+- **ノードの資格情報**
+  - `/etc/kamelio/space.env`（`0600 root:root`）に `KAMELIO_SPACE_WS_URL=wss://kamelio.top/lk` と
+    API キー/シークレットを保存。`kamelio-node.service` に `EnvironmentFile=/etc/kamelio/space.env` を追加し、
+    `ExecStart` で `$KAMELIO_SPACE_WS_URL` / `$KAMELIO_SPACE_API_KEY` / `$KAMELIO_SPACE_API_SECRET` を展開する。
+    systemd の展開によりプロセス起動引数には値が渡るため、サーバーへのログイン権限は管理者だけに保つこと。
+  - バックアップ: `/etc/systemd/system/kamelio-node.service.bak-20261221`
+- **本番確認**
+  - `https://kamelio.top/space/config` が `enabled: true` と `wsUrl: wss://kamelio.top/lk` を返す
+  - 本番 LiveKit に対してブラウザ E2E 成功（ホスト退出→再入室、招待→参加、マイク publish、
+    公開トラックが `encryption: GCM`、キック→鍵更新、旧招待リンク拒否）
+  - 本番 API でルーム作成→ホスト参加トークン取得→終了を確認
+
 ## クライアントの画面と操作
 
 - サイドバー / モバイルナビの「スペース」→ `/spaces`（ロビー）
