@@ -7,6 +7,7 @@ export type IconName =
   | "notifications"
   | "messages"
   | "groups"
+  | "space"
   | "profile"
   | "settings"
   | "reply"
@@ -68,6 +69,14 @@ const paths: Record<IconName, React.ReactNode> = {
       <path d="M2.5 20c.8-3.4 3.4-5 6.5-5s5.7 1.6 6.5 5" />
       <circle cx="17" cy="9" r="2.8" />
       <path d="M15.5 14.6c2.9.2 5.2 1.7 6 5.4" />
+    </>
+  ),
+  space: (
+    <>
+      <rect x="9" y="3" width="6" height="11" rx="3" />
+      <path d="M5.5 11a6.5 6.5 0 0 0 13 0" />
+      <path d="M12 17.5V21" />
+      <path d="M8.5 21h7" />
     </>
   ),
   profile: (

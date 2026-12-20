@@ -33,6 +33,8 @@ pub(crate) mod groups;
 pub(crate) mod media;
 #[path = "engine/social.rs"]
 pub(crate) mod social;
+#[path = "engine/spaces.rs"]
+pub(crate) mod spaces;
 
 #[path = "engine/extras.rs"]
 pub(crate) mod extras;
@@ -11012,6 +11014,7 @@ mod tests {
         let info = |operator: Option<&str>, advertise: Option<&str>| kamelio_net::http::NodeInfo {
             operator: operator.map(str::to_string),
             advertise: advertise.map(str::to_string),
+            ..Default::default()
         };
         assert!(node_info_matches_operator(
             addr,

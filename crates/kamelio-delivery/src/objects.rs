@@ -401,6 +401,17 @@ impl ObjectStore {
         out
     }
 
+    /// 管理 GUI 用: 種類を指定して保管中の全エントリを走査する。
+    /// 隔離中・期限切れも含む(表示側で `expires_at` と `quarantined` を見る)。
+    pub fn for_each_kind(&self, kind: u64, mut f: impl FnMut(&[u8], &StoredObject)) {
+        for ((k, key), o) in self.objects.range((kind, Vec::new())..) {
+            if *k != kind {
+                break;
+            }
+            f(key, o);
+        }
+    }
+
     /// ストア内のオブジェクト数(テスト用)。
     pub fn is_empty(&self) -> bool {
         self.len() == 0

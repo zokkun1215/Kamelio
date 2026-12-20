@@ -85,6 +85,8 @@ kamelio read-posts 127.0.0.1:9711 <account-hex> <devvk-hex>
 
 ## 自分でノードを立てる
 
+ノード運用の共通基準は [docs/node-operator-policy.md](docs/node-operator-policy.md)（公開ページ: https://kamelio.top/node-policy.html）にまとめています。
+
 `kamelio-node` を直接動かします。アプリ内蔵のノード機能および Tor（.onion）公開は 2026-12 に廃止したため、ノードはサーバー上の clearnet アドレスで運用してください。
 
 ```sh
@@ -92,14 +94,40 @@ cargo run -p kamelio-node --release -- \
   0.0.0.0:9393 \
   --advertise <外部から到達できるIP>:9393 \
   --seed 168.138.222.165:9393 \
-  --state /var/lib/kamelio/node-journal.bin
+  --state /var/lib/kamelio/node-journal.bin \
+  --deny-list /etc/kamelio/deny-list.txt \
+  --node-info /etc/kamelio/node-info.json \
+  --admin 127.0.0.1:9494
 ```
 
 - `--state`: 預かった暗号文や公開オブジェクトを保存し、再起動後に引き継ぎます。メールボックスの認証鍵を含むため、アクセス権を絞った場所に置いてください。
 - `--seed 168.138.222.165:9393`: 公式ノードをシードとして指定します。公開ネットワークに参加する場合は指定してください。指定しないと他のノードとゴシップされず、アプリの自動発見（PEX）でノード一覧に追加されません（clearnet の IP:port のみ）。
+- `--deny-list`: 運用者が配信を拒否する公開物の一覧。管理 GUI から追加・解除できます。
+- `--node-info`: ノード個別情報（運営規約の別紙）の JSON。`/kamelio-node.json` の `operatorInfo` に載り、利用者や管理 GUI から確認できます。
+- `--admin`: ローカル管理 GUI（例: `http://127.0.0.1:9494/`）。**ループバック限定**なので、遠隔サーバーでは SSH ポート転送（`ssh -L 9494:127.0.0.1:9494 ...`）で開いてください。モデレーションとノード個別情報を編集できます。
 - `--onion` と `.onion` アドレスは廃止しました（指定するとエラーで終了します）。
 
+- アプリの注意: ノード運用の管理画面（モデレーション・ノード個別情報）は [docs/node-admin.md](docs/node-admin.md) を参照してください。
+
 VPS での詳しい運用手順は [docs/official-node.md](docs/official-node.md) にまとめています。
+
+## 音声スペース（Web 版限定・招待制・E2EE）
+
+Web 版だけの音声スペース MVP を実装しています。話者はホストを含め最大 5 人、リスナーは最大 30 人、
+参加は招待されたアカウントに限定し、音声は WebRTC Insertable Streams E2EE で端末間暗号化します。
+中継は LiveKit（SFU）で、復号・ミックス・録音は行いません。ルーム鍵はホストのブラウザで生成し、
+招待相手の検証済み端末公開鍵（X25519 + ML-KEM-1024）へラップして渡します。
+
+```sh
+kamelio-node 0.0.0.0:9393 --advertise <IP>:9393 \
+  --space-ws-url wss://space.example.com \
+  --space-api-key <LIVEKIT_API_KEY> \
+  --space-api-secret <LIVEKIT_API_SECRET>
+```
+
+構成・API・LiveKit のローカル検証手順・セキュリティ上の前提と残課題は
+[docs/spaces.md](docs/spaces.md)、LiveKit 設定例は [deploy/livekit.yaml.example](deploy/livekit.yaml.example)
+を参照してください。
 
 ## ビルドとテスト
 

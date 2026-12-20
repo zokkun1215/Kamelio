@@ -75,7 +75,7 @@ export function fallbackOnError<T>(context: string, value: T): (e: unknown) => T
  * `fallback` は対応表にも日本語の理由にも当たらないときの文(既定は汎用の文)。
  */
 export function friendlyError(e: unknown, fallback = "問題が発生しました。もう一度お試しください"): string {
-  const raw = String(e ?? "").replace(/^Error:\s*/, "");
+  const raw = String(e ?? "").replace(/^(?:[A-Za-z_$][\w$]*)?Error:\s*/, "");
   const map: Record<string, string> = {
     "wrong password": "パスワードが違います",
     "vault not found": "この端末にアカウントのデータが見つかりません",

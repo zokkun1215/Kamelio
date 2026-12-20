@@ -432,6 +432,7 @@ dependencies = [
  "kamelio-core",
  "kamelio-crypto",
  "kamelio-delivery",
+ "serde_json",
  "web-time",
  "zeroize",
 ]

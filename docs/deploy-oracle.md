@@ -110,4 +110,5 @@ const BUILTIN_SEEDS: &[&str] = &["203.0.113.10:9393"];
   いますが、預け入れのスパム対策(連絡先用の札と知らない相手用の枠)は今後の
   プロトコル更新で入れます。悪用が見られたら難易度(`--register-pow`)を上げる
   ことができます(1 増やすごとに登録の計算量は 2 倍)
-- 運用方針は [node-operator-policy.md](node-operator-policy.md) を雛形に公開してください
+- 運用方針は共通規約 [node-operator-policy.md](node-operator-policy.md) に従い、同書の別紙（ノード個別情報）を埋めて公開してください
+- `--admin 127.0.0.1:9494` でローカル管理 GUI を起動できます（ループバック限定）。遠隔サーバーでは SSH ポート転送で開き、GUI で公開投稿の配信拒否とノード個別情報（`--node-info`）を編集できます。デフォルトでは他の利用者からは直接開けません。手順は [node-admin.md](node-admin.md)

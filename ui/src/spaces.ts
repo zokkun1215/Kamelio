@@ -1,0 +1,410 @@
+// 音声スペース(Web版オンリー)の API クライアントとクライアント側ユーティリティ。
+//
+// ルーム鍵はブラウザで生成し、端末鍵でラップした暗号文だけをノードへ預ける。
+// ノードは LiveKit の参加トークンを発行し、暗号化フレームを中継する SFU は
+// 音声を復号しない。招待リンクにルーム鍵は含めない。
+
+import { invoke, runtime } from "./transport";
+
+export const SPACE_MAX_SPEAKERS = 5;
+export const SPACE_MAX_LISTENERS = 30;
+
+export type SpaceRole = "host" | "speaker" | "listener";
+
+export interface SpaceConfigResponse {
+  enabled: boolean;
+  wsUrl?: string;
+  maxSpeakers?: number;
+  maxListeners?: number;
+  keyWrapAlg?: string;
+}
+
+export interface SpaceRoomView {
+  id: string;
+  title: string;
+  hostName: string;
+  active: boolean;
+  epoch: number;
+  createdAt: number;
+  expiresAt: number;
+}
+
+export interface SpaceCreateResponse {
+  roomId: string;
+  hostKey: string;
+  epoch: number;
+  room: SpaceRoomView;
+  wsUrl: string;
+}
+
+export interface SpaceKeyEnvelope {
+  v: number;
+  alg: string;
+  room: string;
+  epoch: number;
+  sender: string;
+  account: string;
+  device: string;
+  signer: string;
+  epk: string;
+  kem: string;
+  nonce: string;
+  ct: string;
+  sig: string;
+}
+
+export interface SpaceJoinResponse {
+  livekitToken: string;
+  wsUrl: string;
+  room: SpaceRoomView;
+  hostAccount: string;
+  memberId: string;
+  identity: string;
+  memberToken: string;
+  role: SpaceRole;
+  name: string;
+  epoch: number;
+  envelopes: SpaceKeyEnvelope[];
+}
+
+export interface SpaceStateResponse {
+  active: boolean;
+  ended?: boolean;
+  epoch: number;
+  role?: SpaceRole;
+  envelopes?: SpaceKeyEnvelope[];
+  room?: SpaceRoomView;
+}
+
+export interface SpaceInviteInfo {
+  inviteToken: string;
+  account: string;
+  role: "speaker" | "listener";
+  name: string;
+  joined: boolean;
+  hasKey: boolean;
+  createdAt: number;
+}
+
+export interface SpaceMemberInfo {
+  memberId: string;
+  identity: string;
+  account: string;
+  role: SpaceRole;
+  name: string;
+  joinedAt: number;
+}
+
+export interface SpaceRosterResponse {
+  room: SpaceRoomView;
+  maxSpeakers: number;
+  maxListeners: number;
+  speakerSeatsUsed: number;
+  listenerSeatsUsed: number;
+  invites: SpaceInviteInfo[];
+  members: SpaceMemberInfo[];
+}
+
+export class SpaceApiError extends Error {
+  code: string;
+  status: number;
+  constructor(status: number, code: string, message: string) {
+    super(message);
+    this.name = "SpaceApiError";
+    this.code = code;
+    this.status = status;
+  }
+}
+
+const SPACE_REQUEST_TIMEOUT_MS = 15_000;
+
+async function spaceRequest<T>(path: string, body?: unknown): Promise<T> {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), SPACE_REQUEST_TIMEOUT_MS);
+  let res: Response;
+  try {
+    res = await fetch(path, {
+      method: body === undefined ? "GET" : "POST",
+      cache: "no-store",
+      headers: body === undefined ? undefined : { "Content-Type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: ctl.signal,
+    });
+  } catch (e) {
+    throw new SpaceApiError(
+      0,
+      "network",
+      e instanceof Error && e.name === "AbortError"
+        ? "ノードからの応答がありませんでした"
+        : "ノードに接続できませんでした",
+    );
+  } finally {
+    clearTimeout(timer);
+  }
+  let data: unknown = null;
+  try {
+    data = await res.json();
+  } catch {
+    data = null;
+  }
+  if (!res.ok) {
+    const obj = (data ?? {}) as { error?: unknown; message?: unknown };
+    const code = typeof obj.error === "string" ? obj.error : `http_${res.status}`;
+    const message =
+      typeof obj.message === "string" ? obj.message : "スペースの操作に失敗しました";
+    throw new SpaceApiError(res.status, code, message);
+  }
+  return data as T;
+}
+
+export function isSpaceRuntime(): boolean {
+  return runtime() === "web";
+}
+
+/** Insertable Streams E2EE とマイク/WebRTC が使えるブラウザか。Chrome / Edge 系を想定。 */
+export function e2eeBrowserSupported(): boolean {
+  if (typeof window === "undefined" || typeof navigator === "undefined") return false;
+  if (typeof RTCPeerConnection === "undefined" || typeof Worker === "undefined") return false;
+  const w = window as unknown as {
+    RTCRtpScriptTransform?: unknown;
+    RTCRtpSender?: { prototype?: { createEncodedStreams?: unknown } };
+  };
+  const insertable =
+    typeof w.RTCRtpScriptTransform !== "undefined" ||
+    typeof w.RTCRtpSender?.prototype?.createEncodedStreams !== "undefined";
+  return insertable && typeof crypto !== "undefined" && !!crypto.subtle;
+}
+
+export async function getSpaceConfig(): Promise<SpaceConfigResponse> {
+  return spaceRequest<SpaceConfigResponse>("/space/config");
+}
+
+export async function createSpace(title: string, hostAccount: string, hostName: string): Promise<SpaceCreateResponse> {
+  return spaceRequest<SpaceCreateResponse>("/space/rooms", { title, hostAccount, hostName });
+}
+
+export async function getSpaceRoom(roomId: string): Promise<{ room: SpaceRoomView; wsUrl: string }> {
+  return spaceRequest(`/space/rooms/${encodeURIComponent(roomId)}`);
+}
+
+export async function createSpaceInvite(
+  roomId: string,
+  body: {
+    hostKey: string;
+    account: string;
+    role: "speaker" | "listener";
+    name: string;
+    envelopes: SpaceKeyEnvelope[];
+  },
+): Promise<{ inviteToken: string; account: string; role: SpaceRole; name: string; epoch: number; expiresAt: number }> {
+  return spaceRequest(`/space/rooms/${encodeURIComponent(roomId)}/invites`, body);
+}
+
+export async function joinSpaceWithInvite(
+  roomId: string,
+  invite: string,
+  account: string,
+): Promise<SpaceJoinResponse> {
+  return spaceRequest(`/space/rooms/${encodeURIComponent(roomId)}/join`, { invite, account });
+}
+
+export async function joinSpaceAsHost(roomId: string, hostKey: string): Promise<SpaceJoinResponse> {
+  return spaceRequest(`/space/rooms/${encodeURIComponent(roomId)}/join-host`, { hostKey });
+}
+
+export async function getSpaceState(
+  roomId: string,
+  memberToken: string,
+  knownEpoch?: number,
+): Promise<SpaceStateResponse> {
+  return spaceRequest(`/space/rooms/${encodeURIComponent(roomId)}/state`, {
+    memberToken,
+    ...(knownEpoch !== undefined ? { knownEpoch } : {}),
+  });
+}
+
+export async function getSpaceRoster(roomId: string, hostKey: string): Promise<SpaceRosterResponse> {
+  return spaceRequest(`/space/rooms/${encodeURIComponent(roomId)}/roster`, { hostKey });
+}
+
+export async function rotateSpaceKey(
+  roomId: string,
+  body: {
+    hostKey: string;
+    epoch: number;
+    kickMemberId?: string;
+    kickAccount?: string;
+    envelopes: SpaceKeyEnvelope[];
+  },
+): Promise<{ ok: boolean; epoch: number; keyAccounts: number }> {
+  return spaceRequest(`/space/rooms/${encodeURIComponent(roomId)}/rotate`, body);
+}
+
+export async function endSpace(roomId: string, hostKey: string): Promise<void> {
+  await spaceRequest(`/space/rooms/${encodeURIComponent(roomId)}/end`, { hostKey });
+}
+
+/** エンジン: ルーム鍵を相手アカウントの検証済み端末すべてへラップし、ホスト端末鍵で署名する。 */
+export async function sealRoomKeyForAccount(
+  roomId: string,
+  epoch: number,
+  keyHex: string,
+  accountHex: string,
+): Promise<SpaceKeyEnvelope[]> {
+  const json = await invoke<string>("space_seal_room_key", { roomId, epoch, keyHex, accountHex });
+  const parsed: unknown = JSON.parse(json);
+  if (!Array.isArray(parsed)) throw new Error("鍵ラップの形式が不正です");
+  return parsed as SpaceKeyEnvelope[];
+}
+
+/** エンジン: 自分宛てのラップ文を、ホスト端末の検証済み端末リストで署名確認してから開く。 */
+export async function openRoomKey(
+  roomId: string,
+  epoch: number,
+  hostAccountHex: string,
+  envelopes: SpaceKeyEnvelope[],
+): Promise<string> {
+  return invoke<string>("space_open_room_key", {
+    roomId,
+    epoch,
+    hostAccountHex,
+    envelopesJson: JSON.stringify(envelopes),
+  });
+}
+
+export function generateRoomKeyHex(): string {
+  const bytes = new Uint8Array(32);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+export function roomKeyBytes(hex: string): ArrayBuffer {
+  if (!/^[0-9a-f]{64}$/i.test(hex)) throw new Error("ルーム鍵の形式が不正です");
+  const out = new Uint8Array(32);
+  for (let i = 0; i < 32; i++) out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  return out.buffer;
+}
+
+export function spaceInviteLink(roomId: string, inviteToken: string): string {
+  const base = window.location.href.split("#")[0];
+  return `${base}#/spaces/${encodeURIComponent(roomId)}?invite=${encodeURIComponent(inviteToken)}`;
+}
+
+// --- ホスト権限(hostKey)のタブ内記憶 --------------------------------------
+// hostKey はルームの管理権限そのもの。Vault や localStorage には置かず、
+// タブを閉じると消える sessionStorage にだけ置く(再読み込みでは復元できる)。
+
+const HOSTED_KEY = "kamelio.spaces.hosted.v1";
+
+export interface HostedSpaceRecord {
+  roomId: string;
+  hostKey: string;
+  title: string;
+  hostAccount: string;
+  hostName: string;
+  epoch: number;
+  createdAt: number;
+  wsUrl: string;
+  /** ホスト自身の端末で開けるようラップしたルーム鍵(暗号文のみ。平文鍵は保存しない)。 */
+  selfEnvelopes: SpaceKeyEnvelope[];
+}
+
+// sessionStorage が使えない環境(容量超過・無効化)でも、同じタブ内では
+// ホスト権限を失わないためのメモリ上の控え。平文のルーム鍵は入れない。
+let hostedFallback: HostedSpaceRecord[] = [];
+/** 直前の保存に失敗したとき true。保存先の古い内容でメモリ上の記録を上書きしない。 */
+let hostedDirty = false;
+
+function hostedCutoff(): number {
+  // ルーム TTL(12 時間) + 1 時間の余裕。平文のルーム鍵は保存していない。
+  return Math.floor(Date.now() / 1000) - 13 * 3600;
+}
+
+function normalizeHostedSpaces(parsed: unknown, cutoff: number): HostedSpaceRecord[] {
+  if (!Array.isArray(parsed)) return [];
+  const out: HostedSpaceRecord[] = [];
+  for (const x of parsed) {
+    if (!x || typeof x !== "object") continue;
+    const r = x as HostedSpaceRecord;
+    if (
+      typeof r.roomId !== "string" ||
+      typeof r.hostKey !== "string" ||
+      typeof r.title !== "string" ||
+      typeof r.createdAt !== "number" ||
+      !Number.isFinite(r.createdAt) ||
+      r.createdAt < cutoff
+    ) {
+      continue;
+    }
+    out.push({
+      ...r,
+      epoch: typeof r.epoch === "number" ? r.epoch : 1,
+      selfEnvelopes: Array.isArray(r.selfEnvelopes) ? r.selfEnvelopes : [],
+    });
+  }
+  return out;
+}
+
+function cloneHosted(list: HostedSpaceRecord[]): HostedSpaceRecord[] {
+  return list.map((r) => ({ ...r, selfEnvelopes: [...r.selfEnvelopes] }));
+}
+
+export function readHostedSpaces(): HostedSpaceRecord[] {
+  const cutoff = hostedCutoff();
+  if (!hostedDirty) {
+    try {
+      const raw = sessionStorage.getItem(HOSTED_KEY);
+      if (raw !== null) {
+        const parsed: unknown = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          hostedFallback = normalizeHostedSpaces(parsed, cutoff);
+          return cloneHosted(hostedFallback);
+        }
+      }
+    } catch {
+      // 保存領域が使えない場合はメモリ上の控えを返す。
+    }
+  }
+  return cloneHosted(hostedFallback.filter((r) => r.createdAt >= cutoff));
+}
+
+function writeHostedSpaces(list: HostedSpaceRecord[]): void {
+  // 12 時間を超えた古い記録は捨てる。
+  const kept = list.filter((r) => r.createdAt >= hostedCutoff());
+  hostedFallback = cloneHosted(kept);
+  try {
+    sessionStorage.setItem(HOSTED_KEY, JSON.stringify(kept));
+    hostedDirty = false;
+  } catch {
+    // 保存できなくてもメモリ上の控えで現在のタブは動く。
+    hostedDirty = true;
+  }
+}
+
+export function rememberHostedSpace(record: HostedSpaceRecord): void {
+  const list = readHostedSpaces().filter((r) => r.roomId !== record.roomId);
+  list.unshift(record);
+  writeHostedSpaces(list);
+}
+
+export function updateHostedSpaceKey(
+  roomId: string,
+  epoch: number,
+  selfEnvelopes: SpaceKeyEnvelope[],
+): void {
+  const list = readHostedSpaces();
+  const hit = list.find((r) => r.roomId === roomId);
+  if (!hit) return;
+  hit.epoch = epoch;
+  hit.selfEnvelopes = selfEnvelopes;
+  writeHostedSpaces(list);
+}
+
+export function forgetHostedSpace(roomId: string): void {
+  writeHostedSpaces(readHostedSpaces().filter((r) => r.roomId !== roomId));
+}
+
+export function shortAccount(hex: string, head = 8, tail = 4): string {
+  if (hex.length <= head + tail + 1) return hex;
+  return `${hex.slice(0, head)}…${hex.slice(hex.length - tail)}`;
+}

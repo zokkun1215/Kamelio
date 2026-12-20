@@ -22,6 +22,7 @@ pub mod mailbox;
 pub mod objects;
 pub mod prekey;
 pub mod recovery;
+pub mod space;
 pub mod suite;
 pub mod vault;
 pub mod verify;

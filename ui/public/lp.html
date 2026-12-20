@@ -3,18 +3,18 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>kamelio — サーバーに預けない分散型 P2P SNS</title>
+    <title>kamelio — サーバーに預けない分散型 SNS</title>
     <meta
       name="description"
-      content="運営者のサーバーに投稿やアカウントを預けず、利用者どうしが直接つながる分散型 P2P SNS。DM とグループチャットはポスト量子ハイブリッド暗号でエンドツーエンド暗号化されます。"
+      content="中央の運営者にアカウントを預けず、投稿は本人の鍵で署名して複数のノードに置く分散型 SNS。DM とグループチャットは耐量子暗号を含むエンドツーエンド暗号化で守られます。"
     />
     <meta name="theme-color" content="#FBFBFA" />
     <meta property="og:type" content="website" />
     <meta property="og:url" content="https://kamelio.top/lp.html" />
-    <meta property="og:title" content="kamelio — Privacy is yours." />
+    <meta property="og:title" content="kamelio — あなたの鍵で守る分散型 SNS" />
     <meta
       property="og:description"
-      content="メールアドレスも電話番号も不要。ポスト量子エンドツーエンド暗号化を備えた分散型 P2P SNS。ブラウザからそのまま始められます。"
+      content="メールアドレスも電話番号も不要。耐量子暗号でエンドツーエンド暗号化された DM とグループチャットを備え、ブラウザからそのまま始められます。"
     />
     <meta property="og:image" content="https://kamelio.top/og-image.png" />
     <meta property="og:image:width" content="1200" />
@@ -220,13 +220,11 @@
       .tag {
         display: inline-flex;
         align-items: center;
-        padding: 3px 9px;
+        padding: 3px 10px;
         border-radius: 9999px;
-        font-family: var(--font-mono);
-        font-size: 11px;
-        font-weight: 500;
-        letter-spacing: 0.04em;
-        text-transform: uppercase;
+        font-family: var(--font-sans);
+        font-size: 12px;
+        font-weight: 600;
       }
 
       .tag-camellia {
@@ -278,9 +276,10 @@
       }
 
       .hero-index {
-        font-family: var(--font-mono);
+        font-family: var(--font-sans);
         font-size: 12px;
-        letter-spacing: 0.08em;
+        font-weight: 600;
+        letter-spacing: 0.02em;
         color: var(--muted);
         margin-bottom: 18px;
         display: flex;
@@ -346,10 +345,11 @@
       }
 
       .chapter-num {
-        font-family: var(--font-mono);
+        font-family: var(--font-sans);
         font-size: 12px;
+        font-weight: 600;
         color: var(--muted);
-        letter-spacing: 0.06em;
+        letter-spacing: 0.02em;
       }
 
       .chapter h2 {
@@ -478,24 +478,23 @@
         color: var(--ink);
       }
 
-      .switch {
-        width: 36px;
-        height: 20px;
-        border-radius: 9999px;
-        background: var(--ink);
-        position: relative;
+      .node-status {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        font-family: var(--font-mono);
+        font-size: 11px;
+        font-weight: 600;
+        color: var(--sage-ink);
         flex-shrink: 0;
       }
 
-      .switch::after {
+      .node-status::before {
         content: "";
-        position: absolute;
-        top: 3px;
-        right: 3px;
-        width: 14px;
-        height: 14px;
+        width: 6px;
+        height: 6px;
         border-radius: 50%;
-        background: #ffffff;
+        background: var(--sage-ink);
       }
 
       .node-addr {
@@ -729,10 +728,11 @@
       }
 
       .closing-kicker {
-        font-family: var(--font-mono);
+        font-family: var(--font-sans);
         font-size: 12px;
+        font-weight: 600;
         color: var(--camellia-ink);
-        letter-spacing: 0.08em;
+        letter-spacing: 0.02em;
         margin-bottom: 12px;
       }
 
@@ -883,19 +883,19 @@
       <section class="hero">
         <div class="container">
           <div class="hero-inner">
-            <div class="hero-index">KAMELIO / DECENTRALIZED P2P SNS</div>
+            <div class="hero-index">分散型 SNS「kamelio」</div>
             <h1>
               サーバーに預けない SNS。<br />
-              鍵を持つ人だけが、話せる。
+              鍵は、あなたの手元に。
             </h1>
             <p class="hero-lead">
-              運営者のサーバーに投稿やアカウントを預けるのではなく、利用者どうしが直接つながる分散型 SNS です。
-              DM とグループチャットはポスト量子暗号を含むエンドツーエンド暗号化で、中継するノードにも内容は読めません。
+              特定の運営者にアカウントを預けず、投稿は本人の鍵で署名して複数のノードに置く分散型 SNS です。
+              DM とグループチャットは耐量子暗号を含むエンドツーエンド暗号化で守られ、中継するノードにも内容は読めません。
             </p>
             <div class="hero-actions">
               <a class="btn btn-primary" href="./">ブラウザで始める</a>
               <a class="btn btn-secondary" href="https://kamelio.top/updates/">
-                デスクトップ版をダウンロード（Win / Linux / Mac）
+                デスクトップ版をダウンロード
               </a>
               <a
                 class="btn btn-secondary"
@@ -907,11 +907,11 @@
               </a>
             </div>
             <div class="hero-meta">
-              <span>メール・電話番号不要</span>
+              <span>メールアドレス・電話番号不要</span>
               <span>·</span>
-              <span>広告・追跡なし</span>
+              <span>広告・行動追跡なし</span>
               <span>·</span>
-              <span>Rust 製オープンソース</span>
+              <span>Rust 製・オープンソース</span>
             </div>
           </div>
         </div>
@@ -921,11 +921,11 @@
       <section id="architecture" class="chapter">
         <div class="container">
           <div class="chapter-head">
-            <div class="chapter-num">01 / ARCHITECTURE</div>
+            <div class="chapter-num">01 / 仕組み</div>
             <div>
               <h2>信用しない前提で、SNS を組み立て直す</h2>
               <p class="chapter-lead">
-                アカウントも発言も 1 社のサーバーに預けない。暗号検証と P2P 配送を土台に、普段使いできる機能まで一通り揃えました。
+                アカウントも発言も 1 社のサーバーに預けない。暗号検証とノード網による配送を土台に、普段使いに必要な機能をひととおり用意しました。
               </p>
             </div>
           </div>
@@ -934,11 +934,11 @@
             <!-- Card 1 (wide) -->
             <div class="bento-card span-7">
               <div>
-                <span class="tag tag-slate">Zero-Trust Relay</span>
-                <h3>ノードは暗号文を運ぶだけの配管</h3>
+                <span class="tag tag-slate">署名と検証</span>
+                <h3>ノードは、データを検証して配信する</h3>
                 <p>
-                  投稿・プロフィール・端末リストはすべて本人の鍵で署名され、改ざんや巻き戻しの差し替えは受け取る側の検証で弾かれます。
-                  ノード同士はアドレスを交換し合うため、1 台が止まってもネットワークは続きます。
+                  投稿・プロフィール・端末リストはすべて本人の鍵で署名され、改ざんや古いデータへの差し替えは受け取る側の検証で防ぎます。
+                  公開投稿は公開情報で、各ノードが独自の基準で配信を拒否できます。ノード同士が PEX でアドレスを教え合うため、1 台が止まってもネットワークは続きます。
                 </p>
               </div>
               <div class="diagram-box" aria-hidden="true">
@@ -951,8 +951,8 @@
                   <path d="M192 42L198 46L192 50" stroke="#8C8A84" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" />
 
                   <rect x="202" y="12" width="156" height="68" rx="6" fill="#E9F2F8" stroke="#BDD6E7" />
-                  <text x="280" y="40" text-anchor="middle" fill="#1F5C85" font-size="12" font-weight="600">P2P メールボックス網</text>
-                  <text x="280" y="58" text-anchor="middle" fill="#467391" font-size="10">暗号文のみ保管・中継</text>
+                  <text x="280" y="40" text-anchor="middle" fill="#1F5C85" font-size="12" font-weight="600">メールボックスノード網</text>
+                  <text x="280" y="58" text-anchor="middle" fill="#467391" font-size="10">暗号文・公開投稿を保管・中継</text>
 
                   <line x1="358" y1="46" x2="416" y2="46" stroke="#8C8A84" stroke-width="1.25" stroke-dasharray="3 3" />
                   <path d="M412 42L418 46L412 50" stroke="#8C8A84" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" />
@@ -967,27 +967,27 @@
             <!-- Card 2 (narrow) -->
             <div class="bento-card span-5">
               <div>
-                <span class="tag tag-sage">Post-Quantum E2EE</span>
+                <span class="tag tag-sage">耐量子暗号</span>
                 <h3>将来の解読にも備えるハイブリッド暗号</h3>
                 <p>
-                  従来の楕円曲線暗号とポスト量子暗号を併用し、どちらか一方が破られても機密と署名が保たれる設計です。
+                  現在の楕円曲線暗号と耐量子暗号を組み合わせ、片方が将来破られても機密と署名を守る設計です。
                 </p>
               </div>
               <div class="mini-spec">
                 <div class="mini-spec-row">
-                  <span>AEAD</span>
+                  <span>暗号化</span>
                   <span>Camellia-256 / GCM</span>
                 </div>
                 <div class="mini-spec-row">
-                  <span>Key Exchange</span>
+                  <span>鍵交換</span>
                   <span>X25519 + ML-KEM-1024</span>
                 </div>
                 <div class="mini-spec-row">
-                  <span>Signature</span>
+                  <span>署名</span>
                   <span>Ed25519 + ML-DSA-65</span>
                 </div>
                 <div class="mini-spec-row">
-                  <span>Ratchet</span>
+                  <span>セッション</span>
                   <span>KIKA v2 + Double Ratchet</span>
                 </div>
               </div>
@@ -996,17 +996,17 @@
             <!-- Card 3 (narrow) -->
             <div class="bento-card span-5">
               <div>
-                <span class="tag tag-camellia">Run a Node</span>
-                <h3>ノード運用は小さな専用ソフト 1 本で</h3>
+                <span class="tag tag-camellia">ノード運用</span>
+                <h3>ノード運用は、専用ソフト 1 本で</h3>
                 <p>
-                  ノードはアプリとは別の専用ソフト（kamelio-node）で運用します。単一の Rust バイナリで、VPS などの常時起動サーバーで動かします。
-                  利用者どうしがノードを自動発見し、複数ノードで冗長化できます。
+                  ノードはアプリとは別の専用ソフト（kamelio-node）で運用します。Rust 製の単一バイナリで、VPS などの常時起動サーバーで動かせます。
+                  ノード同士は PEX で自動的に発見し合い、複数のノードで冗長化できます。
                 </p>
               </div>
               <div class="toggle-demo" aria-hidden="true">
                 <div class="toggle-row">
                   <span>kamelio-node</span>
-                  <span class="switch"></span>
+                  <span class="node-status">稼働中</span>
                 </div>
                 <div class="node-addr">0.0.0.0:9393</div>
               </div>
@@ -1015,11 +1015,11 @@
             <!-- Card 4 (wide) -->
             <div class="bento-card span-7">
               <div>
-                <span class="tag tag-sand">Daily Driver</span>
-                <h3>複数端末の QR リンクと、普段使いの SNS 機能</h3>
+                <span class="tag tag-sand">普段使い</span>
+                <h3>複数端末のリンクと、普段使える SNS 機能</h3>
                 <p>
-                  暗号エンジンは Rust 製で、WebAssembly としてブラウザ内で直接動きます。QR コードで手元のスマホや PC を安全にリンクでき、
-                  タイムライン・返信・引用・投票・画像添付・グループチャット・モデレーションリスト購読まで揃っています。
+                  暗号エンジンは Rust 製で、WebAssembly としてブラウザ内でそのまま動きます。QR コードやリンクコードで手元のスマホや PC を安全に追加でき、
+                  タイムライン・返信・引用・投票・画像添付・グループチャット・共有ブロックリストまでひととおり使えます。
                 </p>
               </div>
               <div class="cap-list">
@@ -1028,8 +1028,8 @@
                 <span class="cap-chip">画像添付</span>
                 <span class="cap-chip">投票</span>
                 <span class="cap-chip">E2EE グループ</span>
-                <span class="cap-chip">QR 端末リンク</span>
-                <span class="cap-chip">モデレーションリスト</span>
+                <span class="cap-chip">端末リンク</span>
+                <span class="cap-chip">共有ブロックリスト</span>
                 <span class="cap-chip">ミュート・ブロック</span>
               </div>
             </div>
@@ -1041,7 +1041,7 @@
       <section id="quickstart" class="chapter">
         <div class="container">
           <div class="chapter-head">
-            <div class="chapter-num">02 / QUICK START</div>
+            <div class="chapter-num">02 / はじめ方</div>
             <div>
               <h2>ブラウザを開いて、そのまま始める</h2>
               <p class="chapter-lead">
@@ -1052,26 +1052,26 @@
 
           <div class="step-list">
             <div class="step-row">
-              <div class="step-idx">STEP 01</div>
+              <div class="step-idx">01</div>
               <h3 class="step-title">ブラウザ版を開く</h3>
               <p class="step-body">
-                <a class="inline-link" href="./">kamelio.top</a> を開くと、Rust で書かれた暗号エンジンが WebAssembly として手元のブラウザ内で直接起動します。
+                <a class="inline-link" href="./">kamelio.top</a> を開くと、Rust で書かれた暗号エンジンが WebAssembly としてブラウザ内で動きます。
               </p>
             </div>
 
             <div class="step-row">
-              <div class="step-idx">STEP 02</div>
+              <div class="step-idx">02</div>
               <h3 class="step-title">鍵とリカバリーフレーズを作成</h3>
               <p class="step-body">
-                表示名と Vault のパスワードを決めます。一度だけ表示されるリカバリーフレーズを安全な場所に控えれば、アカウントは完全にあなたのものです。
+                表示名とパスワードを決めると、アカウントの鍵がこの端末で作られます。リカバリーフレーズを紙やパスワードマネージャーなど安全な場所に控えておけば、端末を替えても復元できます。
               </p>
             </div>
 
             <div class="step-row">
-              <div class="step-idx">STEP 03</div>
+              <div class="step-idx">03</div>
               <h3 class="step-title">投稿や E2EE DM を始める</h3>
               <p class="step-body">
-                公開タイムラインを見たり、招待リンクや QR コードを共有して友人と暗号化チャットを始められます。手元の別端末は <kbd>設定</kbd> → <kbd>端末</kbd> から追加できます。
+                公開タイムラインを見たり、招待リンクを共有して友人と暗号化 DM やグループチャットを始められます。手元の別端末は、設定の「セキュリティ」→「リンク済みの端末」から QR コードかリンクコードで追加できます。
               </p>
             </div>
           </div>
@@ -1082,11 +1082,11 @@
       <section id="compare" class="chapter">
         <div class="container">
           <div class="chapter-head">
-            <div class="chapter-num">03 / COMPARISON</div>
+            <div class="chapter-num">03 / 比較</div>
             <div>
               <h2>既存の SNS との構造的な違い</h2>
               <p class="chapter-lead">
-                「別の運営者のサーバーに移る」のではなく、サーバーへの信頼そのものを前提から外しています。
+                「別の運営者のサーバーに移る」のではなく、サーバーを信頼しなくても成り立つ仕組みにしています。
               </p>
             </div>
           </div>
@@ -1104,38 +1104,38 @@
               <tbody>
                 <tr>
                   <td>アカウントの所有権</td>
-                  <td>運営に帰属（凍結・停止あり）</td>
+                  <td>運営者に帰属（規約による）</td>
                   <td>所属サーバーの管理者に依存</td>
-                  <td class="col-kamelio">本人の暗号鍵が所有</td>
+                  <td class="col-kamelio">本人の暗号鍵で管理</td>
                 </tr>
                 <tr>
                   <td>個人情報の登録</td>
-                  <td>メール・電話番号が原則必須</td>
-                  <td>サーバーごとにメール必須</td>
+                  <td>メール・電話番号を求めることが多い</td>
+                  <td>サーバーごとにメール等が必要な場合が多い</td>
                   <td class="col-kamelio">不要</td>
                 </tr>
                 <tr>
                   <td>DM / グループの暗号化</td>
-                  <td>原則平文（運営閲覧可）</td>
-                  <td>多くが E2EE 非対応</td>
-                  <td class="col-kamelio">常時ポスト量子ハイブリッド E2EE</td>
+                  <td>サービスによる（E2EE 非対応も多い）</td>
+                  <td>E2EE 非対応が多い</td>
+                  <td class="col-kamelio">耐量子ハイブリッド E2EE</td>
                 </tr>
                 <tr>
                   <td>サーバー停止への耐性</td>
-                  <td>運営終了で全データ消失</td>
+                  <td>運営停止でサービス終了</td>
                   <td>所属サーバー停止で不通</td>
-                  <td class="col-kamelio">複数ノード冗長 + P2P 発見</td>
+                  <td class="col-kamelio">複数ノードで冗長化 + ノード自動発見</td>
                 </tr>
                 <tr>
                   <td>ノードの自前運用</td>
-                  <td>非対応</td>
-                  <td>VPS・ドメイン管理が必要</td>
-                  <td class="col-kamelio">専用ノードソフト（kamelio-node）で</td>
+                  <td>利用者は選べない</td>
+                  <td>サーバー・ドメインの運用が必要</td>
+                  <td class="col-kamelio">常時起動のサーバー（固定 IP）が必要。専用ソフト kamelio-node で運用でき、ドメインはブラウザ版を配信する場合のみ必要</td>
                 </tr>
                 <tr>
                   <td>広告・行動トラッキング</td>
-                  <td>あり</td>
-                  <td>なし</td>
+                  <td>サービスによる</td>
+                  <td>サーバー運営の方針による</td>
                   <td class="col-kamelio">なし</td>
                 </tr>
               </tbody>
@@ -1148,7 +1148,7 @@
       <section id="spec" class="chapter">
         <div class="container">
           <div class="chapter-head">
-            <div class="chapter-num">04 / SPECIFICATION</div>
+            <div class="chapter-num">04 / 仕様</div>
             <div>
               <h2>暗号・プロトコル仕様</h2>
               <p class="chapter-lead">
@@ -1180,7 +1180,7 @@
             </div>
             <div class="spec-row">
               <span class="spec-k">トランスポート</span>
-              <span class="spec-v">TCP（HTTPS は配信プロキシ）</span>
+              <span class="spec-v">TCP（ブラウザ版は HTTPS ゲートウェイ経由）</span>
             </div>
             <div class="spec-row">
               <span class="spec-k">データ正規化</span>
@@ -1188,7 +1188,7 @@
             </div>
             <div class="spec-row">
               <span class="spec-k">実装言語・ランタイム</span>
-              <span class="spec-v">Rust / WebAssembly</span>
+              <span class="spec-v">Rust（Web 版は WebAssembly）</span>
             </div>
           </div>
         </div>
@@ -1199,7 +1199,7 @@
         <div class="container">
           <div class="faq-wrap">
             <div>
-              <div class="chapter-num" style="margin-bottom: 10px">05 / FAQ</div>
+              <div class="chapter-num" style="margin-bottom: 10px">05 / サポート</div>
               <h2 style="margin: 0; font-family: var(--font-serif); font-size: 24px; color: var(--ink)">
                 よくある質問
               </h2>
@@ -1210,15 +1210,16 @@
                 <summary>本当に無料で、メールアドレスや電話番号なしで始められますか？</summary>
                 <p>
                   はい。無料で、メールアドレス・電話番号・外部アカウント連携は一切不要です。
-                  ブラウザ版を開いて表示名とパスワードを決めるだけで鍵ペアが生成され、すぐに使い始められます。
+                  ブラウザ版を開いて表示名とパスワードを決めるだけでアカウントの鍵が作られ、すぐに使い始められます。
                 </p>
               </details>
 
               <details class="faq">
-                <summary>デスクトップ版（Windows / Linux）はありますか？</summary>
+                <summary>デスクトップ版（Windows / Linux / macOS）はありますか？</summary>
                 <p>
-                  これまで配布していたデスクトップ版は <a class="inline-link" href="https://kamelio.top/updates/">/updates/</a> から引き続き入手でき、プロトコル互換なのでそのまま使えます。
-                  ただし今後の開発はブラウザ版に集中しています。新機能はブラウザ版に入り、デスクトップ版は段階的に縮小していく予定です。
+                  Windows / Linux / macOS 向けのデスクトップ版を <a class="inline-link" href="https://kamelio.top/updates/">ダウンロードページ</a> から入手できます。
+                  アップデート確認に対応しているのは Windows と Linux で、macOS 版はプレビュー版です。
+                  今後の開発はブラウザ版を中心に進め、新機能はまずブラウザ版に入ります。
                   ブラウザ版はインストール不要で、ホーム画面に追加（PWA）すればアプリのように使えます。
                 </p>
               </details>
@@ -1227,7 +1228,16 @@
                 <summary>自分でサーバーやノードを用意する必要はありますか？</summary>
                 <p>
                   いいえ。公式ノードのアドレスが最初から組み込まれているため、設定なしでそのまま送受信できます。
-                  後から任意のノードを追加することもできます。ノードの運用は専用ソフト（kamelio-node）で行えます。
+                  後から任意のノードを追加することもできます。ノードの運用は専用ソフト（kamelio-node）で行え、
+                  運用の共通基準は<a class="inline-link" href="./node-policy.html">ノード運営規約</a>にまとめています。
+                </p>
+              </details>
+
+              <details class="faq">
+                <summary>投稿やメッセージは、誰でも読めますか？</summary>
+                <p>
+                  DM とグループチャットは端末でエンドツーエンド暗号化され、中継するノードも内容は読めません（配送に必要な宛先や時刻などのメタデータは扱います）。
+                  公開投稿・プロフィール・共有ブロックリストは公開情報で、誰でも閲覧できます。ノードは公開投稿を検証・保管し、独自の基準で配信を拒否（モデレーション）することがあります。
                 </p>
               </details>
 
@@ -1235,14 +1245,16 @@
                 <summary>パスワードやリカバリーフレーズを忘れた場合はどうなりますか？</summary>
                 <p>
                   アカウントを管理する中央運営が存在しないため、パスワード再設定メールのような仕組みはありません。
-                  アカウント作成時に表示されるリカバリーフレーズを、必ず紙やパスワードマネージャーなど安全な場所に保管してください。
+                  アカウント作成時に表示されるリカバリーフレーズを、紙やパスワードマネージャーなど安全な場所に保管してください。
+                  パスワードを忘れると、この端末に保存されたデータは復号できなくなります。
                 </p>
               </details>
 
               <details class="faq">
                 <summary>広告や行動トラッキングは入っていますか？</summary>
                 <p>
-                  アプリ本体に広告や行動トラッキング用スクリプトは入っていません。なお、<code>kamelio.top</code> の DNS・配信基盤には Cloudflare を利用しています。より高い匿名性が必要な場合は、Tor Browser からアクセスしてください。ブラウザ版の通信は Tor 越しに運べ、接続先に手元の IP を見せずに利用できます。暗号・配送・UI の全ソースコードは GitHub で公開しています。
+                  アプリ本体に広告や行動トラッキング用スクリプトは入っていません。なお、<code>kamelio.top</code> の DNS・配信基盤には Cloudflare を利用しています。
+                  より高い匿名性が必要な場合は、Tor Browser からアクセスするか VPN などを併用してください。アプリに組み込みの Tor 接続（任意）があるのはデスクトップ版のみで、ブラウザ版は Tor に直接対応していません。暗号・配送・UI の全ソースコードは GitHub で公開しています。
                 </p>
               </details>
             </div>
@@ -1254,15 +1266,15 @@
       <section class="closing">
         <div class="container">
           <div class="closing-inner">
-            <div class="closing-kicker">PRIVACY IS YOURS.</div>
-            <h2>あなたのアカウント。あなたのデータ。あなたの自由。</h2>
+            <div class="closing-kicker">あなたのデータは、あなたのもの。</div>
+            <h2>あなたのアカウント。<br />あなたのデータ。あなたの自由。</h2>
             <p>
-              登録もインストールも不要です。ブラウザからそのまま kamelio を試せます。
+              登録もインストールも不要。ブラウザで kamelio を開けば、そのまま始められます。
             </p>
             <div class="closing-actions">
               <a class="btn btn-primary" href="./">ブラウザで始める</a>
               <a class="btn btn-secondary" href="https://kamelio.top/updates/">
-                デスクトップ版をダウンロード（Win / Linux / Mac）
+                デスクトップ版をダウンロード
               </a>
               <a
                 class="btn btn-secondary"
@@ -1286,13 +1298,14 @@
         </div>
         <div class="footer-links">
           <a href="./">ブラウザ版</a>
+          <a href="./node-policy.html">ノード運営規約</a>
           <a href="https://kamelio.top/updates/">デスクトップ版ダウンロード</a>
           <a
             href="https://github.com/zokkun1215/Kamelio/releases/latest"
             target="_blank"
             rel="noopener noreferrer"
           >
-            macOS 版 (.dmg・プレビュー版)
+            macOS 版（.dmg・プレビュー版）
           </a>
           <a
             href="https://github.com/zokkun1215/Kamelio"

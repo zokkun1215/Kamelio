@@ -363,6 +363,8 @@ pub fn run() {
             engine::groups::list_group_invites,
             engine::groups::accept_group_invite,
             engine::groups::decline_group_invite,
+            engine::spaces::space_seal_room_key,
+            engine::spaces::space_open_room_key,
             engine::devices::list_devices,
             engine::devices::rename_device,
             engine::devices::revoke_device,

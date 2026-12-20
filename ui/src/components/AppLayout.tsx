@@ -1,6 +1,6 @@
 import React from "react";
 import { NavLink, Outlet, useMatch } from "react-router-dom";
-import { Badge, NAV_ITEMS, Sidebar } from "./Sidebar";
+import { Badge, Sidebar, navItems } from "./Sidebar";
 import { RightSidebar } from "./RightSidebar";
 import { ComposeModal } from "./ComposeModal";
 import { UpdateNotice } from "./UpdateNotice";
@@ -24,7 +24,7 @@ export function useViewportWidth() {
 }
 
 // モバイルのボトムナビは 6 項目(プロフィールはホーム見出しのアバターから)。
-const MOBILE_NAV = NAV_ITEMS.filter((n) => n.to !== "/profile" && n.to !== "/lists");
+const MOBILE_NAV = navItems().filter((n) => n.to !== "/profile" && n.to !== "/lists");
 
 export function AppLayout() {
   const width = useViewportWidth();
@@ -215,7 +215,7 @@ export function AppLayout() {
                 to={item.to}
                 end={item.to === "/"}
                 aria-label={item.label}
-                style={{ color: "var(--text-primary)", padding: 12, display: "flex" }}
+                style={{ color: "var(--text-primary)", padding: "12px clamp(4px, 3vw, 12px)", display: "flex" }}
               >
                 {({ isActive }) => (
                   <span style={{ position: "relative", display: "flex" }}>

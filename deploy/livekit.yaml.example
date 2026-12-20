@@ -1,0 +1,50 @@
+# LiveKit SFU example for kamelio voice spaces (invite-only, E2EE).
+#
+# This file is an example. Replace every <PLACEHOLDER> before use and never
+# commit a real API secret. The kamelio-node flags must receive the same
+# API key/secret and the public WSS URL of this server:
+#
+#   --space-ws-url wss://space.example.com
+#   --space-api-key <LIVEKIT_API_KEY>
+#   --space-api-secret <LIVEKIT_API_SECRET>
+#
+# Recording / transcription / egress are intentionally NOT configured.
+# Clients encrypt audio frames with Insertable Streams E2EE; the SFU only
+# forwards encrypted frames.
+
+port: 7880
+
+rtc:
+  # WebRTC over TCP (fallback for UDP-blocked networks).
+  tcp_port: 7881
+  # WebRTC over UDP. Public deployments should open this range (or pin a
+  # smaller range and match firewall rules).
+  port_range_start: 50000
+  port_range_end: 50100
+  use_external_ip: true
+  # node_ip: <PUBLIC_IP>   # set explicitly when auto-detection is wrong
+
+redis:
+  # Single-node MVP does not need Redis; remove this block for one node.
+  # address: 127.0.0.1:6379
+
+room:
+  auto_create: true
+  empty_timeout: 300
+  # Hard cap at the SFU level: 5 speakers (incl. host) + 30 listeners.
+  max_participants: 35
+
+# Built-in TURN helps listeners on restrictive networks. Media still flows
+# client <-> SFU (never peer-to-peer). Enable with a DNS name + TLS cert.
+# turn:
+#   enabled: true
+#   domain: turn.example.com
+#   tls_port: 5349
+#   udp_port: 3478
+#   external_tls: true
+
+keys:
+  <LIVEKIT_API_KEY>: <LIVEKIT_API_SECRET>
+
+logging:
+  level: info

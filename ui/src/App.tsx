@@ -17,6 +17,12 @@ import { NotificationsScreen } from "./screens/Notifications";
 import { MessagesScreen } from "./screens/Messages";
 import { ConversationScreen } from "./screens/Conversation";
 import { GroupsScreen } from "./screens/Groups";
+const SpacesScreen = React.lazy(() =>
+  import("./screens/Spaces").then((m) => ({ default: m.SpacesScreen })),
+);
+const SpaceRoomScreen = React.lazy(() =>
+  import("./screens/SpaceRoom").then((m) => ({ default: m.SpaceRoomScreen })),
+);
 import { ProfileScreen } from "./screens/Profile";
 import { SettingsScreen } from "./screens/Settings";
 import { PostDetailScreen } from "./screens/PostDetail";
@@ -557,6 +563,22 @@ export default function App() {
         <Route path="/messages" element={<MessagesScreen />} />
         <Route path="/messages/:id" element={<ConversationScreen />} />
         <Route path="/groups" element={<GroupsScreen />} />
+        <Route
+          path="/spaces"
+          element={
+            <React.Suspense fallback={null}>
+              <SpacesScreen />
+            </React.Suspense>
+          }
+        />
+        <Route
+          path="/spaces/:id"
+          element={
+            <React.Suspense fallback={null}>
+              <SpaceRoomScreen />
+            </React.Suspense>
+          }
+        />
         <Route path="/profile" element={<ProfileScreen />} />
         <Route path="/settings" element={<SettingsScreen />} />
         <Route path="/post/:key" element={<PostDetailScreen />} />

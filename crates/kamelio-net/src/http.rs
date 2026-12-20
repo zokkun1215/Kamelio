@@ -23,7 +23,7 @@ use crate::protocol::{Request, Response, MAX_FRAME_LEN};
 use crate::server::{read_frame_body_tcp, write_frame_all_tcp, IoTimeout, NodeServer, FRAME_DEADLINE, IO_TIMEOUT};
 use kamelio_delivery::MailboxNode;
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use web_time::Instant;
@@ -44,6 +44,12 @@ pub struct HttpOptions {
     /// ノード運営者のアカウント ID(64 桁 16 進、任意)。
     /// 運営者のプロフィール(ProfileExt.operator_nodes)と advertise が相互一致したときだけ検証済みバッジを付ける。
     pub operator: Option<String>,
+    /// ノード個別情報(JSON)のファイル。`/kamelio-node.json` の `operatorInfo` に載せる。
+    pub node_info_path: Option<PathBuf>,
+    /// 新規メールボックス登録に要求する PoW ビット数(0 なら要求しない)。
+    pub register_pow: u8,
+    /// 音声スペース API(招待制・E2EE)。無効なら `/space/config` が enabled=false を返す。
+    pub space: Option<Arc<crate::space::SpaceService>>,
 }
 
 impl std::fmt::Debug for HttpOptions {
@@ -55,6 +61,9 @@ impl std::fmt::Debug for HttpOptions {
             .field("isolated", &self.isolated)
             .field("advertise", &self.advertise)
             .field("operator", &self.operator)
+            .field("node_info_path", &self.node_info_path)
+            .field("register_pow", &self.register_pow)
+            .field("space", &self.space.is_some())
             .finish()
     }
 }
@@ -73,7 +82,7 @@ const FORWARD_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// HTML に付けるコンテンツセキュリティポリシー。ノードへの通信は任意の http(s) 先、
 /// スクリプトは同一オリジンと WebAssembly だけ。
 const CSP: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; \
-connect-src 'self' http: https:; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; \
+connect-src 'self' http: https: ws: wss:; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; \
 font-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
 
 struct HttpRequest {
@@ -277,6 +286,16 @@ fn parse_head(head: &[u8]) -> Option<HttpRequest> {
 }
 
 fn route(req: &HttpRequest, body: &[u8], node: &Arc<Mutex<MailboxNode>>, opts: &HttpOptions) -> HttpResponse {
+    if let Some(reply) = crate::space::handle(opts.space.as_deref(), &req.method, &req.path, body) {
+        return HttpResponse {
+            status: reply.status,
+            reason: reply.reason,
+            content_type: "application/json; charset=utf-8",
+            body: reply.body,
+            body_file: None,
+            extra: vec![("Cache-Control", "no-store".into())],
+        };
+    }
     match (req.method.as_str(), req.path.as_str()) {
         ("OPTIONS", _) => HttpResponse {
             status: 204,
@@ -306,6 +325,140 @@ fn route(req: &HttpRequest, body: &[u8], node: &Arc<Mutex<MailboxNode>>, opts: &
     }
 }
 
+/// ノード個別情報(運営規約の別紙)。値はすべて文字列で、`/kamelio-node.json` の
+/// `operatorInfo` にだけ出す。未信頼のファイル・上流ノードの JSON をそのまま
+/// 返さないため、項目・長さ・制御文字をここで正規化する。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NodeOperatorInfo {
+    pub name: String,
+    pub operator: String,
+    pub contact: String,
+    pub jurisdiction: String,
+    pub logging: String,
+    pub extra_policy: String,
+    pub policy_url: String,
+    pub transparency_url: String,
+    pub updated_at: String,
+}
+
+fn json_escape_into(out: &mut String, value: &str) {
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => {}
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+}
+
+fn clean_info_text(value: &str, max_chars: usize, multiline: bool) -> String {
+    let mut out = String::new();
+    let mut count = 0usize;
+    for ch in value.trim().chars() {
+        if count >= max_chars {
+            break;
+        }
+        match ch {
+            '\r' => continue,
+            '\n' if multiline => out.push('\n'),
+            '\n' | '\t' => out.push(' '),
+            c if c.is_control() => continue,
+            c => out.push(c),
+        }
+        count += 1;
+    }
+    out.trim().to_string()
+}
+
+impl NodeOperatorInfo {
+    pub fn has_any(&self) -> bool {
+        !self.name.is_empty()
+            || !self.operator.is_empty()
+            || !self.contact.is_empty()
+            || !self.jurisdiction.is_empty()
+            || !self.logging.is_empty()
+            || !self.extra_policy.is_empty()
+            || !self.policy_url.is_empty()
+            || !self.transparency_url.is_empty()
+            || !self.updated_at.is_empty()
+    }
+
+    pub fn to_json(&self) -> String {
+        let mut out = String::from("{\"name\":\"");
+        json_escape_into(&mut out, &self.name);
+        out.push_str("\",\"operator\":\"");
+        json_escape_into(&mut out, &self.operator);
+        out.push_str("\",\"contact\":\"");
+        json_escape_into(&mut out, &self.contact);
+        out.push_str("\",\"jurisdiction\":\"");
+        json_escape_into(&mut out, &self.jurisdiction);
+        out.push_str("\",\"logging\":\"");
+        json_escape_into(&mut out, &self.logging);
+        out.push_str("\",\"extraPolicy\":\"");
+        json_escape_into(&mut out, &self.extra_policy);
+        out.push_str("\",\"policyUrl\":\"");
+        json_escape_into(&mut out, &self.policy_url);
+        out.push_str("\",\"transparencyUrl\":\"");
+        json_escape_into(&mut out, &self.transparency_url);
+        out.push_str("\",\"updatedAt\":\"");
+        json_escape_into(&mut out, &self.updated_at);
+        out.push_str("\"}");
+        out
+    }
+}
+
+/// ノード個別情報の項目を正規化する。値が文字列でない項目は空として扱う。
+pub fn sanitize_operator_info(value: &serde_json::Value) -> Option<NodeOperatorInfo> {
+    let obj = value.as_object()?;
+    let field = |key: &str| obj.get(key).and_then(|v| v.as_str()).unwrap_or("");
+    let info = NodeOperatorInfo {
+        name: clean_info_text(field("name"), 100, false),
+        operator: clean_info_text(field("operator"), 100, false),
+        contact: clean_info_text(field("contact"), 300, false),
+        jurisdiction: clean_info_text(field("jurisdiction"), 100, false),
+        logging: clean_info_text(field("logging"), 500, true),
+        extra_policy: clean_info_text(field("extraPolicy"), 2000, true),
+        policy_url: clean_info_text(field("policyUrl"), 300, false),
+        transparency_url: clean_info_text(field("transparencyUrl"), 300, false),
+        updated_at: clean_info_text(field("updatedAt"), 40, false),
+    };
+    Some(info)
+}
+
+/// ノード個別情報の JSON ファイル(トップレベルのオブジェクト)を読む。
+/// ファイルが無ければ `Ok(None)`、大きすぎる・壊れた JSON は `Err`。
+pub fn read_operator_info_file(path: &Path) -> Result<Option<NodeOperatorInfo>, String> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = path;
+        return Ok(None);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        const MAX_INFO_FILE: u64 = 64 * 1024;
+        let meta = match std::fs::metadata(path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("cannot read node info file: {e}")),
+        };
+        if meta.len() > MAX_INFO_FILE {
+            return Err("node info file is too large (max 64 KiB)".into());
+        }
+        let bytes = std::fs::read(path).map_err(|e| format!("cannot read node info file: {e}"))?;
+        let text =
+            std::str::from_utf8(&bytes).map_err(|_| "node info file is not UTF-8".to_string())?;
+        let value: serde_json::Value = serde_json::from_str(text)
+            .map_err(|e| format!("node info file is not valid JSON: {e}"))?;
+        sanitize_operator_info(&value)
+            .map(Some)
+            .ok_or_else(|| "node info file must be a JSON object".to_string())
+    }
+}
+
 /// `/kamelio-node.json` の中身。アドレスは IP:ポートの形だけを出す。
 fn node_info_json(opts: &HttpOptions) -> String {
     let advertise = opts
@@ -331,6 +484,18 @@ fn node_info_json(opts: &HttpOptions) -> String {
     if let Some(op) = operator {
         out.push_str(&format!(",\"operator\":\"{}\"", op.to_ascii_lowercase()));
     }
+    if opts.register_pow > 0 {
+        out.push_str(&format!(",\"registerPow\":{}", opts.register_pow));
+    }
+    if let Some(info) = opts
+        .node_info_path
+        .as_deref()
+        .and_then(|p| read_operator_info_file(p).ok().flatten())
+        .filter(NodeOperatorInfo::has_any)
+    {
+        out.push_str(",\"operatorInfo\":");
+        out.push_str(&info.to_json());
+    }
     out.push('}');
     out
 }
@@ -340,101 +505,68 @@ fn node_info_json(opts: &HttpOptions) -> String {
 pub struct NodeInfo {
     pub operator: Option<String>,
     pub advertise: Option<String>,
+    pub register_pow: Option<u8>,
+    pub operator_info: Option<NodeOperatorInfo>,
 }
 
-fn parse_json_string_at(body: &str, start: usize) -> Option<(&str, usize)> {
-    let bytes = body.as_bytes();
-    if *bytes.get(start)? != b'"' {
-        return None;
+/// ノード個別情報の JSON ファイルを書く(管理 GUI 用)。
+#[cfg(not(target_arch = "wasm32"))]
+pub fn write_operator_info_file(path: &Path, info: &NodeOperatorInfo) -> Result<(), String> {
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| "invalid node info path".to_string())?;
+    let tmp = dir.join(format!(".{name}.tmp-{}", std::process::id()));
+    {
+        use std::io::Write;
+        let mut f =
+            std::fs::File::create(&tmp).map_err(|e| format!("cannot write node info file: {e}"))?;
+        f.write_all(info.to_json().as_bytes())
+            .and_then(|_| f.write_all(b"\n"))
+            .and_then(|_| f.sync_all())
+            .map_err(|e| format!("cannot write node info file: {e}"))?;
     }
-    let mut i = start + 1;
-    let mut escaped = false;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if escaped {
-            escaped = false;
-        } else if b == b'\\' {
-            escaped = true;
-        } else if b == b'"' {
-            return Some((&body[start + 1..i], i + 1));
+    if std::fs::rename(&tmp, path).is_err() {
+        // Windows では既存ファイルへの rename が失敗するため、一度消してからやり直す。
+        let _ = std::fs::remove_file(path);
+        if std::fs::rename(&tmp, path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            return Err("cannot replace node info file".into());
         }
-        i += 1;
     }
-    None
+    Ok(())
 }
 
-fn json_string_field<'a>(body: &'a str, key: &str) -> Option<&'a str> {
-    let bytes = body.as_bytes();
-    let mut i = 0usize;
-    let mut depth = 0usize;
-    let mut expect_key = false;
-    while i < bytes.len() {
-        let b = bytes[i];
-        match b {
-            b' ' | b'\t' | b'\r' | b'\n' => i += 1,
-            b'{' => {
-                depth += 1;
-                expect_key = depth == 1;
-                i += 1;
-            }
-            b'}' => {
-                depth = depth.saturating_sub(1);
-                expect_key = false;
-                i += 1;
-            }
-            b',' if depth == 1 => {
-                expect_key = true;
-                i += 1;
-            }
-            b'"' => {
-                let (s, next) = parse_json_string_at(body, i)?;
-                i = next;
-                if depth == 1 && expect_key {
-                    expect_key = false;
-                    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
-                        i += 1;
-                    }
-                    if i < bytes.len() && bytes[i] == b':' {
-                        i += 1;
-                        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
-                            i += 1;
-                        }
-                        if s == key && i < bytes.len() && bytes[i] == b'"' {
-                            let (val, _) = parse_json_string_at(body, i)?;
-                            return Some(val);
-                        }
-                    }
-                }
-            }
-            b'[' => {
-                depth += 1;
-                expect_key = false;
-                i += 1;
-            }
-            b']' => {
-                depth = depth.saturating_sub(1);
-                expect_key = false;
-                i += 1;
-            }
-            _ => {
-                i += 1;
-            }
-        }
-    }
-    None
+/// ノード個別情報の JSON ファイル(トップレベルのオブジェクト)を読む。
+pub fn parse_operator_info_json(body: &str) -> Option<NodeOperatorInfo> {
+    let v: serde_json::Value = serde_json::from_str(body.trim()).ok()?;
+    sanitize_operator_info(&v)
 }
 
 fn encode_node_info_json(info: &NodeInfo) -> Vec<u8> {
     let mut out = String::from("{\"kamelio\":1");
     if let Some(ref op) = info.operator {
         out.push_str(",\"operator\":\"");
-        out.push_str(op);
+        json_escape_into(&mut out, op);
         out.push('"');
     }
     if let Some(ref adv) = info.advertise {
         out.push_str(",\"advertise\":\"");
-        out.push_str(adv);
+        json_escape_into(&mut out, adv);
         out.push('"');
+    }
+    if let Some(pow) = info.register_pow {
+        out.push_str(&format!(",\"registerPow\":{pow}"));
+    }
+    if let Some(ref oi) = info.operator_info {
+        if oi.has_any() {
+            out.push_str(",\"operatorInfo\":");
+            out.push_str(&oi.to_json());
+        }
     }
     out.push('}');
     out.into_bytes()
@@ -444,22 +576,36 @@ fn encode_node_info_json(info: &NodeInfo) -> Vec<u8> {
 /// 形式が JSON オブジェクトでなければ `None`。値の妥当性(64 hex・公開アドレス形式)も検査する。
 pub fn parse_node_info_json(body: &str) -> Option<NodeInfo> {
     let trimmed = body.trim();
-    if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
-        return None;
-    }
-    let operator = json_string_field(trimmed, "operator")
+    let v: serde_json::Value = serde_json::from_str(trimmed).ok()?;
+    let obj = v.as_object()?;
+    let operator = obj
+        .get("operator")
+        .and_then(|x| x.as_str())
         .filter(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()))
-        .map(|v| v.to_ascii_lowercase());
-    let advertise = json_string_field(trimmed, "advertise")
+        .map(str::to_ascii_lowercase);
+    let advertise = obj
+        .get("advertise")
+        .and_then(|x| x.as_str())
         .filter(|v| {
             kamelio_delivery::valid_node_addr(v)
                 && !kamelio_delivery::is_onion_addr(v)
                 && v.bytes().all(|c| c.is_ascii_graphic() && c != b'"' && c != b'\\')
         })
         .map(str::to_string);
+    let register_pow = obj
+        .get("registerPow")
+        .and_then(|x| x.as_u64())
+        .and_then(|n| u8::try_from(n).ok())
+        .filter(|n| *n > 0 && *n <= kamelio_delivery::pow::MAX_NODE_POW_BITS);
+    let operator_info = obj
+        .get("operatorInfo")
+        .and_then(sanitize_operator_info)
+        .filter(NodeOperatorInfo::has_any);
     Some(NodeInfo {
         operator,
         advertise,
+        register_pow,
+        operator_info,
     })
 }
 
@@ -1676,5 +1822,51 @@ mod tests {
         assert_eq!(info.operator.as_deref(), Some(op.as_str()));
         assert_eq!(info.advertise.as_deref(), Some("168.138.222.165:9393"));
         mock.join().unwrap();
+    }
+
+    #[test]
+    fn node_info_operator_info_roundtrip_and_sanitization() {
+        let dir =
+            std::env::temp_dir().join(format!("kamelio-node-info-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("node-info.json");
+        let info = NodeOperatorInfo {
+            name: "公式ノード".into(),
+            operator: "kamelio プロジェクト".into(),
+            contact: "https://example.invalid/contact".into(),
+            jurisdiction: "日本".into(),
+            logging: "アクセスログなし\n監査ログ 30 日".into(),
+            extra_policy: "スパム投稿は配信しません".into(),
+            policy_url: "https://kamelio.top/node-policy.html".into(),
+            transparency_url: String::new(),
+            updated_at: "2026-12-20".into(),
+        };
+        write_operator_info_file(&path, &info).unwrap();
+        let opts = HttpOptions {
+            advertise: Some("1.2.3.4:9393".into()),
+            register_pow: 20,
+            node_info_path: Some(path.clone()),
+            ..Default::default()
+        };
+        let json = node_info_json(&opts);
+        let parsed = parse_node_info_json(&json).expect("valid node json");
+        assert_eq!(parsed.register_pow, Some(20));
+        let got = parsed.operator_info.expect("operatorInfo");
+        assert_eq!(got.name, "公式ノード");
+        assert_eq!(got.logging, "アクセスログなし\n監査ログ 30 日");
+        assert_eq!(got.extra_policy, "スパム投稿は配信しません");
+        assert_eq!(got.transparency_url, "");
+
+        // JSON 由来の制御文字・未知キー・過長文字列は正規化される。
+        let raw = format!(
+            r#"{{"name":"a\u0000b","unknown":"ignored","extraPolicy":"{}"}}"#,
+            "x".repeat(2500)
+        );
+        let sanitized = parse_operator_info_json(&raw).unwrap();
+        assert_eq!(sanitized.name, "ab");
+        assert_eq!(sanitized.extra_policy.chars().count(), 2000);
+        assert!(parse_operator_info_json("{").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

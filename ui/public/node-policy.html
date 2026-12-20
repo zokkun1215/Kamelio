@@ -1,0 +1,890 @@
+<!doctype html>
+<html lang="ja">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>kamelio ノード運営規約（共通基準）</title>
+    <meta
+      name="description"
+      content="kamelio のノード運用者が守る共通基準。暗号文の取り扱い、ログ制限、公開投稿の配信拒否、削除要請、セキュリティ、透明性について定めます。"
+    />
+    <meta name="theme-color" content="#FBFBFA" />
+    <meta property="og:type" content="article" />
+    <meta property="og:url" content="https://kamelio.top/node-policy.html" />
+    <meta property="og:title" content="kamelio ノード運営規約（共通基準）" />
+    <meta
+      property="og:description"
+      content="ノード運用者が守る共通の最低基準。DM・グループの暗号文は読まず、公開投稿の配信拒否は透明なルールで行います。"
+    />
+    <meta property="og:image" content="https://kamelio.top/og-image.png" />
+    <meta property="og:locale" content="ja_JP" />
+    <link rel="icon" type="image/png" href="./favicon.png" />
+    <style>
+      :root {
+        --bg: #fbfbfa;
+        --surface: #ffffff;
+        --surface-muted: #f4f3ef;
+        --border: #e6e5e0;
+        --border-strong: #d3d1ca;
+        --ink: #111111;
+        --text: #2f3437;
+        --muted: #6b6a66;
+        --subtle: #8c8a84;
+        --camellia-bg: #fdebeb;
+        --camellia-ink: #9f2f2d;
+        --sage-bg: #edf3ec;
+        --sage-ink: #2f5d34;
+        --slate-bg: #e9f2f8;
+        --slate-ink: #1f5c85;
+        --font-sans: -apple-system, BlinkMacSystemFont, "Hiragino Sans",
+          "Hiragino Kaku Gothic ProN", "Yu Gothic UI", "Helvetica Neue", Arial, sans-serif;
+        --font-serif: "Hiragino Mincho ProN", "Yu Mincho", "YuMincho",
+          "BIZ UDPMincho", Georgia, "Times New Roman", serif;
+        --font-mono: "SF Mono", "JetBrains Mono", ui-monospace, SFMono-Regular,
+          Menlo, Consolas, monospace;
+        --max-w: 880px;
+        --radius: 10px;
+        --radius-btn: 6px;
+      }
+
+      *,
+      *::before,
+      *::after {
+        box-sizing: border-box;
+      }
+
+      html {
+        scroll-behavior: smooth;
+        background: var(--bg);
+        color: var(--text);
+        font-family: var(--font-sans);
+        -webkit-font-smoothing: antialiased;
+        text-rendering: optimizeLegibility;
+      }
+
+      body {
+        margin: 0;
+        background: var(--bg);
+        color: var(--text);
+        font-size: 15px;
+        line-height: 1.85;
+      }
+
+      a {
+        color: inherit;
+        text-decoration: none;
+      }
+
+      a.inline-link {
+        border-bottom: 1px solid var(--border-strong);
+        transition: border-color 0.15s ease;
+      }
+
+      a.inline-link:hover {
+        border-color: var(--ink);
+      }
+
+      a:focus-visible,
+      button:focus-visible {
+        outline: 2px solid var(--ink);
+        outline-offset: 2px;
+      }
+
+      .skip-link {
+        position: absolute;
+        left: 16px;
+        top: -48px;
+        z-index: 100;
+        padding: 10px 14px;
+        border-radius: var(--radius-btn);
+        background: var(--ink);
+        color: #fff;
+        font-size: 13px;
+        font-weight: 600;
+      }
+
+      .skip-link:focus {
+        top: 12px;
+      }
+
+      .container {
+        width: 100%;
+        max-width: 1060px;
+        margin: 0 auto;
+        padding: 0 24px;
+      }
+
+      .header {
+        position: sticky;
+        top: 0;
+        z-index: 40;
+        background: rgba(251, 251, 250, 0.94);
+        border-bottom: 1px solid var(--border);
+      }
+
+      .header-inner {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 16px;
+        height: 60px;
+      }
+
+      .brand {
+        display: inline-flex;
+        align-items: center;
+        gap: 10px;
+        color: var(--ink);
+        font-size: 17px;
+        font-weight: 700;
+        letter-spacing: -0.02em;
+      }
+
+      .brand img {
+        display: block;
+        width: 24px;
+        height: 24px;
+        border-radius: 5px;
+      }
+
+      .header-links {
+        display: flex;
+        align-items: center;
+        gap: 20px;
+        font-size: 13px;
+        color: var(--muted);
+      }
+
+      .header-links a:hover {
+        color: var(--ink);
+      }
+
+      .btn {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        min-height: 36px;
+        padding: 0 14px;
+        border: 1px solid transparent;
+        border-radius: var(--radius-btn);
+        background: var(--ink);
+        color: #fff;
+        font-size: 13px;
+        font-weight: 600;
+        line-height: 1;
+        white-space: nowrap;
+        transition: background-color 0.15s ease;
+      }
+
+      .btn:hover {
+        background: #2b2b2b;
+      }
+
+      .hero {
+        padding: 64px 0 44px;
+        border-bottom: 1px solid var(--border);
+      }
+
+      .hero-inner {
+        max-width: var(--max-w);
+      }
+
+      .eyebrow {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        margin-bottom: 16px;
+        color: var(--muted);
+        font-size: 12px;
+        font-weight: 600;
+        letter-spacing: 0.02em;
+      }
+
+      .eyebrow::before {
+        content: "";
+        width: 18px;
+        height: 1px;
+        background: var(--camellia-ink);
+      }
+
+      h1 {
+        margin: 0 0 16px;
+        color: var(--ink);
+        font-family: var(--font-serif);
+        font-size: clamp(30px, 4vw, 42px);
+        font-weight: 700;
+        line-height: 1.28;
+        letter-spacing: -0.02em;
+      }
+
+      .hero-meta {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px 16px;
+        margin: 0 0 20px;
+        color: var(--muted);
+        font-size: 13px;
+      }
+
+      .hero-lead {
+        max-width: 720px;
+        margin: 0 0 20px;
+        font-size: 15px;
+        line-height: 1.85;
+      }
+
+      .callout {
+        max-width: 760px;
+        margin: 0;
+        padding: 14px 16px;
+        border: 1px solid var(--border);
+        border-radius: var(--radius);
+        background: var(--surface);
+        color: var(--muted);
+        font-size: 13px;
+        line-height: 1.8;
+      }
+
+      main.policy {
+        padding: 20px 0 72px;
+      }
+
+      .policy-inner {
+        max-width: var(--max-w);
+        margin: 0 auto;
+      }
+
+      .toc {
+        margin: 28px 0 12px;
+        padding: 18px 20px;
+        border: 1px solid var(--border);
+        border-radius: var(--radius);
+        background: var(--surface);
+      }
+
+      .toc-title {
+        margin: 0 0 10px;
+        color: var(--muted);
+        font-size: 12px;
+        font-weight: 600;
+      }
+
+      .toc ol {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 4px 24px;
+        margin: 0;
+        padding-left: 1.4em;
+        font-size: 13.5px;
+      }
+
+      .toc a {
+        border-bottom: 1px solid transparent;
+      }
+
+      .toc a:hover {
+        border-color: var(--border-strong);
+        color: var(--ink);
+      }
+
+      section.article {
+        padding-top: 42px;
+        border-top: 1px solid var(--border);
+        margin-top: 42px;
+      }
+
+      .toc + section.article {
+        margin-top: 20px;
+        border-top: 0;
+      }
+
+      h2 {
+        display: flex;
+        align-items: baseline;
+        gap: 12px;
+        margin: 0 0 14px;
+        color: var(--ink);
+        font-family: var(--font-serif);
+        font-size: clamp(21px, 2.7vw, 27px);
+        font-weight: 700;
+        line-height: 1.35;
+        letter-spacing: -0.015em;
+      }
+
+      h2 .num {
+        flex-shrink: 0;
+        color: var(--camellia-ink);
+        font-family: var(--font-sans);
+        font-size: 12px;
+        font-weight: 600;
+        letter-spacing: 0.02em;
+      }
+
+      h3 {
+        margin: 28px 0 8px;
+        color: var(--ink);
+        font-size: 16px;
+        font-weight: 700;
+        line-height: 1.5;
+      }
+
+      p {
+        margin: 0 0 14px;
+      }
+
+      ul,
+      ol {
+        margin: 0 0 14px;
+        padding-left: 1.4em;
+      }
+
+      li {
+        margin-bottom: 6px;
+      }
+
+      li:last-child {
+        margin-bottom: 0;
+      }
+
+      strong {
+        color: var(--ink);
+        font-weight: 600;
+      }
+
+      .table-wrap {
+        overflow-x: auto;
+        margin: 16px 0 18px;
+        border: 1px solid var(--border);
+        border-radius: var(--radius);
+        background: var(--surface);
+      }
+
+      table {
+        width: 100%;
+        min-width: 620px;
+        border-collapse: collapse;
+        font-size: 13.5px;
+      }
+
+      th,
+      td {
+        padding: 12px 16px;
+        border-bottom: 1px solid var(--border);
+        text-align: left;
+        vertical-align: top;
+      }
+
+      thead th {
+        background: var(--surface-muted);
+        color: var(--muted);
+        font-size: 12px;
+        font-weight: 600;
+      }
+
+      tbody tr:last-child td {
+        border-bottom: none;
+      }
+
+      tbody td:first-child {
+        color: var(--ink);
+        font-weight: 600;
+      }
+
+      .pill {
+        display: inline-block;
+        padding: 2px 9px;
+        border-radius: 9999px;
+        font-size: 12px;
+        font-weight: 600;
+        line-height: 1.6;
+      }
+
+      .pill-camellia {
+        background: var(--camellia-bg);
+        color: var(--camellia-ink);
+      }
+
+      .pill-sage {
+        background: var(--sage-bg);
+        color: var(--sage-ink);
+      }
+
+      .pill-slate {
+        background: var(--slate-bg);
+        color: var(--slate-ink);
+      }
+
+      .rule-card {
+        margin: 18px 0 0;
+        padding: 16px 18px;
+        border: 1px solid var(--border);
+        border-radius: var(--radius);
+        background: var(--surface);
+      }
+
+      .rule-card p:last-child,
+      .rule-card ul:last-child {
+        margin-bottom: 0;
+      }
+
+      .appendix {
+        margin-top: 48px;
+        padding: 24px;
+        border: 1px solid var(--border-strong);
+        border-radius: var(--radius);
+        background: var(--surface);
+      }
+
+      .appendix h2 {
+        margin-bottom: 8px;
+      }
+
+      .appendix-list {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 0 28px;
+        margin: 14px 0 0;
+        padding: 0;
+        list-style: none;
+      }
+
+      .appendix-list li {
+        display: flex;
+        gap: 10px;
+        padding: 8px 0;
+        border-bottom: 1px solid var(--border);
+        font-size: 13.5px;
+      }
+
+      .appendix-list li::before {
+        content: "";
+        flex-shrink: 0;
+        width: 10px;
+        height: 10px;
+        margin-top: 7px;
+        border: 1px solid var(--border-strong);
+        border-radius: 3px;
+      }
+
+      .appendix-live {
+        margin: 16px 0 18px;
+        padding: 16px 18px;
+        border: 1px solid var(--border);
+        border-radius: var(--radius);
+        background: var(--surface-muted);
+      }
+
+      .appendix-live-note {
+        margin: 0;
+        color: var(--muted);
+        font-size: 13px;
+      }
+
+      .appendix-live dl {
+        display: grid;
+        grid-template-columns: 190px minmax(0, 1fr);
+        gap: 0;
+        margin: 0;
+      }
+
+      .appendix-live dt,
+      .appendix-live dd {
+        margin: 0;
+        padding: 8px 0;
+        border-bottom: 1px solid var(--border);
+        font-size: 13px;
+        overflow-wrap: anywhere;
+      }
+
+      .appendix-live dt {
+        padding-right: 12px;
+        color: var(--muted);
+      }
+
+      .appendix-live dd {
+        color: var(--ink);
+        white-space: pre-wrap;
+      }
+
+      .appendix-live dt:nth-last-of-type(1),
+      .appendix-live dd:last-of-type {
+        border-bottom: none;
+      }
+
+      .appendix-subtitle {
+        margin: 18px 0 0;
+        color: var(--muted);
+        font-size: 12px;
+        font-weight: 600;
+      }
+
+      .source-note {
+        margin-top: 28px;
+        color: var(--subtle);
+        font-size: 12.5px;
+      }
+
+      .footer {
+        padding: 28px 0 40px;
+        border-top: 1px solid var(--border);
+        color: var(--subtle);
+        font-size: 12.5px;
+      }
+
+      .footer-inner {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 16px;
+      }
+
+      .footer-links {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 20px;
+      }
+
+      .footer-links a:hover {
+        color: var(--ink);
+      }
+
+      @media (max-width: 720px) {
+        .container {
+          padding: 0 18px;
+        }
+
+        .header-links {
+          gap: 12px;
+        }
+
+        .header-links .optional {
+          display: none;
+        }
+
+        .hero {
+          padding: 44px 0 36px;
+        }
+
+        .toc ol,
+        .appendix-list {
+          grid-template-columns: 1fr;
+        }
+
+        section.article {
+          padding-top: 32px;
+          margin-top: 32px;
+        }
+
+        .appendix {
+          padding: 20px 18px;
+        }
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        html {
+          scroll-behavior: auto;
+        }
+
+        *,
+        *::before,
+        *::after {
+          transition: none !important;
+          animation: none !important;
+        }
+      }
+
+      @media print {
+        .header,
+        .footer,
+        .toc {
+          display: none;
+        }
+
+        body {
+          background: #fff;
+        }
+
+        .hero {
+          padding-top: 0;
+          border-bottom: 0;
+        }
+
+        section.article {
+          break-inside: avoid-page;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <a class="skip-link" href="#main">本文へスキップ</a>
+
+    <header class="header">
+      <div class="container header-inner">
+        <a class="brand" href="./lp.html" aria-label="kamelio 紹介ページ">
+          <img src="./favicon.png" alt="" width="24" height="24" />
+          <span>kamelio</span>
+        </a>
+        <nav class="header-links" aria-label="サイト内リンク">
+          <a class="optional" href="./lp.html">紹介ページ</a>
+          <a class="optional" href="https://github.com/zokkun1215/Kamelio" target="_blank" rel="noopener noreferrer">GitHub</a>
+          <a class="btn" href="./">ブラウザで開く</a>
+        </nav>
+      </div>
+    </header>
+
+    <header class="hero">
+      <div class="container hero-inner">
+        <div class="eyebrow">NODE OPERATOR POLICY</div>
+        <h1>kamelio ノード運営規約<br />（共通基準）</h1>
+        <div class="hero-meta">
+          <span>版 1.0</span>
+          <span>2026-12-20 制定</span>
+          <span>対象: kamelio のノード運用者</span>
+        </div>
+        <p class="hero-lead">
+          公式ノードおよび本規約に同意する参加ノードが守る、共通の最低基準です。
+          各ノードの法令上の義務や、追加の配信拒否ルールを妨げません。
+        </p>
+        <p class="callout">
+          kamelio は中央の運営者を持たないため、ノードの参加を技術的に強制・審査することはできません。
+          本規約はノード運用者間の自主的な共通規範であり、利用者に対する個別の法的保証ではありません。
+          クライアントは署名・ハッシュ・暗号を検証するため、ノードが本規約に反しても内容の偽造や改ざんはできません。
+        </p>
+      </div>
+    </header>
+
+    <main id="main" class="policy">
+      <div class="container policy-inner">
+        <nav class="toc" aria-label="目次">
+          <p class="toc-title">目次</p>
+          <ol>
+            <li><a href="#s1">基本姿勢</a></li>
+            <li><a href="#s2">預かるデータと扱い</a></li>
+            <li><a href="#s3">ログ・追跡の制限</a></li>
+            <li><a href="#s4">公開物の配信拒否（モデレーション）</a></li>
+            <li><a href="#s5">削除要請・通報への対応</a></li>
+            <li><a href="#s6">プライバシーと第三者提供</a></li>
+            <li><a href="#s7">セキュリティとインシデント対応</a></li>
+            <li><a href="#s8">透明性・説明責任</a></li>
+            <li><a href="#s9">規約の変更</a></li>
+            <li><a href="#s10">免責</a></li>
+            <li><a href="#appendix">別紙: ノード個別情報</a></li>
+          </ol>
+        </nav>
+
+        <section id="s1" class="article">
+          <h2><span class="num">01</span><span>基本姿勢</span></h2>
+          <p>ノードの役割は、暗号文と公開オブジェクトを預かり、届けることです。次の4点を守ります。</p>
+          <div class="rule-card">
+            <ol>
+              <li><strong>本文を読まない・探らない</strong>: DM・グループの暗号文を復号・解析・推測しようとしない。</li>
+              <li><strong>追跡しない</strong>: 広告・行動分析・指紋収集・第三者トラッカーを置かない。利用者の閲覧傾向や関係を集めない。</li>
+              <li><strong>公平に扱う</strong>: 思想・信条・政治的意見・批判・少数派であることを理由に配信を拒否しない。</li>
+              <li><strong>運用を公開する</strong>: 別紙のノード個別情報（連絡先・ログ方針・追加ルールなど）を公開する。</li>
+            </ol>
+          </div>
+        </section>
+
+        <section id="s2" class="article">
+          <h2><span class="num">02</span><span>預かるデータと扱い</span></h2>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>対象</th>
+                  <th>ノードから見えるもの</th>
+                  <th>共通ルール</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>DM・グループのメッセージ</td>
+                  <td>暗号文、宛先メールボックス ID、時刻、サイズなどの配送情報</td>
+                  <td>内容は E2E 暗号化されており読めない。配送に必要な範囲を超えて利用・共有しない</td>
+                </tr>
+                <tr>
+                  <td>公開投稿・プロフィール・端末リスト等</td>
+                  <td>署名済みの公開データ（平文）</td>
+                  <td>クライアントが署名を検証できるよう、改変せず保管・配信する</td>
+                </tr>
+                <tr>
+                  <td>公開添付（暗号化された参照と断片）</td>
+                  <td>暗号化された内容アドレス付きデータ</td>
+                  <td>内容を解析・収集しない</td>
+                </tr>
+                <tr>
+                  <td>ノードの状態ファイル（<code>--state</code>）</td>
+                  <td>メールボックスのケイパビリティを含む秘密</td>
+                  <td>秘密情報として扱い、アクセス権を制限する。漏えい時は §7 に従う</td>
+                </tr>
+                <tr>
+                  <td>接続・運用ログ</td>
+                  <td>IP アドレス、時刻、要求内容になり得る</td>
+                  <td>§3 の最小化ルールに従う</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <ul>
+            <li>保管期間はソフトウェアの上限に従います（現行の目安: DM・グループの暗号文は最長 30 日、公開投稿・プロフィールは最長 60 日。期限切れ・受領済みのものは削除）。</li>
+            <li>ノードは配送のため、送信元・宛先のメールボックス ID、暗号文のサイズ、日時などのメタデータを扱います。本文の秘密は守られますが、通信の事実やタイミングは運用者にも見えます。</li>
+          </ul>
+        </section>
+
+        <section id="s3" class="article">
+          <h2><span class="num">03</span><span>ログ・追跡の制限</span></h2>
+          <ul>
+            <li>アプリケーションでアクセスログ・コンテンツログを原則保存しません。</li>
+            <li>障害対応・不正アクセス対策でやむを得ずログを残す場合は、最小限の項目に限定し、保存期間を別紙に明記します（目安: 最長 30 日）。不要になったログは速やかに削除します。</li>
+            <li>リクエスト本文、復号結果、投稿・メッセージの内容、連絡先関係をログに残しません。</li>
+            <li>アクセス解析・広告タグ・外部フォントなど、利用者を外部へ追跡する仕組みを追加しません。</li>
+            <li>ブラウザ版（<code>--web-root</code>）を配信する場合は公式ビルドをそのまま配信し、クライアントコードの改変・スクリプト注入・解析タグの追加を行いません。</li>
+          </ul>
+        </section>
+
+        <section id="s4" class="article">
+          <h2><span class="num">04</span><span>公開物の配信拒否（モデレーション）</span></h2>
+          <p>
+            kamelio のモデレーションは、各利用者のブロック・ミュート・共有ブロックリストを基本とし、
+            ノードは公開物の<strong>配信拒否リスト（<code>--deny-list</code>）</strong>を最後の安全弁として使います。
+            ノードによる拒否はそのノードだけに効き、他のノードや利用者の端末にある写しには及びません。
+          </p>
+
+          <h3>4.1 共通の最小基準</h3>
+          <p>
+            次のいずれかに該当する公開投稿・アカウントは、配信を拒否できます（該当する場合は拒否します）。
+          </p>
+          <div class="rule-card">
+            <ul>
+              <li>児童の性的虐待・搾取を描写・助長する内容</li>
+              <li>同意のない性的画像（盗撮・リベンジポルノ等）や、本人の同意なく私的画像を晒す内容</li>
+              <li>特定の人物への差し迫った危害の予告・脅迫、暴力や自殺を直接促す内容</li>
+              <li>法令または権限ある機関の適法な命令により、当該ノードで配信することが禁じられている内容</li>
+              <li>ノードの機能を妨害する大量送信・スパム・攻撃（技術的な利用制限と併用）</li>
+            </ul>
+          </div>
+
+          <h3>4.2 追加ルールと禁止事項</h3>
+          <ul>
+            <li>各ノードは、運用方針として<strong>追加の配信拒否基準</strong>を設けられます。追加基準は別紙に公開し、対象や判断基準をできるだけ具体的に書きます。</li>
+            <li>追加基準であっても、思想・信条・政治的意見・批判・少数派であることのみを理由に配信を拒否してはいけません。</li>
+            <li>配信拒否は公開物に限ります。DM・グループの暗号文は内容を確認できないため、内容に基づく削除・モデレーションは行えません（受信者側のブロック・ミュートに委ねます）。</li>
+            <li>配信拒否リストを他のノードへ自動伝播させず、他ノードに同じ拒否を強制しません。</li>
+            <li>「ネットワーク全体から削除した」と誤解させる表示・説明をしません。</li>
+          </ul>
+
+          <h3>4.3 手続き</h3>
+          <ol>
+            <li>対象を特定します（アカウント ID または投稿キー）。</li>
+            <li>拒否リストに追加し、反映します（現行ソフトウェアでは 1 分以内に反映、再起動不要）。</li>
+            <li>対象は期限内の保管物を隔離し、このノードからは配信しません。期限切れで通常どおり削除されます。</li>
+            <li>送信者・投稿者から問い合わせがあった場合は、別紙の窓口で理由の概要を説明します（通報者の身元や、悪用を防ぐための詳細は開示しません）。</li>
+          </ol>
+        </section>
+
+        <section id="s5" class="article">
+          <h2><span class="num">05</span><span>削除要請・通報への対応</span></h2>
+          <ul>
+            <li>受付窓口（メールアドレスまたはフォーム）を別紙で公開します。</li>
+            <li>次の通報・要請を受け付けます: 権利侵害の申立て、本人からの削除要請、違法コンテンツの通報、セキュリティ上の問題の報告。</li>
+            <li>要請には、対象のアカウント ID または投稿キー、理由、根拠となる情報を添えてもらいます。</li>
+            <li>受領から原則 7 日以内に受領確認、14 日以内に判断結果を回答するよう努めます。差し迫った危害・児童の性的虐待・裁判所命令など緊急性の高いものは直ちに対応します。</li>
+            <li>判断に不服がある投稿者・要請者は、同じ窓口から一度だけ再検討を申し立てられます。</li>
+            <li>通報者の個人情報を公開せず、中央集約型の通報データベースを作りません。</li>
+            <li>法令に基づく開示要請には、要請の有効性を確認したうえで対応します。</li>
+            <li>暗号文のメッセージについては、内容を確認できないため内容に基づく削除はできません。</li>
+          </ul>
+        </section>
+
+        <section id="s6" class="article">
+          <h2><span class="num">06</span><span>プライバシーと第三者提供</span></h2>
+          <ul>
+            <li>預かったデータを広告・分析・マーケティングに利用せず、売却・貸与しません。</li>
+            <li>法令に基づく場合、差し迫った危害の防止に必要な場合を除き、第三者へ開示しません。</li>
+            <li>ノードを廃止するときは、状態ファイル・バックアップ・ログを速やかに削除します。</li>
+            <li>バックアップを取る場合は最小限の頻度・期間にとどめ、秘密情報として保管します。</li>
+            <li>ブラウザ版の配信元を兼ねる場合も、本規約のログ制限を適用します。</li>
+          </ul>
+        </section>
+
+        <section id="s7" class="article">
+          <h2><span class="num">07</span><span>セキュリティとインシデント対応</span></h2>
+          <ul>
+            <li>OS・Rust・<code>kamelio-node</code> を最新の安定版に保ち、SSH 鍵とアクセス権を適切に管理します。</li>
+            <li>状態ファイルやバックアップにはメールボックスのケイパビリティが含まれるため、漏えいすると預かり物の取得・削除が可能になることを理解して管理します。</li>
+            <li>重大な漏えい、改ざん、停止が発生した場合は、復旧と被害拡大の防止を優先し、可能な範囲で速やかに（目安: 72 時間以内）別紙の窓口または公開チャンネルで告知します。</li>
+            <li>インシデント対応で得た情報も、§6 の目的外利用の禁止に従います。</li>
+          </ul>
+        </section>
+
+        <section id="s8" class="article">
+          <h2><span class="num">08</span><span>透明性・説明責任</span></h2>
+          <ul>
+            <li>別紙のノード個別情報をウェブ上に公開し、変更時は更新します。</li>
+            <li>可能な範囲で四半期ごとに、配信拒否・削除要請・法令要請・インシデントの件数を個人が特定できない形で公表するよう努めます。</li>
+            <li>本規約と異なる運用をする場合は、その差分を別紙に明記します。公式ノードは本規約を遵守し、参加ノードにも同じ公開を求めますが、遵守を強制する仕組みはありません。</li>
+          </ul>
+        </section>
+
+        <section id="s9" class="article">
+          <h2><span class="num">09</span><span>規約の変更</span></h2>
+          <ul>
+            <li>本規約は公式リポジトリで版管理し、変更時は版と日付を更新します。</li>
+            <li>利用者・運用者に影響する変更は、可能な限り 14 日以上前に告知します。緊急のセキュリティ・法令対応はこの限りではありませんが、事後に速やかに公表します。</li>
+          </ul>
+        </section>
+
+        <section id="s10" class="article">
+          <h2><span class="num">10</span><span>免責</span></h2>
+          <ul>
+            <li>本規約はノードの可用性・完全性・特定の目的への適合性を保証しません。</li>
+            <li>各ノードは法令の範囲で運営され、準拠法・管轄は別紙に記載します。</li>
+            <li>分散型の性質上、あるノードが配信を拒否しても他のノードに保管された写しには及びません。また、いったん利用者の端末へ届いたデータを完全に回収することはできません。</li>
+          </ul>
+        </section>
+
+        <section id="appendix" class="appendix">
+          <h2><span class="num">別紙</span><span>ノード個別情報</span></h2>
+          <p>各ノードの運用者が記入し、公開する項目です。変更時は最終更新日と内容を更新します。</p>
+          <div id="node-published" class="appendix-live" aria-live="polite">
+            <p class="appendix-live-note">このページを配信しているノードの個別情報を読み込んでいます…</p>
+          </div>
+          <p class="appendix-subtitle">記載する項目</p>
+          <ul class="appendix-list">
+            <li>ノード名 / 公開アドレス</li>
+            <li>運営者</li>
+            <li>お問い合わせ窓口（メールまたはフォーム）</li>
+            <li>準拠法・管轄</li>
+            <li>開始日 / 最終更新日</li>
+            <li>ログの有無・項目・保存期間</li>
+            <li>PoW（<code>--register-pow</code>）の値</li>
+            <li>共通基準に追加する配信拒否基準</li>
+            <li>定期的な透明性レポートの公表先</li>
+            <li>ブラウザ版・ゲートウェイを提供する場合の配信元</li>
+          </ul>
+        </section>
+
+        <p class="source-note">
+          このページは <a class="inline-link" href="https://github.com/zokkun1215/Kamelio/blob/main/docs/node-operator-policy.md">docs/node-operator-policy.md</a> を HTML にしたものです。版管理はリポジトリ側で行います。
+        </p>
+      </div>
+    </main>
+
+    <footer class="footer">
+      <div class="container footer-inner">
+        <a class="brand" href="./lp.html" style="font-size: 14px">
+          <img src="./favicon.png" alt="" width="20" height="20" />
+          <span>kamelio</span>
+        </a>
+        <div class="footer-links">
+          <a href="./lp.html">紹介ページ</a>
+          <a href="./">ブラウザ版</a>
+          <a href="./node-policy.html">ノード運営規約</a>
+          <a href="https://github.com/zokkun1215/Kamelio" target="_blank" rel="noopener noreferrer">GitHub</a>
+        </div>
+      </div>
+    </footer>
+    <script src="./node-policy.js"></script>
+  </body>
+</html>

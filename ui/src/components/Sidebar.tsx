@@ -3,19 +3,27 @@ import { Icon, type IconName } from "./Icon";
 import { Logo } from "./Logo";
 import { Avatar } from "./Avatar";
 import { Button } from "./Button";
+import { runtime } from "../backend";
 import { shortId, useUiStore } from "../store";
 
 // DESIGN.md §5 Navigation Sidebar 準拠
-export const NAV_ITEMS: { to: string; icon: IconName; label: string }[] = [
+export const NAV_ITEMS: { to: string; icon: IconName; label: string; webOnly?: boolean }[] = [
   { to: "/", icon: "home", label: "ホーム" },
   { to: "/explore", icon: "explore", label: "検索" },
   { to: "/notifications", icon: "notifications", label: "通知" },
   { to: "/messages", icon: "messages", label: "メッセージ" },
   { to: "/groups", icon: "groups", label: "グループ" },
+  { to: "/spaces", icon: "space", label: "スペース", webOnly: true },
   { to: "/lists", icon: "list", label: "リスト" },
   { to: "/profile", icon: "profile", label: "プロフィール" },
   { to: "/settings", icon: "settings", label: "設定" },
 ];
+
+/** 実行環境で表示するナビゲーション(音声スペースは Web 版だけ)。 */
+export function navItems(): typeof NAV_ITEMS {
+  const web = runtime() === "web";
+  return NAV_ITEMS.filter((item) => !item.webOnly || web);
+}
 
 export function Sidebar({ collapsed }: { collapsed: boolean }) {
   const navigate = useNavigate();
@@ -49,7 +57,7 @@ export function Sidebar({ collapsed }: { collapsed: boolean }) {
           <Logo size={30} />
         </div>
         <nav aria-label="メインメニュー">
-          {NAV_ITEMS.map((item) => (
+          {navItems().map((item) => (
             <NavLink
               key={item.to}
               to={item.to}

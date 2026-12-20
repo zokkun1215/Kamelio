@@ -1,0 +1,534 @@
+<!doctype html>
+<html lang="ja">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>kamelio ノード管理</title>
+    <style>
+      :root {
+        --bg: #fbfbfa;
+        --surface: #ffffff;
+        --muted-bg: #f4f3ef;
+        --border: #e4e2dc;
+        --border-strong: #cbc8bf;
+        --ink: #111111;
+        --text: #2f3437;
+        --muted: #6b6a66;
+        --red: #a52c2c;
+        --red-bg: #fdeeee;
+        --green: #2f6b3b;
+        --green-bg: #edf5ee;
+        --amber: #7a5900;
+        --amber-bg: #fbf3db;
+        --blue: #1f5c85;
+        --blue-bg: #e9f2f8;
+        --radius: 10px;
+        --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        --sans: -apple-system, BlinkMacSystemFont, "Hiragino Sans", "Yu Gothic UI",
+          "Segoe UI", Roboto, Arial, sans-serif;
+      }
+      * { box-sizing: border-box; }
+      html { background: var(--bg); color: var(--text); font-family: var(--sans); }
+      body { margin: 0; font-size: 14px; line-height: 1.7; }
+      button, input, textarea, select { font: inherit; color: inherit; }
+      a { color: inherit; }
+      .wrap { width: 100%; max-width: 1040px; margin: 0 auto; padding: 0 20px; }
+      .top {
+        position: sticky; top: 0; z-index: 10;
+        background: rgba(251, 251, 250, 0.96);
+        border-bottom: 1px solid var(--border);
+      }
+      .top-inner { display: flex; align-items: center; justify-content: space-between; gap: 12px; height: 58px; }
+      .brand { display: inline-flex; align-items: baseline; gap: 8px; font-weight: 700; font-size: 17px; color: var(--ink); }
+      .brand span { font-size: 12px; font-weight: 600; color: var(--muted); letter-spacing: 0.02em; }
+      main { padding: 22px 0 56px; }
+      .summary { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 18px; }
+      .stat {
+        flex: 1 1 180px; min-width: 0; padding: 12px 14px;
+        border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface);
+      }
+      .stat-k { color: var(--muted); font-size: 11px; font-weight: 600; }
+      .stat-v { color: var(--ink); font-size: 15px; font-weight: 700; overflow-wrap: anywhere; }
+      .stat-v small { font-size: 11px; font-weight: 400; color: var(--muted); }
+      .panel {
+        margin-top: 18px; padding: 20px; border: 1px solid var(--border);
+        border-radius: var(--radius); background: var(--surface);
+      }
+      .panel h2 { margin: 0 0 4px; font-size: 18px; color: var(--ink); }
+      .hint { margin: 0 0 14px; color: var(--muted); font-size: 12.5px; line-height: 1.65; }
+      .flash {
+        display: none; margin-bottom: 14px; padding: 10px 12px; border-radius: var(--radius);
+        border: 1px solid var(--border); background: var(--muted-bg); font-size: 13px;
+      }
+      .flash.show { display: block; }
+      .flash.error { border-color: #e6b8b8; background: var(--red-bg); color: var(--red); }
+      .flash.ok { border-color: #b8d8bf; background: var(--green-bg); color: var(--green); }
+      .btn {
+        display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+        min-height: 34px; padding: 0 12px; border-radius: 6px;
+        border: 1px solid var(--border-strong); background: var(--surface);
+        color: var(--ink); font-size: 13px; font-weight: 600; cursor: pointer; white-space: nowrap;
+      }
+      .btn:hover:not(:disabled) { background: var(--muted-bg); }
+      .btn:disabled { opacity: 0.45; cursor: default; }
+      .btn-primary { background: var(--ink); border-color: var(--ink); color: #fff; }
+      .btn-primary:hover:not(:disabled) { background: #2b2b2b; }
+      .btn-danger { color: var(--red); border-color: #d8b3b3; }
+      .btn-danger:hover:not(:disabled) { background: var(--red-bg); }
+      .btn-small { min-height: 28px; padding: 0 9px; font-size: 12px; }
+      button:focus-visible, input:focus-visible, textarea:focus-visible {
+        outline: 2px solid var(--ink); outline-offset: 2px;
+      }
+      .search-row { display: flex; gap: 8px; margin-bottom: 12px; flex-wrap: wrap; }
+      .search-row input { flex: 1; min-width: 180px; }
+      input[type="text"], input[type="search"], textarea {
+        width: 100%; padding: 8px 10px; border: 1px solid var(--border-strong);
+        border-radius: 8px; background: var(--surface);
+      }
+      textarea { resize: vertical; min-height: 76px; line-height: 1.6; }
+      .post-meta { color: var(--muted); font-size: 12px; margin: 4px 0 10px; }
+      .post-card {
+        border: 1px solid var(--border); border-radius: var(--radius);
+        padding: 14px 16px; margin-bottom: 10px; min-width: 0;
+      }
+      .post-card.denied { border-color: #e0b9b9; background: #fffbfb; }
+      .post-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; }
+      .post-author { color: var(--ink); font-weight: 700; }
+      .post-handle { color: var(--muted); font-size: 12px; font-family: var(--mono); overflow-wrap: anywhere; }
+      .post-time { color: var(--muted); font-size: 12px; margin-left: auto; white-space: nowrap; }
+      .badges { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 6px; }
+      .badge {
+        display: inline-flex; align-items: center; padding: 1px 8px; border-radius: 9999px;
+        font-size: 11px; font-weight: 600; background: var(--muted-bg); color: var(--muted);
+      }
+      .badge-listed { background: var(--blue-bg); color: var(--blue); }
+      .badge-denied { background: var(--red-bg); color: var(--red); }
+      .badge-quarantine { background: var(--amber-bg); color: var(--amber); }
+      .post-body {
+        margin: 10px 0 8px; padding: 10px 12px; border-radius: 8px; background: var(--muted-bg);
+        white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.7; font-size: 13.5px;
+        max-height: 220px; overflow: auto;
+      }
+      .post-key { color: var(--muted); font-size: 11.5px; font-family: var(--mono); overflow-wrap: anywhere; margin-bottom: 8px; }
+      .post-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+      .post-note { color: var(--red); font-size: 12px; }
+      .empty { padding: 24px 12px; text-align: center; color: var(--muted); font-size: 13px; }
+      .deny-entry {
+        display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+        padding: 9px 0; border-bottom: 1px solid var(--border); font-size: 13px;
+      }
+      .deny-entry:last-child { border-bottom: 0; }
+      .deny-target { font-family: var(--mono); font-size: 12px; overflow-wrap: anywhere; flex: 1 1 240px; min-width: 0; }
+      .deny-comment { color: var(--muted); font-size: 12px; max-width: 320px; overflow-wrap: anywhere; }
+      .form-row { display: grid; grid-template-columns: 190px minmax(0, 1fr); gap: 8px 14px; align-items: start; }
+      .form-row label { padding-top: 8px; color: var(--ink); font-size: 13px; font-weight: 600; }
+      .form-row .field-hint { display: block; color: var(--muted); font-size: 11.5px; font-weight: 400; margin-top: 2px; }
+      .form-actions { margin-top: 14px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+      .warn-box { margin: 0 0 12px; padding: 10px 12px; border-radius: 8px; background: var(--amber-bg); color: var(--amber); font-size: 12.5px; }
+      .hidden { display: none !important; }
+      code { font-family: var(--mono); font-size: 0.92em; }
+      @media (max-width: 640px) {
+        .wrap { padding: 0 14px; }
+        .panel { padding: 16px 14px; }
+        .form-row { grid-template-columns: 1fr; gap: 4px; }
+        .form-row label { padding-top: 6px; }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        * { transition: none !important; animation: none !important; }
+      }
+    </style>
+  </head>
+  <body>
+    <header class="top">
+      <div class="wrap top-inner">
+        <div class="brand">kamelio <span>ノード管理</span></div>
+        <button type="button" id="refresh" class="btn btn-small">再読み込み</button>
+      </div>
+    </header>
+
+    <main class="wrap">
+      <div id="flash" class="flash" role="status" aria-live="polite"></div>
+
+      <section class="summary" aria-label="ノードの概要">
+        <div class="stat"><div class="stat-k">公開アドレス</div><div class="stat-v" id="sum-address">—</div></div>
+        <div class="stat"><div class="stat-k">登録 PoW</div><div class="stat-v" id="sum-pow">—</div></div>
+        <div class="stat"><div class="stat-k">保管中の投稿</div><div class="stat-v" id="sum-posts">—</div></div>
+        <div class="stat"><div class="stat-k">拒否エントリ</div><div class="stat-v" id="sum-deny">—</div></div>
+      </section>
+
+      <section class="panel" aria-labelledby="mod-title">
+        <h2 id="mod-title">公開投稿のモデレーション</h2>
+        <p class="hint">
+          このノードが保管している公開投稿です。投稿を止めるとその投稿だけ、アカウントを止めるとその人の公開物すべてを、
+          <strong>このノードから</strong>配信しなくなります（他のノードには及びません）。
+          DM・グループの暗号文は一覧に出ず、内容によるモデレーションもできません。
+        </p>
+        <div id="deny-warning" class="warn-box hidden"></div>
+        <form id="search-form" class="search-row" role="search">
+          <input id="q" type="search" placeholder="本文・表示名・アカウント ID・投稿キーで絞り込み" aria-label="公開投稿を絞り込み" />
+          <button type="submit" class="btn">絞り込み</button>
+          <button type="button" id="clear-q" class="btn">解除</button>
+        </form>
+        <div id="post-meta" class="post-meta"></div>
+        <div id="posts"></div>
+      </section>
+
+      <section class="panel" aria-labelledby="deny-title">
+        <h2 id="deny-title">拒否リスト</h2>
+        <p class="hint">
+          現在このノードが配信を拒否している対象です。追加・解除はすぐに反映されます。
+          64 桁の 16 進数はアカウント ID（全公開物）、112 桁は投稿キー（1 件）として扱います。
+        </p>
+        <div id="deny-list"></div>
+        <form id="deny-add-form" class="search-row" style="margin-top: 14px">
+          <input id="deny-target" type="text" spellcheck="false" autocomplete="off" placeholder="64桁（アカウントID）または 112桁（投稿キー）" aria-label="拒否する対象" />
+          <input id="deny-comment" type="text" maxlength="140" placeholder="理由・メモ（任意）" aria-label="理由・メモ" style="max-width: 260px" />
+          <button type="submit" class="btn btn-danger">拒否リストに追加</button>
+        </form>
+      </section>
+
+      <section class="panel" aria-labelledby="info-title">
+        <h2 id="info-title">ノード個別情報</h2>
+        <p class="hint">
+          運営規約の別紙に載せる情報です。保存すると公開の <code>/kamelio-node.json</code>（operatorInfo）に反映され、
+          紹介ページの <a href="https://kamelio.top/node-policy.html" target="_blank" rel="noopener noreferrer" class="inline-link">ノード運営規約</a> などから確認できます。
+        </p>
+        <div id="info-warning" class="warn-box hidden"></div>
+        <form id="info-form">
+          <div class="form-row">
+            <label for="info-name">ノード名</label>
+            <input id="info-name" type="text" maxlength="100" autocomplete="off" placeholder="例: 公式ノード" />
+
+            <label for="info-operator">運営者</label>
+            <input id="info-operator" type="text" maxlength="100" autocomplete="organization" placeholder="例: kamelio プロジェクト" />
+
+            <label for="info-contact">お問い合わせ窓口<span class="field-hint">メールアドレスまたはフォームの URL</span></label>
+            <input id="info-contact" type="text" maxlength="300" autocomplete="off" placeholder="例: https://github.com/…/issues" />
+
+            <label for="info-jurisdiction">準拠法・管轄</label>
+            <input id="info-jurisdiction" type="text" maxlength="100" placeholder="例: 日本" />
+
+            <label for="info-logging">ログの有無・保存期間</label>
+            <textarea id="info-logging" maxlength="500" rows="2" placeholder="例: アクセスログは保存していません（運用ログは最長 30 日）"></textarea>
+
+            <label for="info-extra">追加の配信拒否基準</label>
+            <textarea id="info-extra" maxlength="2000" rows="3" placeholder="共通基準に追加するルールがあれば記載"></textarea>
+
+            <label for="info-policy-url">運営規約 URL</label>
+            <input id="info-policy-url" type="text" maxlength="300" autocomplete="off" placeholder="https://kamelio.top/node-policy.html" />
+
+            <label for="info-transparency-url">透明性レポートの公表先</label>
+            <input id="info-transparency-url" type="text" maxlength="300" autocomplete="off" placeholder="公開先の URL（任意）" />
+
+            <label for="info-updated">最終更新日</label>
+            <input id="info-updated" type="text" maxlength="40" autocomplete="off" placeholder="YYYY-MM-DD" />
+
+            <label for="info-operator-id">運営者アカウント ID<span class="field-hint">起動時の --operator で指定した値（読み取り専用）</span></label>
+            <input id="info-operator-id" type="text" class="readonly" readonly tabindex="-1" style="background: var(--muted-bg); font-family: var(--mono); font-size: 12px" />
+          </div>
+          <div class="form-actions">
+            <button type="submit" class="btn btn-primary">保存して公開</button>
+            <span id="info-status" class="post-meta" style="margin: 0"></span>
+          </div>
+        </form>
+      </section>
+    </main>
+
+    <script>
+      (function () {
+        "use strict";
+        var ADMIN_HEADERS = { "X-Kamelio-Admin": "1" };
+        var state = null;
+        var query = "";
+        var infoDirty = false;
+        var busy = false;
+
+        function $(id) { return document.getElementById(id); }
+
+        function el(tag, cls, text) {
+          var n = document.createElement(tag);
+          if (cls) n.className = cls;
+          if (text !== undefined && text !== null) n.textContent = String(text);
+          return n;
+        }
+
+        function badge(text, cls) {
+          return el("span", "badge" + (cls ? " " + cls : ""), text);
+        }
+
+        function flash(message, kind) {
+          var box = $("flash");
+          if (!message) { box.className = "flash"; box.textContent = ""; return; }
+          box.textContent = message;
+          box.className = "flash show" + (kind ? " " + kind : "");
+        }
+
+        function shortHex(hex, head, tail) {
+          var s = String(hex || "");
+          if (s.length <= head + tail + 1) return s;
+          return s.slice(0, head) + "…" + s.slice(s.length - tail);
+        }
+
+        function fmtTime(sec) {
+          if (!sec) return "—";
+          try {
+            return new Date(sec * 1000).toLocaleString("ja-JP", {
+              year: "numeric", month: "2-digit", day: "2-digit",
+              hour: "2-digit", minute: "2-digit"
+            });
+          } catch (e) {
+            return String(sec);
+          }
+        }
+
+        async function api(path, options) {
+          var opts = options || {};
+          var headers = Object.assign({}, ADMIN_HEADERS, opts.headers || {});
+          if (opts.body !== undefined) headers["Content-Type"] = "application/json";
+          var res = await fetch(path, {
+            method: opts.method || "GET",
+            headers: headers,
+            body: opts.body === undefined ? undefined : JSON.stringify(opts.body),
+            cache: "no-store",
+          });
+          var data = {};
+          try { data = await res.json(); } catch (e) { data = {}; }
+          if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
+          return data;
+        }
+
+        function setSummary(st) {
+          var node = st.node || {};
+          $("sum-address").textContent = node.advertise || "未設定（--advertise）";
+          $("sum-pow").textContent = node.registerPow ? node.registerPow + " bits" : "なし";
+          $("sum-deny").textContent = (st.deny && st.deny.entries ? st.deny.entries.length : 0) + " 件";
+          $("info-operator-id").value = node.operator || "未設定（--operator）";
+          var warn = $("deny-warning");
+          if (!node.denyConfigured) {
+            warn.textContent = "このノードは --deny-list なしで起動されています。拒否リストの追加・解除はできません（起動引数を確認してください）。";
+            warn.classList.remove("hidden");
+          } else if (st.deny && st.deny.error) {
+            warn.textContent = st.deny.error;
+            warn.classList.remove("hidden");
+          } else {
+            warn.classList.add("hidden");
+          }
+          var denyControls = $("deny-add-form").querySelectorAll("input, button");
+          for (var d = 0; d < denyControls.length; d++) denyControls[d].disabled = !node.denyConfigured;
+          var infoWarn = $("info-warning");
+          if (!node.infoConfigured) {
+            infoWarn.textContent = "このノードは --node-info なしで起動されています。ノード個別情報は編集できません（起動引数に --node-info <JSONファイル> を追加してください）。";
+            infoWarn.classList.remove("hidden");
+          } else if (st.infoError) {
+            infoWarn.textContent = "ノード個別情報のファイルを読めません: " + st.infoError;
+            infoWarn.classList.remove("hidden");
+          } else {
+            infoWarn.classList.add("hidden");
+          }
+          var disabled = !node.infoConfigured;
+          var fields = $("info-form").querySelectorAll("input:not([readonly]), textarea, button[type=submit]");
+          for (var i = 0; i < fields.length; i++) fields[i].disabled = disabled;
+        }
+
+        function fillInfo(st) {
+          if (infoDirty) return;
+          var info = st.info || {};
+          $("info-name").value = info.name || "";
+          $("info-operator").value = info.operator || "";
+          $("info-contact").value = info.contact || "";
+          $("info-jurisdiction").value = info.jurisdiction || "";
+          $("info-logging").value = info.logging || "";
+          $("info-extra").value = info.extraPolicy || "";
+          $("info-policy-url").value = info.policyUrl || "https://kamelio.top/node-policy.html";
+          $("info-transparency-url").value = info.transparencyUrl || "";
+          $("info-updated").value = info.updatedAt || new Date().toISOString().slice(0, 10);
+        }
+
+        function renderDeny() {
+          var box = $("deny-list");
+          box.textContent = "";
+          if (!state || !state.deny || !state.deny.configured) {
+            box.appendChild(el("div", "empty", "拒否リストは設定されていません。"));
+            return;
+          }
+          var entries = state.deny.entries || [];
+          if (entries.length === 0) {
+            box.appendChild(el("div", "empty", "拒否している対象はありません。"));
+            return;
+          }
+          entries.forEach(function (entry) {
+            var row = el("div", "deny-entry");
+            row.appendChild(badge(entry.kind === "account" ? "アカウント" : "投稿", entry.kind === "account" ? "badge-quarantine" : ""));
+            var target = el("span", "deny-target", entry.target);
+            target.title = entry.target;
+            row.appendChild(target);
+            if (entry.comment) row.appendChild(el("span", "deny-comment", entry.comment));
+            var btn = el("button", "btn btn-small btn-danger", "解除");
+            btn.type = "button";
+            btn.disabled = busy;
+            btn.addEventListener("click", function () { denyAction("remove", entry.target, ""); });
+            row.appendChild(btn);
+            box.appendChild(row);
+          });
+        }
+
+        function renderPosts(data) {
+          $("sum-posts").textContent = String(data.postsStored != null ? data.postsStored : "—");
+          var meta = $("post-meta");
+          var boxes = $("posts");
+          boxes.textContent = "";
+          if (data.error) {
+            meta.textContent = "投稿一覧を取得できませんでした: " + data.error;
+            return;
+          }
+          meta.textContent = data.total + " 件中 " + data.posts.length + " 件を表示" +
+            (data.truncated ? "（絞り込んでください）" : "") +
+            (query ? " — キーワード: 「" + query + "」" : "");
+          if (data.posts.length === 0) {
+            boxes.appendChild(el("div", "empty", query ? "条件に一致する投稿はありません。" : "保管中の公開投稿はありません。"));
+            return;
+          }
+          var denyConfigured = state && state.node && state.node.denyConfigured;
+          data.posts.forEach(function (p) {
+            var denied = !!(p.deniedAccount || p.deniedPost);
+            var card = el("article", "post-card" + (denied ? " denied" : ""));
+            var head = el("div", "post-head");
+            var authorLabel = p.authorName || ("@" + shortHex(p.author, 12, 4));
+            var authorEl = el("span", "post-author", authorLabel);
+            authorEl.title = p.author;
+            head.appendChild(authorEl);
+            if (p.authorName) head.appendChild(el("span", "post-handle", "@" + shortHex(p.author, 12, 4)));
+            head.appendChild(el("span", "post-time", fmtTime(p.createdAt)));
+            card.appendChild(head);
+            var badges = el("div", "badges");
+            if (p.visibility === "listed") badges.appendChild(badge("みんなに掲載", "badge-listed"));
+            else if (p.visibility === "public") badges.appendChild(badge("公開"));
+            else badges.appendChild(badge(p.visibility || "不明"));
+            if (p.deniedAccount) badges.appendChild(badge("アカウント拒否中", "badge-denied"));
+            else if (p.deniedPost) badges.appendChild(badge("配信拒否中", "badge-denied"));
+            if (p.quarantined) badges.appendChild(badge("隔離中", "badge-quarantine"));
+            if (p.cw) badges.appendChild(badge("閲覧注意"));
+            if (p.attachments > 0) badges.appendChild(badge("添付 " + p.attachments + " 件"));
+            card.appendChild(badges);
+            card.appendChild(el("div", "post-body", p.body || "（本文なし）"));
+            var key = el("div", "post-key", "投稿キー: " + p.key);
+            key.title = p.key;
+            card.appendChild(key);
+            var actions = el("div", "post-actions");
+            var postBtn = el("button", "btn btn-small" + (p.deniedPost ? "" : " btn-danger"),
+              p.deniedPost ? "この投稿の拒否を解除" : "この投稿を配信停止");
+            postBtn.type = "button";
+            postBtn.disabled = busy || !denyConfigured || !!p.deniedAccount;
+            if (p.deniedAccount) postBtn.title = "アカウント全体が拒否されているため、先にアカウントの拒否を解除してください";
+            postBtn.addEventListener("click", function () {
+              denyAction(p.deniedPost ? "remove" : "add", p.key, "GUI から投稿を" + (p.deniedPost ? "解除" : "拒否"));
+            });
+            actions.appendChild(postBtn);
+            var acctBtn = el("button", "btn btn-small" + (p.deniedAccount ? "" : " btn-danger"),
+              p.deniedAccount ? "アカウントの拒否を解除" : "アカウント全体を配信停止");
+            acctBtn.type = "button";
+            acctBtn.disabled = busy || !denyConfigured;
+            acctBtn.addEventListener("click", function () {
+              denyAction(p.deniedAccount ? "remove" : "add", p.author, "GUI からアカウントを" + (p.deniedAccount ? "解除" : "拒否"));
+            });
+            actions.appendChild(acctBtn);
+            if (p.deniedAccount) actions.appendChild(el("span", "post-note", "アカウント単位で停止中"));
+            card.appendChild(actions);
+            boxes.appendChild(card);
+          });
+        }
+
+        async function denyAction(action, target, comment) {
+          if (busy) return;
+          busy = true;
+          try {
+            if (action === "add") {
+              await api("/api/deny/add", { method: "POST", body: { target: target, comment: comment || "" } });
+              flash("拒否リストに追加しました。このノードから配信されなくなります。", "ok");
+            } else {
+              await api("/api/deny/remove", { method: "POST", body: { target: target } });
+              flash("拒否リストから解除しました。", "ok");
+            }
+            await refresh();
+          } catch (e) {
+            flash("操作できませんでした: " + e.message, "error");
+          } finally {
+            busy = false;
+          }
+        }
+
+        async function loadPosts() {
+          try {
+            var data = await api("/api/posts?limit=100&q=" + encodeURIComponent(query));
+            renderPosts(data);
+          } catch (e) {
+            flash("公開投稿を取得できませんでした: " + e.message, "error");
+          }
+        }
+
+        async function refresh() {
+          try {
+            state = await api("/api/state");
+            setSummary(state);
+            fillInfo(state);
+            renderDeny();
+            await loadPosts();
+          } catch (e) {
+            flash("状態を取得できませんでした: " + e.message, "error");
+          }
+        }
+
+        $("refresh").addEventListener("click", function () { flash(""); refresh(); });
+        $("search-form").addEventListener("submit", function (ev) {
+          ev.preventDefault();
+          query = $("q").value.trim();
+          loadPosts();
+        });
+        $("clear-q").addEventListener("click", function () {
+          $("q").value = "";
+          query = "";
+          loadPosts();
+        });
+        $("deny-add-form").addEventListener("submit", function (ev) {
+          ev.preventDefault();
+          var target = $("deny-target").value.trim();
+          var comment = $("deny-comment").value.trim();
+          if (!/^[0-9a-fA-F]{64}$/.test(target) && !/^[0-9a-fA-F]{112}$/.test(target)) {
+            flash("対象は 64 桁（アカウント ID）または 112 桁（投稿キー）の 16 進数で入力してください。", "error");
+            return;
+          }
+          denyAction("add", target.toLowerCase(), comment).then(function () {
+            if (!busy) { $("deny-target").value = ""; $("deny-comment").value = ""; }
+          });
+        });
+        var form = $("info-form");
+        form.addEventListener("input", function () { infoDirty = true; $("info-status").textContent = "未保存の変更があります"; });
+        form.addEventListener("submit", async function (ev) {
+          ev.preventDefault();
+          var info = {
+            name: $("info-name").value,
+            operator: $("info-operator").value,
+            contact: $("info-contact").value,
+            jurisdiction: $("info-jurisdiction").value,
+            logging: $("info-logging").value,
+            extraPolicy: $("info-extra").value,
+            policyUrl: $("info-policy-url").value,
+            transparencyUrl: $("info-transparency-url").value,
+            updatedAt: $("info-updated").value,
+          };
+          try {
+            await api("/api/info", { method: "POST", body: info });
+            infoDirty = false;
+            $("info-status").textContent = "保存しました。公開情報に反映済みです。";
+            flash("ノード個別情報を保存しました。", "ok");
+            await refresh();
+          } catch (e) {
+            flash("保存できませんでした: " + e.message, "error");
+          }
+        });
+
+        refresh();
+      })();
+    </script>
+  </body>
+</html>

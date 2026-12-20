@@ -19,6 +19,7 @@ pub mod client;
 pub mod http;
 pub mod protocol;
 pub mod server;
+pub mod space;
 
 pub use client::{BoxedNodeClient, IoStream, NodeClient};
 pub use server::{reindex_restored_posts, HttpOptions, IoTimeout, NoTimeout, NodeServer};

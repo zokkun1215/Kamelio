@@ -21,6 +21,10 @@
 //!                          中継先は公開 IP のノードに限る
 //!   --gateway-private      中継先に手元のアドレスも許す(ローカル検証専用)
 //!   --web-isolated         配信するブラウザ版に公式シードを使わせない(ローカル検証専用)
+//!   --node-info path       ノード個別情報(運営規約の別紙)の JSON ファイル。
+//!                          内容を `/kamelio-node.json` の `operatorInfo` に載せる
+//!   --admin addr           ローカル管理 GUI(モデレーション・ノード個別情報)。
+//!                          ループバックアドレスのみ(例: 127.0.0.1:9494)。遠隔からは SSH 転送で使う
 //!
 //! ノードは暗号文の保管と受け渡しだけを行い、平文・通信相手・
 //! アカウント情報を知らない(§1 の設計思想)。
@@ -38,6 +42,7 @@
 //! 注意: これは v1 の clearnet TCP トランスポート実装であり、ネットワーク層の
 //! メタデータ(IP アドレス)は保護されない。onion(Tor)公開は廃止した(2026-12)。
 
+mod admin;
 mod minisig;
 
 use kamelio_delivery::MailboxNode;
@@ -186,7 +191,12 @@ fn main() {
     let mut interval: u64 = 300;
     let mut state_path: Option<std::path::PathBuf> = None;
     let mut deny_path: Option<std::path::PathBuf> = None;
+    let mut node_info_path: Option<std::path::PathBuf> = None;
+    let mut admin_addr: Option<String> = None;
     let mut register_pow: u8 = 0;
+    let mut space_ws_url: Option<String> = None;
+    let mut space_api_key: Option<String> = None;
+    let mut space_api_secret: Option<String> = None;
     let mut http = kamelio_net::HttpOptions::default();
 
     let mut args = std::env::args().skip(1);
@@ -287,6 +297,54 @@ fn main() {
                     &mut args,
                 )));
             }
+            "--node-info" => {
+                node_info_path = Some(std::path::PathBuf::from(required_value(
+                    "--node-info",
+                    "a JSON file path",
+                    &mut args,
+                )));
+            }
+            "--admin" => {
+                let v = required_value(
+                    "--admin",
+                    "a loopback addr (e.g. 127.0.0.1:9494)",
+                    &mut args,
+                );
+                match v.parse::<std::net::SocketAddr>() {
+                    Ok(sa) if sa.ip().is_loopback() => admin_addr = Some(v),
+                    Ok(_) => {
+                        eprintln!(
+                            "kamelio-node: --admin must bind to a loopback address (use SSH port forwarding for remote access)"
+                        );
+                        std::process::exit(2);
+                    }
+                    Err(_) => {
+                        eprintln!("kamelio-node: --admin must be a loopback IP:port (e.g. 127.0.0.1:9494)");
+                        std::process::exit(2);
+                    }
+                }
+            }
+            "--space-ws-url" => {
+                space_ws_url = Some(required_value(
+                    "--space-ws-url",
+                    "the public LiveKit websocket URL (wss://...)",
+                    &mut args,
+                ));
+            }
+            "--space-api-key" => {
+                space_api_key = Some(required_value(
+                    "--space-api-key",
+                    "the LiveKit API key",
+                    &mut args,
+                ));
+            }
+            "--space-api-secret" => {
+                space_api_secret = Some(required_value(
+                    "--space-api-secret",
+                    "the LiveKit API secret",
+                    &mut args,
+                ));
+            }
             "--state" => {
                 // 値がないまま起動すると、保存されていると誤解したままメモリだけで動く。
                 state_path = Some(std::path::PathBuf::from(required_value(
@@ -354,6 +412,29 @@ fn main() {
              clients require both operator and advertise in /kamelio-node.json to verify the badge"
         );
     }
+    if let Some(p) = &node_info_path {
+        match kamelio_net::http::read_operator_info_file(p) {
+            Ok(Some(_)) => {}
+            Ok(None) => eprintln!(
+                "kamelio-node: node info file {} not found (will be created from the admin UI)",
+                p.display()
+            ),
+            Err(e) => {
+                eprintln!("kamelio-node: invalid node info file {}: {e}", p.display());
+                std::process::exit(2);
+            }
+        }
+    }
+    if admin_addr.is_some() {
+        if deny_path.is_none() {
+            eprintln!("kamelio-node: warning: --admin without --deny-list; moderation editing is disabled");
+        }
+        if node_info_path.is_none() {
+            eprintln!(
+                "kamelio-node: warning: --admin without --node-info; node info editing is disabled"
+            );
+        }
+    }
     eprintln!("kamelio-node: listening on {listen}");
     eprintln!("kamelio-node: v1 clearnet TCP transport (onion/Tor support was removed)");
     let mailbox_node = match &state_path {
@@ -376,12 +457,60 @@ fn main() {
         eprintln!("kamelio-node: registration requires proof-of-work ({register_pow} bits)");
     }
     http.advertise = advertise.clone();
+    http.node_info_path = node_info_path.clone();
+    http.register_pow = register_pow;
+    match (space_ws_url, space_api_key, space_api_secret) {
+        (None, None, None) => {}
+        (Some(ws_url), Some(api_key), Some(api_secret)) => {
+            match kamelio_net::space::new_service(kamelio_net::space::SpaceConfig {
+                ws_url,
+                api_key,
+                api_secret,
+                token_ttl_secs: kamelio_net::space::ROOM_TTL_SECS,
+            }) {
+                Ok(service) => {
+                    eprintln!(
+                        "kamelio-node: voice spaces enabled (invite-only, E2EE frames; LiveKit signaling at {})",
+                        service.ws_url()
+                    );
+                    http.space = Some(Arc::new(service));
+                }
+                Err(e) => {
+                    eprintln!("kamelio-node: invalid space configuration: {e}");
+                    std::process::exit(2);
+                }
+            }
+        }
+        _ => {
+            eprintln!(
+                "kamelio-node: --space-ws-url, --space-api-key and --space-api-secret must be given together"
+            );
+            std::process::exit(2);
+        }
+    }
+    let admin_state = admin::AdminState {
+        deny_path: deny_path.clone(),
+        info_path: node_info_path.clone(),
+        advertise: advertise.clone(),
+        operator: http.operator.clone(),
+        register_pow,
+    };
     if let Some(root) = &http.web_root {
         eprintln!("kamelio-node: serving the browser client from {}", root.display());
     }
     if http.gateway {
         eprintln!("kamelio-node: relaying browser requests to other nodes (/rpc?to=)");
     }
+    let admin_listener = match admin_addr.as_deref() {
+        Some(addr) => match std::net::TcpListener::bind(addr) {
+            Ok(l) => Some(l),
+            Err(e) => {
+                eprintln!("kamelio-node: cannot bind admin address {addr}: {e}");
+                std::process::exit(1);
+            }
+        },
+        None => None,
+    };
     let server = Arc::new(NodeServer::new(mailbox_node).with_http_options(http));
     if let Some(p) = deny_path {
         // 起動時に一度読み、以後は変更を 1 分ごとに確かめて読み直す。
@@ -420,6 +549,22 @@ fn main() {
         kamelio_net::reindex_restored_posts(&node, &restored);
     }
     let node = server.node();
+
+    if let Some(listener) = admin_listener {
+        let admin_node = Arc::clone(&node);
+        let local = listener
+            .local_addr()
+            .map(|a| a.to_string())
+            .unwrap_or_else(|_| "127.0.0.1".to_string());
+        eprintln!("kamelio-node: admin UI: http://{local}/ (loopback only; X-Kamelio-Admin header required for API)");
+        if std::thread::Builder::new()
+            .name("kamelio-admin".into())
+            .spawn(move || admin::serve_listener(listener, admin_node, admin_state))
+            .is_err()
+        {
+            eprintln!("kamelio-node: warning: failed to start admin thread");
+        }
+    }
 
     // シードと自分自身をピアテーブルの初期値にする。
     {

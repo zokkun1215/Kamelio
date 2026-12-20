@@ -607,12 +607,26 @@ function ModerationSettings() {
   );
 }
 
+interface NodeOperatorInfo {
+  name: string;
+  operator: string;
+  contact: string;
+  jurisdiction: string;
+  logging: string;
+  extraPolicy: string;
+  policyUrl: string;
+  transparencyUrl: string;
+  updatedAt: string;
+}
+
 interface WebNodeMeta {
   gateway?: boolean;
   isolated?: boolean;
   objget?: boolean;
   advertise?: string;
   operator?: string;
+  registerPow?: number;
+  operatorInfo?: NodeOperatorInfo;
 }
 
 function TorConnectionSection() {
@@ -754,12 +768,32 @@ function ConnectionDiagnosticsSection() {
               .then((j) => {
                 if (!j || typeof j !== "object" || (j as { kamelio?: unknown }).kamelio !== 1) return null;
                 const o = j as Record<string, unknown>;
+                let operatorInfo: NodeOperatorInfo | undefined;
+                const rawInfo = o.operatorInfo;
+                if (rawInfo && typeof rawInfo === "object") {
+                  const r = rawInfo as Record<string, unknown>;
+                  const pick = (k: string) => (typeof r[k] === "string" ? (r[k] as string) : "");
+                  const info: NodeOperatorInfo = {
+                    name: pick("name"),
+                    operator: pick("operator"),
+                    contact: pick("contact"),
+                    jurisdiction: pick("jurisdiction"),
+                    logging: pick("logging"),
+                    extraPolicy: pick("extraPolicy"),
+                    policyUrl: pick("policyUrl"),
+                    transparencyUrl: pick("transparencyUrl"),
+                    updatedAt: pick("updatedAt"),
+                  };
+                  if (Object.values(info).some((v) => v.trim() !== "")) operatorInfo = info;
+                }
                 return {
                   gateway: o.gateway === true,
                   isolated: o.isolated === true,
                   objget: o.objget === true,
                   advertise: typeof o.advertise === "string" ? o.advertise : undefined,
                   operator: typeof o.operator === "string" ? o.operator : undefined,
+                  registerPow: typeof o.registerPow === "number" ? o.registerPow : undefined,
+                  operatorInfo,
                 };
               })
               .catch(() => null)
@@ -849,6 +883,27 @@ function ConnectionDiagnosticsSection() {
                   運営者: <code>{shortId(nodeInfo.operator)}</code>
                 </div>
               )}
+              {nodeInfo.registerPow !== undefined && nodeInfo.registerPow > 0 && (
+                <div>登録 PoW: {nodeInfo.registerPow} bits</div>
+              )}
+              <div style={{ marginTop: 8, paddingTop: 8, borderTop: "1px solid var(--border)" }}>
+                {nodeInfo.operatorInfo ? (
+                  <>
+                    <div style={{ fontWeight: 600, color: "var(--text-primary)" }}>ノード個別情報</div>
+                    {nodeInfo.operatorInfo.name && <div>ノード名: {nodeInfo.operatorInfo.name}</div>}
+                    {nodeInfo.operatorInfo.operator && <div>運営者: {nodeInfo.operatorInfo.operator}</div>}
+                    {nodeInfo.operatorInfo.contact && <div>お問い合わせ: {nodeInfo.operatorInfo.contact}</div>}
+                    {nodeInfo.operatorInfo.jurisdiction && <div>準拠法・管轄: {nodeInfo.operatorInfo.jurisdiction}</div>}
+                    {nodeInfo.operatorInfo.logging && <div>ログ: {nodeInfo.operatorInfo.logging}</div>}
+                    {nodeInfo.operatorInfo.extraPolicy && <div>追加の配信拒否基準: {nodeInfo.operatorInfo.extraPolicy}</div>}
+                    {nodeInfo.operatorInfo.policyUrl && <div>運営規約: {nodeInfo.operatorInfo.policyUrl}</div>}
+                    {nodeInfo.operatorInfo.transparencyUrl && <div>透明性レポート: {nodeInfo.operatorInfo.transparencyUrl}</div>}
+                    {nodeInfo.operatorInfo.updatedAt && <div>最終更新日: {nodeInfo.operatorInfo.updatedAt}</div>}
+                  </>
+                ) : (
+                  <div style={{ color: "var(--text-secondary)" }}>ノード個別情報は未登録です。</div>
+                )}
+              </div>
             </>
           ) : (
             <div style={{ color: "var(--text-secondary)" }}>
