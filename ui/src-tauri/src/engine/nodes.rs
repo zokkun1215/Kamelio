@@ -70,8 +70,13 @@ pub(crate) fn health<'a>(d: &'a AppData, addr: &str) -> Option<&'a NodeHealth> {
 }
 
 /// 今は接続しない(続けてつながらず、間隔が明けていない)。
+/// 接続後に応答が無かった(hung)ノードは 1 回でも間隔を空ける。待ち時間が長く、
+/// 毎回試すとブラウザ版の単一 Worker がその間止まるため。
 pub(crate) fn backed_off(d: &AppData, addr: &str, now: u64) -> bool {
-    health(d, addr).is_some_and(|h| h.fails >= 2 && now < h.last_fail.saturating_add(backoff_secs(h.fails)))
+    health(d, addr).is_some_and(|h| {
+        let misses = h.fails >= 2 || (h.fails >= 1 && h.hung);
+        misses && now < h.last_fail.saturating_add(backoff_secs(h.fails.max(2)))
+    })
 }
 
 /// 並べる順の鍵: (区分, 速さ)。区分 0 = 最近つながった、1 = 記録なし・数えない失敗だけ・
@@ -607,7 +612,11 @@ mod tests {
         assert_eq!(health(&d, a).map(|h| h.fail_since), Some(0));
         // つながっても応答しないノードは、接続できたことで失敗の数を戻さない。
         let b = "3.3.3.3:1";
-        for t in 400..403 {
+        update(&mut d, b, Event::Connected(5), 400, true);
+        update(&mut d, b, Event::NoAnswer, 400, true);
+        assert!(backed_off(&d, b, 401), "応答なしは 1 回でも間隔を空ける");
+        assert!(!backed_off(&d, b, 460));
+        for t in 401..403 {
             update(&mut d, b, Event::Connected(5), t, true);
             update(&mut d, b, Event::NoAnswer, t, true);
         }

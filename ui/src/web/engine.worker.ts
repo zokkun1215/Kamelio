@@ -92,7 +92,10 @@ function rpcUrl(addr: string): string | null {
       const x = new XMLHttpRequest();
       x.open("POST", url, false);
       x.responseType = "arraybuffer";
-      x.timeout = 10_000;
+      // 停止した他ノードへの中継(?to=)はゲートウェイ側が最大 10 秒接続を待つ。
+      // ブラウザ版は単一 Worker がその間まるごと止まるので、中継だけ短く
+      // 打ち切る(自分自身・配信元ノードへの要求は 10 秒のまま)。
+      x.timeout = url.includes("?to=") ? 5_000 : 10_000;
       // Content-Type を付けない(単純リクエストにして事前確認の往復を省く)。
       x.send(body.slice());
       if (x.status !== 200 || !(x.response instanceof ArrayBuffer)) return null;

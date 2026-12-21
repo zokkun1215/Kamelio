@@ -9143,6 +9143,8 @@ pub(crate) struct NodeConns<'a> {
     /// 途中で切れた(一部の取得の結果が分からない)。接続すらできなかったノードとは
     /// 区別する — ずっと落ちているノードのせいで同期が止まり続けないように。
     dropped: Vec<bool>,
+    /// この回で応答を得たノード(健康記録への Answered はノードごとに 1 回だけ書く)。
+    answered: Vec<bool>,
     /// バッチ取得を知らない古いノード(1 件ずつの取得に落とす)。
     legacy: Vec<bool>,
     /// この回の処理で端末リストを確かめられなかった (アカウント, 送信端末鍵)。
@@ -9162,6 +9164,7 @@ impl<'a> NodeConns<'a> {
             conns: addrs.iter().map(|_| None).collect(),
             dead: addrs.iter().map(|_| false).collect(),
             dropped: addrs.iter().map(|_| false).collect(),
+            answered: addrs.iter().map(|_| false).collect(),
             legacy: addrs.iter().map(|_| false).collect(),
             failed_senders: std::collections::HashSet::new(),
         }
@@ -9193,6 +9196,26 @@ impl<'a> NodeConns<'a> {
         self.conns[i] = None;
         self.dead[i] = true;
         self.dropped[i] = true;
+        // ブラウザ版は接続が遅延評価で、ゲートウェイ中継のタイムアウトも
+        // ここで初めて分かる。失敗をノードの健康記録にも残し、次の回から
+        // バックオフで間引く(残さないと同じ停止ノードを毎回待ち続ける)。
+        if let Some(addr) = self.addrs.get(i) {
+            nodes::record(self.state, addr, nodes::Event::NoAnswer);
+        }
+    }
+
+    /// ノードから応答があったことを健康記録に残す(この回の最初の 1 回だけ)。
+    /// 接続できたこと(`Connected`)だけでは `hung` の印を消さないため、応答で
+    /// 失敗数を戻す。これが無いと一度 `NoAnswer` になったノードは、以後成功しても
+    /// 失敗数が積み上がり続け、孤立した失敗のたびにバックオフが延びてしまう。
+    fn mark_answered(&mut self, i: usize) {
+        if self.answered.get(i).copied().unwrap_or(true) {
+            return;
+        }
+        self.answered[i] = true;
+        if let Some(addr) = self.addrs.get(i) {
+            nodes::record(self.state, addr, nodes::Event::Answered);
+        }
     }
 
     /// 投稿キーの内容を、検証できるものが見つかるまでノードを順に当たって得る。
@@ -9219,12 +9242,16 @@ impl<'a> NodeConns<'a> {
             };
             match c.get_object(kamelio_net::protocol::objkind::POST, key) {
                 Ok(Some((_v, bytes))) => {
+                    self.mark_answered(i);
                     answered = true;
                     if let Some(obj) = check(&bytes) {
                         return Ok(Some(obj));
                     }
                 }
-                Ok(None) | Err(kamelio_net::client::NetError::NodeError(_)) => answered = true,
+                Ok(None) | Err(kamelio_net::client::NetError::NodeError(_)) => {
+                    self.mark_answered(i);
+                    answered = true;
+                }
                 Err(_) => {
                     self.mark_failed(i);
                     failed = true;
@@ -9260,6 +9287,7 @@ impl<'a> NodeConns<'a> {
             };
             match c.get_object(kamelio_net::protocol::objkind::POST, key) {
                 Ok(Some((_v, bytes))) => {
+                    self.mark_answered(i);
                     answered = true;
                     if bytes.as_slice() == extras::DELETED_MARKER {
                         tombstone = true;
@@ -9267,7 +9295,10 @@ impl<'a> NodeConns<'a> {
                         return Ok(FeedItem::Post(Box::new(obj)));
                     }
                 }
-                Ok(None) | Err(kamelio_net::client::NetError::NodeError(_)) => answered = true,
+                Ok(None) | Err(kamelio_net::client::NetError::NodeError(_)) => {
+                    self.mark_answered(i);
+                    answered = true;
+                }
                 Err(_) => {
                     self.mark_failed(i);
                     failed = true;
@@ -9353,6 +9384,7 @@ impl<'a> NodeConns<'a> {
                         };
                         match c.get_objects(kind, &keys_chunk) {
                             Ok(items) => {
+                                self.mark_answered(i);
                                 answered = true;
                                 // 応答に載ったキーの、要求内での最後の位置。
                                 let mut last_pos: Option<usize> = None;
@@ -9395,6 +9427,7 @@ impl<'a> NodeConns<'a> {
                             }
                             Err(kamelio_net::client::NetError::NodeError(_)) => {
                                 // バッチを知らない古いノード。1 件ずつに落とす。
+                                self.mark_answered(i);
                                 self.legacy[i] = true;
                                 break 'chunks;
                             }
@@ -9425,6 +9458,7 @@ impl<'a> NodeConns<'a> {
                 let Some(c) = self.get(i) else { break };
                 match c.get_object(kind, key) {
                     Ok(Some((_v, bytes))) => {
+                        self.mark_answered(i);
                         answered = true;
                         if let Some(v) = verify(key, &bytes) {
                             inconclusive.remove(key);
@@ -9432,10 +9466,14 @@ impl<'a> NodeConns<'a> {
                         }
                     }
                     Ok(None) => {
+                        self.mark_answered(i);
                         answered = true;
                         inconclusive.remove(key);
                     }
-                    Err(kamelio_net::client::NetError::NodeError(_)) => answered = true,
+                    Err(kamelio_net::client::NetError::NodeError(_)) => {
+                        self.mark_answered(i);
+                        answered = true;
+                    }
                     Err(_) => {
                         self.mark_failed(i);
                         failed = true;
@@ -9499,6 +9537,7 @@ impl<'a> NodeConns<'a> {
                     };
                     match c.get_objects(kamelio_net::protocol::objkind::POST, &keys_chunk) {
                         Ok(items) => {
+                            self.mark_answered(i);
                             answered = true;
                             // 応答に載ったキーの、要求内での最後の位置。
                             let mut last_pos: Option<usize> = None;
@@ -9528,6 +9567,7 @@ impl<'a> NodeConns<'a> {
                             }
                         }
                         Err(kamelio_net::client::NetError::NodeError(_)) => {
+                            self.mark_answered(i);
                             self.legacy[i] = true;
                             break;
                         }
@@ -9554,10 +9594,14 @@ impl<'a> NodeConns<'a> {
                 let Some(c) = self.get(i) else { break };
                 match c.get_object(kamelio_net::protocol::objkind::POST, key) {
                     Ok(Some((_v, bytes))) => {
+                        self.mark_answered(i);
                         answered = true;
                         out.entry(key.clone()).or_default().push(bytes);
                     }
-                    Ok(None) | Err(kamelio_net::client::NetError::NodeError(_)) => answered = true,
+                    Ok(None) | Err(kamelio_net::client::NetError::NodeError(_)) => {
+                        self.mark_answered(i);
+                        answered = true;
+                    }
                     Err(_) => {
                         self.mark_failed(i);
                         failed = true;
@@ -9599,8 +9643,14 @@ impl<'a> NodeConns<'a> {
                     prefix,
                     Some(&start_key),
                 ) {
-                    Ok(k) => k,
-                    Err(kamelio_net::client::NetError::NodeError(_)) => break,
+                    Ok(k) => {
+                        self.mark_answered(i);
+                        k
+                    }
+                    Err(kamelio_net::client::NetError::NodeError(_)) => {
+                        self.mark_answered(i);
+                        break;
+                    }
                     Err(_) => {
                         self.mark_failed(i);
                         break;

@@ -136,7 +136,6 @@ export function AppLayout() {
       }
     };
     let lastWakeAt = 0;
-    let hiddenAt = 0;
     const wake = () => {
       if (!alive) return;
       const now = Date.now();
@@ -144,7 +143,7 @@ export function AppLayout() {
       lastWakeAt = now;
       void runPoll();
     };
-    // 回線切替・バックグラウンド復帰では、ノードの失敗バックオフを解除してから即巡回する
+    // 回線切替(online)では、ノードの失敗バックオフを解除してから即巡回する
     // (長時間のバックオフが残っていると、接続が戻っていても「接続できない」ままになる)。
     const wakeFreshNetwork = () => {
       if (!alive) return;
@@ -155,14 +154,11 @@ export function AppLayout() {
       });
     };
     const onVisibility = () => {
-      if (document.visibilityState === "hidden") {
-        hiddenAt = Date.now();
-        return;
-      }
-      const away = hiddenAt > 0 ? Date.now() - hiddenAt : 0;
-      hiddenAt = 0;
-      if (away >= 15_000) wakeFreshNetwork();
-      else wake();
+      if (document.visibilityState === "hidden") return;
+      // タブ復帰でノードのバックオフを解除しない。停止したテストノードなどを
+      // 復帰のたびに再試行してタイムアウト待ちになるのを防ぐ(回線復帰は
+      // online イベントで別に処理する)。
+      wake();
     };
     const onOnline = () => wakeFreshNetwork();
     const onGatewayReady = () => wake();
