@@ -8,7 +8,13 @@
 //!   `operatorInfo` に反映する。
 //! - 管理 API の応答はすべて JSON。画面は埋め込み HTML で、外部資源を読み込まない。
 
-use kamelio_core::objects::{Profile, PublicPost, SignedObject};
+use kamelio_core::hybrid::{key_id_of_bytes, HybridVerifyingKey};
+use kamelio_core::keys::device_id_of;
+use kamelio_core::objects::{
+    DeviceList, ModFlag, ModTargetKind, Profile, PublicPost, SignedObject,
+    MOD_CATEGORY_HARASSMENT, MOD_CATEGORY_ILLEGAL, MOD_CATEGORY_OTHER, MOD_CATEGORY_RETRACT,
+    MOD_CATEGORY_SENSITIVE, MOD_CATEGORY_SPAM,
+};
 use kamelio_delivery::MailboxNode;
 use kamelio_net::http::{
     read_operator_info_file, sanitize_operator_info, write_operator_info_file, NodeOperatorInfo,
@@ -27,6 +33,14 @@ const MAX_HEAD: usize = 16 * 1024;
 const MAX_BODY: usize = 128 * 1024;
 const HEAD_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_POSTS_RETURNED: usize = 200;
+/// 管理画面 1 回の読み込みで署名検証する通報オブジェクトの上限。
+/// 通常のモデレーション用途では遥かに届かない値で、無認証 put による大量の
+/// 通報オブジェクトで管理画面の応答が長時間止まらないようにする。
+const MAX_MOD_FLAGS_SCANNED: usize = 4096;
+/// 投稿 1 件あたりに返す通報詳細の上限(件数は全件を返す)。
+const MAX_REPORT_DETAILS_PER_POST: usize = 40;
+const REPORT_TARGET_POST: u8 = 1;
+const REPORT_TARGET_ACCOUNT: u8 = 2;
 
 #[derive(Clone)]
 pub(crate) struct AdminState {
@@ -260,7 +274,15 @@ fn route(req: &Request, node: &Arc<Mutex<MailboxNode>>, state: &AdminState) -> R
                 .and_then(|v| v.parse::<usize>().ok())
                 .unwrap_or(100)
                 .clamp(1, MAX_POSTS_RETURNED);
-            Response::json(200, "OK", &posts_payload(node, &q, limit))
+            let reported_only = matches!(
+                query_param(&req.query, "reported").as_deref(),
+                Some("1") | Some("true")
+            );
+            Response::json(
+                200,
+                "OK",
+                &posts_payload(node, &q, limit, reported_only),
+            )
         }
         ("POST", "/api/deny/add") => deny_add(req, node, state),
         ("POST", "/api/deny/remove") => deny_remove(req, node, state),
@@ -622,8 +644,116 @@ fn save_info(req: &Request, state: &AdminState) -> Response {
     )
 }
 
-fn posts_payload(node: &Arc<Mutex<MailboxNode>>, query: &str, limit: usize) -> Value {
-    let now = super::now();
+fn mod_category_label(category: u64) -> &'static str {
+    match category {
+        MOD_CATEGORY_RETRACT => "撤回",
+        MOD_CATEGORY_SPAM => "スパム",
+        MOD_CATEGORY_ILLEGAL => "違法",
+        MOD_CATEGORY_SENSITIVE => "センシティブ",
+        MOD_CATEGORY_HARASSMENT => "ハラスメント",
+        MOD_CATEGORY_OTHER => "その他",
+        _ => "不明",
+    }
+}
+
+struct RawReportFlag {
+    reporter: [u8; 32],
+    key: Vec<u8>,
+    object: Vec<u8>,
+}
+
+struct ReporterIdentityRaw {
+    root: Option<Vec<u8>>,
+    devices: Option<Vec<u8>>,
+}
+
+struct LatestReportFlag {
+    key: Vec<u8>,
+    category: u64,
+    comment: String,
+    created_at: u64,
+}
+
+#[derive(Default)]
+struct ReporterTargetState {
+    retract_at: u64,
+    latest: Option<LatestReportFlag>,
+}
+
+struct ActiveReport {
+    reporter: [u8; 32],
+    category: u64,
+    comment: String,
+    created_at: u64,
+}
+
+/// ノードに保管されたルート鍵と端末リストから、通報者アカウントの端末リストを
+/// 検証して返す。保管物だけで自己証明できる経路(ルート鍵の key_id = アカウント ID、
+/// 端末リストのルート鍵署名)だけを信用する。
+fn decode_reporter_devices(
+    root_obj: &[u8],
+    list_obj: &[u8],
+    reporter: &[u8; 32],
+    now: u64,
+) -> Option<DeviceList> {
+    let root_vk = HybridVerifyingKey::from_bytes(root_obj).ok()?;
+    if root_vk.key_id() != *reporter {
+        return None;
+    }
+    let list = SignedObject::<DeviceList>::decode_envelope(list_obj).ok()?;
+    if list.payload.account != *reporter || now >= list.payload.expires_at {
+        return None;
+    }
+    list.verify(&root_vk).ok()?;
+    Some(list.payload)
+}
+
+/// 通報フラグの署名を端末リストで検証する(クライアントの
+/// `verify_mod_flag_with_device_list` と同じ規則。現役端末かつ期限内のみ)。
+fn verify_report_flag(
+    obj: &SignedObject<ModFlag>,
+    reporter: &[u8; 32],
+    devices: &DeviceList,
+    now: u64,
+) -> bool {
+    if devices.account != *reporter {
+        return false;
+    }
+    let Some(entry) = devices
+        .devices
+        .iter()
+        .find(|d| key_id_of_bytes(&d.verify_key) == obj.signer)
+    else {
+        return false;
+    };
+    if devices.device_valid(&entry.device_id, now).is_err() {
+        return false;
+    }
+    let Ok(vk) = HybridVerifyingKey::from_bytes(&entry.verify_key) else {
+        return false;
+    };
+    if device_id_of(&vk) != entry.device_id {
+        return false;
+    }
+    obj.verify(&vk).is_ok()
+}
+
+fn posts_payload(
+    node: &Arc<Mutex<MailboxNode>>,
+    query: &str,
+    limit: usize,
+    reported_only: bool,
+) -> Value {
+    posts_payload_at(node, query, limit, reported_only, super::now())
+}
+
+fn posts_payload_at(
+    node: &Arc<Mutex<MailboxNode>>,
+    query: &str,
+    limit: usize,
+    reported_only: bool,
+    now: u64,
+) -> Value {
     let q = query.trim().to_lowercase();
     struct Snap {
         key: Vec<u8>,
@@ -633,8 +763,17 @@ fn posts_payload(node: &Arc<Mutex<MailboxNode>>, query: &str, limit: usize) -> V
         denied_account: bool,
         denied_post: bool,
     }
-    let (snaps, profiles, denied_post_ids, total_posts, total_bytes) = {
-        let Ok(n) = node.lock() else {
+    let (
+        snaps,
+        profiles,
+        denied_post_ids,
+        total_posts,
+        total_bytes,
+        raw_flags,
+        flag_identities,
+        flag_scan_truncated,
+    ) = {
+        let Ok(mut n) = node.lock() else {
             return json!({ "posts": [], "total": 0, "postsStored": 0, "bytesStored": 0, "error": "node busy" });
         };
         let mut profiles: HashMap<[u8; 32], String> = HashMap::new();
@@ -673,34 +812,231 @@ fn posts_payload(node: &Arc<Mutex<MailboxNode>>, query: &str, limit: usize) -> V
                 denied_post: denied.iter().any(|p| p.len() == 56 && p.as_slice() == key),
             });
         });
+        // 通報(ModFlag)は期限切れ・隔離中を除いて複製し、署名検証はロックの外で行う
+        // (ML-DSA 検証をノード全体のロック下に置かない)。キー先頭 32 バイトが
+        // 通報者のアカウント ID(実際の帰属は署名検証で確かめる)。
+        let mut raw_flags = Vec::new();
+        let mut flag_scan_truncated = false;
+        n.objects.for_each_kind(objkind::MOD_FLAG, |key, o| {
+            if o.expires_at <= now || o.quarantined || key.len() != 64 {
+                return;
+            }
+            if raw_flags.len() >= MAX_MOD_FLAGS_SCANNED {
+                flag_scan_truncated = true;
+                return;
+            }
+            let mut reporter = [0u8; 32];
+            reporter.copy_from_slice(&key[..32]);
+            raw_flags.push(RawReportFlag {
+                reporter,
+                key: key.to_vec(),
+                object: o.object.clone(),
+            });
+        });
+        let mut flag_identities: HashMap<[u8; 32], ReporterIdentityRaw> = HashMap::new();
+        for flag in &raw_flags {
+            flag_identities.entry(flag.reporter).or_insert_with(|| {
+                ReporterIdentityRaw {
+                    root: n
+                        .objects
+                        .get(objkind::ROOT_KEY, &flag.reporter, now)
+                        .map(|(_, b)| b),
+                    devices: n
+                        .objects
+                        .get(objkind::DEVICE_LIST, &flag.reporter, now)
+                        .map(|(_, b)| b),
+                }
+            });
+        }
         (
             snaps,
             profiles,
             denied_post_ids,
             count,
             n.objects.total_bytes(),
+            raw_flags,
+            flag_identities,
+            flag_scan_truncated,
         )
     };
+    // 端末リスト検証は通報者ごとに 1 回、フラグ署名検証はフラグごとに行う。
+    let mut verified_devices: HashMap<[u8; 32], Option<DeviceList>> = HashMap::new();
+    let mut states: HashMap<([u8; 32], u8, [u8; 32]), ReporterTargetState> = HashMap::new();
+    for raw in raw_flags {
+        let RawReportFlag {
+            reporter,
+            key,
+            object,
+        } = raw;
+        let devices = verified_devices.entry(reporter).or_insert_with(|| {
+            let id = flag_identities.get(&reporter)?;
+            let root = id.root.as_deref()?;
+            let list = id.devices.as_deref()?;
+            decode_reporter_devices(root, list, &reporter, now)
+        });
+        let Some(devices) = devices.as_ref() else {
+            continue;
+        };
+        let Ok(obj) = SignedObject::<ModFlag>::decode_envelope(&object) else {
+            continue;
+        };
+        if !verify_report_flag(&obj, &reporter, devices, now) {
+            continue;
+        }
+        let flag = obj.payload;
+        let kind_tag = match flag.target_kind {
+            ModTargetKind::Post => REPORT_TARGET_POST,
+            ModTargetKind::Account => REPORT_TARGET_ACCOUNT,
+            _ => continue,
+        };
+        match flag.category {
+            MOD_CATEGORY_RETRACT => {
+                let st = states
+                    .entry((reporter, kind_tag, flag.target))
+                    .or_default();
+                if flag.created_at > st.retract_at {
+                    st.retract_at = flag.created_at;
+                }
+            }
+            MOD_CATEGORY_SPAM
+            | MOD_CATEGORY_ILLEGAL
+            | MOD_CATEGORY_SENSITIVE
+            | MOD_CATEGORY_HARASSMENT
+            | MOD_CATEGORY_OTHER => {
+                let st = states
+                    .entry((reporter, kind_tag, flag.target))
+                    .or_default();
+                let replace = match &st.latest {
+                    None => true,
+                    Some(cur) => {
+                        (flag.created_at, key.as_slice()) > (cur.created_at, cur.key.as_slice())
+                    }
+                };
+                if replace {
+                    st.latest = Some(LatestReportFlag {
+                        key,
+                        category: flag.category,
+                        comment: flag.comment,
+                        created_at: flag.created_at,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    // 同じ通報者・対象の最新の撤回時刻以下の通報は取り消し済みとして除く
+    // (クライアントの apply_moderation と同じ: 同時刻は撤回を優先)。
+    let mut active: HashMap<(u8, [u8; 32]), Vec<ActiveReport>> = HashMap::new();
+    let mut report_total = 0usize;
+    for ((reporter, kind_tag, target), st) in states {
+        let Some(latest) = st.latest else {
+            continue;
+        };
+        if latest.created_at <= st.retract_at {
+            continue;
+        }
+        active
+            .entry((kind_tag, target))
+            .or_default()
+            .push(ActiveReport {
+                reporter,
+                category: latest.category,
+                comment: latest.comment,
+                created_at: latest.created_at,
+            });
+        report_total += 1;
+    }
+    for reports in active.values_mut() {
+        reports.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| a.reporter.cmp(&b.reporter))
+        });
+    }
     let mut rows: Vec<(u64, String, Value)> = Vec::new();
+    let mut reported_posts = 0usize;
     for snap in snaps {
         let p = snap.post;
         let author_hex = hex_lower(&p.author_id);
         let post_hex = hex_lower(&p.post_id);
         let key_hex = hex_lower(&snap.key);
         let author_name = profiles.get(&p.author_id).cloned().unwrap_or_default();
+        let post_reports = active
+            .get(&(REPORT_TARGET_POST, p.post_id))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let account_reports = active
+            .get(&(REPORT_TARGET_ACCOUNT, p.author_id))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let post_report_count = post_reports.len();
+        let account_report_count = account_reports.len();
+        let report_count = post_report_count + account_report_count;
+        let reported = report_count > 0;
+        if reported {
+            reported_posts += 1;
+        }
+        if reported_only && !reported {
+            continue;
+        }
+        let mut all_reports: Vec<(u8, &ActiveReport)> = Vec::with_capacity(report_count);
+        all_reports.extend(post_reports.iter().map(|r| (REPORT_TARGET_POST, r)));
+        all_reports.extend(account_reports.iter().map(|r| (REPORT_TARGET_ACCOUNT, r)));
+        all_reports.sort_by(|(_, a), (_, b)| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| a.reporter.cmp(&b.reporter))
+        });
+        let mut report_hay = String::new();
+        for (tag, r) in &all_reports {
+            report_hay.push_str(&hex_lower(&r.reporter));
+            report_hay.push(' ');
+            if let Some(name) = profiles.get(&r.reporter) {
+                report_hay.push_str(&name.to_lowercase());
+                report_hay.push(' ');
+            }
+            report_hay.push_str(mod_category_label(r.category));
+            report_hay.push(' ');
+            report_hay.push_str(&r.comment.to_lowercase());
+            report_hay.push(' ');
+            if *tag == REPORT_TARGET_ACCOUNT {
+                report_hay.push_str("account ");
+            } else {
+                report_hay.push_str("post ");
+            }
+        }
         if !q.is_empty() {
             let hay = format!(
-                "{} {} {} {} {}",
+                "{} {} {} {} {} {}",
                 p.content.to_lowercase(),
                 author_hex,
                 post_hex,
                 key_hex,
-                author_name.to_lowercase()
+                author_name.to_lowercase(),
+                report_hay
             );
             if !hay.contains(&q) {
                 continue;
             }
         }
+        let reports: Vec<Value> = all_reports
+            .iter()
+            .take(MAX_REPORT_DETAILS_PER_POST)
+            .map(|(tag, r)| {
+                let reporter_hex = hex_lower(&r.reporter);
+                let reporter_name = profiles.get(&r.reporter).cloned().unwrap_or_default();
+                json!({
+                    "target": if *tag == REPORT_TARGET_POST { "post" } else { "account" },
+                    "reporter": reporter_hex,
+                    "reporterName": reporter_name,
+                    "category": r.category,
+                    "categoryLabel": mod_category_label(r.category),
+                    "comment": r.comment,
+                    "createdAt": r.created_at,
+                })
+            })
+            .collect();
+        let reports_truncated = all_reports.len() > reports.len();
         let row = json!({
             "key": key_hex,
             "postId": post_hex,
@@ -715,6 +1051,12 @@ fn posts_payload(node: &Arc<Mutex<MailboxNode>>, query: &str, limit: usize) -> V
             "quarantined": snap.quarantined,
             "deniedAccount": snap.denied_account,
             "deniedPost": snap.denied_post || denied_post_ids.contains(&p.post_id),
+            "reported": reported,
+            "reportCount": report_count,
+            "postReportCount": post_report_count,
+            "accountReportCount": account_report_count,
+            "reports": reports,
+            "reportsTruncated": reports_truncated,
         });
         rows.push((p.created_at, key_hex, row));
     }
@@ -728,12 +1070,355 @@ fn posts_payload(node: &Arc<Mutex<MailboxNode>>, query: &str, limit: usize) -> V
         "truncated": truncated,
         "postsStored": total_posts,
         "bytesStored": total_bytes,
+        "reportedPosts": reported_posts,
+        "reportTotal": report_total,
+        "flagScanTruncated": flag_scan_truncated,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kamelio_core::account::Account;
+
+    fn make_account(now: u64) -> Account {
+        Account::create(now).unwrap().account
+    }
+
+    fn put_identity(node: &mut MailboxNode, account: &Account, now: u64, expires: u64) {
+        let account_id = account.account_id();
+        node.objects
+            .put(
+                objkind::ROOT_KEY,
+                &account_id,
+                1,
+                account.root().verifying_key().to_bytes(),
+                expires,
+                now,
+            )
+            .unwrap();
+        let list = account.initial_device_list(now, expires - now);
+        let bytes = SignedObject::sign(list, account.root().signing_key())
+            .unwrap()
+            .encode_envelope()
+            .unwrap();
+        node.objects
+            .put(objkind::DEVICE_LIST, &account_id, 1, bytes, expires, now)
+            .unwrap();
+    }
+
+    fn put_profile(
+        node: &mut MailboxNode,
+        account: &Account,
+        name: &str,
+        now: u64,
+        expires: u64,
+    ) {
+        let profile = Profile {
+            account: account.account_id(),
+            version: 1,
+            created_at: now,
+            display_name: name.to_string(),
+            bio: String::new(),
+            avatar_ref: None,
+            destinations: Vec::new(),
+        };
+        let bytes = SignedObject::sign(profile, account.root().signing_key())
+            .unwrap()
+            .encode_envelope()
+            .unwrap();
+        node.objects
+            .put(
+                objkind::PROFILE,
+                &account.account_id(),
+                1,
+                bytes,
+                expires,
+                now,
+            )
+            .unwrap();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn put_post(
+        node: &mut MailboxNode,
+        account: &Account,
+        seq: u64,
+        post_id: [u8; 32],
+        content: &str,
+        created_at: u64,
+        now: u64,
+        expires: u64,
+    ) {
+        let post = PublicPost {
+            post_id,
+            author_id: account.account_id(),
+            device_id: account.device().device_id(),
+            device_sequence: seq,
+            previous_hash: [0u8; 32],
+            created_at,
+            visibility: "public".into(),
+            content: content.to_string(),
+            attachment_refs: Vec::new(),
+            revision: 1,
+            cw: None,
+            poll: None,
+            extra_fields: Vec::new(),
+        };
+        let bytes = SignedObject::sign(post, account.device().signing_key())
+            .unwrap()
+            .encode_envelope()
+            .unwrap();
+        let mut key = account.account_id().to_vec();
+        key.extend_from_slice(&account.device().device_id());
+        key.extend_from_slice(&seq.to_be_bytes());
+        node.objects
+            .put(objkind::POST, &key, 1, bytes, expires, now)
+            .unwrap();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn put_flag(
+        node: &mut MailboxNode,
+        signer: &Account,
+        reporter_account: &[u8; 32],
+        target_kind: ModTargetKind,
+        target: [u8; 32],
+        category: u64,
+        comment: &str,
+        created_at: u64,
+        now: u64,
+        expires: u64,
+    ) {
+        let flag = ModFlag {
+            target_kind,
+            target,
+            category,
+            created_at,
+            comment: comment.to_string(),
+        };
+        let bytes = SignedObject::sign(flag, signer.device().signing_key())
+            .unwrap()
+            .encode_envelope()
+            .unwrap();
+        let mut key = reporter_account.to_vec();
+        key.extend_from_slice(&key_id_of_bytes(&bytes));
+        node.objects
+            .put(objkind::MOD_FLAG, &key, 1, bytes, expires, now)
+            .unwrap();
+    }
+
+    #[test]
+    fn reported_posts_verify_retract_and_filter() {
+        let setup_now = 1_800_000_000u64;
+        let now = setup_now + 100;
+        let expires = setup_now + 100_000;
+        let author = make_account(setup_now);
+        let other = make_account(setup_now);
+        let reporter1 = make_account(setup_now);
+        let reporter2 = make_account(setup_now);
+        let p1_id = [0x11u8; 32];
+        let p3_id = [0x33u8; 32];
+
+        let mut node = MailboxNode::new();
+        put_identity(&mut node, &reporter1, setup_now, expires);
+        put_identity(&mut node, &reporter2, setup_now, expires);
+        put_profile(&mut node, &author, "投稿者", setup_now, expires);
+        put_profile(&mut node, &other, "静かな人", setup_now, expires);
+        put_profile(&mut node, &reporter1, "通報者1", setup_now, expires);
+        put_profile(&mut node, &reporter2, "通報者2", setup_now, expires);
+        put_post(
+            &mut node,
+            &author,
+            1,
+            p1_id,
+            "hello reported post",
+            setup_now + 50,
+            setup_now,
+            expires,
+        );
+        put_post(
+            &mut node,
+            &other,
+            1,
+            p3_id,
+            "quiet post",
+            setup_now + 40,
+            setup_now,
+            expires,
+        );
+
+        // reporter1: 投稿への通報 → 撤回 → 再通報(最新の再通報だけが有効)
+        put_flag(
+            &mut node,
+            &reporter1,
+            &reporter1.account_id(),
+            ModTargetKind::Post,
+            p1_id,
+            MOD_CATEGORY_SPAM,
+            "初回スパム",
+            setup_now + 10,
+            setup_now,
+            expires,
+        );
+        put_flag(
+            &mut node,
+            &reporter1,
+            &reporter1.account_id(),
+            ModTargetKind::Post,
+            p1_id,
+            MOD_CATEGORY_RETRACT,
+            "",
+            setup_now + 20,
+            setup_now,
+            expires,
+        );
+        put_flag(
+            &mut node,
+            &reporter1,
+            &reporter1.account_id(),
+            ModTargetKind::Post,
+            p1_id,
+            MOD_CATEGORY_HARASSMENT,
+            "再通報コメント",
+            setup_now + 30,
+            setup_now,
+            expires,
+        );
+        // 偽の撤回(署名が reporter1 の端末リストに無い)は受理されない。
+        put_flag(
+            &mut node,
+            &other,
+            &reporter1.account_id(),
+            ModTargetKind::Post,
+            p1_id,
+            MOD_CATEGORY_RETRACT,
+            "",
+            setup_now + 95,
+            setup_now,
+            expires,
+        );
+        // reporter2: 投稿者アカウントへの通報(投稿者 author の投稿に紐づく)
+        put_flag(
+            &mut node,
+            &reporter2,
+            &reporter2.account_id(),
+            ModTargetKind::Account,
+            author.account_id(),
+            MOD_CATEGORY_ILLEGAL,
+            "規約違反アカウント",
+            setup_now + 40,
+            setup_now,
+            expires,
+        );
+        // other の投稿 P3: 通常通報 → 撤回、期限切れ通報、偽の通報はいずれも表示しない。
+        put_flag(
+            &mut node,
+            &reporter1,
+            &reporter1.account_id(),
+            ModTargetKind::Post,
+            p3_id,
+            MOD_CATEGORY_SENSITIVE,
+            "撤回される通報",
+            setup_now + 45,
+            setup_now,
+            expires,
+        );
+        put_flag(
+            &mut node,
+            &reporter1,
+            &reporter1.account_id(),
+            ModTargetKind::Post,
+            p3_id,
+            MOD_CATEGORY_RETRACT,
+            "",
+            setup_now + 55,
+            setup_now,
+            expires,
+        );
+        put_flag(
+            &mut node,
+            &reporter1,
+            &reporter1.account_id(),
+            ModTargetKind::Post,
+            p3_id,
+            MOD_CATEGORY_SPAM,
+            "期限切れ",
+            setup_now + 5,
+            setup_now,
+            setup_now + 10,
+        );
+        put_flag(
+            &mut node,
+            &other,
+            &reporter2.account_id(),
+            ModTargetKind::Post,
+            p3_id,
+            MOD_CATEGORY_SPAM,
+            "偽の通報",
+            setup_now + 60,
+            setup_now,
+            expires,
+        );
+
+        let node = Arc::new(Mutex::new(node));
+        let data = posts_payload_at(&node, "", 100, false, now);
+        assert_eq!(data["reportedPosts"], 1);
+        assert_eq!(data["reportTotal"], 2);
+        assert_eq!(data["flagScanTruncated"], false);
+        assert_eq!(data["posts"].as_array().unwrap().len(), 2);
+        let posts = data["posts"].as_array().unwrap();
+        let p1 = posts
+            .iter()
+            .find(|p| p["postId"].as_str() == Some(&hex_lower(&p1_id)))
+            .unwrap();
+        assert_eq!(p1["reported"], true);
+        assert_eq!(p1["reportCount"], 2);
+        assert_eq!(p1["postReportCount"], 1);
+        assert_eq!(p1["accountReportCount"], 1);
+        let reports = p1["reports"].as_array().unwrap();
+        assert_eq!(reports.len(), 2);
+        assert_eq!(reports[0]["target"], "account");
+        assert_eq!(reports[0]["reporter"], hex_lower(&reporter2.account_id()));
+        assert_eq!(reports[0]["reporterName"], "通報者2");
+        assert_eq!(reports[0]["category"], MOD_CATEGORY_ILLEGAL);
+        assert_eq!(reports[0]["categoryLabel"], "違法");
+        assert_eq!(reports[0]["comment"], "規約違反アカウント");
+        assert_eq!(reports[1]["target"], "post");
+        assert_eq!(reports[1]["reporter"], hex_lower(&reporter1.account_id()));
+        assert_eq!(reports[1]["reporterName"], "通報者1");
+        assert_eq!(reports[1]["category"], MOD_CATEGORY_HARASSMENT);
+        assert_eq!(reports[1]["categoryLabel"], "ハラスメント");
+        assert_eq!(reports[1]["comment"], "再通報コメント");
+        let p3 = posts
+            .iter()
+            .find(|p| p["postId"].as_str() == Some(&hex_lower(&p3_id)))
+            .unwrap();
+        assert_eq!(p3["reported"], false);
+        assert_eq!(p3["reportCount"], 0);
+        assert_eq!(p3["reports"].as_array().unwrap().len(), 0);
+
+        let filtered = posts_payload_at(&node, "", 100, true, now);
+        assert_eq!(filtered["reportedPosts"], 1);
+        assert_eq!(filtered["total"], 1);
+        assert_eq!(filtered["posts"][0]["postId"], hex_lower(&p1_id));
+
+        let quiet = posts_payload_at(&node, "quiet", 100, false, now);
+        assert_eq!(quiet["total"], 1);
+        assert_eq!(quiet["posts"][0]["postId"], hex_lower(&p3_id));
+
+        // 検索は通報者名・通報コメントにも当たる。
+        let by_reporter = posts_payload_at(&node, "通報者2", 100, false, now);
+        assert_eq!(by_reporter["total"], 1);
+        assert_eq!(by_reporter["posts"][0]["postId"], hex_lower(&p1_id));
+        let by_comment = posts_payload_at(&node, "再通報コメント", 100, false, now);
+        assert_eq!(by_comment["total"], 1);
+        assert_eq!(by_comment["posts"][0]["postId"], hex_lower(&p1_id));
+
+        let none = posts_payload_at(&node, "quiet", 100, true, now);
+        assert_eq!(none["total"], 0);
+        assert_eq!(none["reportedPosts"], 1);
+    }
 
     #[test]
     fn loopback_host_check_rejects_rebinding_shapes() {

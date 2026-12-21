@@ -79,8 +79,16 @@
       button:focus-visible, input:focus-visible, textarea:focus-visible {
         outline: 2px solid var(--ink); outline-offset: 2px;
       }
-      .search-row { display: flex; gap: 8px; margin-bottom: 12px; flex-wrap: wrap; }
+      .search-row { display: flex; gap: 8px; margin-bottom: 12px; flex-wrap: wrap; align-items: center; }
       .search-row input { flex: 1; min-width: 180px; }
+      .search-row .check-label {
+        display: inline-flex; align-items: center; gap: 6px; padding: 0 4px;
+        font-size: 13px; color: var(--text); white-space: nowrap; cursor: pointer;
+      }
+      .search-row input[type="checkbox"] {
+        flex: none; min-width: 0; width: auto; padding: 0; margin: 0;
+        accent-color: var(--red); cursor: pointer;
+      }
       input[type="text"], input[type="search"], textarea {
         width: 100%; padding: 8px 10px; border: 1px solid var(--border-strong);
         border-radius: 8px; background: var(--surface);
@@ -104,6 +112,8 @@
       .badge-listed { background: var(--blue-bg); color: var(--blue); }
       .badge-denied { background: var(--red-bg); color: var(--red); }
       .badge-quarantine { background: var(--amber-bg); color: var(--amber); }
+      .badge-report { background: var(--red-bg); color: var(--red); }
+      .badge-account-report { background: var(--amber-bg); color: var(--amber); }
       .post-body {
         margin: 10px 0 8px; padding: 10px 12px; border-radius: 8px; background: var(--muted-bg);
         white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.7; font-size: 13.5px;
@@ -112,6 +122,20 @@
       .post-key { color: var(--muted); font-size: 11.5px; font-family: var(--mono); overflow-wrap: anywhere; margin-bottom: 8px; }
       .post-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
       .post-note { color: var(--red); font-size: 12px; }
+      .report-details {
+        margin: 8px 0 10px; padding: 0 10px; border: 1px solid #e6c9c9;
+        border-radius: 8px; background: #fffafa; min-width: 0;
+      }
+      .report-details summary {
+        cursor: pointer; padding: 8px 0; font-size: 12.5px; font-weight: 600; color: var(--red);
+      }
+      .report-details summary:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+      .report-list { display: flex; flex-direction: column; gap: 8px; padding-bottom: 10px; }
+      .report-item { border-top: 1px solid var(--border); padding-top: 8px; font-size: 12.5px; min-width: 0; }
+      .report-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+      .report-reporter { color: var(--ink); font-weight: 600; overflow-wrap: anywhere; }
+      .report-comment { margin-top: 4px; color: var(--text); white-space: pre-wrap; overflow-wrap: anywhere; }
+      .report-more { color: var(--muted); font-size: 11.5px; padding-bottom: 10px; }
       .empty { padding: 24px 12px; text-align: center; color: var(--muted); font-size: 13px; }
       .deny-entry {
         display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
@@ -153,6 +177,7 @@
         <div class="stat"><div class="stat-k">公開アドレス</div><div class="stat-v" id="sum-address">—</div></div>
         <div class="stat"><div class="stat-k">登録 PoW</div><div class="stat-v" id="sum-pow">—</div></div>
         <div class="stat"><div class="stat-k">保管中の投稿</div><div class="stat-v" id="sum-posts">—</div></div>
+        <div class="stat"><div class="stat-k">通報のある投稿</div><div class="stat-v" id="sum-reported">—</div></div>
         <div class="stat"><div class="stat-k">拒否エントリ</div><div class="stat-v" id="sum-deny">—</div></div>
       </section>
 
@@ -162,12 +187,19 @@
           このノードが保管している公開投稿です。投稿を止めるとその投稿だけ、アカウントを止めるとその人の公開物すべてを、
           <strong>このノードから</strong>配信しなくなります（他のノードには及びません）。
           DM・グループの暗号文は一覧に出ず、内容によるモデレーションもできません。
+          通報は、このノードに保管されたルート鍵・端末リストで署名を検証できたものだけを集計して表示します
+          （投稿への通報は post_id、アカウントへの通報はその人の投稿すべてに紐づきます）。
+          通報があっても自動では配信を止めません。内容を確認して判断してください。
         </p>
         <div id="deny-warning" class="warn-box hidden"></div>
         <form id="search-form" class="search-row" role="search">
-          <input id="q" type="search" placeholder="本文・表示名・アカウント ID・投稿キーで絞り込み" aria-label="公開投稿を絞り込み" />
+          <input id="q" type="search" placeholder="本文・表示名・アカウント ID・投稿キー・通報者・通報コメントで絞り込み" aria-label="公開投稿を絞り込み" />
           <button type="submit" class="btn">絞り込み</button>
           <button type="button" id="clear-q" class="btn">解除</button>
+          <label class="check-label">
+            <input id="reported-only" type="checkbox" />
+            通報のある投稿のみ
+          </label>
         </form>
         <div id="post-meta" class="post-meta"></div>
         <div id="posts"></div>
@@ -240,6 +272,7 @@
         var ADMIN_HEADERS = { "X-Kamelio-Admin": "1" };
         var state = null;
         var query = "";
+        var reportedOnly = false;
         var infoDirty = false;
         var busy = false;
 
@@ -372,8 +405,38 @@
           });
         }
 
+        function renderReports(card, p) {
+          if (!p.reported) return;
+          var rep = el("details", "report-details");
+          if (reportedOnly) rep.open = true;
+          rep.appendChild(el("summary", null, "通報の詳細（" + p.reportCount + " 件）"));
+          var list = el("div", "report-list");
+          (p.reports || []).forEach(function (r) {
+            var item = el("div", "report-item");
+            var head = el("div", "report-head");
+            var targetLabel = r.target === "account" ? "アカウントへの通報" : "投稿への通報";
+            head.appendChild(badge(targetLabel, r.target === "account" ? "badge-account-report" : "badge-report"));
+            head.appendChild(badge(r.categoryLabel || ("種類 " + r.category), ""));
+            var who = el("span", "report-reporter",
+              r.reporterName ? "\u300c" + r.reporterName + "\u300d " + shortHex(r.reporter, 12, 4) : shortHex(r.reporter, 16, 4));
+            who.title = r.reporter || "";
+            head.appendChild(who);
+            head.appendChild(el("span", "post-time", fmtTime(r.createdAt)));
+            item.appendChild(head);
+            if (r.comment) item.appendChild(el("div", "report-comment", r.comment));
+            list.appendChild(item);
+          });
+          rep.appendChild(list);
+          if (p.reportsTruncated && p.reports && p.reports.length < p.reportCount) {
+            rep.appendChild(el("div", "report-more",
+              "ほか " + (p.reportCount - p.reports.length) + " 件の通報があります（新しい順に表示しています）。"));
+          }
+          card.appendChild(rep);
+        }
+
         function renderPosts(data) {
           $("sum-posts").textContent = String(data.postsStored != null ? data.postsStored : "—");
+          $("sum-reported").textContent = String(data.reportedPosts != null ? data.reportedPosts : 0) + " 件";
           var meta = $("post-meta");
           var boxes = $("posts");
           boxes.textContent = "";
@@ -381,11 +444,18 @@
             meta.textContent = "投稿一覧を取得できませんでした: " + data.error;
             return;
           }
-          meta.textContent = data.total + " 件中 " + data.posts.length + " 件を表示" +
-            (data.truncated ? "（絞り込んでください）" : "") +
-            (query ? " — キーワード: 「" + query + "」" : "");
+          var metaParts = [
+            data.total + " 件中 " + data.posts.length + " 件を表示" +
+              (data.truncated ? "（絞り込んでください）" : "")
+          ];
+          if (data.reportTotal != null) metaParts.push("有効な通報 " + data.reportTotal + " 件");
+          if (reportedOnly) metaParts.push("通報のある投稿のみ");
+          if (query) metaParts.push("キーワード: 「" + query + "」");
+          if (data.flagScanTruncated) metaParts.push("※ 通報オブジェクトが多いため一部のみ集計しています");
+          meta.textContent = metaParts.join(" ／ ");
           if (data.posts.length === 0) {
-            boxes.appendChild(el("div", "empty", query ? "条件に一致する投稿はありません。" : "保管中の公開投稿はありません。"));
+            boxes.appendChild(el("div", "empty",
+              (query || reportedOnly) ? "条件に一致する投稿はありません。" : "保管中の公開投稿はありません。"));
             return;
           }
           var denyConfigured = state && state.node && state.node.denyConfigured;
@@ -401,6 +471,7 @@
             head.appendChild(el("span", "post-time", fmtTime(p.createdAt)));
             card.appendChild(head);
             var badges = el("div", "badges");
+            if (p.reported) badges.appendChild(badge("通報 " + p.reportCount + " 件", "badge-report"));
             if (p.visibility === "listed") badges.appendChild(badge("みんなに掲載", "badge-listed"));
             else if (p.visibility === "public") badges.appendChild(badge("公開"));
             else badges.appendChild(badge(p.visibility || "不明"));
@@ -414,6 +485,7 @@
             var key = el("div", "post-key", "投稿キー: " + p.key);
             key.title = p.key;
             card.appendChild(key);
+            renderReports(card, p);
             var actions = el("div", "post-actions");
             var postBtn = el("button", "btn btn-small" + (p.deniedPost ? "" : " btn-danger"),
               p.deniedPost ? "この投稿の拒否を解除" : "この投稿を配信停止");
@@ -459,7 +531,9 @@
 
         async function loadPosts() {
           try {
-            var data = await api("/api/posts?limit=100&q=" + encodeURIComponent(query));
+            var url = "/api/posts?limit=100&q=" + encodeURIComponent(query);
+            if (reportedOnly) url += "&reported=1";
+            var data = await api(url);
             renderPosts(data);
           } catch (e) {
             flash("公開投稿を取得できませんでした: " + e.message, "error");
@@ -482,11 +556,18 @@
         $("search-form").addEventListener("submit", function (ev) {
           ev.preventDefault();
           query = $("q").value.trim();
+          reportedOnly = $("reported-only").checked;
           loadPosts();
         });
         $("clear-q").addEventListener("click", function () {
           $("q").value = "";
+          $("reported-only").checked = false;
           query = "";
+          reportedOnly = false;
+          loadPosts();
+        });
+        $("reported-only").addEventListener("change", function () {
+          reportedOnly = $("reported-only").checked;
           loadPosts();
         });
         $("deny-add-form").addEventListener("submit", function (ev) {
