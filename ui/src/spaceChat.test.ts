@@ -6,6 +6,7 @@ import {
   normalizeSpaceChatText,
   normalizeSpaceReaction,
   parseSpaceControlMessage,
+  readBoundedSealedEnvelope,
   validateIncomingSpaceChat,
 } from "./spaceChat";
 
@@ -67,5 +68,24 @@ describe("space chat validation", () => {
     expect(parseSpaceControlMessage('{"v":1,"t":"kick"}')).toBeNull();
     expect(parseSpaceControlMessage("not json")).toBeNull();
     expect(parseSpaceControlMessage(JSON.stringify({ v: 2, t: "mute" }))).toBeNull();
+  });
+
+  it("reads only bounded ASCII envelopes and drains oversized streams", async () => {
+    async function* chunks(values: string[], counter?: { drained: number }) {
+      for (const v of values) {
+        if (counter) counter.drained += 1;
+        yield v;
+      }
+    }
+    await expect(readBoundedSealedEnvelope(chunks(['{"v":1,', '"n":"a","c":"b"}']), 128)).resolves.toBe(
+      '{"v":1,"n":"a","c":"b"}',
+    );
+    await expect(readBoundedSealedEnvelope(chunks(["ok", "あ"]), 128)).resolves.toBeNull();
+    const drain = { drained: 0 };
+    await expect(
+      readBoundedSealedEnvelope(chunks(["a".repeat(64), "b".repeat(64), "c".repeat(16)], drain), 128),
+    ).resolves.toBeNull();
+    // 上限超過後も残りを読み切って SDK 側に未消費チャンクを残さない。
+    expect(drain.drained).toBe(3);
   });
 });

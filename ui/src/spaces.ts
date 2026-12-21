@@ -89,6 +89,7 @@ export interface SpaceStateResponse {
   speakRequested?: boolean;
   envelopes?: SpaceKeyEnvelope[];
   linkEnvelope?: SpaceLinkEnvelope | null;
+  linkToken?: string | null;
   room?: SpaceRoomView;
 }
 
@@ -303,6 +304,14 @@ export async function stepDownFromSpeaker(
   return spaceRequest(`/space/rooms/${encodeURIComponent(roomId)}/step-down`, { memberToken });
 }
 
+/** 共有 URL から参加したリスナー/スピーカーが退出して席を空ける(アカウント招待は対象外)。 */
+export async function leaveSpace(
+  roomId: string,
+  memberToken: string,
+): Promise<{ ok: boolean }> {
+  return spaceRequest(`/space/rooms/${encodeURIComponent(roomId)}/leave`, { memberToken });
+}
+
 export async function getSpaceState(
   roomId: string,
   memberToken: string,
@@ -403,6 +412,11 @@ export function generateRoomKeyHex(): string {
   const bytes = new Uint8Array(32);
   crypto.getRandomValues(bytes);
   return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/** 共有 URL のリンク鍵。作り直しでも既存の有効なリンク鍵を維持し、接続中参加者の復号を保つ。 */
+export function reuseOrGenerateLinkSecret(existing: string | undefined): string {
+  return existing && /^[0-9a-f]{64}$/.test(existing) ? existing : generateRoomKeyHex();
 }
 
 export function roomKeyBytes(hex: string): ArrayBuffer {

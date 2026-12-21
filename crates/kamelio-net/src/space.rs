@@ -700,6 +700,7 @@ fn dispatch(service: &SpaceService, method: &str, path: &str, body: &[u8]) -> Sp
                 "decline-speak" => decline_speak_request(service, id, body, now),
                 "role" => update_member_role(service, id, body, now),
                 "step-down" => step_down_from_speaker(service, id, body, now),
+                "leave" => leave_member(service, id, body, now),
                 "roster" => host_roster(service, id, body, now),
                 "rotate" => rotate_key(service, id, body, now),
                 "end" => end_room(service, id, body, now),
@@ -893,6 +894,14 @@ fn create_invite(service: &SpaceService, id: &str, body: &[u8], now: u64) -> Spa
             "Bad Request",
             "name_required",
             "相手の表示名がありません",
+        );
+    }
+    if room.member_by_link_account(&account).is_some() {
+        return SpaceReply::error(
+            409,
+            "Conflict",
+            "member_link_exists",
+            "このアカウントは参加URLから参加済みです。ルーム画面の参加者一覧から役割を変更してください",
         );
     }
     let envelopes = match normalize_envelopes(
@@ -1304,16 +1313,33 @@ fn join_with_link(service: &SpaceService, id: &str, body: &[u8], now: u64) -> Sp
             "このスペースから退出させられているため参加できません",
         );
     }
+    // アカウント招待と共有 URL の二重メンバー(同一アカウントの複数 identity・席の二重取り)を防ぐ。
+    if room.member_by_link_account(&account).is_none()
+        && (room.invites.contains_key(&account)
+            || room
+                .members
+                .values()
+                .any(|m| m.account == account && !m.via_link))
+    {
+        return SpaceReply::error(
+            409,
+            "Conflict",
+            "invite_exists",
+            "このアカウントは招待リンクで参加できます。ホストから届いた招待リンクを開いてください",
+        );
+    }
     let name = clean_text(req.get("name").and_then(Value::as_str).unwrap_or(""), 40);
     if name.is_empty() {
         return SpaceReply::error(400, "Bad Request", "name_required", "表示名がありません");
     }
-    let member = if let Some(existing) = room.member_by_link_account(&account).cloned() {
-        if existing.name != name {
-            if let Some(m) = room.members.get_mut(&existing.token) {
-                m.name = name.clone();
-            }
-        }
+    let member = if let Some(mut existing) = room.member_by_link_account(&account).cloned() {
+        // 同じアカウントの再入室は同じ memberId/identity を引き継ぎつつメンバートークンを
+        // ローテーションする。旧タブの後片付け `/leave` が新しい接続の席を消さないため。
+        let new_token = random_hex::<24>();
+        room.members.remove(&existing.token);
+        existing.token = new_token.clone();
+        existing.name = name;
+        room.members.insert(new_token, existing.clone());
         existing
     } else {
         let listeners = room.listener_accounts();
@@ -1635,6 +1661,38 @@ fn step_down_from_speaker(service: &SpaceService, id: &str, body: &[u8], now: u6
     SpaceReply::json(200, "OK", json!({ "ok": true, "role": "listener" }))
 }
 
+fn leave_member(service: &SpaceService, id: &str, body: &[u8], now: u64) -> SpaceReply {
+    let req = match parse_body(body) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let mut rooms = match service.rooms.lock() {
+        Ok(g) => g,
+        Err(_) => {
+            return SpaceReply::error(500, "Internal Server Error", "lock", "更新に失敗しました")
+        }
+    };
+    cleanup(&mut rooms, now);
+    let Some(room) = rooms.get_mut(id) else {
+        // 退出済み・期限切れの後片付けでも冪等に成功を返す。
+        return SpaceReply::json(200, "OK", json!({ "ok": true }));
+    };
+    if !room.active {
+        return SpaceReply::json(200, "OK", json!({ "ok": true }));
+    }
+    let token = req.get("memberToken").and_then(Value::as_str).unwrap_or("");
+    let Some(member) = room.member_by_token(token).cloned() else {
+        return SpaceReply::json(200, "OK", json!({ "ok": true }));
+    };
+    // 共有 URL から参加したメンバーだけを削除して席を空ける。
+    // アカウント招待のメンバーは招待の再有効化・再入室のため残す。
+    if member.via_link {
+        room.members.remove(token);
+        room.speak_requests.remove(&member.id);
+    }
+    SpaceReply::json(200, "OK", json!({ "ok": true }))
+}
+
 fn member_state(service: &SpaceService, id: &str, body: &[u8], now: u64) -> SpaceReply {
     let req = match parse_body(body) {
         Ok(v) => v,
@@ -1680,6 +1738,11 @@ fn member_state(service: &SpaceService, id: &str, body: &[u8], now: u64) -> Spac
     } else {
         None
     };
+    let link_token = if member.via_link {
+        room.link.as_ref().map(|l| l.token.clone())
+    } else {
+        None
+    };
     SpaceReply::json(
         200,
         "OK",
@@ -1692,6 +1755,7 @@ fn member_state(service: &SpaceService, id: &str, body: &[u8], now: u64) -> Spac
             "speakRequested": room.speak_requests.contains(&member.id),
             "envelopes": envelopes,
             "linkEnvelope": link_envelope,
+            "linkToken": link_token,
             "room": room.public_view(),
         }),
     )
@@ -2520,6 +2584,14 @@ mod tests {
         let (st, first) = make(1, false);
         assert_eq!(st, 200);
         let old_token = first["linkToken"].as_str().unwrap().to_string();
+        let (st, joined) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/join-link"),
+            json!({ "link": old_token, "account": "b".repeat(64), "name": "接続中" }),
+        );
+        assert_eq!(st, 200, "{joined}");
+        let member_token = joined["memberToken"].as_str().unwrap().to_string();
         let (st, same) = make(2, false);
         assert_eq!(st, 200);
         assert_eq!(same["linkToken"], old_token);
@@ -2530,11 +2602,21 @@ mod tests {
         assert_ne!(new_token, old_token);
         assert_eq!(second["regenerated"], true);
 
+        // 接続中のリンク参加者は状態ポーリングで新しい linkToken を受け取る(同じリンク鍵で継続)。
+        let (st, state) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/state"),
+            json!({ "memberToken": member_token, "knownEpoch": 1 }),
+        );
+        assert_eq!(st, 200, "{state}");
+        assert_eq!(state["linkToken"], new_token);
+
         let (st, v) = call(
             &s,
             "POST",
             &format!("/space/rooms/{id}/join-link"),
-            json!({ "link": old_token, "account": "b".repeat(64), "name": "旧" }),
+            json!({ "link": old_token, "account": "d".repeat(64), "name": "旧" }),
         );
         assert_eq!(st, 403, "{v}");
         assert_eq!(v["error"], "link_invalid");
@@ -2779,6 +2861,170 @@ mod tests {
             json!({ "memberToken": member_token }),
         );
         assert_eq!(state["role"], "listener");
+    }
+
+    #[test]
+    fn link_leave_frees_seat_and_duplicate_accounts_are_rejected() {
+        let s = service();
+        let host = "a".repeat(64);
+        let (id, host_key) = create(&s, &host);
+        let (st, link) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/share-link"),
+            json!({
+                "hostKey": host_key,
+                "epoch": 1,
+                "envelope": fake_link_envelope(&id, 1, &host, 1),
+            }),
+        );
+        assert_eq!(st, 200, "{link}");
+        let link_token = link["linkToken"].as_str().unwrap().to_string();
+        let peer = "b".repeat(64);
+        let (st, joined) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/join-link"),
+            json!({ "link": link_token, "account": peer, "name": "ゲスト" }),
+        );
+        assert_eq!(st, 200, "{joined}");
+        let member_token = joined["memberToken"].as_str().unwrap().to_string();
+        let first_id = joined["memberId"].as_str().unwrap().to_string();
+        assert_eq!(joined["viaLink"], true);
+        let (st, state) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/state"),
+            json!({ "memberToken": member_token }),
+        );
+        assert_eq!(st, 200);
+        assert_eq!(state["linkToken"], link_token);
+
+        // 同じアカウントが再度参加すると memberId/identity は同じままメンバートークンだけ回る。
+        let (st, refreshed) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/join-link"),
+            json!({ "link": link_token, "account": peer, "name": "ゲスト" }),
+        );
+        assert_eq!(st, 200, "{refreshed}");
+        assert_eq!(refreshed["memberId"], first_id);
+        let refreshed_token = refreshed["memberToken"].as_str().unwrap().to_string();
+        assert_ne!(refreshed_token, member_token);
+        let (st, _) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/state"),
+            json!({ "memberToken": member_token }),
+        );
+        assert_eq!(st, 403);
+        // 旧タブの後片付け退出が新しい接続の席を消さない(旧トークンは無効なので no-op)。
+        let (st, left) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/leave"),
+            json!({ "memberToken": member_token }),
+        );
+        assert_eq!(st, 200, "{left}");
+        let (st, state) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/state"),
+            json!({ "memberToken": refreshed_token }),
+        );
+        assert_eq!(st, 200, "{state}");
+        assert_eq!(state["linkToken"], link_token);
+
+        // 現在のトークンで退出すると席が空き、トークンは無効になる。
+        let (st, left) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/leave"),
+            json!({ "memberToken": refreshed_token }),
+        );
+        assert_eq!(st, 200, "{left}");
+        let (st, _) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/state"),
+            json!({ "memberToken": refreshed_token }),
+        );
+        assert_eq!(st, 403);
+        let (_, roster) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/roster"),
+            json!({ "hostKey": host_key }),
+        );
+        assert_eq!(roster["listenerSeatsUsed"], 0);
+
+        // 退出後の再参加は新しいメンバーになる。
+        let (st, rejoined) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/join-link"),
+            json!({ "link": link_token, "account": peer, "name": "ゲスト" }),
+        );
+        assert_eq!(st, 200, "{rejoined}");
+        assert_ne!(rejoined["memberId"], first_id);
+        let rejoined_token = rejoined["memberToken"].as_str().unwrap().to_string();
+        // 退出は冪等(退出済みトークンでも成功扱い)。
+        let (st, _) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/leave"),
+            json!({ "memberToken": refreshed_token }),
+        );
+        assert_eq!(st, 200);
+        let (st, _) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/state"),
+            json!({ "memberToken": rejoined_token }),
+        );
+        assert_eq!(st, 200);
+
+        // 共有 URL から参加済みのアカウントへアカウント招待は作れない。
+        let env = fake_envelope(&id, 1, &host, &peer, 5);
+        let (st, v) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/invites"),
+            json!({
+                "hostKey": host_key,
+                "account": peer,
+                "role": "speaker",
+                "name": "ゲスト",
+                "envelopes": [env],
+            }),
+        );
+        assert_eq!(st, 409, "{v}");
+        assert_eq!(v["error"], "member_link_exists");
+
+        // アカウント招待済みの相手は共有 URL から二重参加できない。
+        let invited = "c".repeat(64);
+        let env = fake_envelope(&id, 1, &host, &invited, 6);
+        let (st, _) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/invites"),
+            json!({
+                "hostKey": host_key,
+                "account": invited,
+                "role": "listener",
+                "name": "招待済み",
+                "envelopes": [env],
+            }),
+        );
+        assert_eq!(st, 200);
+        let (st, v) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/join-link"),
+            json!({ "link": link_token, "account": invited, "name": "招待済み" }),
+        );
+        assert_eq!(st, 409, "{v}");
+        assert_eq!(v["error"], "invite_exists");
     }
 
     #[test]

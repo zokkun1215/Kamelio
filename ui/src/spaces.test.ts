@@ -113,6 +113,16 @@ describe("spaces storage and key helpers", () => {
     expect(fragment).toContain(`k=${"b".repeat(64)}`);
   });
 
+  it("reuses a valid share-link secret on reissue and generates one when missing", async () => {
+    const spaces = await import("./spaces");
+    const existing = "a".repeat(64);
+    expect(spaces.reuseOrGenerateLinkSecret(existing)).toBe(existing);
+    const generated = spaces.reuseOrGenerateLinkSecret(undefined);
+    expect(generated).toMatch(/^[0-9a-f]{64}$/);
+    expect(generated).not.toBe(existing);
+    expect(spaces.reuseOrGenerateLinkSecret("not-hex")).toMatch(/^[0-9a-f]{64}$/);
+  });
+
   it("persists and validates hosted share-link fields", async () => {
     const storage = new MemoryStorage();
     installStorage(storage);

@@ -34,9 +34,11 @@ import {
   joinSpaceAsHost,
   joinSpaceWithInvite,
   joinSpaceWithLink,
+  leaveSpace,
   openRoomKey,
   openRoomKeyForLink,
   readHostedSpaces,
+  reuseOrGenerateLinkSecret,
   rotateSpaceKey,
   sealRoomKeyForAccount,
   sealRoomKeyForLink,
@@ -209,9 +211,11 @@ export function SpaceRoomScreen() {
   const hostAccountRef = React.useRef("");
   const lastKeyNudgeRef = React.useRef(0);
   const roleRef = React.useRef<SpaceRole>("listener");
+  const roleSwitchingRef = React.useRef(false);
   const viaLinkRef = React.useRef(false);
   const linkSecretRef = React.useRef("");
   const wsUrlRef = React.useRef("");
+  const memberTokenRef = React.useRef("");
   const chatListRef = React.useRef<HTMLDivElement | null>(null);
 
   const pushReaction = React.useCallback((reaction: SpaceReactionEvent) => {
@@ -271,9 +275,11 @@ export function SpaceRoomScreen() {
     setChatError("");
     setReactions([]);
     roleRef.current = "listener";
+    roleSwitchingRef.current = false;
     viaLinkRef.current = false;
     linkSecretRef.current = "";
     wsUrlRef.current = "";
+    memberTokenRef.current = "";
     lastKeyNudgeRef.current = 0;
     sessionRef.current = null;
 
@@ -363,7 +369,7 @@ export function SpaceRoomScreen() {
           }
           const profile = await getMyProfile().catch(() => null);
           if (!alive) return;
-          const guestName = ((profile?.name || "").trim() || `ゲスト ${shortAccount(account)}`).slice(0, 40);
+          const guestName = (profile?.name || "").trim() || `ゲスト ${shortAccount(account)}`;
           join = await joinSpaceWithLink(roomId, {
             link: linkTokenParam,
             account,
@@ -411,6 +417,7 @@ export function SpaceRoomScreen() {
       epochRef.current = join.epoch;
       keyRef.current = keyHex;
       hostAccountRef.current = join.hostAccount;
+      memberTokenRef.current = join.memberToken;
       setMemberToken(join.memberToken);
       setHostKey(nextHostKey);
       setPhase("joining");
@@ -490,6 +497,12 @@ export function SpaceRoomScreen() {
       setPhase("in-room");
     })().catch((e) => {
       if (!alive) return;
+      if (viaLinkRef.current && memberTokenRef.current) {
+        void leaveSpace(roomId, memberTokenRef.current).catch((err) =>
+          reportQuiet("space leave after join failure", err, "debug"),
+        );
+        memberTokenRef.current = "";
+      }
       if (e instanceof SpaceApiError && (e.code === "room_ended" || e.code === "room_not_found")) {
         forgetHostedSpace(roomId);
       }
@@ -502,6 +515,12 @@ export function SpaceRoomScreen() {
       keyRef.current = "";
       epochRef.current = 0;
       linkSecretRef.current = "";
+      if (viaLinkRef.current && memberTokenRef.current) {
+        void leaveSpace(roomId, memberTokenRef.current).catch((e) =>
+          reportQuiet("space leave on unmount", e, "debug"),
+        );
+      }
+      memberTokenRef.current = "";
       const s = sessionRef.current;
       sessionRef.current = null;
       if (s) void s.disconnect();
@@ -530,6 +549,8 @@ export function SpaceRoomScreen() {
       keyRef.current = "";
       epochRef.current = 0;
       linkSecretRef.current = "";
+      memberTokenRef.current = "";
+      roleSwitchingRef.current = false;
       setSpeakRequested(false);
       const s = sessionRef.current;
       sessionRef.current = null;
@@ -562,95 +583,113 @@ export function SpaceRoomScreen() {
             finish("スペースが終了しました");
             return;
           }
-          if (typeof st.speakRequested === "boolean") {
-            setSpeakRequested(st.speakRequested);
-          }
-          // 挙手の承認・却下やホスト操作で役割が変わったら、新しいトークンで接続し直す。
-          if (st.role && st.role !== roleRef.current) {
-            const nextRole = st.role;
-            setRoleSwitching(true);
-            try {
-              const refreshed = await getSpaceMemberToken(roomId, memberToken);
-              if (!alive) return;
-              const s = sessionRef.current;
-              if (!s) return;
-              await s.reconnectWithToken(
-                refreshed.wsUrl || wsUrlRef.current,
-                refreshed.livekitToken,
-                nextRole,
-              );
-              if (!alive) return;
-              roleRef.current = nextRole;
-              setRole(nextRole);
-              setSpeakRequested(false);
-              setEncryptionError("");
-              showToast(
-                nextRole === "speaker"
-                  ? "スピーカーに承認されました。「ミュート解除して発言」から話せます"
-                  : "リスナーに戻りました",
-              );
-            } catch (e) {
-              reportQuiet("space role switch", e, "warn");
-              if (alive) {
-                setEncryptionError(
-                  `役割の切り替えに失敗しました。少し待って自動で再試行します: ${friendlyError(e)}`,
+          // 役割の切り替え中(挙手の承認や自主降格)は、状態の適用を次のポーリングに回す。
+          if (!roleSwitchingRef.current) {
+            if (typeof st.speakRequested === "boolean") {
+              setSpeakRequested(st.speakRequested);
+            }
+            // ホストが共有 URL を作り直したら、リンク参加者の表示 URL も最新に追従する。
+            if (viaLinkRef.current && st.linkToken && linkSecretRef.current) {
+              const currentToken = st.linkToken;
+              const currentSecret = linkSecretRef.current;
+              setShareLink((prev) => {
+                const next = spaceJoinLink(roomId, currentToken, currentSecret);
+                return prev === next ? prev : next;
+              });
+            }
+            // 挙手の承認・却下やホスト操作で役割が変わったら、新しいトークンで接続し直す。
+            if (st.role && st.role !== roleRef.current) {
+              const nextRole = st.role;
+              roleSwitchingRef.current = true;
+              setRoleSwitching(true);
+              try {
+                const refreshed = await getSpaceMemberToken(roomId, memberToken);
+                if (!alive) return;
+                const s = sessionRef.current;
+                if (!s) return;
+                await s.reconnectWithToken(
+                  refreshed.wsUrl || wsUrlRef.current,
+                  refreshed.livekitToken,
+                  nextRole,
                 );
-              }
-            } finally {
-              if (alive) setRoleSwitching(false);
-            }
-            if (!alive) return;
-          }
-          if (st.epoch > epochRef.current) {
-            let nextKey: string | null = null;
-            if (viaLinkRef.current) {
-              if (!st.linkEnvelope) {
-                setEncryptionError("新しいルーム鍵がまだ届いていません。ホストの操作を待っています…");
-              } else {
-                try {
-                  nextKey = await openRoomKeyForLink(
-                    roomId,
-                    st.epoch,
-                    hostAccountRef.current,
-                    linkSecretRef.current,
-                    st.linkEnvelope,
-                  );
-                } catch (e) {
-                  reportQuiet("space update link key", e, "warn");
+                if (!alive) return;
+                roleRef.current = nextRole;
+                setRole(nextRole);
+                setSpeakRequested(false);
+                setEncryptionError("");
+                showToast(
+                  nextRole === "speaker"
+                    ? "スピーカーに承認されました。「ミュート解除して発言」から話せます"
+                    : "リスナーに戻りました",
+                );
+              } catch (e) {
+                reportQuiet("space role switch", e, "warn");
+                if (alive) {
                   setEncryptionError(
-                    "新しいルーム鍵を確認できませんでした。共有URLを開き直すか、ホストに再確認してください。",
+                    `役割の切り替えに失敗しました。少し待って自動で再試行します: ${friendlyError(e)}`,
                   );
                 }
+              } finally {
+                roleSwitchingRef.current = false;
+                if (alive) setRoleSwitching(false);
               }
-            } else {
-              const envs = st.envelopes ?? [];
-              if (envs.length === 0) {
-                setEncryptionError("新しいルーム鍵がまだ届いていません。ホストの操作を待っています…");
+              if (!alive) return;
+            }
+            if (st.epoch > epochRef.current) {
+              let nextKey: string | null = null;
+              if (viaLinkRef.current) {
+                if (!st.linkEnvelope) {
+                  setEncryptionError("新しいルーム鍵がまだ届いていません。ホストの操作を待っています…");
+                } else {
+                  try {
+                    nextKey = await openRoomKeyForLink(
+                      roomId,
+                      st.epoch,
+                      hostAccountRef.current,
+                      linkSecretRef.current,
+                      st.linkEnvelope,
+                    );
+                  } catch (e) {
+                    reportQuiet("space update link key", e, "warn");
+                    if (alive) {
+                      setEncryptionError(
+                        "新しいルーム鍵を確認できませんでした。共有URLを開き直すか、ホストに再確認してください。",
+                      );
+                    }
+                  }
+                }
               } else {
-                try {
-                  nextKey = await openRoomKey(
-                    roomId,
-                    st.epoch,
-                    hostAccountRef.current,
-                    envs,
-                  );
-                } catch (e) {
-                  reportQuiet("space update key", e, "warn");
-                  setEncryptionError(
-                    "新しいルーム鍵を確認できませんでした。ホストに再招待を依頼してください。",
-                  );
+                const envs = st.envelopes ?? [];
+                if (envs.length === 0) {
+                  setEncryptionError("新しいルーム鍵がまだ届いていません。ホストの操作を待っています…");
+                } else {
+                  try {
+                    nextKey = await openRoomKey(
+                      roomId,
+                      st.epoch,
+                      hostAccountRef.current,
+                      envs,
+                    );
+                  } catch (e) {
+                    reportQuiet("space update key", e, "warn");
+                    if (alive) {
+                      setEncryptionError(
+                        "新しいルーム鍵を確認できませんでした。ホストに再招待を依頼してください。",
+                      );
+                    }
+                  }
                 }
               }
-            }
-            if (nextKey) {
-              if (!alive) return;
-              if (sessionRef.current) await sessionRef.current.updateKey(nextKey);
-              if (!alive) return;
-              keyRef.current = nextKey;
-              epochRef.current = st.epoch;
-              setEpoch(st.epoch);
-              setEncryptionError("");
-              setKeyNudge(0);
+              if (nextKey) {
+                if (!alive) return;
+                if (sessionRef.current) await sessionRef.current.updateKey(nextKey);
+                if (!alive) return;
+                keyRef.current = nextKey;
+                epochRef.current = st.epoch;
+                setEpoch(st.epoch);
+                setEncryptionError("");
+                setKeyNudge(0);
+              }
             }
           }
         }
@@ -661,7 +700,7 @@ export function SpaceRoomScreen() {
             finish("ホストにより退出させられました");
             return;
           }
-          if (e.code === "room_not_found") {
+          if (e.code === "room_not_found" || e.code === "room_ended") {
             finish("スペースは終了しました");
             return;
           }
@@ -710,10 +749,8 @@ export function SpaceRoomScreen() {
       const hosted = readHostedSpaces().find(
         (r) => r.roomId === roomId && r.hostAccount === hostAcc,
       );
-      const secret =
-        !reissue && hosted?.linkSecret && /^[0-9a-f]{64}$/.test(hosted.linkSecret)
-          ? hosted.linkSecret
-          : generateRoomKeyHex();
+      // リンクを作り直してもリンク鍵は維持する(接続中のリンク参加者が次の世代も復号できる)。
+      const secret = reuseOrGenerateLinkSecret(hosted?.linkSecret);
       const envelope = await sealRoomKeyForLink(roomId, epochNow, keyHex, secret);
       const res = await createSpaceShareLink(roomId, {
         hostKey,
@@ -881,6 +918,8 @@ export function SpaceRoomScreen() {
       keyRef.current = "";
       epochRef.current = 0;
       linkSecretRef.current = "";
+      memberTokenRef.current = "";
+      roleSwitchingRef.current = false;
       const s = sessionRef.current;
       sessionRef.current = null;
       if (s) await s.disconnect();
@@ -895,9 +934,17 @@ export function SpaceRoomScreen() {
   };
 
   const leaveRoom = () => {
+    const tokenToLeave = memberTokenRef.current;
+    if (viaLinkRef.current && tokenToLeave) {
+      void leaveSpace(roomId, tokenToLeave).catch((e) =>
+        reportQuiet("space leave", e, "debug"),
+      );
+    }
+    memberTokenRef.current = "";
     keyRef.current = "";
     epochRef.current = 0;
     linkSecretRef.current = "";
+    roleSwitchingRef.current = false;
     const s = sessionRef.current;
     sessionRef.current = null;
     if (s) void s.disconnect();
@@ -998,9 +1045,10 @@ export function SpaceRoomScreen() {
   };
 
   const stepDownAsSpeaker = async () => {
-    if (!memberToken || roleSwitching) return;
+    if (!memberToken || roleSwitching || roleSwitchingRef.current) return;
     const ok = window.confirm("リスナーに戻りますか?\nマイクはオフになり、以後は発言できなくなります。");
     if (!ok) return;
+    roleSwitchingRef.current = true;
     setRoleSwitching(true);
     try {
       const res = await stepDownFromSpeaker(roomId, memberToken);
@@ -1019,8 +1067,11 @@ export function SpaceRoomScreen() {
       setSpeakRequested(false);
       showToast("リスナーに戻りました");
     } catch (e) {
-      showToast(friendlyError(e, "リスナーに戻れませんでした"));
+      if (!(e instanceof Error && e.message === "切断されました")) {
+        showToast(friendlyError(e, "リスナーに戻れませんでした"));
+      }
     } finally {
+      roleSwitchingRef.current = false;
       setRoleSwitching(false);
     }
   };
@@ -1549,7 +1600,7 @@ export function SpaceRoomScreen() {
                           {isLocalMsg ? "(あなた)" : ""}
                         </span>
                         <span style={{ fontSize: 11, color: "var(--text-secondary)" }}>
-                          {roleLabel(p?.role ?? (isLocalMsg ? role : "listener"))} ・{" "}
+                          {roleLabel(p?.role ?? m.role ?? (isLocalMsg ? role : "listener"))} ・{" "}
                           {messageTime(Math.floor(m.at / 1000))}
                         </span>
                       </div>
@@ -1581,7 +1632,7 @@ export function SpaceRoomScreen() {
                 aria-label={`リアクション ${emoji} を送る`}
                 title={`${emoji} を送る`}
                 onClick={() => void sendReaction(emoji)}
-                style={reactionButtonStyle}
+                style={{ ...reactionButtonStyle, opacity: canReaction ? 1 : 0.45 }}
               >
                 {emoji}
               </button>

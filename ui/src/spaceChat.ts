@@ -15,9 +15,13 @@ export const SPACE_CHAT_HISTORY_LIMIT = 200;
 /** スペース内で送れるリアクション(受信側もこの一覧だけを受け付ける)。 */
 export const SPACE_REACTIONS = ["❤️", "👏", "😂", "🎉", "🔥"] as const;
 
+export type SpaceChatRole = "host" | "speaker" | "listener";
+
 export interface SpaceChatMessage {
   id: string;
   from: string;
+  /** 受信時点の送信者の役割(退出後もメッセージ表示に使う)。 */
+  role: SpaceChatRole;
   body: string;
   at: number;
 }
@@ -97,4 +101,34 @@ export function parseSpaceControlMessage(raw: string): SpaceHostControl | null {
 
 export function encodeSpaceControlMessage(message: SpaceHostControl): string {
   return JSON.stringify(message);
+}
+
+/**
+ * データストリームの封筒を上限付きで読む。SDK の readAll は無圧縮ストリームを
+ * 無制限に連結するため、ASCII の封筒だけを maxBytes まで保持し、超過・非 ASCII は
+ * 中身を捨てて最後まで読み切る(読まずに放置すると SDK 側のキューに溜まり続ける)。
+ */
+export async function readBoundedSealedEnvelope(
+  reader: AsyncIterable<string>,
+  maxBytes: number,
+): Promise<string | null> {
+  let out = "";
+  let invalid = false;
+  for await (const chunk of reader) {
+    if (invalid) continue;
+    if (chunk.length > maxBytes - out.length) {
+      invalid = true;
+      out = "";
+      continue;
+    }
+    for (let i = 0; i < chunk.length; i++) {
+      if (chunk.charCodeAt(i) > 0x7f) {
+        invalid = true;
+        out = "";
+        break;
+      }
+    }
+    if (!invalid) out += chunk;
+  }
+  return invalid ? null : out;
 }
