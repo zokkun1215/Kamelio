@@ -9,6 +9,7 @@ import { Icon } from "./Icon";
 import { useUiStore } from "../store";
 import { notifyNetworkRestored, pollMessages, runtime } from "../backend";
 import { reportQuiet } from "../format";
+import { isEditableEventTarget, shouldOpenCompose } from "../composeShortcut";
 
 // DESIGN.md §5/§8: 3カラムレイアウトとレスポンシブ分岐
 // Desktop XL(>=1400): 全表示 / Desktop(1005-1399): 縮小ナビ + 右カラム
@@ -37,6 +38,7 @@ export function AppLayout() {
   const showRight = width >= 1005;
   const composeOpen = useUiStore((s) => s.composeOpen);
   const setComposeOpen = useUiStore((s) => s.setComposeOpen);
+  const openCompose = useUiStore((s) => s.openCompose);
   const toast = useUiStore((s) => s.toast);
   const showToast = useUiStore((s) => s.showToast);
   const refreshMe = useUiStore((s) => s.refreshMe);
@@ -67,6 +69,23 @@ export function AppLayout() {
   React.useEffect(() => {
     void refreshMe();
   }, [refreshMe]);
+
+  // X と同じく、入力欄の外で n キーを押すと新規投稿を開く(返信・引用は開かない)。
+  React.useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const targetEditable =
+        isEditableEventTarget(e.target) || isEditableEventTarget(document.activeElement);
+      const modalOpen =
+        document.querySelector(
+          '[role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"]',
+        ) !== null;
+      if (!shouldOpenCompose(e, { targetEditable, composeOpen, modalOpen })) return;
+      e.preventDefault();
+      openCompose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [composeOpen, openCompose]);
 
   // DM・グループの単一直列ポーラー。重複実行を防ぎつつ、会話中は 8 秒・それ以外は 15 秒間隔で巡回する。
   // 新着があれば dmVersion / notificationsVersion を進めて開いている画面に再読込を促す。
