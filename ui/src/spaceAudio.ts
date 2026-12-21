@@ -22,6 +22,11 @@ import {
 import E2EEWorker from "livekit-client/e2ee-worker?worker";
 import { roomKeyBytes, type SpaceRole } from "./spaces";
 import {
+  SpaceNoiseSuppressor,
+  readSpaceNoiseMode,
+  type SpaceNoiseMode,
+} from "./spaceNoise";
+import {
   SPACE_CHAT_TOPIC,
   SPACE_CONTROL_TOPIC,
   SPACE_REACTION_TOPIC,
@@ -129,6 +134,8 @@ export interface SpaceAudioCallbacks {
   onReaction: (reaction: SpaceReactionEvent) => void;
   /** ホストからミュート指示を受けてマイクを切った。 */
   onHostMuted: () => void;
+  /** 強めの追加ノイズ抑制を開始できず、ブラウザ標準の抑制で継続する。 */
+  onNoiseFallback?: () => void;
 }
 
 function connectionUiState(state: ConnectionState): SpaceConnectionUiState {
@@ -195,6 +202,10 @@ export class SpaceAudioSession {
   private readonly seenStreams = new Set<string>();
   /** 現在世代のルーム鍵から導出したデータ用 AES-GCM 鍵(用途別)。 */
   private dataKeys: { keyHex: string; keys: Map<string, CryptoKey> } | null = null;
+  /** ノイズキャンセル設定(端末ローカル)。 */
+  private noiseMode: SpaceNoiseMode;
+  /** 現在公開中のマイクトラックを作ったときのノイズ設定(未作成なら null)。 */
+  private appliedMicMode: SpaceNoiseMode | null = null;
 
   constructor(opts: {
     roomId: string;
@@ -203,6 +214,7 @@ export class SpaceAudioSession {
     name: string;
     account?: string;
     avatar?: string;
+    noiseMode?: SpaceNoiseMode;
     callbacks: SpaceAudioCallbacks;
   }) {
     this.callbacks = opts.callbacks;
@@ -212,6 +224,7 @@ export class SpaceAudioSession {
     this.localName = opts.name;
     this.localAccount = opts.account ?? "";
     this.localAvatar = opts.avatar ?? "";
+    this.noiseMode = opts.noiseMode ?? readSpaceNoiseMode();
   }
 
   private dataAad(usage: string): Uint8Array<ArrayBuffer> {
@@ -381,6 +394,7 @@ export class SpaceAudioSession {
             role: meta.role,
             body,
             at: Date.now(),
+            name: sender?.name?.trim().slice(0, 80) || participant.identity,
             account: meta.account,
             avatar: meta.avatar,
           });
@@ -712,6 +726,7 @@ export class SpaceAudioSession {
       role: this.localRole,
       body: normalized.text,
       at: Date.now(),
+      name: this.localName,
       account: this.localAccount,
       avatar: this.localAvatar,
     });
@@ -770,6 +785,58 @@ export class SpaceAudioSession {
     }
   }
 
+  /** 現在の設定のマイク取得オプション。voiceIsolation は標準では明示的に切る。 */
+  private captureOptions() {
+    const mode = this.noiseMode;
+    return {
+      echoCancellation: true,
+      autoGainControl: true,
+      noiseSuppression: mode !== "off",
+      voiceIsolation: mode === "strong",
+    };
+  }
+
+  /** 既存のマイクトラックを停止・非公開にする(設定変更時の作り直しに使う)。 */
+  private async discardMicrophone(room: Room): Promise<void> {
+    const pub = room.localParticipant.getTrackPublication(Track.Source.Microphone);
+    const track = pub?.audioTrack;
+    this.appliedMicMode = null;
+    if (!track) return;
+    try {
+      await room.localParticipant.unpublishTrack(track, true);
+    } catch {
+      try {
+        track.stop();
+      } catch {
+        // 既に停止済みなら無視する。
+      }
+    }
+  }
+
+  /** マイクを取得・公開する。強めでは公開直後に端末内の追加抑制を接続する。 */
+  private async createAndEnableMicrophone(room: Room): Promise<void> {
+    const mode = this.noiseMode;
+    try {
+      await room.localParticipant.setMicrophoneEnabled(true, this.captureOptions());
+      this.appliedMicMode = mode;
+    } catch (e) {
+      this.appliedMicMode = null;
+      throw e;
+    }
+    if (mode === "strong" && this.isActive(room)) {
+      const track = room.localParticipant.getTrackPublication(Track.Source.Microphone)?.audioTrack;
+      if (track) {
+        try {
+          await track.setProcessor(new SpaceNoiseSuppressor());
+        } catch {
+          // AudioWorklet が使えない等。ブラウザ標準の抑制で継続する。
+          this.callbacks.onNoiseFallback?.();
+        }
+      }
+    }
+    if (this.isActive(room)) this.emitParticipants();
+  }
+
   /** 話者・ホストのみ: マイクのオン/オフ。E2EE が有効でなければマイクを公開しない。 */
   async setMicrophoneEnabled(enabled: boolean): Promise<void> {
     const room = this.room;
@@ -777,12 +844,42 @@ export class SpaceAudioSession {
     if (enabled && !room.isE2EEEnabled) {
       throw new Error("E2EE が有効になるまでマイクを使用できません");
     }
-    await room.localParticipant.setMicrophoneEnabled(enabled, {
-      echoCancellation: true,
-      noiseSuppression: true,
-      autoGainControl: true,
-    });
-    if (this.isActive(room)) this.emitParticipants();
+    if (!enabled) {
+      await room.localParticipant.setMicrophoneEnabled(false);
+      if (this.isActive(room)) this.emitParticipants();
+      return;
+    }
+    const existing = room.localParticipant.getTrackPublication(Track.Source.Microphone)?.audioTrack;
+    if (existing && this.appliedMicMode === this.noiseMode) {
+      // 同じ設定のトラックを再開する(プロセッサと制約はそのまま)。
+      await room.localParticipant.setMicrophoneEnabled(true, this.captureOptions());
+      if (this.isActive(room)) this.emitParticipants();
+      return;
+    }
+    if (existing) await this.discardMicrophone(room);
+    await this.createAndEnableMicrophone(room);
+  }
+
+  /**
+   * ノイズキャンセル設定を切り替える。マイク公開中なら新しい設定でトラックを作り直す。
+   * ミュート中・未作成なら次のマイクオン時に新しい設定が使われる。
+   */
+  async setNoiseMode(mode: SpaceNoiseMode): Promise<void> {
+    if (mode === this.noiseMode) return;
+    const previous = this.noiseMode;
+    this.noiseMode = mode;
+    const room = this.room;
+    if (!room) return;
+    const pub = room.localParticipant.getTrackPublication(Track.Source.Microphone);
+    const track = pub?.audioTrack;
+    if (!track || pub?.isMuted) return;
+    try {
+      await this.discardMicrophone(room);
+      await this.createAndEnableMicrophone(room);
+    } catch (e) {
+      this.noiseMode = previous;
+      throw e;
+    }
   }
 
   /** ブラウザの自動再生制限を解除する(利用者操作の中で呼ぶ)。 */

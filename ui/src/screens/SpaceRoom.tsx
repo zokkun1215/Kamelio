@@ -67,6 +67,16 @@ import {
   type SpaceAudioParticipant,
   type SpaceConnectionUiState,
 } from "../spaceAudio";
+import {
+  forgetSpaceChatHistory,
+  readSpaceChatHistory,
+  writeSpaceChatHistory,
+} from "../spaceChatHistory";
+import {
+  readSpaceNoiseMode,
+  writeSpaceNoiseMode,
+  type SpaceNoiseMode,
+} from "../spaceNoise";
 
 type Phase = "loading" | "prejoin" | "joining" | "in-room" | "ended" | "error";
 
@@ -215,6 +225,8 @@ export function SpaceRoomScreen() {
   const [encryptionError, setEncryptionError] = React.useState("");
   const [keyNudge, setKeyNudge] = React.useState(0);
   const [micBusy, setMicBusy] = React.useState(false);
+  const [noiseMode, setNoiseMode] = React.useState<SpaceNoiseMode>(() => readSpaceNoiseMode());
+  const [noiseBusy, setNoiseBusy] = React.useState(false);
   const [roster, setRoster] = React.useState<SpaceRosterResponse | null>(null);
   const [contacts, setContacts] = React.useState<ContactInfo[]>([]);
   const [inviteOpen, setInviteOpen] = React.useState(false);
@@ -237,6 +249,7 @@ export function SpaceRoomScreen() {
   const [speakBusy, setSpeakBusy] = React.useState(false);
   const [roleSwitching, setRoleSwitching] = React.useState(false);
   const [chatMessages, setChatMessages] = React.useState<SpaceChatMessage[]>([]);
+  const [myAccount, setMyAccount] = React.useState("");
   const [chatDraft, setChatDraft] = React.useState("");
   const [chatSending, setChatSending] = React.useState(false);
   const [chatError, setChatError] = React.useState("");
@@ -256,6 +269,8 @@ export function SpaceRoomScreen() {
   const wsUrlRef = React.useRef("");
   const memberTokenRef = React.useRef("");
   const chatListRef = React.useRef<HTMLDivElement | null>(null);
+  const chatMessagesRef = React.useRef<SpaceChatMessage[]>([]);
+  const myAccountRef = React.useRef("");
   /** 入室のたびに進める世代。古い非同期処理の結果を新しいルームへ持ち込まない。 */
   const roomGenRef = React.useRef(0);
   /** 退出処理の多重実行を防ぐ。 */
@@ -272,6 +287,29 @@ export function SpaceRoomScreen() {
       { ...reaction, key, expiresAt: Date.now() + 3600 },
     ]);
   }, []);
+
+  /** チャットを 1 件足し、同じタブの履歴にも残す(退出・再入室時の表示用)。 */
+  const appendChatMessage = React.useCallback(
+    (message: SpaceChatMessage) => {
+      const key = `${message.from}:${message.id}`;
+      const prev = chatMessagesRef.current;
+      if (prev.some((m) => `${m.from}:${m.id}` === key)) return;
+      const next = [...prev, message].slice(-SPACE_CHAT_HISTORY_LIMIT);
+      chatMessagesRef.current = next;
+      setChatMessages(next);
+      const account = myAccountRef.current;
+      if (account) writeSpaceChatHistory(account, roomId, next);
+    },
+    [roomId],
+  );
+
+  /** ルーム終了・退出させられたときに、そのタブの履歴を消す。 */
+  const clearChatHistory = React.useCallback(() => {
+    const account = myAccountRef.current;
+    if (account) forgetSpaceChatHistory(account, roomId);
+    chatMessagesRef.current = [];
+    setChatMessages([]);
+  }, [roomId]);
 
   // リアクションは数秒で自動的に消す。
   React.useEffect(() => {
@@ -326,7 +364,10 @@ export function SpaceRoomScreen() {
     setShareLinkBusy(false);
     setSpeakRequested(false);
     setRoleSwitching(false);
+    chatMessagesRef.current = [];
     setChatMessages([]);
+    myAccountRef.current = "";
+    setMyAccount("");
     setChatDraft("");
     setChatSending(false);
     setChatError("");
@@ -367,6 +408,7 @@ export function SpaceRoomScreen() {
       const account = await getAccountId();
       if (!alive) return;
       if (!account) throw new Error("アカウントを読み込めませんでした。ログインし直してください");
+      myAccountRef.current = account;
       const profile = await getMyProfile().catch(() => null);
       if (!alive) return;
       const myAvatar =
@@ -483,6 +525,14 @@ export function SpaceRoomScreen() {
         ? readHostedSpaces().find((r) => r.roomId === roomId)?.hostKey ?? null
         : null;
 
+      setMyAccount(account);
+      // 同じタブで前に見ていた履歴を、参加に成功した(まだ開いている)ルームでのみ戻す。
+      const restored = readSpaceChatHistory(account, roomId);
+      if (restored.length > 0) {
+        chatMessagesRef.current = restored;
+        setChatMessages(restored);
+      }
+
       setRoom(join.room);
       roleRef.current = join.role;
       viaLinkRef.current = joinedViaLink || join.viaLink === true;
@@ -509,6 +559,7 @@ export function SpaceRoomScreen() {
         name: join.name,
         account,
         avatar: join.avatar || myAvatar,
+        noiseMode: readSpaceNoiseMode(),
         callbacks: {
           onParticipants: (list) => {
             if (alive) setParticipants(list);
@@ -535,18 +586,16 @@ export function SpaceRoomScreen() {
             }
           },
           onChat: (message) => {
-            if (!alive) return;
-            setChatMessages((prev) => {
-              const key = `${message.from}:${message.id}`;
-              if (prev.some((m) => `${m.from}:${m.id}` === key)) return prev;
-              return [...prev, message].slice(-SPACE_CHAT_HISTORY_LIMIT);
-            });
+            if (alive) appendChatMessage(message);
           },
           onReaction: (reaction) => {
             if (alive) pushReaction(reaction);
           },
           onHostMuted: () => {
             if (alive) showToast("ホストによりマイクがミュートされました");
+          },
+          onNoiseFallback: () => {
+            if (alive) showToast("強めのノイズキャンセルを開始できませんでした。標準の抑制で続けます");
           },
         },
       });
@@ -593,6 +642,9 @@ export function SpaceRoomScreen() {
       if (!alive) return;
       if (e instanceof SpaceApiError && (e.code === "room_ended" || e.code === "room_not_found")) {
         forgetHostedSpace(roomId);
+        clearChatHistory();
+      } else if (e instanceof SpaceApiError && (e.code === "link_banned" || e.code === "invite_invalid")) {
+        clearChatHistory();
       }
       setErrorMsg(friendlyError(e, "スペースに参加できませんでした"));
       setPhase("error");
@@ -621,7 +673,7 @@ export function SpaceRoomScreen() {
       sessionRef.current = null;
       if (s) void s.disconnect();
     };
-  }, [roomId, inviteToken, linkTokenParam, linkSecretParam, pushReaction, showToast]);
+  }, [roomId, inviteToken, linkTokenParam, linkSecretParam, pushReaction, showToast, appendChatMessage, clearChatHistory]);
 
   const refreshRoster = React.useCallback(async (expectedGen?: number) => {
     if (!hostKey) return;
@@ -706,6 +758,7 @@ export function SpaceRoomScreen() {
       memberTokenRef.current = "";
       roleSwitchingRef.current = false;
       setSpeakRequested(false);
+      clearChatHistory();
       const s = sessionRef.current;
       sessionRef.current = null;
       if (s) void s.disconnect();
@@ -975,7 +1028,7 @@ export function SpaceRoomScreen() {
       alive = false;
       if (timer !== undefined) window.clearTimeout(timer);
     };
-  }, [phase, roomId, memberToken, role, hostKey, keyNudge, showToast, issueShareLink]);
+  }, [phase, roomId, memberToken, role, hostKey, keyNudge, showToast, issueShareLink, clearChatHistory]);
 
   // ホストの招待候補(連絡先)。
   React.useEffect(() => {
@@ -1203,6 +1256,7 @@ export function SpaceRoomScreen() {
       if (roomGenRef.current !== gen) return;
       // 終了したルームのハンドラ(招待・再発行・トースト等)を以後動かさない。
       roomGenRef.current += 1;
+      clearChatHistory();
       setActionBusy(null);
       keyRef.current = "";
       epochRef.current = 0;
@@ -1254,6 +1308,7 @@ export function SpaceRoomScreen() {
         .then(() => {
           forgetHostedSpace(roomId);
           if (roomGenRef.current !== gen) return;
+          clearChatHistory();
           showToast("スペースを終了しました");
           finishLeaving(tokenToLeave);
         })
@@ -1270,7 +1325,7 @@ export function SpaceRoomScreen() {
 
   const toggleMic = async () => {
     const session = sessionRef.current;
-    if (!session || micBusy) return;
+    if (!session || micBusy || noiseBusy) return;
     const gen = roomGenRef.current;
     setMicBusy(true);
     try {
@@ -1281,6 +1336,24 @@ export function SpaceRoomScreen() {
       }
     } finally {
       if (roomGenRef.current === gen) setMicBusy(false);
+    }
+  };
+
+  const changeNoiseMode = async (next: SpaceNoiseMode) => {
+    if (next === noiseMode || noiseBusy || micBusy) return;
+    const gen = roomGenRef.current;
+    const session = sessionRef.current;
+    setNoiseBusy(true);
+    try {
+      if (session) await session.setNoiseMode(next);
+      writeSpaceNoiseMode(next);
+      if (roomGenRef.current === gen) setNoiseMode(next);
+    } catch (e) {
+      if (roomGenRef.current === gen) {
+        showToast(friendlyError(e, "ノイズキャンセルを切り替えられませんでした"));
+      }
+    } finally {
+      if (roomGenRef.current === gen) setNoiseBusy(false);
     }
   };
 
@@ -1933,7 +2006,7 @@ export function SpaceRoomScreen() {
           <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
             <h2 style={{ margin: 0, fontSize: 16 }}>スペース内チャット</h2>
             <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
-              接続中の人にだけ届きます(履歴は残りません)
+              接続中の人にだけ届きます(このタブ内では退出後も履歴を表示)
             </span>
           </div>
           <div
@@ -1961,8 +2034,10 @@ export function SpaceRoomScreen() {
             ) : (
               chatMessages.map((m) => {
                 const p = participants.find((x) => x.identity === m.from);
-                const isLocalMsg = m.from === localIdentity;
-                const name = p?.name || (isLocalMsg ? displayName : "参加者") || "参加者";
+                const isLocalMsg =
+                  m.from === localIdentity ||
+                  (!!myAccount && !!m.account && m.account === myAccount);
+                const name = m.name || p?.name || (isLocalMsg ? displayName : "参加者") || "参加者";
                 const msgAccount = m.account || p?.account || "";
                 const msgAvatar = m.avatar || (p ? avatarFor(p.account, p.avatar) : avatarFor(msgAccount));
                 return (
@@ -2433,15 +2508,44 @@ export function SpaceRoomScreen() {
             <>
               <Button
                 variant={localMicOn ? "secondary" : "primary"}
-                disabled={micBusy || roleSwitching || connection !== "connected" || !e2eeEnabled || !!encryptionError}
+                disabled={micBusy || noiseBusy || roleSwitching || connection !== "connected" || !e2eeEnabled || !!encryptionError}
                 onClick={() => void toggleMic()}
               >
                 {micBusy ? "マイク準備中…" : localMicOn ? "マイクをミュート" : "ミュート解除して発言"}
               </Button>
+              <label
+                title="標準: ブラウザ標準の抑制 / 強め: 環境音をさらに抑える / オフ: ノイズ抑制なし(エコーキャンセルと自動音量調整は有効)"
+                style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: 12, color: "var(--text-secondary)" }}
+              >
+                <span>ノイズ</span>
+                <select
+                  aria-label="ノイズキャンセル"
+                  value={noiseMode}
+                  disabled={noiseBusy || micBusy || roleSwitching}
+                  onChange={(e) => {
+                    const next = e.target.value;
+                    if (next === "standard" || next === "strong" || next === "off") {
+                      void changeNoiseMode(next);
+                    }
+                  }}
+                  style={{
+                    fontSize: 12,
+                    padding: "4px 6px",
+                    background: "var(--black)",
+                    color: "var(--text-primary)",
+                    border: "1px solid var(--border)",
+                    borderRadius: "var(--radius-control)",
+                  }}
+                >
+                  <option value="standard">標準</option>
+                  <option value="strong">強め</option>
+                  <option value="off">オフ</option>
+                </select>
+              </label>
               {!isHost && (
                 <Button
                   variant="secondary"
-                  disabled={roleSwitching}
+                  disabled={roleSwitching || noiseBusy}
                   onClick={() => void stepDownAsSpeaker()}
                 >
                   {roleSwitching ? "切り替え中…" : "リスナーに戻る"}

@@ -24,6 +24,8 @@ export interface SpaceChatMessage {
   role: SpaceChatRole;
   body: string;
   at: number;
+  /** 送信時点の表示名(退出して再入室したあとの履歴表示に使う)。 */
+  name?: string;
   /** 送信者のアカウント ID とプロフィールのアバター参照(退出後もアイコン表示に使う)。 */
   account?: string;
   avatar?: string;

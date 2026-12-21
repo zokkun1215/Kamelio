@@ -176,9 +176,12 @@ await room.connect(wsUrl, livekitToken);
 ### 6. スペース内チャット・リアクション・ホスト制御
 
 - **チャット**: テキストストリーム topic `kamelio.space.chat.v1`。全ロール（リスナー含む）が送信可能。
-  1 メッセージ最大 1000 書記素かつ 8192 バイト。接続中の参加者だけに届き、**履歴は永続化しません**
+  1 メッセージ最大 1000 書記素かつ 8192 バイト。接続中の参加者だけに届き、**サーバーには履歴を保存しません**
   （後から参加した人には過去のチャットは見えません。X Spaces のライブチャットに近い揮発性）。
-  フロントは最大 200 件を保持します。
+  フロントは最大 200 件を保持する。同じタブで退出・再入室したときは、ルームがまだ開いていれば
+  自分が見ていた履歴を表示するため、アカウント+ルーム単位のスナップショットを `sessionStorage` に
+  最大 8 ルーム・1 ルーム 200 件/128KiB・13 時間で保持する（平文・タブを閉じると消える。
+  ルーム終了・退出させられたときは削除）。サーバーや他の参加者へ送ることはない。
 - **リアクション**: topic `kamelio.space.reaction.v1`、許可した絵文字だけ（`❤️ 👏 😂 🎉 🔥`）。
   受信側で数秒浮かせて消します。
 - **E2EE の強制**: 送信は `room.isE2EEEnabled` を確認し、送信結果の `encryptionType === GCM` を
@@ -365,8 +368,18 @@ Chrome / Edge（`chrome://settings/content/microphone` を許可）で `http://1
   - 自動再生制限で音声が止まった場合の「音声を有効にする」ボタン
   - 参加 URL カード: ホストは入室後に自動発行、コピー・作り直し（リンク鍵は維持し、接続中のリンク参加者も
     状態ポーリングで新しい URL に追従）。共有 URL からの参加者もコピー可
-  - スペース内チャット: 全ロール送信可、1000 書記素/8192 バイト、最大 200 件を表示、履歴は保存しない。
-    Enter で送信、Shift+Enter 改行、残り文字数・オーバー表示、送信エラー表示
+  - スペース内チャット: 全ロール送信可、1000 書記素/8192 バイト、最大 200 件を表示。
+    Enter で送信、Shift+Enter 改行、残り文字数・オーバー表示、送信エラー表示。
+    同じタブで退出・再入室し、ルームがまだ開いていれば、そのタブで前に見ていた履歴を復元する
+    (アカウント+ルームで分離、平文、タブを閉じる・ルーム終了・退出させられたときに消える)
+  - ノイズキャンセル(話者・ホストのマイク操作横): 「標準 / 強め / オフ」を端末ローカルに保存。
+    標準はブラウザの `noiseSuppression`(+エコーキャンセル・自動ゲイン)、強めはブラウザの
+    ノイズ抑制(対応ブラウザでは `voiceIsolation`)に加えて AudioWorklet でハイパス(約100Hz)・
+    緩いローパス(約9kHz)・環境音を学習するヒステリシス付きゲート(無音時約-20dB、発話時素通し)を
+    端末内で適用。オフはノイズ抑制なし(エコーキャンセル・自動ゲインは有効のまま)。処理は
+    E2EE 暗号化の前に端末で行い、SFU・ノードには処理前後の差分は見えない。AudioWorklet が
+    使えない・失敗した場合は標準の抑制にフォールバックする。設定を変えると公開中のマイクは
+    新しい設定で作り直される(ミュート中なら次回マイクオン時から反映)。
   - リアクション: `❤️ 👏 😂 🎉 🔥` を E2EE データストリームで送り、右下に短く浮かせて表示
   - ホスト: 招待フォーム（連絡先から選択 or アカウント ID 手入力、役割、表示名）、
     発行済み招待の再コピー・取消、挙手の承認/却下、スピーカーのミュート指示・リスナー降格、
@@ -384,7 +397,8 @@ Chrome / Edge（`chrome://settings/content/microphone` を許可）で `http://1
   - 退出: 共有 URL からの参加者は `/leave` でメンバー登録を削除して席を空ける
     （画面のアンマウント時も best-effort。アカウント招待の参加者は登録を残す）
 - ロック・アカウント切り替え・タブ終了でルーム画面がアンマウントされると `room.dispose()` と
-  Worker 終了、鍵・チャット表示・リアクション・リンク鍵の破棄が走ります。
+  Worker 終了、鍵・リアクション・リンク鍵の破棄が走ります。同じタブのチャット履歴
+  (`sessionStorage`)は退出・画面移動では残し、タブ終了・ルーム終了・退出させられたときに消えます。
 
 ## セキュリティ上の前提と限界
 
@@ -450,9 +464,11 @@ Chrome / Edge（`chrome://settings/content/microphone` を許可）で `http://1
 - **iOS の制約**: 画面ロック・バックグラウンドで音声が止まる場合がある（バックグラウンド再生は MVP 外）。
 - **フォロー限定**: 現在は「アカウント指定の招待」と「共有 URL」のみ実装。フォロワー全員への一括配布や
   フォロー関係のサーバー検証はまだ無い（アカウント ID を知っていれば招待できる）。
-- **チャットの履歴・通知**: スペース内チャットは接続中の参加者へライブ配信するだけで、履歴の保存・
-  後から参加した人への表示・メンション・添付・既読・通知は無い。全ロールが送信できるため、
-  荒らし対策はミュートではなく退出（鍵ローテーション）で行う。
+- **チャットの履歴・通知**: サーバーへの履歴保存はせず、接続中の参加者へのライブ配信と、
+  同じタブ内の `sessionStorage` スナップショット(平文・アカウント+ルーム単位・有界)だけ。
+  別タブ・別端末・後から参加した人には過去チャットは見えず、メンション・添付・既読・通知は無い。
+  同じ端末のブラウザではタブが開いている間だけ履歴が平文で残る点に注意(共有端末ではタブを閉じること)。
+  全ロールが送信できるため、荒らし対策はミュートではなく退出（鍵ローテーション）で行う。
 - **鍵ラップのアルゴリズム差**: 鍵ラップは kamelio の X25519 + ML-KEM-1024 + Camellia-256/GCM。
   メディアフレームの E2EE は LiveKit の Insertable Streams 実装（WebCrypto AES-GCM / SFrame）であり、
   カーネル(管理)鍵はハイブリッド KEM で配っているが、フレーム暗号自体は LiveKit の方式に従う。
@@ -487,8 +503,11 @@ Chrome / Edge（`chrome://settings/content/microphone` を許可）で `http://1
 | [ui/src-tauri/src/engine/spaces.rs](../ui/src-tauri/src/engine/spaces.rs) | `space_seal_room_key` / `space_open_room_key`、`space_seal_room_key_for_link` / `space_open_room_key_for_link` |
 | [ui/src-tauri/src/lib.rs](../ui/src-tauri/src/lib.rs) / [ui/src-web/src/lib.rs](../ui/src-web/src/lib.rs) | エンジンコマンド登録（デスクトップ・WASM 共通） |
 | [ui/src/spaces.ts](../ui/src/spaces.ts) | Space API クライアント、ルーム鍵・共有 URL ユーティリティ、ホスト記録 |
-| [ui/src/spaceAudio.ts](../ui/src/spaceAudio.ts) | LiveKit E2EE 音声・データストリームセッション（ExternalE2EEKeyProvider + Worker、トークン再接続） |
+| [ui/src/spaceAudio.ts](../ui/src/spaceAudio.ts) | LiveKit E2EE 音声・データストリームセッション（ExternalE2EEKeyProvider + Worker、トークン再接続、ノイズ設定適用） |
 | [ui/src/spaceChat.ts](../ui/src/spaceChat.ts) | スペース内チャット・リアクション・ホスト制御のペイロード検証 |
+| [ui/src/spaceChatHistory.ts](../ui/src/spaceChatHistory.ts) | 同じタブ内のチャット履歴スナップショット(sessionStorage・検証・容量上限) |
+| [ui/src/spaceNoise.ts](../ui/src/spaceNoise.ts) | ノイズキャンセル設定の保存と AudioWorklet プロセッサ |
+| [ui/src/spaceNoiseWorklet.js](../ui/src/spaceNoiseWorklet.js) | 強めのノイズキャンセル用 AudioWorklet(ハイパス・低減・適応ゲート) |
 | [ui/src/screens/Spaces.tsx](../ui/src/screens/Spaces.tsx) | スペースロビー |
 | [ui/src/screens/SpaceRoom.tsx](../ui/src/screens/SpaceRoom.tsx) | ルーム画面（参加 URL・チャット・挙手・役割変更・ホスト操作・状態ポーリング） |
 | [ui/src/components/Icon.tsx](../ui/src/components/Icon.tsx) / [Sidebar.tsx](../ui/src/components/Sidebar.tsx) / [AppLayout.tsx](../ui/src/components/AppLayout.tsx) | スペースアイコンと Web 限定ナビ |

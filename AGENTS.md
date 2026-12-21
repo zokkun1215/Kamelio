@@ -2123,3 +2123,41 @@ release.mjs の公開確認が失敗する場合は、ファイルのアップ�
   (RUSTSEC-2026-0649/0650/0659。片方だけ更新しないこと)
 - zbus/zvariant 系の unmaintained 警告は tauri-plugin-single-instance の推移的依存
   (Linux の D-Bus 経由のみで Windows/Android には入らない)。修正版なしのため受容
+
+## 音声スペースのタブ内チャット履歴とノイズキャンセル(2026-12-21)
+
+- **タブ内チャット履歴** (`ui/src/spaceChatHistory.ts`): 同じ端末・同じタブでスペースを
+  退出して再入室したとき、ルームがまだ開いていれば自分が見ていたチャットを表示する。
+  `sessionStorage` にアカウント+ルーム単位で保存し、最大 8 ルーム・1 ルーム 200 件/128KiB・
+  13 時間(TTL)。サーバーや他の参加者には送らず、ルーム鍵は保存しない。
+  - 本文は平文でタブを閉じると消える。ロック/アカウント切り替えでは消さないが、アカウントで
+    分離している。終了・キック・招待失効(room_ended/room_not_found/link_banned/invite_invalid)
+    やポーリングでの終了・member_invalid では `forgetSpaceChatHistory` で削除する。
+  - 読み込み時も保存領域を信頼せず、role/body/id/from/at/name/account/avatar の形式を再検証し、
+    `(from,id)` で重複排除、古いものから容量超過を切る。sessionStorage 書き込み失敗時は
+    モジュール内メモリにフォールバックする(同じタブの SPA 移動では残る)。
+  - `SpaceRoom` は参加 API 成功(ルームが開いている)後に履歴を読み込み、チャット追加のたびに
+    書き直す。退出・画面移動では残し、ホスト終了・退出させられた場合は削除する。
+    `SpaceChatMessage.name` を送信時点で記録し、自分の発言は identity ではなくアカウントでも判定する
+    (共有 URL 退出→再入室で member identity が変わるため)。
+- **ノイズキャンセル** (`ui/src/spaceNoise.ts`, `ui/src/spaceNoiseWorklet.js`, `spaceAudio.ts`):
+  話者/ホストのマイク操作横に「標準 / 強め / オフ」の選択を置き、端末ローカルの
+  `localStorage`(`kamelio.spaces.noiseMode.v1`) に保存する。
+  - 標準: `echoCancellation: true, autoGainControl: true, noiseSuppression: true, voiceIsolation: false`
+    (LiveKit の audioDefaults が voiceIsolation: true を足すため明示的に false にする)。
+  - 強め: 上に加えて `voiceIsolation: true` と、公開直後の `LocalAudioTrack.setProcessor` で
+    `SpaceNoiseSuppressor`(AudioWorklet: 約100Hz ハイパス、約9kHz ローパス、最初の 0.35 秒で
+    環境音の下限を推定してヒステリシス付きゲートを 4ms/120ms で開閉、無音時約 -20dB)を適用。
+    AudioWorklet 初期化失敗時は `onNoiseFallback` で通知し、ブラウザ標準の抑制で継続する。
+  - オフ: `noiseSuppression: false, voiceIsolation: false`(エコーキャンセル・自動ゲインは有効)。
+  - 公開中に設定を変えると、既存マイクトラックを `unpublishTrack(track, true)` で破棄し新しい設定で
+    作り直す(ミュート中は次回マイクオン時に `appliedMicMode` 不一致で作り直す)。
+    LiveKit の `setProcessor` はトラック生成時に audioContext が必要で、AudioCaptureOptions の
+    `processor` 経由は createLocalTracks が audioContext 未設定のまま init しようとするため使わない。
+  - **CSP 注意**: ノードの静的配信は `script-src 'self'` なので Blob URL の `AudioWorklet.addModule`
+    は遮断される。Worklet は Vite の `?url&no-inline` で同一オリジンのハッシュ付きアセットとして
+    出力し、`new URL(..., import.meta.url)` で読み込む。ビルドで `dist-web/assets/spaceNoiseWorklet-*.js`
+    が出ることを確認済み(`stamp-sw.mjs` のアセット一覧・SW キャッシュ対象にも入る)。
+  - テスト: `ui/src/spaceNoise.test.ts` が設定の検証・フォールバックと、Worklet の構文/適応ゲート
+    (定常音の減衰・発話相当のバースト通過)を検証する。`ui/src/spaceChatHistory.test.ts` が
+    履歴の分離・検証・容量・TTL・メモリフォールバックを検証する。
