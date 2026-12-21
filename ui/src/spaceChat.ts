@@ -24,6 +24,9 @@ export interface SpaceChatMessage {
   role: SpaceChatRole;
   body: string;
   at: number;
+  /** 送信者のアカウント ID とプロフィールのアバター参照(退出後もアイコン表示に使う)。 */
+  account?: string;
+  avatar?: string;
 }
 
 export interface SpaceReactionEvent {

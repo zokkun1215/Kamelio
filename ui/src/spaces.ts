@@ -75,6 +75,7 @@ export interface SpaceJoinResponse {
   memberToken: string;
   role: SpaceRole;
   name: string;
+  avatar?: string;
   epoch: number;
   envelopes: SpaceKeyEnvelope[];
   linkEnvelope?: SpaceLinkEnvelope | null;
@@ -88,6 +89,7 @@ export interface SpaceStateResponse {
   epoch: number;
   role?: SpaceRole;
   name?: string;
+  avatar?: string;
   speakRequested?: boolean;
   envelopes?: SpaceKeyEnvelope[];
   linkEnvelope?: SpaceLinkEnvelope | null;
@@ -111,6 +113,7 @@ export interface SpaceMemberInfo {
   account: string;
   role: SpaceRole;
   name: string;
+  avatar?: string;
   /** 共有 URL から参加したメンバー。ルーム鍵は端末宛てラップではなく
    *  リンク用ラップで受け取るため、ローテーションの端末宛て配布対象から外す。 */
   viaLink?: boolean;
@@ -122,6 +125,7 @@ export interface SpaceSpeakRequest {
   identity: string;
   account: string;
   name: string;
+  avatar?: string;
   viaLink?: boolean;
   joinedAt: number;
 }
@@ -249,12 +253,24 @@ export async function joinSpaceWithInvite(
   roomId: string,
   invite: string,
   account: string,
+  avatar?: string,
 ): Promise<SpaceJoinResponse> {
-  return spaceRequest(`/space/rooms/${encodeURIComponent(roomId)}/join`, { invite, account });
+  return spaceRequest(`/space/rooms/${encodeURIComponent(roomId)}/join`, {
+    invite,
+    account,
+    ...(avatar !== undefined ? { avatar } : {}),
+  });
 }
 
-export async function joinSpaceAsHost(roomId: string, hostKey: string): Promise<SpaceJoinResponse> {
-  return spaceRequest(`/space/rooms/${encodeURIComponent(roomId)}/join-host`, { hostKey });
+export async function joinSpaceAsHost(
+  roomId: string,
+  hostKey: string,
+  avatar?: string,
+): Promise<SpaceJoinResponse> {
+  return spaceRequest(`/space/rooms/${encodeURIComponent(roomId)}/join-host`, {
+    hostKey,
+    ...(avatar !== undefined ? { avatar } : {}),
+  });
 }
 
 export async function createSpaceShareLink(
@@ -280,7 +296,7 @@ export async function createSpaceShareLink(
 
 export async function joinSpaceWithLink(
   roomId: string,
-  body: { link: string; account: string; name: string },
+  body: { link: string; account: string; name: string; avatar?: string },
 ): Promise<SpaceJoinResponse> {
   return spaceRequest(`/space/rooms/${encodeURIComponent(roomId)}/join-link`, body);
 }

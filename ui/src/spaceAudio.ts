@@ -45,10 +45,74 @@ export interface SpaceAudioParticipant {
   identity: string;
   name: string;
   role: SpaceRole;
+  /** 参加者のアカウント ID(metadata 由来。不明なら空)。 */
+  account: string;
+  /** プロフィールのアバター参照(metadata 由来。未設定なら空)。 */
+  avatar: string;
   isLocal: boolean;
   isSpeaking: boolean;
   micEnabled: boolean;
   hasAudio: boolean;
+}
+
+/** LiveKit participant metadata から役割・アカウント・アバター参照を読む。 */
+function parseMetadata(metadata: string | undefined): { role: SpaceRole; account: string; avatar: string } {
+  const fallback = { role: "listener" as SpaceRole, account: "", avatar: "" };
+  if (!metadata) return fallback;
+  try {
+    const v: unknown = JSON.parse(metadata);
+    if (!v || typeof v !== "object") return fallback;
+    const raw = v as { role?: unknown; account?: unknown; avatar?: unknown };
+    const role =
+      raw.role === "host" || raw.role === "speaker" || raw.role === "listener"
+        ? raw.role
+        : "listener";
+    const account =
+      typeof raw.account === "string" && /^[0-9a-f]{64}$/i.test(raw.account)
+        ? raw.account.toLowerCase()
+        : "";
+    const avatar =
+      typeof raw.avatar === "string" &&
+      raw.avatar.length <= 400 &&
+      raw.avatar.startsWith("km1|image/")
+        ? raw.avatar
+        : "";
+    return { role, account, avatar };
+  } catch {
+    // 未知の metadata はリスナー扱い(発言権限は LiveKit トークン側で制御済み)。
+    return fallback;
+  }
+}
+
+function participantView(
+  p: Participant,
+  localRole: SpaceRole,
+  isLocal: boolean,
+  localAccount: string,
+  localAvatar: string,
+): SpaceAudioParticipant {
+  let micEnabled = false;
+  let hasAudio = false;
+  try {
+    for (const pub of p.audioTrackPublications.values()) {
+      hasAudio = true;
+      if (!pub.isMuted) micEnabled = true;
+    }
+  } catch {
+    // 内部状態の過渡期は「マイクなし」として扱う。
+  }
+  const meta = parseMetadata(p.metadata);
+  return {
+    identity: p.identity,
+    name: p.name?.trim() || p.identity,
+    role: isLocal ? localRole : meta.role,
+    account: isLocal ? localAccount : meta.account,
+    avatar: isLocal ? localAvatar : meta.avatar,
+    isLocal,
+    isSpeaking: p.isSpeaking,
+    micEnabled,
+    hasAudio,
+  };
 }
 
 export interface SpaceAudioCallbacks {
@@ -65,43 +129,6 @@ export interface SpaceAudioCallbacks {
   onReaction: (reaction: SpaceReactionEvent) => void;
   /** ホストからミュート指示を受けてマイクを切った。 */
   onHostMuted: () => void;
-}
-
-function parseRole(metadata: string | undefined): SpaceRole {
-  if (!metadata) return "listener";
-  try {
-    const v: unknown = JSON.parse(metadata);
-    if (v && typeof v === "object") {
-      const role = (v as { role?: unknown }).role;
-      if (role === "host" || role === "speaker" || role === "listener") return role;
-    }
-  } catch {
-    // 未知の metadata はリスナー扱い(発言権限は LiveKit トークン側で制御済み)。
-  }
-  return "listener";
-}
-
-function participantView(p: Participant, localRole: SpaceRole, isLocal: boolean): SpaceAudioParticipant {
-  let micEnabled = false;
-  let hasAudio = false;
-  try {
-    for (const pub of p.audioTrackPublications.values()) {
-      hasAudio = true;
-      if (!pub.isMuted) micEnabled = true;
-    }
-  } catch {
-    // 内部状態の過渡期は「マイクなし」として扱う。
-  }
-  const role = isLocal ? localRole : parseRole(p.metadata);
-  return {
-    identity: p.identity,
-    name: p.name?.trim() || p.identity,
-    role,
-    isLocal,
-    isSpeaking: p.isSpeaking,
-    micEnabled,
-    hasAudio,
-  };
 }
 
 function connectionUiState(state: ConnectionState): SpaceConnectionUiState {
@@ -154,6 +181,8 @@ export class SpaceAudioSession {
   private localRole: SpaceRole;
   private readonly localIdentity: string;
   private localName: string;
+  private readonly localAccount: string;
+  private readonly localAvatar: string;
   private disposed = false;
   private currentKeyHex = "";
   /** 接続・再接続・切断の世代。古い非同期処理が切断後に接続を復活させないために使う。 */
@@ -172,6 +201,8 @@ export class SpaceAudioSession {
     role: SpaceRole;
     identity: string;
     name: string;
+    account?: string;
+    avatar?: string;
     callbacks: SpaceAudioCallbacks;
   }) {
     this.callbacks = opts.callbacks;
@@ -179,6 +210,8 @@ export class SpaceAudioSession {
     this.localRole = opts.role;
     this.localIdentity = opts.identity;
     this.localName = opts.name;
+    this.localAccount = opts.account ?? "";
+    this.localAvatar = opts.avatar ?? "";
   }
 
   private dataAad(usage: string): Uint8Array<ArrayBuffer> {
@@ -288,11 +321,24 @@ export class SpaceAudioSession {
       return;
     }
     const out: SpaceAudioParticipant[] = [];
-    const local = participantView(room.localParticipant, this.localRole, true);
+    const local = participantView(
+      room.localParticipant,
+      this.localRole,
+      true,
+      this.localAccount,
+      this.localAvatar,
+    );
     // ローカルはトークンで決まる役割・名前を正とする。
-    out.push({ ...local, identity: this.localIdentity, name: this.localName, role: this.localRole });
+    out.push({
+      ...local,
+      identity: this.localIdentity,
+      name: this.localName,
+      role: this.localRole,
+      account: this.localAccount,
+      avatar: this.localAvatar,
+    });
     for (const p of room.remoteParticipants.values()) {
-      out.push(participantView(p, this.localRole, false));
+      out.push(participantView(p, this.localRole, false, "", ""));
     }
     out.sort((a, b) => {
       const rank = (r: SpaceRole) => (r === "host" ? 0 : r === "speaker" ? 1 : 2);
@@ -328,12 +374,15 @@ export class SpaceAudioSession {
           if (body === null) return;
           if (!this.markStreamSeen(participant.identity, reader.info.id)) return;
           const sender = room.getParticipantByIdentity(participant.identity);
+          const meta = parseMetadata(sender?.metadata);
           this.callbacks.onChat({
             id: reader.info.id,
             from: participant.identity,
-            role: sender ? parseRole(sender.metadata) : "listener",
+            role: meta.role,
             body,
             at: Date.now(),
+            account: meta.account,
+            avatar: meta.avatar,
           });
         })
         .catch(() => undefined);
@@ -365,7 +414,7 @@ export class SpaceAudioSession {
           // 制御メッセージの送信者がホストであることを LiveKit の署名済みトークン由来の
           // role メタデータで確かめる(参加者 identity は SFU が付ける)。
           const sender = room.getParticipantByIdentity(participant.identity);
-          if (!sender || parseRole(sender.metadata) !== "host") return;
+          if (!sender || parseMetadata(sender.metadata).role !== "host") return;
           if (control.t === "mute" && this.localRole !== "host") {
             if (room.localParticipant.isMicrophoneEnabled) {
               void this.setMicrophoneEnabled(false).catch(() => undefined);
@@ -663,6 +712,8 @@ export class SpaceAudioSession {
       role: this.localRole,
       body: normalized.text,
       at: Date.now(),
+      account: this.localAccount,
+      avatar: this.localAvatar,
     });
   }
 

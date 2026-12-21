@@ -111,6 +111,8 @@ struct Member {
     account: String,
     role: String,
     name: String,
+    /// プロフィールのアバター参照(`km1|image/...`)。空なら未設定。
+    avatar: String,
     invite_token: Option<String>,
     /// 共有 URL(リンク)から参加したメンバー。true なら鍵は link_envelope で配る。
     via_link: bool,
@@ -485,6 +487,61 @@ fn normalize_link_envelope(
 }
 
 /// クライアントが申告する 64 桁 16 進のコミットメント(任意)。
+/// プロフィールのアバター参照を検証する(画像の km1 参照だけを受け付ける)。
+fn normalize_avatar(value: Option<&Value>) -> Result<Option<String>, &'static str> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if s.is_empty() => Ok(Some(String::new())),
+        Some(Value::String(s)) if valid_avatar_ref(s) => Ok(Some(s.clone())),
+        Some(_) => Err("bad avatar"),
+    }
+}
+
+fn valid_avatar_ref(s: &str) -> bool {
+    if s.len() > 400 {
+        return false;
+    }
+    let mut it = s.split('|');
+    if it.next() != Some("km1") {
+        return false;
+    }
+    if !matches!(
+        it.next(),
+        Some("image/png" | "image/jpeg" | "image/gif" | "image/webp")
+    ) {
+        return false;
+    }
+    let Some(len) = it.next().and_then(|v| v.parse::<u64>().ok()) else {
+        return false;
+    };
+    let Some(chunks) = it.next().and_then(|v| v.parse::<u32>().ok()) else {
+        return false;
+    };
+    let chunk_size = kamelio_core::attachment::CHUNK_SIZE as u64;
+    if len == 0
+        || len > 64 * 1024 * 1024
+        || chunks == 0
+        || chunks as u64 != len.div_ceil(chunk_size)
+    {
+        return false;
+    }
+    let Some(index) = it.next() else {
+        return false;
+    };
+    let Some(key) = it.next() else {
+        return false;
+    };
+    let Some(hash) = it.next() else {
+        return false;
+    };
+    if it.next().is_some() {
+        return false;
+    }
+    [index, key, hash]
+        .iter()
+        .all(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 fn normalize_commitment(value: Option<&Value>) -> Result<Option<String>, &'static str> {
     match value {
         None | Some(Value::Null) => Ok(None),
@@ -562,6 +619,7 @@ fn base64url(data: &[u8]) -> String {
 }
 
 /// LiveKit の参加トークン(v2 JWT, HS256)を発行する。
+#[allow(clippy::too_many_arguments)]
 fn issue_livekit_token(
     config: &SpaceConfig,
     room: &str,
@@ -569,13 +627,17 @@ fn issue_livekit_token(
     name: &str,
     role: &str,
     account: &str,
+    avatar: &str,
     now: u64,
 ) -> Result<String, String> {
     let exp = now.saturating_add(config.token_ttl_secs.max(60));
     let can_publish = role == "host" || role == "speaker";
+    // アバター参照は他の参加者がプロフィール取得を待たずに表示できるよう
+    // LiveKit の participant metadata に載せる(公開プロフィールの参照)。
     let metadata = serde_json::to_string(&json!({
         "role": role,
         "account": account,
+        "avatar": avatar,
     }))
     .map_err(|_| "metadata encode failed".to_string())?;
     let payload = json!({
@@ -1081,6 +1143,7 @@ fn issue_member_token(
         &member.name,
         &member.role,
         &member.account,
+        &member.avatar,
         now,
     )?;
     let envelopes = if member.role == "host" || member.via_link {
@@ -1106,6 +1169,7 @@ fn issue_member_token(
         "memberToken": member.token,
         "role": member.role,
         "name": member.name,
+        "avatar": member.avatar,
         "viaLink": member.via_link,
         "epoch": room.epoch,
         "envelopes": envelopes,
@@ -1118,6 +1182,10 @@ fn join_with_invite(service: &SpaceService, id: &str, body: &[u8], now: u64) -> 
     let req = match parse_body(body) {
         Ok(v) => v,
         Err(r) => return r,
+    };
+    let avatar = match normalize_avatar(req.get("avatar")) {
+        Ok(v) => v,
+        Err(e) => return SpaceReply::error(400, "Bad Request", "bad_avatar", e),
     };
     let mut rooms = match service.rooms.lock() {
         Ok(g) => g,
@@ -1168,7 +1236,13 @@ fn join_with_invite(service: &SpaceService, id: &str, body: &[u8], now: u64) -> 
         );
     }
     let existing = room.member_by_invite(&invite.token).cloned();
-    let member = if let Some(m) = existing {
+    let member = if let Some(mut m) = existing {
+        if let Some(avatar) = avatar {
+            m.avatar = avatar;
+            if let Some(stored) = room.members.get_mut(&m.token) {
+                stored.avatar = m.avatar.clone();
+            }
+        }
         m
     } else {
         let member = Member {
@@ -1178,6 +1252,7 @@ fn join_with_invite(service: &SpaceService, id: &str, body: &[u8], now: u64) -> 
             account: invite.account.clone(),
             role: invite.role.clone(),
             name: invite.name.clone(),
+            avatar: avatar.unwrap_or_default(),
             invite_token: Some(invite.token.clone()),
             via_link: false,
             joined_at: now,
@@ -1200,6 +1275,10 @@ fn join_host(service: &SpaceService, id: &str, body: &[u8], now: u64) -> SpaceRe
     let req = match parse_body(body) {
         Ok(v) => v,
         Err(r) => return r,
+    };
+    let avatar = match normalize_avatar(req.get("avatar")) {
+        Ok(v) => v,
+        Err(e) => return SpaceReply::error(400, "Bad Request", "bad_avatar", e),
     };
     let mut rooms = match service.rooms.lock() {
         Ok(g) => g,
@@ -1227,7 +1306,13 @@ fn join_host(service: &SpaceService, id: &str, body: &[u8], now: u64) -> SpaceRe
         .as_deref()
         .and_then(|mid| room.member_by_id(mid))
         .cloned();
-    let member = if let Some(m) = existing {
+    let member = if let Some(mut m) = existing {
+        if let Some(avatar) = avatar {
+            m.avatar = avatar;
+            if let Some(stored) = room.members.get_mut(&m.token) {
+                stored.avatar = m.avatar.clone();
+            }
+        }
         m
     } else {
         let member = Member {
@@ -1237,6 +1322,7 @@ fn join_host(service: &SpaceService, id: &str, body: &[u8], now: u64) -> SpaceRe
             account: room.host_account.clone(),
             role: "host".to_string(),
             name: room.host_name.clone(),
+            avatar: avatar.unwrap_or_default(),
             invite_token: None,
             via_link: false,
             joined_at: now,
@@ -1333,6 +1419,10 @@ fn join_with_link(service: &SpaceService, id: &str, body: &[u8], now: u64) -> Sp
         Ok(v) => v,
         Err(r) => return r,
     };
+    let avatar = match normalize_avatar(req.get("avatar")) {
+        Ok(v) => v,
+        Err(e) => return SpaceReply::error(400, "Bad Request", "bad_avatar", e),
+    };
     let mut rooms = match service.rooms.lock() {
         Ok(g) => g,
         Err(_) => {
@@ -1418,6 +1508,9 @@ fn join_with_link(service: &SpaceService, id: &str, body: &[u8], now: u64) -> Sp
         room.members.remove(&existing.token);
         existing.token = new_token.clone();
         existing.name = name;
+        if let Some(avatar) = avatar {
+            existing.avatar = avatar;
+        }
         room.members.insert(new_token, existing.clone());
         existing
     } else {
@@ -1437,6 +1530,7 @@ fn join_with_link(service: &SpaceService, id: &str, body: &[u8], now: u64) -> Sp
             account: account.clone(),
             role: "listener".to_string(),
             name,
+            avatar: avatar.unwrap_or_default(),
             invite_token: None,
             via_link: true,
             joined_at: now,
@@ -1831,6 +1925,7 @@ fn member_state(service: &SpaceService, id: &str, body: &[u8], now: u64) -> Spac
             "epoch": room.epoch,
             "role": member.role,
             "name": member.name,
+            "avatar": member.avatar,
             "speakRequested": room.speak_requests.contains(&member.id),
             "envelopes": envelopes,
             "linkEnvelope": link_envelope,
@@ -1894,6 +1989,7 @@ fn host_roster(service: &SpaceService, id: &str, body: &[u8], now: u64) -> Space
                 "account": m.account,
                 "role": m.role,
                 "name": m.name,
+                "avatar": m.avatar,
                 "viaLink": m.via_link,
                 "joinedAt": m.joined_at,
             })
@@ -1911,6 +2007,7 @@ fn host_roster(service: &SpaceService, id: &str, body: &[u8], now: u64) -> Space
                 "identity": m.identity,
                 "account": m.account,
                 "name": m.name,
+                "avatar": m.avatar,
                 "viaLink": m.via_link,
                 "joinedAt": m.joined_at,
             })
@@ -2337,6 +2434,7 @@ mod tests {
             "太郎",
             "listener",
             "[1u8; 32]",
+            "",
             1000,
         )
         .unwrap();
@@ -2362,7 +2460,8 @@ mod tests {
         assert_eq!(kamelio_core::space::b64u_decode(parts[2]).unwrap(), sig);
 
         let host =
-            issue_livekit_token(&s.config, "room1", "h_1", "H", "host", "[1u8; 32]", 1000).unwrap();
+            issue_livekit_token(&s.config, "room1", "h_1", "H", "host", "[1u8; 32]", "", 1000)
+                .unwrap();
         let hp: Value = serde_json::from_slice(
             &kamelio_core::space::b64u_decode(host.split('.').nth(1).unwrap()).unwrap(),
         )
@@ -2370,6 +2469,68 @@ mod tests {
         assert_eq!(hp["video"]["canPublish"], true);
         assert_eq!(hp["video"]["canPublishData"], true);
         assert_eq!(hp["video"]["roomAdmin"], true);
+    }
+
+    #[test]
+    fn avatar_refs_are_validated_and_carried_in_join_roster_and_token() {
+        let s = service();
+        let host = "a".repeat(64);
+        let (id, host_key) = create(&s, &host);
+        let avatar = format!(
+            "km1|image/png|308|1|{}|{}|{}",
+            "a".repeat(64),
+            "b".repeat(64),
+            "c".repeat(64)
+        );
+        let (st, joined) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/join-host"),
+            json!({ "hostKey": &host_key, "avatar": &avatar }),
+        );
+        assert_eq!(st, 200, "{joined}");
+        assert_eq!(joined["avatar"], avatar);
+        let token = joined["livekitToken"].as_str().unwrap();
+        let token_payload: Value = serde_json::from_slice(
+            &kamelio_core::space::b64u_decode(token.split('.').nth(1).unwrap()).unwrap(),
+        )
+        .unwrap();
+        let meta: Value = serde_json::from_str(token_payload["metadata"].as_str().unwrap()).unwrap();
+        assert_eq!(meta["avatar"], avatar);
+        let (st, roster) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/roster"),
+            json!({ "hostKey": &host_key }),
+        );
+        assert_eq!(st, 200, "{roster}");
+        assert_eq!(roster["members"][0]["avatar"], avatar);
+
+        // 再入室でアバターを削除でき、不正な参照は拒否する。
+        let (st, joined) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/join-host"),
+            json!({ "hostKey": &host_key, "avatar": "" }),
+        );
+        assert_eq!(st, 200, "{joined}");
+        assert_eq!(joined["avatar"], "");
+        let (st, body) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/join-host"),
+            json!({ "hostKey": &host_key, "avatar": "https://evil.example/a.png" }),
+        );
+        assert_eq!(st, 400, "{body}");
+        assert_eq!(body["error"], "bad_avatar");
+        let (st, body) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/join-host"),
+            json!({ "hostKey": &host_key, "avatar": "km1|image/svg+xml|1|1|aa|bb|cc" }),
+        );
+        assert_eq!(st, 400, "{body}");
+        assert_eq!(body["error"], "bad_avatar");
     }
 
     #[test]

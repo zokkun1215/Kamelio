@@ -70,9 +70,6 @@ import {
 
 type Phase = "loading" | "prejoin" | "joining" | "in-room" | "ended" | "error";
 
-/** 他の参加者が一度でも入室したあと全員いなくなったとき、自動終了までの猶予(再接続待ち)。 */
-const EMPTY_SPACE_AUTO_END_DELAY_MS = 10_000;
-
 function roleLabel(role: SpaceRole): string {
   return role === "host" ? "ホスト" : role === "speaker" ? "スピーカー" : "リスナー";
 }
@@ -239,9 +236,6 @@ export function SpaceRoomScreen() {
   const [speakRequested, setSpeakRequested] = React.useState(false);
   const [speakBusy, setSpeakBusy] = React.useState(false);
   const [roleSwitching, setRoleSwitching] = React.useState(false);
-  const [autoEndPending, setAutoEndPending] = React.useState(false);
-  const [autoEndDue, setAutoEndDue] = React.useState(false);
-  const [autoEndRetry, setAutoEndRetry] = React.useState(0);
   const [chatMessages, setChatMessages] = React.useState<SpaceChatMessage[]>([]);
   const [chatDraft, setChatDraft] = React.useState("");
   const [chatSending, setChatSending] = React.useState(false);
@@ -264,9 +258,8 @@ export function SpaceRoomScreen() {
   const chatListRef = React.useRef<HTMLDivElement | null>(null);
   /** 入室のたびに進める世代。古い非同期処理の結果を新しいルームへ持ち込まない。 */
   const roomGenRef = React.useRef(0);
-  /** ホスト以外の参加者が一度でも入室したか(自動終了の条件)。 */
-  const sawRemoteParticipantRef = React.useRef(false);
-  const autoEndingRef = React.useRef(false);
+  /** 退出処理の多重実行を防ぐ。 */
+  const leavingRef = React.useRef(false);
   /** 共有 URL の発行・作り直しを直列化する(並行実行でリンク秘密と封筒が食い違わないように)。 */
   const shareLinkChainRef = React.useRef<Promise<void>>(Promise.resolve());
   const shareLinkInflightRef = React.useRef(0);
@@ -310,11 +303,7 @@ export function SpaceRoomScreen() {
     roomGenRef.current += 1;
     shareLinkChainRef.current = Promise.resolve();
     shareLinkRepairAtRef.current = 0;
-    sawRemoteParticipantRef.current = false;
-    autoEndingRef.current = false;
-    setAutoEndPending(false);
-    setAutoEndDue(false);
-    setAutoEndRetry(0);
+    leavingRef.current = false;
     setActionBusy(null);
     setInviteBusy(false);
     setSpeakBusy(false);
@@ -378,6 +367,12 @@ export function SpaceRoomScreen() {
       const account = await getAccountId();
       if (!alive) return;
       if (!account) throw new Error("アカウントを読み込めませんでした。ログインし直してください");
+      const profile = await getMyProfile().catch(() => null);
+      if (!alive) return;
+      const myAvatar =
+        profile?.avatar && profile.avatar.length <= 400 && profile.avatar.startsWith("km1|image/")
+          ? profile.avatar
+          : "";
 
       let join: SpaceJoinResponse;
       let keyHex: string;
@@ -385,7 +380,7 @@ export function SpaceRoomScreen() {
       let joinedViaLink = false;
 
       if (inviteToken) {
-        join = await joinSpaceWithInvite(roomId, inviteToken, account);
+        join = await joinSpaceWithInvite(roomId, inviteToken, account, myAvatar);
         if (!alive) return;
         if (!join.envelopes || join.envelopes.length === 0) {
           throw new Error("まだ参加の準備ができていません。ホストに確認してください");
@@ -397,7 +392,7 @@ export function SpaceRoomScreen() {
           (r) => r.roomId === roomId && r.hostAccount === account,
         );
         if (hosted) {
-          join = await joinSpaceAsHost(roomId, hosted.hostKey);
+          join = await joinSpaceAsHost(roomId, hosted.hostKey, myAvatar);
           if (!alive) return;
           joinedAsHost = true;
           let opened: string | null = null;
@@ -442,13 +437,12 @@ export function SpaceRoomScreen() {
           if (!/^[0-9a-f]{64}$/.test(linkSecretParam)) {
             throw new Error("参加URLが不完全です。共有されたURLをそのまま開いてください");
           }
-          const profile = await getMyProfile().catch(() => null);
-          if (!alive) return;
           const guestName = (profile?.name || "").trim() || `ゲスト ${shortAccount(account)}`;
           join = await joinSpaceWithLink(roomId, {
             link: linkTokenParam,
             account,
             name: guestName,
+            avatar: myAvatar,
           });
           if (!alive) {
             // 応答到着前に画面を離れた場合も、発行された viaLink 席を残さない。
@@ -513,6 +507,8 @@ export function SpaceRoomScreen() {
         role: join.role,
         identity: join.identity,
         name: join.name,
+        account,
+        avatar: join.avatar || myAvatar,
         callbacks: {
           onParticipants: (list) => {
             if (alive) setParticipants(list);
@@ -1031,6 +1027,21 @@ export function SpaceRoomScreen() {
   const isHost = role === "host";
   const isSpeaker = role === "host" || role === "speaker";
   const local = participants.find((p) => p.isLocal);
+  // 連絡先のプロフィールアイコンは、サーバーや metadata にアバター参照が無い
+  // 古い経路でも表示できるようにフォールバックとして使う。
+  const contactAvatars = React.useMemo(() => {
+    const map = new Map<string, string>();
+    for (const c of contacts) {
+      if (c.account && c.avatar) map.set(c.account, c.avatar);
+    }
+    return map;
+  }, [contacts]);
+  const avatarFor = (account: string | undefined, ownAvatar = ""): string =>
+    ownAvatar || (account ? contactAvatars.get(account) ?? "" : "");
+  const remoteParticipantCount = participants.filter((p) => !p.isLocal).length;
+  /** 自分(ホスト)以外の参加者がおらず、退出ボタンでルームを終了する状態か。 */
+  const hostLeavesAlone =
+    isHost && !!hostKey && connection === "connected" && remoteParticipantCount === 0;
   const speakers = participants.filter((p) => p.role === "host" || p.role === "speaker");
   const listeners = participants.filter((p) => p.role === "listener");
   const localIdentity = local?.identity ?? "";
@@ -1185,7 +1196,6 @@ export function SpaceRoomScreen() {
     const gen = roomGenRef.current;
     const ok = window.confirm("スペースを終了しますか?\n参加者全員の接続が切れ、このスペースには入れなくなります。");
     if (!ok || roomGenRef.current !== gen) return;
-    autoEndingRef.current = true;
     setActionBusy("end");
     try {
       await endSpace(roomId, hostKey);
@@ -1194,7 +1204,6 @@ export function SpaceRoomScreen() {
       // 終了したルームのハンドラ(招待・再発行・トースト等)を以後動かさない。
       roomGenRef.current += 1;
       setActionBusy(null);
-      setAutoEndDue(false);
       keyRef.current = "";
       epochRef.current = 0;
       linkSecretRef.current = "";
@@ -1208,7 +1217,6 @@ export function SpaceRoomScreen() {
       if (s) await s.disconnect();
     } catch (e) {
       if (roomGenRef.current === gen) {
-        autoEndingRef.current = false;
         showToast(friendlyError(e, "スペースを終了できませんでした"));
       }
     } finally {
@@ -1216,9 +1224,7 @@ export function SpaceRoomScreen() {
     }
   };
 
-  const leaveRoom = () => {
-    autoEndingRef.current = true;
-    const tokenToLeave = memberTokenRef.current;
+  const finishLeaving = (tokenToLeave: string) => {
     if (viaLinkRef.current && tokenToLeave) {
       void leaveSpace(roomId, tokenToLeave).catch((e) =>
         reportQuiet("space leave", e, "debug"),
@@ -1235,100 +1241,32 @@ export function SpaceRoomScreen() {
     navigate("/spaces");
   };
 
-  const autoEndEmptyRoom = React.useCallback(async () => {
-    if (!hostKey) return;
-    const gen = roomGenRef.current;
-    const targetRoom = roomId;
-    if (roomGenRef.current !== gen) return;
-    setActionBusy("end");
-    try {
-      await endSpace(targetRoom, hostKey);
-    } catch (e) {
-      if (roomGenRef.current === gen) {
-        autoEndingRef.current = false;
-        setActionBusy(null);
-        setAutoEndRetry((n) => n + 1);
-      }
-      reportQuiet("space auto end", e, "warn");
+  const leaveRoom = () => {
+    if (leavingRef.current) return;
+    const tokenToLeave = memberTokenRef.current;
+    // ホスト以外の参加者がいない状態で退出するときは、ルームを終了して削除する。
+    // 接続断中は他の参加者の有無を確かめられないため終了しない。
+    if (hostLeavesAlone && hostKey) {
+      leavingRef.current = true;
+      setActionBusy("leave");
+      const gen = roomGenRef.current;
+      void endSpace(roomId, hostKey)
+        .then(() => {
+          forgetHostedSpace(roomId);
+          if (roomGenRef.current !== gen) return;
+          showToast("スペースを終了しました");
+          finishLeaving(tokenToLeave);
+        })
+        .catch((e) => {
+          if (roomGenRef.current !== gen) return;
+          // 終了できなくても退出自体は続ける。ホスト記録を残すので後から再参加・終了できる。
+          showToast(friendlyError(e, "スペースを終了できませんでした"));
+          finishLeaving(tokenToLeave);
+        });
       return;
     }
-    // 応答待ちの間に画面を離れていても、終了済みルームのホスト記録は消す。
-    forgetHostedSpace(targetRoom);
-    if (roomGenRef.current !== gen) return;
-    roomGenRef.current += 1;
-    setActionBusy(null);
-    setAutoEndDue(false);
-    setAutoEndPending(false);
-    keyRef.current = "";
-    epochRef.current = 0;
-    linkSecretRef.current = "";
-    memberTokenRef.current = "";
-    roleSwitchingRef.current = false;
-    setSpeakRequested(false);
-    const s = sessionRef.current;
-    sessionRef.current = null;
-    setEndedReason("ほかの参加者がいなくなったため、スペースを終了しました");
-    setPhase("ended");
-    showToast("ほかの参加者がいなくなったため、スペースを終了しました");
-    if (s) await s.disconnect();
-  }, [hostKey, roomId, showToast]);
-
-  const remoteParticipantCount = participants.filter((p) => !p.isLocal).length;
-
-  // 他の参加者が一度でも入室したあと、接続中の参加者が自分だけになったら自動終了する。
-  // 電波状況による瞬断で即終了しないよう猶予を置き、その間に誰か入れば中止する。
-  // ホストが操作中(確認・招待フォーム・再発行・役割切替)は猶予を仕切り直す。
-  React.useEffect(() => {
-    const clear = () => {
-      setAutoEndPending(false);
-      setAutoEndDue(false);
-    };
-    if (phase !== "in-room" || role !== "host" || !hostKey) {
-      clear();
-      return;
-    }
-    if (remoteParticipantCount > 0) {
-      sawRemoteParticipantRef.current = true;
-      clear();
-      return;
-    }
-    if (!sawRemoteParticipantRef.current || connection !== "connected" || autoEndingRef.current) {
-      clear();
-      return;
-    }
-    const hostBusy = actionBusy !== null || shareLinkBusy || inviteBusy || inviteOpen || roleSwitching;
-    if (hostBusy) {
-      clear();
-      return;
-    }
-    if (autoEndDue) {
-      autoEndingRef.current = true;
-      setAutoEndPending(false);
-      setAutoEndDue(false);
-      void autoEndEmptyRoom();
-      return;
-    }
-    setAutoEndPending(true);
-    const timer = window.setTimeout(() => {
-      setAutoEndPending(false);
-      setAutoEndDue(true);
-    }, EMPTY_SPACE_AUTO_END_DELAY_MS);
-    return () => window.clearTimeout(timer);
-  }, [
-    phase,
-    role,
-    hostKey,
-    remoteParticipantCount,
-    connection,
-    autoEndRetry,
-    actionBusy,
-    shareLinkBusy,
-    inviteBusy,
-    inviteOpen,
-    roleSwitching,
-    autoEndDue,
-    autoEndEmptyRoom,
-  ]);
+    finishLeaving(tokenToLeave);
+  };
 
   const toggleMic = async () => {
     const session = sessionRef.current;
@@ -1774,12 +1712,6 @@ export function SpaceRoomScreen() {
             </Button>
           </div>
         )}
-        {isHost && phase === "in-room" && autoEndPending && (
-          <div role="status" style={alertBox("var(--yellow)")}>
-            ほかの参加者がいなくなりました。{EMPTY_SPACE_AUTO_END_DELAY_MS / 1000} 秒以内に誰も参加しなければ、スペースを自動で終了します。
-          </div>
-        )}
-
         {/* 参加URL(共有リンク)。ホストは入室後に自動発行、リンク参加者も再共有できる。 */}
         {(isHost || shareLink) && (
           <section className="card" style={{ padding: 12 }}>
@@ -1872,7 +1804,7 @@ export function SpaceRoomScreen() {
                 const busyMute = actionBusy === `mute:${p.identity}`;
                 return (
                   <div key={p.identity} style={{ display: "flex", flexDirection: "column", gap: 6, minWidth: 0 }}>
-                    <SpeakerCard p={p} />
+                    <SpeakerCard p={p} avatarRef={avatarFor(p.account, p.avatar)} />
                     {isHost && p.role === "speaker" && !p.isLocal && (
                       <div style={{ display: "flex", gap: 6, justifyContent: "center", flexWrap: "wrap" }}>
                         <Button
@@ -1934,7 +1866,7 @@ export function SpaceRoomScreen() {
                       maxWidth: "100%",
                     }}
                   >
-                    <Avatar name={p.name} seed={p.identity} size={26} />
+                    <Avatar name={p.name} seed={p.identity} avatarRef={avatarFor(p.account, p.avatar)} size={26} />
                     <span className="truncate" style={{ maxWidth: 160 }}>
                       {p.name}
                       {p.isLocal ? "(あなた)" : ""}
@@ -1964,7 +1896,7 @@ export function SpaceRoomScreen() {
                 const busyDecline = actionBusy === `decline:${req.memberId}`;
                 return (
                   <div key={req.memberId} style={rosterRow}>
-                    <Avatar name={req.name} seed={req.identity} size={30} />
+                    <Avatar name={req.name} seed={req.identity} avatarRef={avatarFor(req.account, req.avatar)} size={30} />
                     <div style={{ minWidth: 0, flex: 1 }}>
                       <div className="truncate" style={{ fontSize: 14, fontWeight: 600 }}>
                         {req.name}
@@ -2031,9 +1963,11 @@ export function SpaceRoomScreen() {
                 const p = participants.find((x) => x.identity === m.from);
                 const isLocalMsg = m.from === localIdentity;
                 const name = p?.name || (isLocalMsg ? displayName : "参加者") || "参加者";
+                const msgAccount = m.account || p?.account || "";
+                const msgAvatar = m.avatar || (p ? avatarFor(p.account, p.avatar) : avatarFor(msgAccount));
                 return (
                   <div key={`${m.from}:${m.id}`} style={{ display: "flex", gap: 8, alignItems: "flex-start" }}>
-                    <Avatar name={name} seed={m.from} size={26} />
+                    <Avatar name={name} seed={m.from} avatarRef={msgAvatar} size={26} />
                     <div style={{ minWidth: 0, flex: 1 }}>
                       <div style={{ display: "flex", alignItems: "baseline", gap: 6, flexWrap: "wrap" }}>
                         <span style={{ fontWeight: 700, fontSize: 13 }}>
@@ -2313,7 +2247,7 @@ export function SpaceRoomScreen() {
                       const busyMute = actionBusy === `mute:${m.identity}`;
                       return (
                         <div key={m.memberId} style={rosterRow}>
-                          <Avatar name={m.name} seed={m.account} size={30} />
+                          <Avatar name={m.name} seed={m.account} avatarRef={avatarFor(m.account, m.avatar)} size={30} />
                           <div style={{ minWidth: 0, flex: 1 }}>
                             <div className="truncate" style={{ fontSize: 14, fontWeight: 600 }}>
                               {m.name}
@@ -2380,6 +2314,12 @@ export function SpaceRoomScreen() {
                     const busy = actionBusy === `remove:${inv.account}`;
                     return (
                       <div key={inv.inviteToken} style={rosterRow}>
+                        <Avatar
+                          name={inv.name}
+                          seed={inv.account}
+                          avatarRef={contactAvatars.get(inv.account) ?? ""}
+                          size={30}
+                        />
                         <div style={{ minWidth: 0, flex: 1 }}>
                           <div className="truncate" style={{ fontSize: 14, fontWeight: 600 }}>
                             {inv.name}
@@ -2535,8 +2475,14 @@ export function SpaceRoomScreen() {
               音声を有効にする
             </Button>
           )}
-          <Button variant="danger" onClick={leaveRoom}>
-            {isHost ? "退出(ルームは継続)" : "退出"}
+          <Button variant="danger" onClick={leaveRoom} disabled={actionBusy === "leave"}>
+            {actionBusy === "leave"
+              ? "終了中…"
+              : isHost
+                ? hostLeavesAlone
+                  ? "退出(ルームを終了)"
+                  : "退出(ルームは継続)"
+                : "退出"}
           </Button>
         </div>
       </div>
@@ -2544,7 +2490,7 @@ export function SpaceRoomScreen() {
   );
 }
 
-function SpeakerCard({ p }: { p: SpaceAudioParticipant }) {
+function SpeakerCard({ p, avatarRef }: { p: SpaceAudioParticipant; avatarRef?: string }) {
   return (
     <div
       style={{
@@ -2567,7 +2513,7 @@ function SpeakerCard({ p }: { p: SpaceAudioParticipant }) {
           boxShadow: p.isSpeaking ? "0 0 0 3px rgba(0,186,124,0.35)" : "none",
         }}
       >
-        <Avatar name={p.name} seed={p.identity} size={54} />
+        <Avatar name={p.name} seed={p.identity} avatarRef={avatarRef} size={54} />
       </div>
       <div className="truncate" style={{ fontWeight: 700, fontSize: 14, maxWidth: "100%" }}>
         {p.name}
