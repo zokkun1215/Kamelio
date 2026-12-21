@@ -328,6 +328,10 @@ Chrome / Edge（`chrome://settings/content/microphone` を許可）で `http://1
   - 本番 LiveKit に対してブラウザ E2E 成功（ホスト退出→再入室、招待→参加、マイク publish、
     公開トラックが `encryption: GCM`、キック→鍵更新、旧招待リンク拒否）
   - 本番 API でルーム作成→ホスト参加トークン取得→終了を確認
+  - 2026-12-21 追加反映（`d7b5bbc`）: ノードを再ビルド・再起動し、Web 版（`/opt/kamelio/web`）も配置。
+    本番 API で `share-link` → `join-link`（`role: listener`, `viaLink: true`, `linkEnvelope` あり,
+    JWT の `canPublish: false` / `canPublishData: true`）→ `leave` → `end` を確認。
+    配信中の Web アセット（最新 `SpaceRoom` チャンク）が HTTP 200 で取得できることも確認。
 
 ## クライアントの画面と操作
 
