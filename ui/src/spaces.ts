@@ -82,6 +82,7 @@ export interface SpaceJoinResponse {
   viaLink?: boolean;
   speakRequested?: boolean;
   promoteRequested?: boolean;
+  cohost?: boolean;
 }
 
 export interface SpaceStateResponse {
@@ -93,6 +94,7 @@ export interface SpaceStateResponse {
   avatar?: string;
   speakRequested?: boolean;
   promoteRequested?: boolean;
+  cohost?: boolean;
   envelopes?: SpaceKeyEnvelope[];
   linkEnvelope?: SpaceLinkEnvelope | null;
   linkToken?: string | null;
@@ -121,6 +123,8 @@ export interface SpaceMemberInfo {
   viaLink?: boolean;
   /** ホストがスピーカー昇格を依頼し、本人の同意待ち。 */
   promoteRequested?: boolean;
+  /** ホストから共同ホスト権限を付与されている。 */
+  cohost?: boolean;
   joinedAt: number;
 }
 
@@ -335,6 +339,17 @@ export async function updateSpaceMemberRole(
   body: { hostKey: string; memberId: string; role: "speaker" | "listener" },
 ): Promise<{ ok: boolean; memberId: string; role: SpaceRole; promotionRequested?: boolean }> {
   return spaceRequest(`/space/rooms/${encodeURIComponent(roomId)}/role`, body);
+}
+
+/**
+ * ホストが参加者へ共同ホスト権限を付与・取り消しする(元のホストの hostKey のみ)。
+ * 共同ホストは roster・role・decline-speak のホストKeyフィールドに自分の memberToken を渡せる。
+ */
+export async function setSpaceCohost(
+  roomId: string,
+  body: { hostKey: string; memberId: string; enabled: boolean },
+): Promise<{ ok: boolean; memberId: string; cohost: boolean }> {
+  return spaceRequest(`/space/rooms/${encodeURIComponent(roomId)}/cohost`, body);
 }
 
 /** ホストからのスピーカー昇格依頼に同意する(リスナー本人)。 */

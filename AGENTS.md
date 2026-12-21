@@ -2194,3 +2194,16 @@ release.mjs の公開確認が失敗する場合は、ファイルのアップ�
   - カメラ ON 時は `window.confirm` で映像共有の確認を挟む(キャンセルならカメラを取得しない)。
   - テスト: `space::tests::speak_request_promote_demote_and_step_down`(同意待ち・断る・依頼無し accept・
     取り消し・同意後の昇格と JWT)、`promotion_consent_rechecks_speaker_capacity`(同意時の満杯拒否)。
+- **共同ホスト**(`crates/kamelio-net/src/space.rs`, `ui/src/spaces.ts`, `spaceAudio.ts`, `SpaceRoom.tsx`):
+  `Member.cohost` と `POST /space/rooms/:id/cohost`(hostKey 必須・対象はホスト以外)を追加。
+  `verify_host_manager` が `hostKey` または cohost なメンバーの `memberToken` を同じ `hostKey`
+  フィールドで受理する(対象は `roster`・`role`・`decline-speak`)。招待・share-link・rotate・end・
+  cohost 付与は `verify_host` のみ。`issue_livekit_token` は metadata に `cohost` を載せるが、
+  `roomAdmin` はホストのみ。`/state`・`/token`・参加/招待応答・roster メンバーに `cohost` を追加。
+  `host_roster` は共同ホストに `invites` / `link` を返さない(`is_host` 判定で空/null)。
+  クライアントは `managerCredential = hostKey ?? (cohost && memberToken ? memberToken : "")` を
+  管理 API に使い、`SpaceAudioSession` は `localCohost` を保持して制御メッセージ受信を host または
+  metadata cohost に許可。`/state` の `role` / `cohost` 変化で `/token` 再取得→
+  `reconnectWithToken(..., role, cohost)`。共同ホストは roster を 2 秒ごとに追加取得し、
+  ホストは roster 行に共同ホスト付与/取消ボタンを出す。回帰テスト:
+  `cohost_can_manage_speakers_but_not_host_key_actions`。

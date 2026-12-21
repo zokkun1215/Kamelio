@@ -30,9 +30,9 @@ SFU（LiveKit）は暗号化フレームを中継するだけで復号・ミッ�
 - **URL 参加（共有リンク）**: ホストは入室後に参加 URL を発行します。URL のフラグメントに
   リンク参加トークンとリンク鍵が入り、URL を知っている人はリスナーとして参加できます（後述）。
 - **X Spaces に寄せた操作**: 共有 URL、挙手→ホスト承認でスピーカー昇格、スピーカーの降格・
-  リスナーへの降格、ホストによるミュート指示、スペース内チャット、リアクション。
+  リスナーへの降格、ホストによるミュート指示、スペース内チャット、リアクション、共同ホスト。
 - **録音・文字起こし・バックグラウンド再生・Safari/Firefox 対応・フォロー限定の自動判定・
-  スケジュール/リマインダー・共同ホスト**はこのスライスには含めていません（後述の残課題）。
+  スケジュール/リマインダー**はこのスライスには含めていません（後述の残課題）。
 
 ## E2EE の仕組み
 
@@ -153,6 +153,23 @@ await room.connect(wsUrl, livekitToken);
   残る全員へ新しい鍵を配り直して復帰します。
 - `hostKey` を失うと管理操作はできなくなりますが、参加者の音声・チャットは継続し、ルームは最大 12 時間で消えます。
 
+### 4.5 共同ホスト
+
+ホストは元の `hostKey` を使って、ホスト以外の参加者へ共同ホスト権限を付与・取り消しできます
+（`POST /space/rooms/:id/cohost`、`{hostKey, memberId, enabled}`）。
+
+- 状態は `Member.cohost` に持ち、`/state`・`/token`・参加応答・roster のメンバーに `cohost` が入ります。
+  付与・取消はサーバー側で即時有効です（取り消された共同ホストの `memberToken` は以後の管理 API で拒否されます）。
+- 共同ホストは自分の `memberToken` を管理 API の `hostKey` フィールドに渡して、
+  `roster`・`role`・`decline-speak` を使えます。`roster` の応答では招待トークン(`invites`)と
+  共有 URL のトークン(`link`)は返しません。LiveKit の参加者 metadata に `cohost:true` が入り、
+  E2EE 制御メッセージによるミュート指示を送れます。
+- 招待発行・共有 URL の発行/作り直し・鍵ローテーション（退出させる）・終了・共同ホストの付与/取消は
+  元のホストの `hostKey` が必要です。共同ホストに LiveKit の `roomAdmin` は与えません。
+- クライアントは `/state` の `role` / `cohost` の変化を検知すると `/token` を取り直して同じルーム鍵で
+  再接続します（スピーカー中は再接続時に音声・映像が一時的に切れます）。権限取消後も古い LiveKit トークンの
+  metadata は `cohost:true` のままですが、管理 API は即座に拒否され、状態ポーリングで再接続して解消します。
+
 ### 5. 席数と権限
 
 - 話者枠は**ホストを含めて最大 5**。招待時に枠を予約し、挙手からの昇格も同じ上限を検査します。
@@ -248,16 +265,17 @@ kamelio-node 0.0.0.0:9393 \
 | `POST /space/rooms/:id/join` | 招待トークン + アカウント一致 | 参加。LiveKit JWT、現世代のラップ文を取得 |
 | `POST /space/rooms/:id/share-link` | `hostKey` | 共有 URL 用の `linkEnvelope` を預かり `linkToken` を発行（`newToken:true` で再発行） |
 | `POST /space/rooms/:id/join-link` | 共有 URL の `linkToken` + アカウント | リスナーとして参加。JWT、リンク用ラップ文を取得（退出済みアカウントは拒否） |
-| `POST /space/rooms/:id/state` | `memberToken` | 終了・キック・世代更新・役割/挙手状態・自分宛てラップ文・リンク参加者向け `linkToken` の確認 |
-| `POST /space/rooms/:id/token` | `memberToken` | 現在の役割に応じた LiveKit JWT を再取得（昇格・降格後の再接続用） |
+| `POST /space/rooms/:id/state` | `memberToken` | 終了・キック・世代更新・役割/挙手/共同ホスト状態・自分宛てラップ文・リンク参加者向け `linkToken` の確認 |
+| `POST /space/rooms/:id/token` | `memberToken` | 現在の役割・共同ホスト状態に応じた LiveKit JWT を再取得（昇格・降格・共同ホスト変更後の再接続用） |
 | `POST /space/rooms/:id/speak-request` | `memberToken` | リスナーの挙手・取り下げ |
-| `POST /space/rooms/:id/decline-speak` | `hostKey` | 挙手の却下 |
-| `POST /space/rooms/:id/role` | `hostKey` | 参加者をスピーカーへ承認・リスナーへ降格（席数上限を検査。挙手していないリスナーへの speaker 指定は同意待ちを作る） |
+| `POST /space/rooms/:id/decline-speak` | `hostKey` または共同ホストの `memberToken` | 挙手の却下 |
+| `POST /space/rooms/:id/role` | `hostKey` または共同ホストの `memberToken` | 参加者をスピーカーへ承認・リスナーへ降格（席数上限を検査。挙手していないリスナーへの speaker 指定は同意待ちを作る） |
+| `POST /space/rooms/:id/cohost` | `hostKey` | ホスト以外のメンバーへ共同ホスト権限を付与・取り消し |
 | `POST /space/rooms/:id/promote-accept` | `memberToken` | ホストからのスピーカー昇格依頼に同意（席数を再検査して speaker へ変更） |
 | `POST /space/rooms/:id/promote-decline` | `memberToken` | ホストからのスピーカー昇格依頼を断る（リスナーのまま） |
 | `POST /space/rooms/:id/step-down` | `memberToken` | スピーカー自身がリスナーへ戻る |
 | `POST /space/rooms/:id/leave` | `memberToken` | 共有 URL から参加したメンバーが退出して席を空ける（冪等、アカウント招待は登録を残す） |
-| `POST /space/rooms/:id/roster` | `hostKey` | 参加者・招待・挙手一覧・共有リンク情報・席使用状況の一覧 |
+| `POST /space/rooms/:id/roster` | `hostKey` または共同ホストの `memberToken` | 参加者・招待・挙手一覧・共有リンク情報・席使用状況の一覧（共同ホストには招待・共有リンク情報を返さない） |
 | `POST /space/rooms/:id/rotate` | `hostKey` | 世代 +1、キック/招待取消、新世代ラップ文と `linkEnvelope` の一括確定 |
 | `POST /space/rooms/:id/end` | `hostKey` | ルーム終了 |
 
@@ -418,8 +436,11 @@ Chrome / Edge（`chrome://settings/content/microphone` を許可）で `http://1
   - リアクション: `❤️ 👏 😂 🎉 🔥` を E2EE データストリームで送り、右下に短く浮かせて表示
   - ホスト: 招待フォーム（連絡先から選択 or アカウント ID 手入力、役割、表示名）、
     発行済み招待の再コピー・取消、挙手の承認/却下、スピーカーのミュート指示・リスナー降格、
-    参加者の話者昇格・退出、全員ミュート、スペース終了。退出・招待取消のあとは
+    参加者の話者昇格・退出、共同ホスト権限の付与/取消、全員ミュート、スペース終了。退出・招待取消のあとは
     共有 URL の作り直しを確認する（拒否はアカウント単位で、別アカウントの URL 再参加を防ぐため）
+  - 共同ホスト: ヘッダーとバッジに「共同ホスト」を表示し、「共同ホスト操作」カードで参加者一覧・
+    挙手の承認/却下・スピーカーのミュート指示・話者昇格（同意待ち）・リスナー降格を行える。
+    招待・共有 URL の再発行・スペース終了・退出させる・共同ホストの付与/取消は表示しない。
   - 状態: E2EE 有効(音声・チャット)、再接続中、役割切り替え中、終了、キック、鍵更新待ち
   - 空室の扱い: ほかの参加者が退出しても、ホスト自身が残っている間は終了しない。
     ホスト以外の接続中参加者がいない状態でホストが退出ボタンを押すと `/end` を呼んでルームを終了・削除する
@@ -474,11 +495,17 @@ Chrome / Edge（`chrome://settings/content/microphone` を許可）で `http://1
   ノードのメモリが増え続けないための上限で、ルームの同時保持数 64 と合わせて有界化している。
 - **端末の侵害・録音**: 参加者端末での録音や画面録画は防げない。改造クライアントは E2EE を無効にできる
   （その場合でも SFU は平文を扱わないが、他の参加者に自分の音声がそのまま届く）。録音機能はアプリに無い。
-- **ホスト権限**: `hostKey` を持つ者は誰でも招待・終了・ローテーション・共有 URL 再発行ができる。タブを閉じると失う。
+- **ホスト権限**: `hostKey` を持つ者は誰でも招待・終了・ローテーション・共有 URL 再発行・
+  共同ホスト付与ができる。タブを閉じると失う。
+- **共同ホスト権限**: ホストが付与したメンバーは、`memberToken` を管理 API の認証に使って
+  話者管理（roster・role・decline-speak）と E2EE のミュート指示を行える。`memberToken` は
+  メンバー本人の参加資格そのものなので、漏えいした場合は失効（退出・再入室・ホストによる取消）まで
+  管理操作を許す。共同ホストの取消はサーバー側で即時有効で、LiveKit metadata 上の `cohost` は
+  本人の再接続で消える。招待トークン・共有 URL トークンは共同ホストへ返さない。
 - **LiveKit サーバー API 未使用**: キックは「参加権限の失効 + 鍵更新 + クライアントの自己切断」で実現する。
   改造クライアントは LiveKit への接続自体は残せるが、新世代の音声・チャットは復号できない。SFU 側で即時切断したい場合は
   RoomService（`RemoveParticipant` / `DeleteRoom`）の追加を将来行う。
-- **ミュート指示・降格は協調制御**: ホストのミュート指示は E2EE 制御メッセージで、正直なクライアントだけが従う。
+- **ミュート指示・降格は協調制御**: ホスト/共同ホストのミュート指示は E2EE 制御メッセージで、正直なクライアントだけが従う。
   スピーカー降格はサーバー側で役割を更新し、クライアントは状態ポーリングで新しいリスナー用 JWT に切り替えるが、
   **降格前のスピーカー JWT は有効期限(最大 12 時間)まで LiveKit 側で有効なまま**なので、改造クライアントは
   降格後も publish を続けられる。確実に声を止めるには退出させて鍵をローテーションする。
@@ -530,7 +557,7 @@ Chrome / Edge（`chrome://settings/content/microphone` を許可）で `http://1
 5. **ホスト権限の安全な保存**: パスキーや Vault 内の暗号化保存、複数端末からの管理
 6. **TURN/TLS の本番設定と負荷試験**: 5 話者 × 30 リスナーの長時間・劣化回線・再接続
 7. **UI**: モバイルでの実機確認、招待履歴、通知連携、スペース告知投稿、チャットのミュート/通報、
-   共同ホスト、スケジュール/リマインダー、キャプション
+   スケジュール/リマインダー、キャプション
 8. **E2EE 詳細ログの抑制**: LiveKit のログレベル・メタデータ最小化、チャットの履歴保存が必要になった場合の設計
 9. **キーラチェットの世代管理**: 現在は LiveKit 標準のラチェット + ルーム鍵差し替え。鍵更新中の
    フレーム欠落時間をさらに縮めるには、次世代鍵を事前配布して切り替えタイミングを同期する方式を検討
@@ -540,7 +567,7 @@ Chrome / Edge（`chrome://settings/content/microphone` を許可）で `http://1
 | ファイル | 役割 |
 |---|---|
 | [crates/kamelio-core/src/space.rs](../crates/kamelio-core/src/space.rs) | ルーム鍵ラップ（端末向け X25519+ML-KEM-1024 / 共有 URL 向けリンク鍵、HKDF / Camellia-256-GCM）と base64url |
-| [crates/kamelio-net/src/space.rs](../crates/kamelio-net/src/space.rs) | `/space/*` API、席管理、共有 URL、挙手・役割変更、LiveKit JWT 発行、ラップ文の検証・保管 |
+| [crates/kamelio-net/src/space.rs](../crates/kamelio-net/src/space.rs) | `/space/*` API、席管理、共有 URL、挙手・役割変更・共同ホスト、LiveKit JWT 発行、ラップ文の検証・保管 |
 | [ui/src-tauri/src/engine/spaces.rs](../ui/src-tauri/src/engine/spaces.rs) | `space_seal_room_key` / `space_open_room_key`、`space_seal_room_key_for_link` / `space_open_room_key_for_link` |
 | [ui/src-tauri/src/lib.rs](../ui/src-tauri/src/lib.rs) / [ui/src-web/src/lib.rs](../ui/src-web/src/lib.rs) | エンジンコマンド登録（デスクトップ・WASM 共通） |
 | [ui/src/spaces.ts](../ui/src/spaces.ts) | Space API クライアント、ルーム鍵・共有 URL ユーティリティ、ホスト記録 |
@@ -550,7 +577,7 @@ Chrome / Edge（`chrome://settings/content/microphone` を許可）で `http://1
 | [ui/src/spaceNoise.ts](../ui/src/spaceNoise.ts) | ノイズキャンセル設定の保存と AudioWorklet プロセッサ |
 | [ui/src/spaceNoiseWorklet.js](../ui/src/spaceNoiseWorklet.js) | 強めのノイズキャンセル用 AudioWorklet(ハイパス・低減・適応ゲート) |
 | [ui/src/screens/Spaces.tsx](../ui/src/screens/Spaces.tsx) | スペースロビー |
-| [ui/src/screens/SpaceRoom.tsx](../ui/src/screens/SpaceRoom.tsx) | ルーム画面（参加 URL・チャット・挙手・役割変更・ホスト操作・状態ポーリング） |
+| [ui/src/screens/SpaceRoom.tsx](../ui/src/screens/SpaceRoom.tsx) | ルーム画面（参加 URL・チャット・挙手・役割変更・ホスト/共同ホスト操作・状態ポーリング） |
 | [ui/src/components/Icon.tsx](../ui/src/components/Icon.tsx) / [Sidebar.tsx](../ui/src/components/Sidebar.tsx) / [AppLayout.tsx](../ui/src/components/AppLayout.tsx) | スペースアイコンと Web 限定ナビ |
 | [ui/src/App.tsx](../ui/src/App.tsx) | `/spaces`, `/spaces/:id` の遅延ロードルート |
 | [deploy/livekit.yaml.example](../deploy/livekit.yaml.example) | LiveKit SFU 設定例 |

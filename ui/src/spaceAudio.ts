@@ -62,14 +62,19 @@ export interface SpaceAudioParticipant {
   videoTrack?: MediaStreamTrack;
 }
 
-/** LiveKit participant metadata から役割・アカウント・アバター参照を読む。 */
-function parseMetadata(metadata: string | undefined): { role: SpaceRole; account: string; avatar: string } {
-  const fallback = { role: "listener" as SpaceRole, account: "", avatar: "" };
+/** LiveKit participant metadata から役割・アカウント・アバター参照・共同ホストを読む。 */
+function parseMetadata(metadata: string | undefined): {
+  role: SpaceRole;
+  account: string;
+  avatar: string;
+  cohost: boolean;
+} {
+  const fallback = { role: "listener" as SpaceRole, account: "", avatar: "", cohost: false };
   if (!metadata) return fallback;
   try {
     const v: unknown = JSON.parse(metadata);
     if (!v || typeof v !== "object") return fallback;
-    const raw = v as { role?: unknown; account?: unknown; avatar?: unknown };
+    const raw = v as { role?: unknown; account?: unknown; avatar?: unknown; cohost?: unknown };
     const role =
       raw.role === "host" || raw.role === "speaker" || raw.role === "listener"
         ? raw.role
@@ -84,7 +89,7 @@ function parseMetadata(metadata: string | undefined): { role: SpaceRole; account
       raw.avatar.startsWith("km1|image/")
         ? raw.avatar
         : "";
-    return { role, account, avatar };
+    return { role, account, avatar, cohost: raw.cohost === true };
   } catch {
     // 未知の metadata はリスナー扱い(発言権限は LiveKit トークン側で制御済み)。
     return fallback;
@@ -202,6 +207,8 @@ export class SpaceAudioSession {
   private readonly callbacks: SpaceAudioCallbacks;
   private readonly roomId: string;
   private localRole: SpaceRole;
+  /** 共同ホスト権限(ミュート指示の送信許可)。 */
+  private localCohost: boolean;
   private readonly localIdentity: string;
   private localName: string;
   private readonly localAccount: string;
@@ -242,11 +249,13 @@ export class SpaceAudioSession {
     account?: string;
     avatar?: string;
     noiseMode?: SpaceNoiseMode;
+    cohost?: boolean;
     callbacks: SpaceAudioCallbacks;
   }) {
     this.callbacks = opts.callbacks;
     this.roomId = opts.roomId;
     this.localRole = opts.role;
+    this.localCohost = opts.cohost === true;
     this.localIdentity = opts.identity;
     this.localName = opts.name;
     this.localAccount = opts.account ?? "";
@@ -455,7 +464,8 @@ export class SpaceAudioSession {
           // 制御メッセージの送信者がホストであることを LiveKit の署名済みトークン由来の
           // role メタデータで確かめる(参加者 identity は SFU が付ける)。
           const sender = room.getParticipantByIdentity(participant.identity);
-          if (!sender || parseMetadata(sender.metadata).role !== "host") return;
+          const senderMeta = parseMetadata(sender?.metadata);
+          if (senderMeta.role !== "host" && !senderMeta.cohost) return;
           if (control.t === "mute" && this.localRole !== "host") {
             if (room.localParticipant.isMicrophoneEnabled) {
               void this.setMicrophoneEnabled(false).catch(() => undefined);
@@ -658,11 +668,18 @@ export class SpaceAudioSession {
    * 役割(リスナー⇔スピーカー)が変わったときに、同じルーム鍵のまま新しい
    * LiveKit トークンで接続し直す。古いルームのイベントは無視する。
    */
-  async reconnectWithToken(wsUrl: string, token: string, role: SpaceRole): Promise<void> {
+  async reconnectWithToken(
+    wsUrl: string,
+    token: string,
+    role: SpaceRole,
+    cohost?: boolean,
+  ): Promise<void> {
     if (this.switching) throw new Error("役割を切り替え中です");
     const old = this.room;
     const keyHex = this.currentKeyHex;
     const previousRole = this.localRole;
+    const previousCohost = this.localCohost;
+    const nextCohost = cohost ?? this.localCohost;
     if (!keyHex) throw new Error("接続していません");
     if (this.disposed) throw new Error("切断されました");
     this.switching = true;
@@ -685,6 +702,7 @@ export class SpaceAudioSession {
       this.audioRoot?.remove();
       this.audioRoot = null;
       this.localRole = role;
+      this.localCohost = nextCohost;
       try {
         await this.openRoom(wsUrl, token, keyHex, op);
       } catch (e) {
@@ -693,6 +711,7 @@ export class SpaceAudioSession {
           this.disposed = false;
           this.currentKeyHex = keyHex;
           this.localRole = previousRole;
+          this.localCohost = previousCohost;
         }
         throw e;
       }
@@ -794,9 +813,11 @@ export class SpaceAudioSession {
     });
   }
 
-  /** ホストのみ: 指定したスピーカーへミュート指示を送る(E2EE 制御メッセージ)。 */
+  /** ホスト/共同ホスト: 指定したスピーカーへミュート指示を送る(E2EE 制御メッセージ)。 */
   async muteSpeakerByHost(identity: string): Promise<void> {
-    if (this.localRole !== "host") throw new Error("ホストのみ操作できます");
+    if (this.localRole !== "host" && !this.localCohost) {
+      throw new Error("ホストまたは共同ホストのみ操作できます");
+    }
     if (identity === this.localIdentity) return;
     const room = this.requireDataRoom("ミュート操作");
     const keyHex = this.currentKeyHex;

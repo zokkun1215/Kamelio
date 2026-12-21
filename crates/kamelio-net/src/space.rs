@@ -116,6 +116,8 @@ struct Member {
     invite_token: Option<String>,
     /// 共有 URL(リンク)から参加したメンバー。true なら鍵は link_envelope で配る。
     via_link: bool,
+    /// ホストから共同ホスト権限を付与されたメンバー(話者管理などを行える)。
+    cohost: bool,
     joined_at: u64,
 }
 
@@ -630,16 +632,19 @@ fn issue_livekit_token(
     role: &str,
     account: &str,
     avatar: &str,
+    cohost: bool,
     now: u64,
 ) -> Result<String, String> {
     let exp = now.saturating_add(config.token_ttl_secs.max(60));
     let can_publish = role == "host" || role == "speaker";
     // アバター参照は他の参加者がプロフィール取得を待たずに表示できるよう
     // LiveKit の participant metadata に載せる(公開プロフィールの参照)。
+    // cohost はミュート指示など共同ホストの制御メッセージの送信者確認に使う。
     let metadata = serde_json::to_string(&json!({
         "role": role,
         "account": account,
         "avatar": avatar,
+        "cohost": cohost,
     }))
     .map_err(|_| "metadata encode failed".to_string())?;
     let payload = json!({
@@ -692,6 +697,22 @@ fn verify_host(room: &Room, host_key: &Value) -> Result<(), SpaceReply> {
         ));
     }
     Ok(())
+}
+
+/// ホスト権限の確認。`hostKey` (64 桁 16 進)に加え、共同ホストに付与された
+/// メンバーの `memberToken` (48 桁 16 進)を同じ `hostKey` フィールドで受け付ける。
+/// 鍵ラップを伴う操作(招待・リンク発行・ローテーション・終了)は `verify_host` のまま。
+fn verify_host_manager(room: &Room, credential: &Value) -> Result<(), SpaceReply> {
+    if verify_host(room, credential).is_ok() {
+        return Ok(());
+    }
+    let token = credential.as_str().unwrap_or("");
+    if let Some(member) = room.member_by_token(token) {
+        if member.cohost {
+            return Ok(());
+        }
+    }
+    verify_host(room, credential)
 }
 
 fn room_from_path(path: &str) -> Option<(&str, &str)> {
@@ -813,6 +834,7 @@ fn dispatch(service: &SpaceService, method: &str, path: &str, body: &[u8]) -> Sp
                 "speak-request" => set_speak_request(service, id, body, now),
                 "decline-speak" => decline_speak_request(service, id, body, now),
                 "role" => update_member_role(service, id, body, now),
+                "cohost" => set_cohost(service, id, body, now),
                 "promote-accept" => accept_promotion(service, id, body, now),
                 "promote-decline" => decline_promotion(service, id, body, now),
                 "step-down" => step_down_from_speaker(service, id, body, now),
@@ -1149,6 +1171,7 @@ fn issue_member_token(
         &member.role,
         &member.account,
         &member.avatar,
+        member.cohost,
         now,
     )?;
     let envelopes = if member.role == "host" || member.via_link {
@@ -1176,6 +1199,7 @@ fn issue_member_token(
         "name": member.name,
         "avatar": member.avatar,
         "viaLink": member.via_link,
+        "cohost": member.cohost,
         "epoch": room.epoch,
         "envelopes": envelopes,
         "linkEnvelope": link_envelope,
@@ -1261,6 +1285,7 @@ fn join_with_invite(service: &SpaceService, id: &str, body: &[u8], now: u64) -> 
             avatar: avatar.unwrap_or_default(),
             invite_token: Some(invite.token.clone()),
             via_link: false,
+            cohost: false,
             joined_at: now,
         };
         room.members.insert(member.token.clone(), member.clone());
@@ -1331,6 +1356,7 @@ fn join_host(service: &SpaceService, id: &str, body: &[u8], now: u64) -> SpaceRe
             avatar: avatar.unwrap_or_default(),
             invite_token: None,
             via_link: false,
+            cohost: false,
             joined_at: now,
         };
         room.host_member_id = Some(member.id.clone());
@@ -1539,6 +1565,7 @@ fn join_with_link(service: &SpaceService, id: &str, body: &[u8], now: u64) -> Sp
             avatar: avatar.unwrap_or_default(),
             invite_token: None,
             via_link: true,
+            cohost: false,
             joined_at: now,
         };
         room.members.insert(member.token.clone(), member.clone());
@@ -1662,7 +1689,7 @@ fn decline_speak_request(service: &SpaceService, id: &str, body: &[u8], now: u64
             "スペースが見つかりません",
         );
     };
-    if let Err(r) = verify_host(room, req.get("hostKey").unwrap_or(&Value::Null)) {
+    if let Err(r) = verify_host_manager(room, req.get("hostKey").unwrap_or(&Value::Null)) {
         return r;
     }
     if !room.active {
@@ -1693,7 +1720,7 @@ fn update_member_role(service: &SpaceService, id: &str, body: &[u8], now: u64) -
             "スペースが見つかりません",
         );
     };
-    if let Err(r) = verify_host(room, req.get("hostKey").unwrap_or(&Value::Null)) {
+    if let Err(r) = verify_host_manager(room, req.get("hostKey").unwrap_or(&Value::Null)) {
         return r;
     }
     if !room.active {
@@ -1805,6 +1832,61 @@ fn update_member_role(service: &SpaceService, id: &str, body: &[u8], now: u64) -
             "role": role,
             "promotionRequested": false,
         }),
+    )
+}
+
+/// ホストが参加者へ共同ホスト権限を付与・取り消しする(元のホストの hostKey のみ)。
+fn set_cohost(service: &SpaceService, id: &str, body: &[u8], now: u64) -> SpaceReply {
+    let req = match parse_body(body) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let mut rooms = match service.rooms.lock() {
+        Ok(g) => g,
+        Err(_) => {
+            return SpaceReply::error(500, "Internal Server Error", "lock", "更新に失敗しました")
+        }
+    };
+    cleanup(&mut rooms, now);
+    let Some(room) = rooms.get_mut(id) else {
+        return SpaceReply::error(
+            404,
+            "Not Found",
+            "room_not_found",
+            "スペースが見つかりません",
+        );
+    };
+    if let Err(r) = verify_host(room, req.get("hostKey").unwrap_or(&Value::Null)) {
+        return r;
+    }
+    if !room.active {
+        return SpaceReply::error(410, "Gone", "room_ended", "このスペースは終了しています");
+    }
+    let member_id = req.get("memberId").and_then(Value::as_str).unwrap_or("");
+    let enabled = req.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+    let Some(target) = room.member_by_id(member_id).cloned() else {
+        return SpaceReply::error(
+            404,
+            "Not Found",
+            "member_not_found",
+            "対象の参加者が見つかりません",
+        );
+    };
+    if target.role == "host" {
+        return SpaceReply::error(
+            400,
+            "Bad Request",
+            "cannot_change_host",
+            "ホストの権限は変更できません",
+        );
+    }
+    if let Some(m) = room.members.get_mut(&target.token) {
+        m.cohost = enabled;
+    }
+    SpaceReply::json(
+        200,
+        "OK",
+        json!({ "ok": true, "memberId": target.id, "cohost": enabled }),
     )
 }
 
@@ -2129,6 +2211,7 @@ fn member_state(service: &SpaceService, id: &str, body: &[u8], now: u64) -> Spac
             "avatar": member.avatar,
             "speakRequested": room.speak_requests.contains(&member.id),
             "promoteRequested": member.role == "listener" && room.promote_requests.contains(&member.id),
+            "cohost": member.cohost,
             "envelopes": envelopes,
             "linkEnvelope": link_envelope,
             "linkToken": link_token,
@@ -2157,29 +2240,35 @@ fn host_roster(service: &SpaceService, id: &str, body: &[u8], now: u64) -> Space
             "スペースが見つかりません",
         );
     };
-    if let Err(r) = verify_host(room, req.get("hostKey").unwrap_or(&Value::Null)) {
+    let credential = req.get("hostKey").unwrap_or(&Value::Null);
+    if let Err(r) = verify_host_manager(room, credential) {
         return r;
     }
-    let mut invites: Vec<Value> = room
-        .invites
-        .values()
-        .map(|i| {
-            let joined = room.member_by_invite(&i.token).is_some();
-            let has_key = room
-                .key_envelopes
-                .get(&i.account)
-                .is_some_and(|v| !v.is_empty());
-            json!({
-                "inviteToken": i.token,
-                "account": i.account,
-                "role": i.role,
-                "name": i.name,
-                "joined": joined,
-                "hasKey": has_key,
-                "createdAt": i.created_at,
+    // 招待トークン・共有 URL のトークンはホストにだけ返す(共同ホストは話者管理のみ)。
+    let is_host = verify_host(room, credential).is_ok();
+    let mut invites: Vec<Value> = if is_host {
+        room.invites
+            .values()
+            .map(|i| {
+                let joined = room.member_by_invite(&i.token).is_some();
+                let has_key = room
+                    .key_envelopes
+                    .get(&i.account)
+                    .is_some_and(|v| !v.is_empty());
+                json!({
+                    "inviteToken": i.token,
+                    "account": i.account,
+                    "role": i.role,
+                    "name": i.name,
+                    "joined": joined,
+                    "hasKey": has_key,
+                    "createdAt": i.created_at,
+                })
             })
-        })
-        .collect();
+            .collect()
+    } else {
+        Vec::new()
+    };
     invites.sort_by(|a, b| a["createdAt"].as_u64().cmp(&b["createdAt"].as_u64()));
     let mut members: Vec<Value> = room
         .members
@@ -2193,6 +2282,7 @@ fn host_roster(service: &SpaceService, id: &str, body: &[u8], now: u64) -> Space
                 "name": m.name,
                 "avatar": m.avatar,
                 "viaLink": m.via_link,
+                "cohost": m.cohost,
                 "promoteRequested": m.role == "listener" && room.promote_requests.contains(&m.id),
                 "joinedAt": m.joined_at,
             })
@@ -2217,14 +2307,18 @@ fn host_roster(service: &SpaceService, id: &str, body: &[u8], now: u64) -> Space
         })
         .collect();
     speak_requests.sort_by(|a, b| a["joinedAt"].as_u64().cmp(&b["joinedAt"].as_u64()));
-    let link_view = room.link.as_ref().map(|l| {
-        json!({
-            "linkToken": l.token,
-            "epoch": l.envelope["epoch"],
-            "commitment": l.commitment,
-            "createdAt": l.created_at,
+    let link_view = if is_host {
+        room.link.as_ref().map(|l| {
+            json!({
+                "linkToken": l.token,
+                "epoch": l.envelope["epoch"],
+                "commitment": l.commitment,
+                "createdAt": l.created_at,
+            })
         })
-    });
+    } else {
+        None
+    };
     SpaceReply::json(
         200,
         "OK",
@@ -2640,6 +2734,7 @@ mod tests {
             "listener",
             "[1u8; 32]",
             "",
+            false,
             1000,
         )
         .unwrap();
@@ -2665,7 +2760,7 @@ mod tests {
         assert_eq!(kamelio_core::space::b64u_decode(parts[2]).unwrap(), sig);
 
         let host =
-            issue_livekit_token(&s.config, "room1", "h_1", "H", "host", "[1u8; 32]", "", 1000)
+            issue_livekit_token(&s.config, "room1", "h_1", "H", "host", "[1u8; 32]", "", false, 1000)
                 .unwrap();
         let hp: Value = serde_json::from_slice(
             &kamelio_core::space::b64u_decode(host.split('.').nth(1).unwrap()).unwrap(),
@@ -3532,6 +3627,158 @@ mod tests {
         );
         assert_eq!(state["role"], "listener");
         assert_eq!(state["promoteRequested"], false);
+    }
+
+    #[test]
+    fn cohost_can_manage_speakers_but_not_host_key_actions() {
+        let s = service();
+        let host = "a".repeat(64);
+        let (id, host_key) = create(&s, &host);
+        call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/share-link"),
+            json!({
+                "hostKey": host_key,
+                "epoch": 1,
+                "envelope": fake_link_envelope(&id, 1, &host, 1),
+            }),
+        );
+        let (_, roster) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/roster"),
+            json!({ "hostKey": host_key }),
+        );
+        let link_token = roster["link"]["linkToken"].as_str().unwrap().to_string();
+        let join = |account: &str, name: &str| {
+            call(
+                &s,
+                "POST",
+                &format!("/space/rooms/{id}/join-link"),
+                json!({ "link": link_token, "account": account, "name": name }),
+            )
+        };
+        let (st, b) = join(&"b".repeat(64), "B");
+        assert_eq!(st, 200, "{b}");
+        let b_token = b["memberToken"].as_str().unwrap().to_string();
+        let b_id = b["memberId"].as_str().unwrap().to_string();
+        let (st, c) = join(&"c".repeat(64), "C");
+        assert_eq!(st, 200, "{c}");
+        let c_token = c["memberToken"].as_str().unwrap().to_string();
+        let c_id = c["memberId"].as_str().unwrap().to_string();
+
+        // ホストだけが共同ホストを付与できる。
+        let (st, v) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/cohost"),
+            json!({ "hostKey": host_key, "memberId": b_id, "enabled": true }),
+        );
+        assert_eq!(st, 200, "{v}");
+        assert_eq!(v["cohost"], true);
+        let (_, roster) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/roster"),
+            json!({ "hostKey": host_key }),
+        );
+        let row = roster["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["memberId"].as_str() == Some(b_id.as_str()))
+            .unwrap();
+        assert_eq!(row["cohost"], true);
+        let (_, state) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/state"),
+            json!({ "memberToken": b_token }),
+        );
+        assert_eq!(state["cohost"], true);
+        let (_, token) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/token"),
+            json!({ "memberToken": b_token }),
+        );
+        let jwt = decode_jwt_payload(token["livekitToken"].as_str().unwrap());
+        let meta: Value = serde_json::from_str(jwt["metadata"].as_str().unwrap()).unwrap();
+        assert_eq!(meta["cohost"], true);
+        // 共同ホストは話者管理のみで、LiveKit のルーム管理者権限は与えない。
+        assert_eq!(jwt["video"]["roomAdmin"], false);
+
+        // 共同ホストは roster と話者管理(memberToken を hostKey フィールドに渡す)を行える。
+        // ただし招待トークン・共有 URL のトークンは返さない。
+        let (st, cohost_roster) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/roster"),
+            json!({ "hostKey": b_token }),
+        );
+        assert_eq!(st, 200);
+        assert!(cohost_roster["invites"].as_array().unwrap().is_empty());
+        assert!(cohost_roster["link"].is_null());
+        call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/speak-request"),
+            json!({ "memberToken": c_token, "requested": true }),
+        );
+        let (st, v) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/role"),
+            json!({ "hostKey": b_token, "memberId": c_id, "role": "speaker" }),
+        );
+        assert_eq!(st, 200, "{v}");
+        assert_eq!(v["role"], "speaker");
+
+        // 鍵ラップ・終了・共同ホスト付与はホストの hostKey が必要。
+        for path in ["invites", "share-link", "cohost", "end"] {
+            let (st, v) = call(
+                &s,
+                "POST",
+                &format!("/space/rooms/{id}/{path}"),
+                json!({ "hostKey": b_token }),
+            );
+            assert_eq!(st, 403, "{path}: {v}");
+            assert_eq!(v["error"], "host_key_invalid", "{path}: {v}");
+        }
+        // 共同ホストでないメンバーのトークンでは管理 API を使えない。
+        let (st, v) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/roster"),
+            json!({ "hostKey": c_token }),
+        );
+        assert_eq!(st, 403, "{v}");
+        assert_eq!(v["error"], "host_key_invalid");
+
+        // 取り消すと即座に管理 API が使えなくなる。
+        let (st, v) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/cohost"),
+            json!({ "hostKey": host_key, "memberId": b_id, "enabled": false }),
+        );
+        assert_eq!(st, 200, "{v}");
+        assert_eq!(v["cohost"], false);
+        let (st, v) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/roster"),
+            json!({ "hostKey": b_token }),
+        );
+        assert_eq!(st, 403, "{v}");
+        let (_, state) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/state"),
+            json!({ "memberToken": b_token }),
+        );
+        assert_eq!(state["cohost"], false);
     }
 
     #[test]

@@ -47,6 +47,7 @@ import {
   rotateSpaceKey,
   sealRoomKeyForAccount,
   sealRoomKeyForLink,
+  setSpaceCohost,
   setSpaceSpeakRequest,
   shortAccount,
   spaceInviteLink,
@@ -219,6 +220,7 @@ export function SpaceRoomScreen() {
   const [displayName, setDisplayName] = React.useState("");
   const [epoch, setEpoch] = React.useState(0);
   const [hostKey, setHostKey] = React.useState<string | null>(null);
+  const [cohost, setCohost] = React.useState(false);
   const [memberToken, setMemberToken] = React.useState("");
   const [participants, setParticipants] = React.useState<SpaceAudioParticipant[]>([]);
   const [connection, setConnection] = React.useState<SpaceConnectionUiState>("disconnected");
@@ -268,6 +270,7 @@ export function SpaceRoomScreen() {
   const hostAccountRef = React.useRef("");
   const lastKeyNudgeRef = React.useRef(0);
   const roleRef = React.useRef<SpaceRole>("listener");
+  const cohostRef = React.useRef(false);
   const roleSwitchingRef = React.useRef(false);
   const viaLinkRef = React.useRef(false);
   const linkSecretRef = React.useRef("");
@@ -366,6 +369,7 @@ export function SpaceRoomScreen() {
     setHostKey(null);
     setMemberToken("");
     setRole("listener");
+    setCohost(false);
     setShareLink("");
     setShareLinkBusy(false);
     setSpeakRequested(false);
@@ -381,6 +385,7 @@ export function SpaceRoomScreen() {
     setChatError("");
     setReactions([]);
     roleRef.current = "listener";
+    cohostRef.current = false;
     roleSwitchingRef.current = false;
     viaLinkRef.current = false;
     linkSecretRef.current = "";
@@ -543,9 +548,11 @@ export function SpaceRoomScreen() {
 
       setRoom(join.room);
       roleRef.current = join.role;
+      cohostRef.current = join.cohost === true;
       viaLinkRef.current = joinedViaLink || join.viaLink === true;
       wsUrlRef.current = join.wsUrl;
       setRole(join.role);
+      setCohost(join.cohost === true);
       setDisplayName(join.name);
       setEpoch(join.epoch);
       setSpeakRequested(join.speakRequested === true);
@@ -569,6 +576,7 @@ export function SpaceRoomScreen() {
         account,
         avatar: join.avatar || myAvatar,
         noiseMode: readSpaceNoiseMode(),
+        cohost: join.cohost === true,
         callbacks: {
           onParticipants: (list) => {
             if (alive) setParticipants(list);
@@ -684,18 +692,20 @@ export function SpaceRoomScreen() {
     };
   }, [roomId, inviteToken, linkTokenParam, linkSecretParam, pushReaction, showToast, appendChatMessage, clearChatHistory]);
 
+  const managerCredential = hostKey ?? (cohost && memberToken ? memberToken : "");
+
   const refreshRoster = React.useCallback(async (expectedGen?: number) => {
-    if (!hostKey) return;
+    if (!managerCredential) return;
     const gen = expectedGen ?? roomGenRef.current;
     try {
-      const r = await getSpaceRoster(roomId, hostKey);
+      const r = await getSpaceRoster(roomId, managerCredential);
       if (roomGenRef.current !== gen) return;
       setRoster(r);
       setRoom(r.room);
     } catch (e) {
       reportQuiet("space roster", e, "debug");
     }
-  }, [roomId, hostKey]);
+  }, [roomId, managerCredential]);
 
   const issueShareLink = React.useCallback(
     (reissue: boolean): Promise<string | null> => {
@@ -912,9 +922,13 @@ export function SpaceRoomScreen() {
                 return prev === next ? prev : next;
               });
             }
-            // 挙手の承認・却下やホスト操作で役割が変わったら、新しいトークンで接続し直す。
-            if (st.role && st.role !== roleRef.current) {
-              const nextRole = st.role;
+            // 挙手の承認・却下やホスト操作で役割・共同ホスト権限が変わったら、
+            // 新しいトークンで接続し直す(共同ホストは LiveKit metadata にも載るため)。
+            const nextRole = st.role ?? roleRef.current;
+            const nextCohost = typeof st.cohost === "boolean" ? st.cohost : cohostRef.current;
+            const roleChanged = nextRole !== roleRef.current;
+            const cohostChanged = nextCohost !== cohostRef.current;
+            if (roleChanged || cohostChanged) {
               roleSwitchingRef.current = true;
               setRoleSwitching(true);
               try {
@@ -926,18 +940,27 @@ export function SpaceRoomScreen() {
                   refreshed.wsUrl || wsUrlRef.current,
                   refreshed.livekitToken,
                   nextRole,
+                  nextCohost,
                 );
                 if (!alive) return;
                 roleRef.current = nextRole;
+                cohostRef.current = nextCohost;
                 setRole(nextRole);
+                setCohost(nextCohost);
                 setSpeakRequested(false);
                 setPromoteRequested(false);
                 setEncryptionError("");
-                showToast(
-                  nextRole === "speaker"
-                    ? "スピーカーに承認されました。「ミュート解除して発言」から話せます"
-                    : "リスナーに戻りました",
-                );
+                if (roleChanged) {
+                  showToast(
+                    nextRole === "speaker"
+                      ? "スピーカーに承認されました。「ミュート解除して発言」から話せます"
+                      : "リスナーに戻りました",
+                  );
+                } else if (nextCohost) {
+                  showToast("共同ホストの権限が付与されました");
+                } else {
+                  showToast("共同ホストの権限が取り消されました");
+                }
               } catch (e) {
                 reportQuiet("space role switch", e, "warn");
                 if (alive) {
@@ -1043,6 +1066,29 @@ export function SpaceRoomScreen() {
     };
   }, [phase, roomId, memberToken, role, hostKey, keyNudge, showToast, issueShareLink, clearChatHistory]);
 
+  // 共同ホストは話者管理のため roster を定期取得する(元のホストは上のポーリング内で取得する)。
+  React.useEffect(() => {
+    if (phase !== "in-room" || role === "host" || !cohost || !memberToken) return;
+    let alive = true;
+    let timer: number | undefined;
+    const tick = async () => {
+      try {
+        const r = await getSpaceRoster(roomId, memberToken);
+        if (!alive) return;
+        setRoster(r);
+        setRoom(r.room);
+      } catch (e) {
+        if (alive) reportQuiet("space cohost roster", e, "debug");
+      }
+      if (alive) timer = window.setTimeout(() => void tick(), 2000);
+    };
+    timer = window.setTimeout(() => void tick(), 800);
+    return () => {
+      alive = false;
+      if (timer !== undefined) window.clearTimeout(timer);
+    };
+  }, [phase, role, cohost, roomId, memberToken]);
+
   // ホストの招待候補(連絡先)。
   React.useEffect(() => {
     if (phase !== "in-room" || role !== "host") return;
@@ -1091,6 +1137,7 @@ export function SpaceRoomScreen() {
   }, [phase, role, hostKey, roomId, epoch, issueShareLink]);
 
   const isHost = role === "host";
+  const canManage = isHost || cohost;
   const isSpeaker = role === "host" || role === "speaker";
   const local = participants.find((p) => p.isLocal);
   // 連絡先のプロフィールアイコンは、サーバーや metadata にアバター参照が無い
@@ -1596,11 +1643,15 @@ export function SpaceRoomScreen() {
     name: string,
     nextRole: "speaker" | "listener",
   ) => {
-    if (!hostKey || actionBusy) return;
+    if (!managerCredential || actionBusy) return;
     const gen = roomGenRef.current;
     setActionBusy(`role:${memberId}:${nextRole}`);
     try {
-      const res = await updateSpaceMemberRole(roomId, { hostKey, memberId, role: nextRole });
+      const res = await updateSpaceMemberRole(roomId, {
+        hostKey: managerCredential,
+        memberId,
+        role: nextRole,
+      });
       if (roomGenRef.current !== gen) return;
       await refreshRoster(gen);
       if (roomGenRef.current !== gen) return;
@@ -1622,12 +1673,35 @@ export function SpaceRoomScreen() {
     }
   };
 
-  const declineSpeak = async (memberId: string, name: string) => {
+  const changeCohost = async (memberId: string, name: string, enabled: boolean) => {
     if (!hostKey || actionBusy) return;
+    const gen = roomGenRef.current;
+    setActionBusy(`cohost:${memberId}`);
+    try {
+      await setSpaceCohost(roomId, { hostKey, memberId, enabled });
+      if (roomGenRef.current !== gen) return;
+      await refreshRoster(gen);
+      if (roomGenRef.current !== gen) return;
+      showToast(
+        enabled
+          ? `${name} さんに共同ホスト権限を付与しました`
+          : `${name} さんの共同ホスト権限を取り消しました`,
+      );
+    } catch (e) {
+      if (roomGenRef.current === gen) {
+        showToast(friendlyError(e, "共同ホスト権限を変更できませんでした"));
+      }
+    } finally {
+      if (roomGenRef.current === gen) setActionBusy(null);
+    }
+  };
+
+  const declineSpeak = async (memberId: string, name: string) => {
+    if (!managerCredential || actionBusy) return;
     const gen = roomGenRef.current;
     setActionBusy(`decline:${memberId}`);
     try {
-      await declineSpaceSpeakRequest(roomId, { hostKey, memberId });
+      await declineSpaceSpeakRequest(roomId, { hostKey: managerCredential, memberId });
       if (roomGenRef.current !== gen) return;
       await refreshRoster(gen);
       if (roomGenRef.current !== gen) return;
@@ -1822,7 +1896,7 @@ export function SpaceRoomScreen() {
     <div style={{ paddingBottom: mobile ? "calc(132px + env(safe-area-inset-bottom, 0px))" : 96 }}>
       <ScreenHeader
         title={room?.title || "スペース"}
-        subtitle={`${displayName || "参加者"} ・ ${roleLabel(role)}`}
+        subtitle={`${displayName || "参加者"} ・ ${roleLabel(role)}${cohost ? " / 共同ホスト" : ""}`}
       />
       <div style={{ padding: "14px 16px 0", display: "flex", flexDirection: "column", gap: 14 }}>
         {/* 状態バナー */}
@@ -1837,6 +1911,11 @@ export function SpaceRoomScreen() {
             <Icon name="shield" size={14} /> {e2eeEnabled ? "E2EE 有効" : "接続準備中"}
           </span>
           <span style={pill}>{roleLabel(role)}</span>
+          {cohost && (
+            <span style={{ ...pill, color: "var(--blue)", borderColor: "var(--blue)" }}>
+              共同ホスト
+            </span>
+          )}
           {roleSwitching && (
             <span style={{ ...pill, color: "var(--yellow)", borderColor: "var(--yellow)" }}>
               役割を切り替え中…
@@ -1982,7 +2061,7 @@ export function SpaceRoomScreen() {
               <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
                 接続中 {speakers.length} 人(最大 5 人・ホスト含む)
               </span>
-              {isHost && (
+              {canManage && (
                 <Button
                   variant="secondary"
                   size="sm"
@@ -2007,7 +2086,7 @@ export function SpaceRoomScreen() {
                 return (
                   <div key={p.identity} style={{ display: "flex", flexDirection: "column", gap: 6, minWidth: 0 }}>
                     <SpeakerCard p={p} avatarRef={avatarFor(p.account, p.avatar)} />
-                    {isHost && p.role === "speaker" && !p.isLocal && (
+                    {canManage && p.role === "speaker" && !p.isLocal && (
                       <div style={{ display: "flex", gap: 6, justifyContent: "center", flexWrap: "wrap" }}>
                         <Button
                           variant="secondary"
@@ -2052,7 +2131,7 @@ export function SpaceRoomScreen() {
             <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
               {listeners.map((p) => {
                 const handUp =
-                  (p.isLocal && speakRequested) || (isHost && requestedIdentities.has(p.identity));
+                  (p.isLocal && speakRequested) || (canManage && requestedIdentities.has(p.identity));
                 return (
                   <span
                     key={p.identity}
@@ -2083,8 +2162,8 @@ export function SpaceRoomScreen() {
           )}
         </section>
 
-        {/* 挙手の承認待ち(ホストのみ) */}
-        {isHost && speakRequests.length > 0 && (
+        {/* 挙手の承認待ち(ホスト/共同ホスト) */}
+        {canManage && speakRequests.length > 0 && (
           <section
             className="card"
             style={{ padding: 14, border: "1px solid rgba(29,155,240,0.55)" }}
@@ -2290,32 +2369,40 @@ export function SpaceRoomScreen() {
           </div>
         </section>
 
-        {/* ホスト操作 */}
-        {isHost && (
+        {/* ホスト操作(共同ホストは話者管理のみ) */}
+        {canManage && (
           <section className="card" style={{ padding: 14 }}>
             <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-              <h2 style={{ margin: 0, fontSize: 16, flex: 1 }}>ホスト操作</h2>
-              <Button
-                variant="secondary"
-                size="sm"
-                onClick={() => setInviteOpen((v) => !v)}
-              >
-                {inviteOpen ? "招待フォームを閉じる" : "招待を発行"}
-              </Button>
-              <Button
-                variant="danger"
-                size="sm"
-                disabled={actionBusy !== null || phase !== "in-room"}
-                onClick={() => void endRoomNow()}
-              >
-                {actionBusy === "end" ? "終了中…" : "スペースを終了"}
-              </Button>
+              <h2 style={{ margin: 0, fontSize: 16, flex: 1 }}>
+                {isHost ? "ホスト操作" : "共同ホスト操作"}
+              </h2>
+              {isHost && (
+                <>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => setInviteOpen((v) => !v)}
+                  >
+                    {inviteOpen ? "招待フォームを閉じる" : "招待を発行"}
+                  </Button>
+                  <Button
+                    variant="danger"
+                    size="sm"
+                    disabled={actionBusy !== null || phase !== "in-room"}
+                    onClick={() => void endRoomNow()}
+                  >
+                    {actionBusy === "end" ? "終了中…" : "スペースを終了"}
+                  </Button>
+                </>
+              )}
             </div>
             <p style={{ margin: "8px 0 0", fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.7 }}>
-              招待リンクは、招待したアカウントでサインインしているときだけ使えます。
+              {isHost
+                ? "招待リンクは、招待したアカウントでサインインしているときだけ使えます。"
+                : "共同ホストとして、話者の承認・ミュート・役割変更を行えます(招待・退出・終了はホストのみ)。"}
             </p>
 
-            {inviteOpen && (
+            {isHost && inviteOpen && (
               <div
                 style={{
                   marginTop: 12,
@@ -2400,7 +2487,7 @@ export function SpaceRoomScreen() {
               </div>
             )}
 
-            {lastInvite && (
+            {isHost && lastInvite && (
               <div
                 style={{
                   marginTop: 12,
@@ -2450,6 +2537,7 @@ export function SpaceRoomScreen() {
                       const busyRole = actionBusy === `role:${m.memberId}:${m.role === "speaker" ? "listener" : "speaker"}`;
                       const busyCancelPromote = actionBusy === `role:${m.memberId}:listener`;
                       const busyMute = actionBusy === `mute:${m.identity}`;
+                      const busyCohost = actionBusy === `cohost:${m.memberId}`;
                       return (
                         <div key={m.memberId} style={rosterRow}>
                           <Avatar name={m.name} seed={m.account} avatarRef={avatarFor(m.account, m.avatar)} size={30} />
@@ -2462,6 +2550,7 @@ export function SpaceRoomScreen() {
                             </div>
                             <div className="truncate" style={{ fontSize: 12, color: "var(--text-secondary)" }}>
                               {roleLabel(m.role)} ・ @{shortAccount(m.account)}
+                              {m.cohost ? " ・ 共同ホスト" : ""}
                               {m.role === "listener" && m.promoteRequested ? " ・ 昇格の同意待ち" : ""}
                             </div>
                           </div>
@@ -2503,14 +2592,30 @@ export function SpaceRoomScreen() {
                               {busyRole ? "依頼中…" : "話者に昇格"}
                             </Button>
                           )}
-                          <Button
-                            variant="danger"
-                            size="sm"
-                            disabled={actionBusy !== null}
-                            onClick={() => void removeParticipantOrInvite(m.account, m.name, true)}
-                          >
-                            {busy ? "更新中…" : "退出させる"}
-                          </Button>
+                          {isHost && (
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              disabled={actionBusy !== null}
+                              onClick={() => void changeCohost(m.memberId, m.name, !m.cohost)}
+                            >
+                              {busyCohost
+                                ? "変更中…"
+                                : m.cohost
+                                  ? "ホスト権限を取り消す"
+                                  : "ホスト権限を付与"}
+                            </Button>
+                          )}
+                          {isHost && (
+                            <Button
+                              variant="danger"
+                              size="sm"
+                              disabled={actionBusy !== null}
+                              onClick={() => void removeParticipantOrInvite(m.account, m.name, true)}
+                            >
+                              {busy ? "更新中…" : "退出させる"}
+                            </Button>
+                          )}
                         </div>
                       );
                     })}
@@ -2518,7 +2623,7 @@ export function SpaceRoomScreen() {
               )}
             </div>
 
-            {rosterInvites.length > 0 && (
+            {isHost && rosterInvites.length > 0 && (
               <div style={{ marginTop: 14 }}>
                 <div style={{ fontWeight: 700, fontSize: 14, marginBottom: 6 }}>
                   発行済みの招待({rosterInvites.length} 件)
