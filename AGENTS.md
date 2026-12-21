@@ -1451,6 +1451,37 @@ advance_profile_version、端末リストは Vault 内で単調増加管理す�
   get_replies の全公開 TL 同期は 30 秒に 1 回まで
 - **グループ退出の通知は作成者だけに**(非作成者の場合): 名簿の権威は作成者で、
   メンバーは作成者の再配布で知るので全員探索は不要だった
+- **Web版 TL の重さ対策(2026-12-21)**: single worker のキューを
+  high / normal / background の 3 段にし、`fetch_timeline` と定期の
+  `fetch_public_timeline`(`TimelineFetchOptions.priority`)は background にする。
+  background は可視タブで、前景コマンド・メディア復号が 120ms 落ち着いた後にだけ
+  Worker へ渡す(`pendingDecrypts` 待ち・`noteForegroundActivity`)。`Home.tsx` は
+  同じ `tab|feedVersion` の読み込み中なら promise を再利用して定期巡回・連打・
+  可視復帰の重複同期を防ぎ、非表示中はタイマーを止めて復帰時に古ければ即取り直す。
+  取得結果は `postReconcile.ts` で内容が同じ投稿のオブジェクト参照を保ち
+  `React.memo(PostCard)` の再描画を防ぐ(並び替え・続き読み込み後の更新にも対応)。
+  表示は先頭 30 件から IntersectionObserver(600px 手前)で 30 件ずつ増やし、
+  ボタンでも増やせる(200 件を一度に描画しない)。判定モデルの warmUp は初回同期後へ遅延。
+  Service Worker は `/assets/`(内容ハッシュ付き wasm/ONNX を含む)を
+  `kamelio-assets-v1` にビルドをまたいで保持し、`stamp-sw.mjs` が注入する
+  `ASSET_FILES` 一覧に無い旧アセットだけ activate で消す(`icons/`・`models/` は
+  従来どおりビルド別キャッシュ)。Web デプロイは `deploy:web` のみで反映できる
+- **BAN(deny-list)後の通知検証の再問い合わせ抑制(2026-12-21)**: ノードで拒否された
+  アカウントはルート鍵・端末リストも配信されなくなるため、保留中の通知クレーム検証が
+  失敗して再試行のたびに同じ相手の端末リストを何度も取りに行っていた(Web は単一
+  Worker なので TL 読み込みも詰まる)。`AppState.missing_device_lists` に全ノードで
+  端末リストを取得できなかったアカウントを `DEVICE_LIST_MISS_TTL_SECS`(45 秒、通知の
+  最短再試行 60 秒より短い)だけ記憶し、`cached_device_list`・`verified_sender_device_list`・
+  `device_vk_for` で再取得を抑える。取得に成功したら `clear_missing_device_list` で消す
+  (device_list キャッシュ投入経路で呼ぶ)。`NodeConns.failed_senders` は 1 回の
+  `process_claims` 内で同じ (アカウント, 送信端末鍵) の失敗を再検証しない。
+  cfg(test) ではネガティブキャッシュを無効化して既存テストの時刻前提を保つ。
+  なおアプリ側でブロックしたアカウントのクレームは従来どおり検証せず Ignored にする
+  (BAN された相手もアプリでブロックすると即座に処理を止められる)
+- **タイムライン同期の初回負荷削減(2026-12-21)**: 起点探し(新規・リセット端末)の
+  先読み窓を探索上限 332 件から `ANCHOR_PREFETCH_KEYS = INITIAL_BACKFILL + 32`(62 件)
+  に縮小。足りない分は従来の 1 件ずつ取得に落ちる。引退済み端末は
+  `max_sequence_exclusive` まで同期済み(`next_seq >= max_ex`)なら一覧取得を省く
 
 
 ## タイムライン・メディア取得のバッチ化

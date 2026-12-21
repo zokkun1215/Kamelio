@@ -2700,11 +2700,28 @@ fn device_vk_for(
     account: &AccountId,
     require_device: Option<&[u8; 16]>,
 ) -> Option<kamelio_core::objects::DeviceList> {
+    if missing_device_list_cached(state, account) {
+        return None;
+    }
     for i in 0..conns.addrs.len() {
         let Some(conn) = conns.get(i) else { continue };
         if let Ok(Some((l, _root))) = cached_device_list(state, conn, account, require_device) {
             return Some(l);
         }
+    }
+    // 有効なキャッシュに指定の端末が無いだけで失敗したなら、アカウント自体は
+    // 存在するので「欠落」として覚えない。
+    let has_fresh_cached = state
+        .device_list_cache
+        .lock()
+        .ok()
+        .and_then(|c| {
+            c.get(account)
+                .map(|(at, _)| now().saturating_sub(*at) < DEVICE_LIST_CACHE_TTL_SECS)
+        })
+        .unwrap_or(false);
+    if !has_fresh_cached {
+        note_missing_device_list(state, account);
     }
     None
 }
@@ -3860,25 +3877,47 @@ fn verified_sender_device_list(
     acc: &AccountId,
     vk_hex: &str,
 ) -> Option<kamelio_core::objects::DeviceList> {
+    // 拒否されたアカウント等、端末リストが取得できない相手を同じ処理の中で
+    // 何度も問い合わせ直さない。
+    if missing_device_list_cached(state, acc) {
+        return None;
+    }
+    let memo = (*acc, vk_hex.to_string());
+    if conns.failed_senders.contains(&memo) {
+        return None;
+    }
     let has_vk = |l: &kamelio_core::objects::DeviceList| -> bool {
         now() < l.expires_at
             && l.devices
                 .iter()
                 .any(|d| hex_encode(&d.verify_key) == vk_hex)
     };
+    let mut saw_list = false;
     if let Some(l) = device_vk(state, conns, acc) {
+        saw_list = true;
         if has_vk(&l) {
             return Some(l);
         }
     }
+    // device_vk が全ノードを試して取得できず、欠落を記録した場合はここで
+    // ノードごとにもう一度問い合わせない。
+    if missing_device_list_cached(state, acc) {
+        conns.failed_senders.insert(memo);
+        return None;
+    }
     for i in 0..conns.addrs.len() {
         let Some(conn) = conns.get(i) else { continue };
         if let Ok(Some((l, _))) = fetch_device_list_fresh(state, conn, acc) {
+            saw_list = true;
             if has_vk(&l) {
                 return Some(l);
             }
         }
     }
+    if !saw_list {
+        note_missing_device_list(state, acc);
+    }
+    conns.failed_senders.insert(memo);
     None
 }
 

@@ -2974,6 +2974,52 @@ const DEVICE_LIST_CACHE_CAP: usize = 256;
 // 定期同期(30〜60 秒間隔)のたびに全著者の端末リストを取り直さないよう 5 分間保持する。
 // キャッシュに無い新端末からの投稿が来た場合は個別に取り直すため追随性は落ちない。
 const DEVICE_LIST_CACHE_TTL_SECS: u64 = 300;
+/// 端末リストを全ノードから取得できなかったアカウントを再問い合わせしない期間(秒)。
+/// 通知の再試行間隔(最短 60 秒)より短くし、あとから公開された端末リストは
+/// 次の再試行で通常どおり取得できるようにする。
+const DEVICE_LIST_MISS_TTL_SECS: u64 = 45;
+
+fn missing_device_list_cached(state: &AppState, account: &AccountId) -> bool {
+    if cfg!(test) {
+        return false;
+    }
+    let Ok(mut miss) = state.missing_device_lists.lock() else {
+        return false;
+    };
+    let t = now();
+    match miss.get(account).copied() {
+        Some(at) if t.saturating_sub(at) < DEVICE_LIST_MISS_TTL_SECS => true,
+        Some(_) => {
+            miss.remove(account);
+            false
+        }
+        None => false,
+    }
+}
+
+fn note_missing_device_list(state: &AppState, account: &AccountId) {
+    if cfg!(test) {
+        return;
+    }
+    let Ok(mut miss) = state.missing_device_lists.lock() else {
+        return;
+    };
+    let t = now();
+    if miss.len() >= DEVICE_LIST_CACHE_CAP && !miss.contains_key(account) {
+        miss.retain(|_, at| t.saturating_sub(*at) < DEVICE_LIST_MISS_TTL_SECS);
+        if miss.len() >= DEVICE_LIST_CACHE_CAP {
+            miss.clear();
+        }
+    }
+    miss.insert(*account, t);
+}
+
+/// 端末リストを取得できたので「欠落」の記憶を消す。
+pub(crate) fn clear_missing_device_list(state: &AppState, account: &AccountId) {
+    if let Ok(mut miss) = state.missing_device_lists.lock() {
+        miss.remove(account);
+    }
+}
 
 /// ルート検証鍵を取得する(セッション内キャッシュつき)。
 /// アカウント ID = SHA-256(ルート検証鍵) の自己証明なので、一度検証できた鍵は不変。
@@ -3047,6 +3093,7 @@ pub(crate) fn fetch_device_list_fresh(
             cache.insert(*account, (now(), list.clone()));
         }
     }
+    clear_missing_device_list(state, account);
     Ok(Some((list, root_vk)))
 }
 
@@ -3077,6 +3124,11 @@ pub(crate) fn cached_device_list(
         })();
         if let Some(res) = hit {
             return Ok(Some(res));
+        }
+        // 直前に全ノードから取得できなかった相手は、同じ通知処理の中で何度も
+        // 問い合わせ直さない(拒否されたアカウントの通知対策)。
+        if missing_device_list_cached(state, account) {
+            return Ok(None);
         }
     }
     fetch_device_list_fresh(state, conn, account)
@@ -9093,6 +9145,9 @@ pub(crate) struct NodeConns<'a> {
     dropped: Vec<bool>,
     /// バッチ取得を知らない古いノード(1 件ずつの取得に落とす)。
     legacy: Vec<bool>,
+    /// この回の処理で端末リストを確かめられなかった (アカウント, 送信端末鍵)。
+    /// 同じ通知行列の中で同じ相手を何度も問い合わせない。
+    failed_senders: std::collections::HashSet<([u8; 32], String)>,
 }
 
 /// fetch_objects_verified の検証述語(キー・本文 → 検証に通ったら値)。
@@ -9108,6 +9163,7 @@ impl<'a> NodeConns<'a> {
             dead: addrs.iter().map(|_| false).collect(),
             dropped: addrs.iter().map(|_| false).collect(),
             legacy: addrs.iter().map(|_| false).collect(),
+            failed_senders: std::collections::HashSet::new(),
         }
     }
 

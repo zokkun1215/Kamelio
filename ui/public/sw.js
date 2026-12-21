@@ -1,8 +1,12 @@
 // kamelio Web PWA Service Worker (app-shell + immutable WASM/ONNX cache; never caches RPC/POST).
 // ビルドごとにキャッシュ名を変える(scripts/stamp-sw.mjs が BUILD_ID を刻印する)。
-// 古いキャッシュは activate で消すので、内容ハッシュ付きアセットの旧版が溜まり続けない。
+// ただし内容ハッシュ付きの /assets/ は ASSET_CACHE にビルドをまたいで残し、activate で
+// 今回のビルドに無いものだけ消す(大きな wasm/ONNX を更新のたびに取り直さない)。
 const BUILD_ID = "__KAMELIO_BUILD_ID__";
 const CACHE_NAME = `kamelio-pwa-${BUILD_ID}`;
+const ASSET_CACHE = "kamelio-assets-v1";
+// 現行ビルドの /assets/ 配下(スコープからの相対パス)。stamp-sw.mjs が一覧を埋める。
+const ASSET_FILES = new Set(/*__KAMELIO_ASSET_FILES__*/[]);
 const SHARE_CACHE = "kamelio-share-inbox";
 const SHARE_MAX_FILES = 4;
 const SHARE_MAX_FILE_BYTES = 12 * 1024 * 1024;
@@ -20,21 +24,48 @@ self.addEventListener("install", (event) => {
 
 self.addEventListener("activate", (event) => {
   event.waitUntil(
-    caches
-      .keys()
-      .then((keys) =>
-        Promise.all(
-          keys
-            .filter((k) => k !== CACHE_NAME && k !== SHARE_CACHE)
-            .map((k) => caches.delete(k)),
-        ),
-      )
-      .then(() => self.clients.claim()),
+    (async () => {
+      const keys = await caches.keys();
+      await Promise.all(
+        keys
+          .filter((k) => k !== CACHE_NAME && k !== ASSET_CACHE && k !== SHARE_CACHE)
+          .map((k) => caches.delete(k)),
+      );
+      // 内容ハッシュ付きアセットは現行ビルドに載っているものだけ残す
+      // (古いハッシュのファイルが更新のたびに溜まり続けないようにする)。
+      try {
+        const cache = await caches.open(ASSET_CACHE);
+        const reqs = await cache.keys();
+        await Promise.all(
+          reqs.map((req) => {
+            const rel = scopeRelativePath(req.url);
+            if (rel && rel.startsWith("assets/") && !ASSET_FILES.has(rel)) {
+              return cache.delete(req);
+            }
+            return undefined;
+          }),
+        );
+      } catch {
+        // キャッシュを整理できなくても配信自体は続ける
+      }
+      await self.clients.claim();
+    })(),
   );
 });
 
 function shareBase() {
   return new URL("./", self.registration.scope).href;
+}
+
+/** スコープからの相対パス(先頭スラッシュなし)。スコープ外なら null。 */
+function scopeRelativePath(rawUrl) {
+  try {
+    const basePath = new URL("./", self.registration.scope).pathname;
+    const path = new URL(rawUrl).pathname;
+    return path.startsWith(basePath) ? path.slice(basePath.length) : null;
+  } catch {
+    return null;
+  }
 }
 
 // Web Share Target (POST multipart): 共有された本文・URL・画像を Cache Storage に置き、
@@ -199,11 +230,26 @@ self.addEventListener("fetch", (event) => {
     return;
   }
   // Cache-first for versioned static assets (including content-hashed .wasm and immutable AI models).
-  if (
-    url.pathname.includes("/assets/") ||
-    url.pathname.includes("/icons/") ||
-    url.pathname.includes("/models/")
-  ) {
+  // /assets/ は内容ハッシュ付きなので、ビルドをまたいで ASSET_CACHE を使い回す。
+  if (scopeRelativePath(url.href)?.startsWith("assets/")) {
+    event.respondWith(
+      caches.open(ASSET_CACHE).then((cache) =>
+        cache.match(req).then(
+          (hit) =>
+            hit ||
+            fetch(req).then((res) => {
+              if (res.ok) {
+                const copy = res.clone();
+                void cache.put(req, copy);
+              }
+              return res;
+            }),
+        ),
+      ),
+    );
+    return;
+  }
+  if (url.pathname.includes("/icons/") || url.pathname.includes("/models/")) {
     event.respondWith(
       caches.open(CACHE_NAME).then((cache) =>
         cache.match(req).then(

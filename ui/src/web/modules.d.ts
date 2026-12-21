@@ -3,7 +3,11 @@
 
 declare module "kamelio:web-engine" {
   /** ブラウザ版のエンジンでコマンドを実行する(web 以外のビルドでは常に失敗)。 */
-  export function webInvoke(cmd: string, args?: Record<string, unknown>): Promise<unknown>;
+  export function webInvoke(
+    cmd: string,
+    args?: Record<string, unknown>,
+    priority?: "high" | "normal" | "background",
+  ): Promise<unknown>;
   export function webListen(event: string, cb: (payload: unknown) => void): () => void;
   /** 保存領域(OPFS)を初期化してページを再読み込みする。アカウントのデータはすべて失われる。 */
   export function resetWebStorage(): Promise<void>;

@@ -1,6 +1,7 @@
 // web 以外のビルドで "kamelio:web-engine" に当たる代替(呼ばれることはない)。
 
-export function webInvoke(): Promise<unknown> {
+export function webInvoke(...args: unknown[]): Promise<unknown> {
+  void args;
   return Promise.reject("web engine is not available in this build");
 }
 

@@ -29,8 +29,14 @@ export function runtime(): Runtime {
 /** 本物のエンジンがあるか(モックでないか)。 */
 export const hasEngine = (): boolean => runtime() !== "mock";
 
-export function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
-  if (runtime() === "web") return webInvoke(cmd, args) as Promise<T>;
+export type InvokePriority = "high" | "normal" | "background";
+
+export function invoke<T>(
+  cmd: string,
+  args?: Record<string, unknown>,
+  priority?: InvokePriority,
+): Promise<T> {
+  if (runtime() === "web") return webInvoke(cmd, args, priority) as Promise<T>;
   return tauriInvoke<T>(cmd, args);
 }
 

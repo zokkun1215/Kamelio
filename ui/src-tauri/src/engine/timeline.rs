@@ -26,6 +26,13 @@ struct AuthorSetup {
     post_devices: Vec<([u8; 16], HybridVerifyingKey, Option<u64>)>,
 }
 
+/// 起点探し(新規・リセットした端末)で一括取得する最新キーの数。
+///
+/// 通常は最新 30 件の有効な投稿で起点が決まるので、余裕を見た分だけ先読みする。
+/// 足りない分は従来どおり 1 件ずつ取り直す。以前は探索上限(300 + 32)件を
+/// 端末ごとに先読みしており、初回同期だけで数千〜数万件の投稿を取りに行っていた。
+const ANCHOR_PREFETCH_KEYS: usize = INITIAL_BACKFILL + 32;
+
 /// フェーズ B の問い合わせ 1 件分(1 端末)。
 struct DevQuery {
     author_hex: String,
@@ -87,11 +94,19 @@ pub(crate) fn sync_round(
         let Some(setup) = setups.get(author_hex) else {
             continue;
         };
-        for &(device_id, _, _) in &setup.post_devices {
+        for &(device_id, _, max_seq) in &setup.post_devices {
             let device_hex = hex_encode(&device_id);
             let existing = cursor_of(author_hex, &device_hex);
             if existing.broken {
                 continue;
+            }
+            // 引退済み端末は max_sequence_exclusive 未満の連番しか持たない。
+            // 既にそこまで挟み込み済みのカーソルなら、この先キーが増えることは
+            // ないので一覧取得を省く(次の同期から要求が減る)。
+            if let Some(max_ex) = max_seq {
+                if existing.search_below == 0 && existing.next_seq >= max_ex {
+                    continue;
+                }
             }
             let prefix = [&setup.account[..], &device_id[..]].concat();
             // 前回の続きは同期位置から、起点探しは最初から(従来と同じ)。
@@ -138,12 +153,13 @@ pub(crate) fn sync_round(
                 window.insert(k);
             }
         } else {
-            // 起点探し: 新しい方からスキャンの上限を余裕で覆う分だけ。
+            // 起点探し: 新しい方から通常のバックフィル分だけ先読みする。
+            // 足りない分(ごみや欠落が多い異常時)は探索ループが 1 件ずつ取り直す。
             for &k in seqs
                 .iter()
                 .rev()
                 .filter(|&&k| k < existing.search_below)
-                .take(MAX_VERIFY_ATTEMPTS + 32)
+                .take(ANCHOR_PREFETCH_KEYS)
             {
                 window.insert(k);
             }
@@ -864,6 +880,7 @@ fn prefetch_device_lists(
                 cache.insert(*account, (now, list.clone()));
             }
         }
+        clear_missing_device_list(state, account);
         insert_setup(&mut out, author_hex, *account, list.clone(), root_vk);
     }
     out

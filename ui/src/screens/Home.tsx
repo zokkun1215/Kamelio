@@ -18,6 +18,11 @@ import {
 } from "../backend";
 import { friendlyError, logFailure } from "../format";
 import { warmUpImageSafety } from "../moderation/imageSafety";
+import { mergeExtendedPosts, reconcilePosts } from "../postReconcile";
+
+/** 初回にカードを作る件数。残りは画面内に入ったら段階的に増やす。 */
+const INITIAL_RENDER_COUNT = 30;
+const RENDER_STEP = 30;
 
 // kamelio には中央のおすすめアルゴリズムがないため、「フォロー中」はフォロー中の
 // アカウントと自分の署名済み投稿だけを時系列で表示する。「みんな」はつながっている
@@ -51,6 +56,7 @@ export function HomeScreen() {
   const [hidePublicReplies, setHidePublicRepliesState] = React.useState(false);
   const [filterOpen, setFilterOpen] = React.useState(false);
   const [filterQuery, setFilterQuery] = React.useState("");
+  const [renderLimit, setRenderLimit] = React.useState(INITIAL_RENDER_COUNT);
   // タブを切り替えた後や遅れた応答で新しい結果を上書きしない。
   const tabRef = React.useRef(tab);
   tabRef.current = tab;
@@ -60,66 +66,115 @@ export function HomeScreen() {
   // 「さらに読み込む」で続きを足した後は、定期の取り直しで先頭ページに戻さない
   // (新着だけを先頭に足し、読み込んだ続きと位置は保つ)。
   const extendedRef = React.useRef(false);
+  // 同じタブ・同じフィード版の読み込みが進行中なら、定期巡回や連打で重ねて
+  // Worker に積まない(遅延した古い応答を捨てるためだけに同期を二重実行しない)。
+  const inFlightRef = React.useRef<{ key: string; promise: Promise<void> } | null>(null);
+  const lastLoadedAtRef = React.useRef(0);
+  const warmStartedRef = React.useRef(false);
 
-  const load = React.useCallback(() => {
-    const want = tab;
-    const reqId = ++reqIdRef.current;
-    const isLatest = () => reqIdRef.current === reqId && tabRef.current === want;
-    const req =
-      want === "following"
-        ? fetchTimeline().then((t) => ({ posts: t, next: null as string | null, supported: true, moderation_omitted: 0 }))
-        : fetchPublicTimeline();
-    return req
-      .then((r) => {
-        if (!isLatest()) return;
-        seedPostCache(r.posts);
-        if (want === "public" && extendedRef.current) {
-          setPosts((p) => {
-            const have = new Set((p ?? []).map((x) => x.key));
-            return [...r.posts.filter((x) => !have.has(x.key)), ...(p ?? [])];
-          });
-        } else {
-          setPosts(r.posts);
-          setNext(r.next);
-          if (want === "following") setCachedTimeline(r.posts);
-          else setCachedPublic(r);
-        }
-        setSupported(r.supported);
-        setModOmitted((cur) => (want === "public" && extendedRef.current ? cur || r.moderation_omitted > 0 : r.moderation_omitted > 0));
-        setError("");
-        // 反応数は裏で取得して差分だけ反映する(投稿の描画を止めない)。
-        patchNodeCountsAsync(r.posts, isLatest, (updater) => {
-          setPosts((cur) => (cur ? updater(cur) : cur));
-          if (want === "following") {
-            useUiStore.setState((s) =>
-              s.cachedTimeline ? { cachedTimeline: updater(s.cachedTimeline) } : s,
-            );
+  const load = React.useCallback(
+    (opts?: { poll?: boolean; manual?: boolean }): Promise<void> => {
+      const want = tab;
+      const key = `${want}|${feedVersion}`;
+      const existing = inFlightRef.current;
+      if (existing && existing.key === key) return existing.promise;
+
+      const reqId = ++reqIdRef.current;
+      const isLatest = () => reqIdRef.current === reqId && tabRef.current === want;
+      // フォロー中は手元キャッシュを先に出すため、初回同期も背景優先度にして
+      // 画面内の画像復号や操作を待たせない。「みんな」は初回だけ画面が空なので
+      // 通常優先度、定期更新は背景優先度にする。
+      const priority =
+        want === "following"
+          ? opts?.manual
+            ? "normal"
+            : "background"
+          : opts?.poll
+            ? "background"
+            : "high";
+      const req =
+        want === "following"
+          ? fetchTimeline({ priority }).then((t) => ({
+              posts: t,
+              next: null as string | null,
+              supported: true,
+              moderation_omitted: 0,
+            }))
+          : fetchPublicTimeline(undefined, { priority });
+
+      const entry: { key: string; promise: Promise<void> } = {
+        key,
+        promise: Promise.resolve(),
+      };
+      entry.promise = req
+        .then((r) => {
+          if (!isLatest()) return;
+          lastLoadedAtRef.current = Date.now();
+          seedPostCache(r.posts);
+          if (want === "public" && extendedRef.current) {
+            setPosts((p) => mergeExtendedPosts(p, r.posts));
           } else {
-            useUiStore.setState((s) =>
-              s.cachedPublic ? { cachedPublic: { ...s.cachedPublic, posts: updater(s.cachedPublic.posts) } } : s,
-            );
+            // 内容が変わっていない投稿は前のオブジェクトを再利用し、
+            // 定期取得のたびに全カードを再描画しないようにする。
+            setPosts((p) => reconcilePosts(p, r.posts));
+            if (want === "following") {
+              setCachedTimeline(
+                reconcilePosts(useUiStore.getState().cachedTimeline, r.posts),
+              );
+            } else {
+              setNext(r.next);
+              const cached = useUiStore.getState().cachedPublic;
+              setCachedPublic({
+                ...r,
+                posts: reconcilePosts(cached?.posts ?? null, r.posts),
+              });
+            }
           }
+          setSupported(r.supported);
+          setModOmitted((cur) => (want === "public" && extendedRef.current ? cur || r.moderation_omitted > 0 : r.moderation_omitted > 0));
+          setError("");
+          // 反応数は裏で取得して差分だけ反映する(投稿の描画を止めない)。
+          patchNodeCountsAsync(r.posts, isLatest, (updater) => {
+            setPosts((cur) => (cur ? updater(cur) : cur));
+            if (want === "following") {
+              useUiStore.setState((s) =>
+                s.cachedTimeline ? { cachedTimeline: updater(s.cachedTimeline) } : s,
+              );
+            } else {
+              useUiStore.setState((s) =>
+                s.cachedPublic ? { cachedPublic: { ...s.cachedPublic, posts: updater(s.cachedPublic.posts) } } : s,
+              );
+            }
+          });
+        })
+        .catch((e) => {
+          if (!isLatest()) return;
+          lastLoadedAtRef.current = Date.now();
+          setPosts((p) => p ?? []);
+          setError(friendlyError(e));
+        })
+        .finally(() => {
+          if (inFlightRef.current === entry) inFlightRef.current = null;
         });
-      })
-      .catch((e) => {
-        if (!isLatest()) return;
-        setPosts((p) => p ?? []);
-        setError(friendlyError(e));
-      });
-  }, [tab, setCachedTimeline, setCachedPublic]);
+      inFlightRef.current = entry;
+      return entry.promise;
+    },
+    [tab, feedVersion, setCachedTimeline, setCachedPublic],
+  );
 
   // 手動の更新。読み込み中はアイコンが回る(連打は無視)。
   const [refreshing, setRefreshing] = React.useState(false);
   const refresh = () => {
     if (refreshing) return;
     setRefreshing(true);
-    void load().finally(() => setRefreshing(false));
+    void load({ manual: true }).finally(() => setRefreshing(false));
   };
 
   React.useEffect(() => {
     extendedRef.current = false;
     setRefreshing(false);
     setError("");
+    setRenderLimit(INITIAL_RENDER_COUNT);
     if (tab === "following") {
       const cached = useUiStore.getState().cachedTimeline;
       setPosts(cached);
@@ -156,18 +211,51 @@ export function HomeScreen() {
   }, [feedVersion]);
 
   React.useEffect(() => {
-    void load();
-    // 判定系の初期化(ワーカー起動・モデルとランタイムの取得)をタイムラインの
-    // 読み込みと並行して進め、最初の画像が出るときには走査できる状態にする。
-    warmUpImageSafety();
-    // 公開投稿はポーリングで追随する(フォロー中は 30 秒、みんなは 60 秒間隔)。
-    const t = setInterval(() => void load(), tab === "following" ? 30000 : 60000);
-    return () => {
-      clearInterval(t);
-      // ロック・アカウント切り替え・離脱後に進行中レスポンスでキャッシュを汚染しない。
-      reqIdRef.current += 1;
+    const warmAfterFirstLoad = () => {
+      if (warmStartedRef.current) return;
+      warmStartedRef.current = true;
+      // 判定系の初期化(ワーカー・モデルとランタイム)は初回同期の後ろへ回し、
+      // 起動直後の通信と CPU をタイムライン表示に使う。
+      window.setTimeout(() => warmUpImageSafety(), 250);
     };
-  }, [load, feedVersion, tab]);
+    void load().finally(warmAfterFirstLoad);
+    // 公開投稿はポーリングで追随する(フォロー中は 30 秒、みんなは 60 秒間隔)。
+    const intervalMs = tab === "following" ? 30000 : 60000;
+    let t: ReturnType<typeof setInterval> | undefined;
+    const stop = () => {
+      if (t !== undefined) {
+        clearInterval(t);
+        t = undefined;
+      }
+    };
+    const start = () => {
+      if (t !== undefined) return;
+      t = setInterval(() => {
+        if (document.visibilityState === "hidden") return;
+        void load({ poll: true });
+      }, intervalMs);
+    };
+    // 非表示の間はタイマーを止め、戻ったときに古ければすぐ取り直す。
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") {
+        stop();
+        return;
+      }
+      if (Date.now() - lastLoadedAtRef.current >= intervalMs) void load({ poll: true });
+      start();
+    };
+    if (document.visibilityState !== "hidden") start();
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      stop();
+      document.removeEventListener("visibilitychange", onVisibility);
+      // ロック・アカウント切り替え・離脱後に進行中レスポンスでキャッシュを汚染しない。
+      // 同じキーの読み込みを再利用する参照も外し、次のマウントで無効化済みの
+      // リクエストを待ち続けないようにする(開発時の StrictMode 再マウント対策)。
+      reqIdRef.current += 1;
+      inFlightRef.current = null;
+    };
+  }, [load, tab]);
 
   const loadMore = async () => {
     if (!next || moreBusy) return;
@@ -176,7 +264,7 @@ export function HomeScreen() {
     const stillActive = () => tabRef.current === "public" && feedVerRef.current === startVer && reqIdRef.current === startReq;
     setMoreBusy(true);
     try {
-      const r = await fetchPublicTimeline(next);
+      const r = await fetchPublicTimeline(next, { priority: "high" });
       if (!stillActive()) return;
       seedPostCache(r.posts);
       extendedRef.current = true;
@@ -254,6 +342,29 @@ export function HomeScreen() {
     }
     return list;
   }, [posts, tab, hidePublicReplies, trimmedQuery]);
+  // 全件(最大 200+読み込み分)を一度に描画すると初回表示が重いので、
+  // まずは先頭 30 件だけ出し、末尾が画面に近づいたら段階的に増やす。
+  const visiblePosts = React.useMemo(
+    () => (shownPosts ? shownPosts.slice(0, renderLimit) : shownPosts),
+    [shownPosts, renderLimit],
+  );
+  const hiddenPostCount = shownPosts ? Math.max(0, shownPosts.length - renderLimit) : 0;
+  const hasHiddenPosts = hiddenPostCount > 0;
+  const sentinelRef = React.useRef<HTMLDivElement | null>(null);
+  React.useEffect(() => {
+    const node = sentinelRef.current;
+    if (!node || !hasHiddenPosts || typeof IntersectionObserver === "undefined") return;
+    const obs = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          setRenderLimit((n) => n + RENDER_STEP);
+        }
+      },
+      { rootMargin: "600px 0px" },
+    );
+    obs.observe(node);
+    return () => obs.disconnect();
+  }, [hasHiddenPosts, tab, renderLimit]);
   const myName = me?.name || "あなた";
 
   return (
@@ -488,7 +599,7 @@ export function HomeScreen() {
               「さらに読み込む」で過去の投稿を探せます。
             </div>
           ) : (
-            shownPosts?.map((p) => (
+            visiblePosts?.map((p) => (
               <PostCard
                 key={p.key}
                 post={p}
@@ -497,6 +608,13 @@ export function HomeScreen() {
                 }
               />
             ))
+          )}
+          {hasHiddenPosts && (
+            <div ref={sentinelRef} style={{ display: "flex", justifyContent: "center", padding: "12px 16px" }}>
+              <Button variant="secondary" onClick={() => setRenderLimit((n) => n + RENDER_STEP)}>
+                さらに表示（残り {hiddenPostCount} 件）
+              </Button>
+            </div>
           )}
           {tab === "public" && next && (
             <div style={{ display: "flex", justifyContent: "center", padding: 16 }}>

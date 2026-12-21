@@ -74,6 +74,10 @@ struct AppState {
     root_vk_cache: Mutex<std::collections::HashMap<[u8; 32], kamelio_core::hybrid::HybridVerifyingKey>>,
     /// 端末リストの短期キャッシュ(アカウント ID → (取得時刻, DeviceList))。
     device_list_cache: Mutex<std::collections::HashMap<[u8; 32], (u64, kamelio_core::objects::DeviceList)>>,
+    /// 全ノードで端末リストを取得できなかったアカウントの短期記憶
+    /// (アカウント ID → 最後に失敗を記録した時刻)。拒否されたアカウント等への
+    /// 通知検証が同じ相手へ何度も問い合わせないようにする。
+    missing_device_lists: Mutex<std::collections::HashMap<[u8; 32], u64>>,
     /// ノード運営者の検証結果キャッシュ(アカウント 16 進 → 状態)。公開情報のみ。
     operator_cache: Mutex<std::collections::HashMap<String, engine::OperatorAccountStatus>>,
     /// 自ノードアドレスのファイル読み込みキャッシュ(`own-node.txt`)。
@@ -131,6 +135,7 @@ impl AppState {
             link_accept: Mutex::new(None),
             root_vk_cache: Mutex::new(std::collections::HashMap::new()),
             device_list_cache: Mutex::new(std::collections::HashMap::new()),
+            missing_device_lists: Mutex::new(std::collections::HashMap::new()),
             operator_cache: Mutex::new(std::collections::HashMap::new()),
             own_node_cache: Mutex::new(None),
             mod_flag_bad_keys: Mutex::new(std::collections::HashSet::new()),
@@ -186,6 +191,9 @@ fn clear_session_caches(state: &AppState) {
     }
     if let Ok(mut dl) = state.device_list_cache.lock() {
         dl.clear();
+    }
+    if let Ok(mut miss) = state.missing_device_lists.lock() {
+        miss.clear();
     }
     if let Ok(mut bad) = state.mod_flag_bad_keys.lock() {
         bad.clear();

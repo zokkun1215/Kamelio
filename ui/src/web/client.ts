@@ -8,8 +8,10 @@ import { classifyGatewayResponse } from "./gateway";
 import { rememberMediaBlobUrl } from "../mediaObjectUrls";
 
 type Pending = { resolve: (v: unknown) => void; reject: (e: unknown) => void };
+/** 呼び出しの優先度。background は画像復号や通常コマンドが落ち着いてから Worker に渡す。 */
+export type InvokePriority = "high" | "normal" | "background";
 type QueuedCall =
-  | { kind: "call"; id: number; cmd: string; args: string; low: boolean }
+  | { kind: "call"; id: number; cmd: string; args: string; priority: InvokePriority }
   | { kind: "import-vault"; id: number; bytes: ArrayBuffer; password: string };
 
 // 単一スレッドの WASM Worker は 1 コマンドずつ同期 XHR で処理するため、
@@ -27,6 +29,9 @@ const LOW_PRIORITY_CMDS = new Set([
   "get_discovered_nodes",
 ]);
 
+/** background キューを始める前に、他の処理や復号が静かであることを求める時間。 */
+const BACKGROUND_IDLE_MS = 120;
+
 let worker: Worker | null = null;
 let seq = 0;
 let workerBusy = false;
@@ -39,6 +44,10 @@ let gatewayTimer: ReturnType<typeof setTimeout> | undefined;
 let gatewayInitSent = false;
 const highQueue: QueuedCall[] = [];
 const lowQueue: QueuedCall[] = [];
+const backgroundQueue: QueuedCall[] = [];
+let backgroundTimer: ReturnType<typeof setTimeout> | undefined;
+/** 最後に前景の処理(通常コマンド・復号)があった時刻。 */
+let foregroundAt = Date.now();
 const pending = new Map<number, Pending>();
 const eventListeners = new Map<string, Set<(payload: unknown) => void>>();
 let fatal: string | null = null;
@@ -169,6 +178,11 @@ function fail(reason: string) {
   workerBusy = false;
   highQueue.length = 0;
   lowQueue.length = 0;
+  backgroundQueue.length = 0;
+  if (backgroundTimer !== undefined) {
+    clearTimeout(backgroundTimer);
+    backgroundTimer = undefined;
+  }
   for (const p of pending.values()) p.reject(reason);
   pending.clear();
   // 復号の側路も同じ理由で失敗させる。放置すると待っている側が永遠に解決せず、
@@ -178,10 +192,17 @@ function fail(reason: string) {
   markReady();
 }
 
-function pumpQueue() {
-  if (workerBusy || !worker || fatal) return;
-  const next = highQueue.shift() ?? lowQueue.shift();
-  if (!next) return;
+/** 前景の処理が入ったとき、待機中の背景コマンド開始タイマーを引き直す。 */
+function noteForegroundActivity() {
+  foregroundAt = Date.now();
+  if (backgroundTimer !== undefined) {
+    clearTimeout(backgroundTimer);
+    backgroundTimer = undefined;
+  }
+}
+
+function dispatch(next: QueuedCall) {
+  if (!worker) return;
   workerBusy = true;
   if (next.kind === "import-vault") {
     worker.postMessage(
@@ -191,6 +212,40 @@ function pumpQueue() {
   } else {
     worker.postMessage({ type: "call", id: next.id, cmd: next.cmd, args: next.args });
   }
+}
+
+function pumpQueue() {
+  if (workerBusy || !worker || fatal) return;
+  const next = highQueue.shift() ?? lowQueue.shift();
+  if (next) {
+    dispatch(next);
+    return;
+  }
+  const background = backgroundQueue[0];
+  if (!background) {
+    if (backgroundTimer !== undefined) {
+      clearTimeout(backgroundTimer);
+      backgroundTimer = undefined;
+    }
+    return;
+  }
+  // 非表示タブでは定期同期のような背景コマンドを始めない(可視になったら再開)。
+  if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+  // 復号が残っている間は背景コマンドを Worker に流さない(復号結果の側で再開する)。
+  if (pendingDecrypts.size > 0) return;
+  // 画面内の画像復号などを優先するため、前景の処理が落ち着くまで少し待つ。
+  const wait = foregroundAt + BACKGROUND_IDLE_MS - Date.now();
+  if (wait > 0) {
+    if (backgroundTimer === undefined) {
+      backgroundTimer = setTimeout(() => {
+        backgroundTimer = undefined;
+        pumpQueue();
+      }, wait);
+    }
+    return;
+  }
+  backgroundQueue.shift();
+  dispatch(background);
 }
 
 /** 配信元ノードの基底 URL(末尾 /)。静的ホスティング・開発サーバーでは null。 */
@@ -219,6 +274,7 @@ export function decryptMediaBinary(ref: string, ciphertext: Uint8Array): Promise
     return new Promise<Uint8Array>((resolve, reject) => {
       const id = (decryptSeq += 1);
       pendingDecrypts.set(id, { resolve: resolve as (v: unknown) => void, reject });
+      noteForegroundActivity();
       // 転移で複製を省く。ただしビュー(部分的な Uint8Array)の .buffer には
       // 範囲外のバイトが混ざるので、その場合はぴったりの大きさに写してから渡す。
       const exact =
@@ -262,6 +318,9 @@ function start() {
         pendingDecrypts.delete(m.id);
         if (m.ok) d.resolve(m.bytes);
         else d.reject(new Error(String(m.error)));
+        // 復号直後に次の前景処理(続けて画面に入った画像など)を待つ。
+        noteForegroundActivity();
+        pumpQueue();
       }
       return;
     }
@@ -272,6 +331,7 @@ function start() {
         workerBusy = false;
         if (m.ok) p.resolve(m.value);
         else p.reject(m.error);
+        noteForegroundActivity();
         pumpQueue();
       }
       return;
@@ -285,6 +345,7 @@ function start() {
       if (m.backup instanceof ArrayBuffer) {
         const value = m.value && typeof m.value === "object" ? (m.value as Record<string, unknown>) : {};
         p.resolve({ ...value, bytes: new Uint8Array(m.backup) });
+        noteForegroundActivity();
         pumpQueue();
         return;
       }
@@ -307,6 +368,8 @@ function start() {
     } else {
       p.reject(m.error);
     }
+    // 応答を待っていた UI が次に画像復号などを頼む余地を残してから背景へ進む。
+    noteForegroundActivity();
     pumpQueue();
   };
   worker.onerror = (e) => {
@@ -332,12 +395,19 @@ function start() {
     };
     window.addEventListener("online", retryNow);
     document.addEventListener("visibilitychange", () => {
-      if (document.visibilityState === "visible") retryNow();
+      if (document.visibilityState === "visible") {
+        retryNow();
+        pumpQueue();
+      }
     });
   }
 }
 
-export async function webInvoke(cmd: string, args?: Record<string, unknown>): Promise<unknown> {
+export async function webInvoke(
+  cmd: string,
+  args?: Record<string, unknown>,
+  priority?: InvokePriority,
+): Promise<unknown> {
   start();
   await ready;
   if (fatal) throw fatal;
@@ -345,15 +415,24 @@ export async function webInvoke(cmd: string, args?: Record<string, unknown>): Pr
     seq += 1;
     const id = seq;
     pending.set(id, { resolve, reject });
+    const effective: InvokePriority =
+      priority ?? (LOW_PRIORITY_CMDS.has(cmd) ? "normal" : "high");
     const item: QueuedCall = {
       kind: "call",
       id,
       cmd,
       args: JSON.stringify(args ?? {}),
-      low: LOW_PRIORITY_CMDS.has(cmd),
+      priority: effective,
     };
-    if (item.low) lowQueue.push(item);
-    else highQueue.push(item);
+    if (effective === "background") {
+      backgroundQueue.push(item);
+    } else if (effective === "normal") {
+      noteForegroundActivity();
+      lowQueue.push(item);
+    } else {
+      noteForegroundActivity();
+      highQueue.push(item);
+    }
     pumpQueue();
   });
 }
@@ -373,6 +452,7 @@ export async function importVaultBackup(bytes: Uint8Array, password: string): Pr
       bytes.byteLength === bytes.buffer.byteLength
         ? bytes.buffer
         : bytes.slice().buffer;
+    noteForegroundActivity();
     highQueue.push({ kind: "import-vault", id, bytes: buf, password });
     pumpQueue();
   });

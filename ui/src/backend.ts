@@ -3,7 +3,7 @@
 // 画面はこのモジュールだけを使い、実機とモックで別の経路を持たない。
 // 秘密情報(パスワード・フレーズ)はすべてここを通り、UI 側の状態には残さない設計。
 
-import { hasEngine, invoke, runtime, webGatewayBase, webImportVaultBackup } from "./transport";
+import { hasEngine, invoke, runtime, webGatewayBase, webImportVaultBackup, type InvokePriority } from "./transport";
 import * as mock from "./mock/data";
 import { reportQuiet } from "./format";
 
@@ -646,8 +646,15 @@ export interface PostInfo {
   poll?: PollInfo;
 }
 
-export async function fetchTimeline(): Promise<PostInfo[]> {
-  if (inTauri()) return applyCachedNodeCounts(await invoke<PostInfo[]>("fetch_timeline"));
+export interface TimelineFetchOptions {
+  /** Web 版 Worker に渡す優先度。定期取得は background にして画像復号や操作を待たせない。 */
+  priority?: InvokePriority;
+}
+
+export async function fetchTimeline(opts?: TimelineFetchOptions): Promise<PostInfo[]> {
+  if (inTauri()) {
+    return applyCachedNodeCounts(await invoke<PostInfo[]>("fetch_timeline", undefined, opts?.priority));
+  }
   return mock.posts.filter((p) => !mock.isReaction(p)).map((p) => ({ ...p }));
 }
 
@@ -669,9 +676,16 @@ export interface PublicPage {
 }
 
 /** 「みんなの投稿」(ノードが受け取った、投稿者が掲載を選んだ投稿。新しい順)。 */
-export async function fetchPublicTimeline(before?: string): Promise<PublicPage> {
+export async function fetchPublicTimeline(
+  before?: string,
+  opts?: TimelineFetchOptions,
+): Promise<PublicPage> {
   if (inTauri()) {
-    const page = await invoke<PublicPage>("fetch_public_timeline", { before: before ?? null });
+    const page = await invoke<PublicPage>(
+      "fetch_public_timeline",
+      { before: before ?? null },
+      opts?.priority,
+    );
     return { ...page, posts: applyCachedNodeCounts(page.posts) };
   }
   return { posts: mock.posts.filter((p) => !mock.isReaction(p)).map((p) => ({ ...p })), next: null, supported: true, moderation_omitted: 0 };
