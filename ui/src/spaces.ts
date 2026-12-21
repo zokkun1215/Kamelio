@@ -81,6 +81,7 @@ export interface SpaceJoinResponse {
   linkEnvelope?: SpaceLinkEnvelope | null;
   viaLink?: boolean;
   speakRequested?: boolean;
+  promoteRequested?: boolean;
 }
 
 export interface SpaceStateResponse {
@@ -91,6 +92,7 @@ export interface SpaceStateResponse {
   name?: string;
   avatar?: string;
   speakRequested?: boolean;
+  promoteRequested?: boolean;
   envelopes?: SpaceKeyEnvelope[];
   linkEnvelope?: SpaceLinkEnvelope | null;
   linkToken?: string | null;
@@ -117,6 +119,8 @@ export interface SpaceMemberInfo {
   /** 共有 URL から参加したメンバー。ルーム鍵は端末宛てラップではなく
    *  リンク用ラップで受け取るため、ローテーションの端末宛て配布対象から外す。 */
   viaLink?: boolean;
+  /** ホストがスピーカー昇格を依頼し、本人の同意待ち。 */
+  promoteRequested?: boolean;
   joinedAt: number;
 }
 
@@ -329,8 +333,24 @@ export async function declineSpaceSpeakRequest(
 export async function updateSpaceMemberRole(
   roomId: string,
   body: { hostKey: string; memberId: string; role: "speaker" | "listener" },
-): Promise<{ ok: boolean; memberId: string; role: SpaceRole }> {
+): Promise<{ ok: boolean; memberId: string; role: SpaceRole; promotionRequested?: boolean }> {
   return spaceRequest(`/space/rooms/${encodeURIComponent(roomId)}/role`, body);
+}
+
+/** ホストからのスピーカー昇格依頼に同意する(リスナー本人)。 */
+export async function acceptSpacePromotion(
+  roomId: string,
+  memberToken: string,
+): Promise<{ ok: boolean; memberId: string; role: SpaceRole; promotionRequested?: boolean }> {
+  return spaceRequest(`/space/rooms/${encodeURIComponent(roomId)}/promote-accept`, { memberToken });
+}
+
+/** ホストからのスピーカー昇格依頼を断る(リスナー本人)。 */
+export async function declineSpacePromotion(
+  roomId: string,
+  memberToken: string,
+): Promise<{ ok: boolean; memberId: string; role: SpaceRole; promotionRequested?: boolean }> {
+  return spaceRequest(`/space/rooms/${encodeURIComponent(roomId)}/promote-decline`, { memberToken });
 }
 
 export async function stepDownFromSpeaker(

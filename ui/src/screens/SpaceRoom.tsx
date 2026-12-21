@@ -18,8 +18,10 @@ import {
 } from "../spaceChat";
 import {
   SpaceApiError,
+  acceptSpacePromotion,
   createSpaceInvite,
   createSpaceShareLink,
+  declineSpacePromotion,
   declineSpaceSpeakRequest,
   e2eeBrowserSupported,
   endSpace,
@@ -247,6 +249,8 @@ export function SpaceRoomScreen() {
   const [shareLink, setShareLink] = React.useState("");
   const [shareLinkBusy, setShareLinkBusy] = React.useState(false);
   const [speakRequested, setSpeakRequested] = React.useState(false);
+  const [promoteRequested, setPromoteRequested] = React.useState(false);
+  const [promoteBusy, setPromoteBusy] = React.useState(false);
   const [speakBusy, setSpeakBusy] = React.useState(false);
   const [roleSwitching, setRoleSwitching] = React.useState(false);
   const [chatMessages, setChatMessages] = React.useState<SpaceChatMessage[]>([]);
@@ -365,6 +369,8 @@ export function SpaceRoomScreen() {
     setShareLink("");
     setShareLinkBusy(false);
     setSpeakRequested(false);
+    setPromoteRequested(false);
+    setPromoteBusy(false);
     setRoleSwitching(false);
     chatMessagesRef.current = [];
     setChatMessages([]);
@@ -543,6 +549,7 @@ export function SpaceRoomScreen() {
       setDisplayName(join.name);
       setEpoch(join.epoch);
       setSpeakRequested(join.speakRequested === true);
+      setPromoteRequested(join.role === "listener" && join.promoteRequested === true);
       if (viaLinkRef.current && linkTokenParam && linkSecretRef.current) {
         setShareLink(spaceJoinLink(roomId, linkTokenParam, linkSecretRef.current));
       }
@@ -893,6 +900,9 @@ export function SpaceRoomScreen() {
             if (typeof st.speakRequested === "boolean") {
               setSpeakRequested(st.speakRequested);
             }
+            if (typeof st.promoteRequested === "boolean") {
+              setPromoteRequested(st.promoteRequested && roleRef.current === "listener");
+            }
             // ホストが共有 URL を作り直したら、リンク参加者の表示 URL も最新に追従する。
             if (viaLinkRef.current && st.linkToken && linkSecretRef.current) {
               const currentToken = st.linkToken;
@@ -921,6 +931,7 @@ export function SpaceRoomScreen() {
                 roleRef.current = nextRole;
                 setRole(nextRole);
                 setSpeakRequested(false);
+                setPromoteRequested(false);
                 setEncryptionError("");
                 showToast(
                   nextRole === "speaker"
@@ -1329,9 +1340,16 @@ export function SpaceRoomScreen() {
     const session = sessionRef.current;
     if (!session || cameraBusy || micBusy || noiseBusy) return;
     const gen = roomGenRef.current;
+    const turningOn = !local?.videoTrack;
+    if (turningOn) {
+      const ok = window.confirm(
+        "カメラをオンにしますか?\nカメラの映像は、接続中のスペース参加者に共有されます。",
+      );
+      if (!ok || roomGenRef.current !== gen) return;
+    }
     setCameraBusy(true);
     try {
-      await session.setCameraEnabled(!local?.videoTrack);
+      await session.setCameraEnabled(turningOn);
     } catch (e) {
       if (roomGenRef.current === gen) {
         showToast(friendlyError(e, "カメラを使用できませんでした。ブラウザのカメラ許可を確認してください"));
@@ -1479,6 +1497,60 @@ export function SpaceRoomScreen() {
     }
   };
 
+  const acceptPromotion = async () => {
+    if (!memberToken || promoteBusy || roleSwitching) return;
+    const gen = roomGenRef.current;
+    const token = memberToken;
+    setPromoteBusy(true);
+    try {
+      const res = await acceptSpacePromotion(roomId, token);
+      if (roomGenRef.current !== gen || memberTokenRef.current !== token) return;
+      if (res.role !== "speaker") throw new Error("スピーカーに昇格できませんでした");
+      setPromoteRequested(false);
+      setKeyNudge((n) => n + 1);
+      showToast("スピーカーへの昇格に同意しました。スピーカーに切り替わります");
+    } catch (e) {
+      if (roomGenRef.current === gen) {
+        if (
+          e instanceof SpaceApiError &&
+          (e.code === "promotion_not_requested" ||
+            e.code === "speaker_full" ||
+            e.code === "member_invalid" ||
+            e.code === "room_ended")
+        ) {
+          setPromoteRequested(false);
+          setKeyNudge((n) => n + 1);
+        }
+        showToast(friendlyError(e, "スピーカーへの昇格に同意できませんでした"));
+      }
+    } finally {
+      if (roomGenRef.current === gen) setPromoteBusy(false);
+    }
+  };
+
+  const declinePromotion = async () => {
+    if (!memberToken || promoteBusy || roleSwitching) return;
+    const gen = roomGenRef.current;
+    const token = memberToken;
+    setPromoteBusy(true);
+    try {
+      await declineSpacePromotion(roomId, token);
+      if (roomGenRef.current !== gen || memberTokenRef.current !== token) return;
+      setPromoteRequested(false);
+      showToast("スピーカーへの昇格を断りました");
+    } catch (e) {
+      if (roomGenRef.current === gen) {
+        if (e instanceof SpaceApiError && (e.code === "member_invalid" || e.code === "room_ended")) {
+          setPromoteRequested(false);
+          setKeyNudge((n) => n + 1);
+        }
+        showToast(friendlyError(e, "スピーカーへの昇格を断れませんでした"));
+      }
+    } finally {
+      if (roomGenRef.current === gen) setPromoteBusy(false);
+    }
+  };
+
   const stepDownAsSpeaker = async () => {
     if (!memberToken || roleSwitching || roleSwitchingRef.current) return;
     const gen = roomGenRef.current;
@@ -1505,6 +1577,7 @@ export function SpaceRoomScreen() {
       roleRef.current = "listener";
       setRole("listener");
       setSpeakRequested(false);
+      setPromoteRequested(false);
       showToast("リスナーに戻りました");
     } catch (e) {
       if (roomGenRef.current === gen && !(e instanceof Error && e.message === "切断されました")) {
@@ -1527,15 +1600,19 @@ export function SpaceRoomScreen() {
     const gen = roomGenRef.current;
     setActionBusy(`role:${memberId}:${nextRole}`);
     try {
-      await updateSpaceMemberRole(roomId, { hostKey, memberId, role: nextRole });
+      const res = await updateSpaceMemberRole(roomId, { hostKey, memberId, role: nextRole });
       if (roomGenRef.current !== gen) return;
       await refreshRoster(gen);
       if (roomGenRef.current !== gen) return;
-      showToast(
-        nextRole === "speaker"
-          ? `${name} さんをスピーカーに承認しました`
-          : `${name} さんをリスナーに戻しました`,
-      );
+      if (nextRole === "speaker") {
+        showToast(
+          res.role === "speaker"
+            ? `${name} さんをスピーカーに承認しました`
+            : `${name} さんにスピーカーへの昇格を依頼しました(同意待ち)`,
+        );
+      } else {
+        showToast(`${name} さんをリスナーに戻しました`);
+      }
     } catch (e) {
       if (roomGenRef.current === gen) {
         showToast(friendlyError(e, "役割を変更できませんでした"));
@@ -1805,6 +1882,38 @@ export function SpaceRoomScreen() {
             </Button>
           </div>
         )}
+        {/* スピーカー昇格の同意待ち(リスナー本人のみ) */}
+        {!isSpeaker && promoteRequested && (
+          <section
+            className="card"
+            style={{
+              padding: 14,
+              border: "1px solid rgba(29,155,240,0.65)",
+              background: "rgba(29,155,240,0.08)",
+            }}
+          >
+            <h2 style={{ margin: 0, fontSize: 16 }}>スピーカーへの昇格リクエスト</h2>
+            <p style={{ margin: "6px 0 10px", fontSize: 13, color: "var(--text-secondary)", lineHeight: 1.7 }}>
+              ホストが話者(スピーカー)への昇格を依頼しています。同意するとマイクを使って発言できるようになります。
+            </p>
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+              <Button
+                disabled={promoteBusy || roleSwitching}
+                onClick={() => void acceptPromotion()}
+              >
+                {promoteBusy ? "処理中…" : "同意してスピーカーになる"}
+              </Button>
+              <Button
+                variant="secondary"
+                disabled={promoteBusy || roleSwitching}
+                onClick={() => void declinePromotion()}
+              >
+                断る(リスナーのまま)
+              </Button>
+            </div>
+          </section>
+        )}
+
         {/* 参加URL(共有リンク)。ホストは入室後に自動発行、リンク参加者も再共有できる。 */}
         {(isHost || shareLink) && (
           <section className="card" style={{ padding: 12 }}>
@@ -2339,6 +2448,7 @@ export function SpaceRoomScreen() {
                       const online = participants.some((p) => p.identity === m.identity);
                       const busy = actionBusy === `remove:${m.account}`;
                       const busyRole = actionBusy === `role:${m.memberId}:${m.role === "speaker" ? "listener" : "speaker"}`;
+                      const busyCancelPromote = actionBusy === `role:${m.memberId}:listener`;
                       const busyMute = actionBusy === `mute:${m.identity}`;
                       return (
                         <div key={m.memberId} style={rosterRow}>
@@ -2352,6 +2462,7 @@ export function SpaceRoomScreen() {
                             </div>
                             <div className="truncate" style={{ fontSize: 12, color: "var(--text-secondary)" }}>
                               {roleLabel(m.role)} ・ @{shortAccount(m.account)}
+                              {m.role === "listener" && m.promoteRequested ? " ・ 昇格の同意待ち" : ""}
                             </div>
                           </div>
                           {m.role === "speaker" && online && (
@@ -2373,6 +2484,15 @@ export function SpaceRoomScreen() {
                             >
                               {busyRole ? "変更中…" : "リスナーに戻す"}
                             </Button>
+                          ) : m.promoteRequested ? (
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              disabled={actionBusy !== null}
+                              onClick={() => void changeMemberRole(m.memberId, m.name, "listener")}
+                            >
+                              {busyCancelPromote ? "取消中…" : "昇格依頼を取り消す"}
+                            </Button>
                           ) : (
                             <Button
                               variant="secondary"
@@ -2380,7 +2500,7 @@ export function SpaceRoomScreen() {
                               disabled={actionBusy !== null}
                               onClick={() => void changeMemberRole(m.memberId, m.name, "speaker")}
                             >
-                              {busyRole ? "承認中…" : "話者に昇格"}
+                              {busyRole ? "依頼中…" : "話者に昇格"}
                             </Button>
                           )}
                           <Button
@@ -2584,21 +2704,25 @@ export function SpaceRoomScreen() {
               <span style={{ fontSize: 13, color: "var(--text-secondary)", padding: "0 6px" }}>
                 {roleSwitching
                   ? "役割を切り替え中…"
-                  : speakRequested
-                    ? "挙手中(ホストの承認待ち)"
-                    : "リスナー(聴くだけ)"}
+                  : promoteRequested
+                    ? "スピーカー昇格の確認待ち"
+                    : speakRequested
+                      ? "挙手中(ホストの承認待ち)"
+                      : "リスナー(聴くだけ)"}
               </span>
-              <Button
-                variant={speakRequested ? "secondary" : "primary"}
-                disabled={speakBusy || roleSwitching || connection === "disconnected"}
-                onClick={() => void toggleSpeakRequest()}
-              >
-                {speakBusy
-                  ? "送信中…"
-                  : speakRequested
-                    ? "挙手を取り下げる"
-                    : "挙手して話す"}
-              </Button>
+              {!promoteRequested && (
+                <Button
+                  variant={speakRequested ? "secondary" : "primary"}
+                  disabled={speakBusy || roleSwitching || connection === "disconnected"}
+                  onClick={() => void toggleSpeakRequest()}
+                >
+                  {speakBusy
+                    ? "送信中…"
+                    : speakRequested
+                      ? "挙手を取り下げる"
+                      : "挙手して話す"}
+                </Button>
+              )}
             </>
           )}
           {audioBlocked && (

@@ -2178,3 +2178,19 @@ release.mjs の公開確認が失敗する場合は、ファイルのアップ�
   `spaceRouteFromUrl` は同一 origin(protocol/host/port)と `/spaces/<roomId>` だけを受け付け、roomId の
   デコード・長さ・制御文字/スラッシュを検証し、クエリは `invite` / `link` / `k` のみ残す。
   他オリジン・他ルートは従来どおり外部リンク警告。テストは `ui/src/spaceLink.test.ts`。
+- **スピーカー昇格の同意制**(`crates/kamelio-net/src/space.rs`, `ui/src/spaces.ts`, `SpaceRoom.tsx`):
+  ホストの `POST /role` で listener→speaker を指定したとき、対象が `speakRequests`(挙手)に居れば
+  従来どおり即時昇格、居なければ `Room.promote_requests`(参加者 ID の集合)に入れて同意待ちにし
+  `{role:"listener", promotionRequested:true}` を返す。`/state`・`/token`・`invite` 応答に
+  `promoteRequested` を追加、roster のメンバーにも `promoteRequested` を追加。
+  - `POST /promote-accept`(memberToken): 依頼確認→話者枠再検査(満杯なら依頼削除+`speaker_full`)→
+    member/invite の役割を speaker に更新し promote/speak を削除。`POST /promote-decline` は依頼削除のみ。
+    依頼が無い accept は 409 `promotion_not_requested`。ホストが role listener を指定すると同意待ちと
+    挙手を解除(取り消し)。`/leave`・`/rotate` のキック・`/step-down`・`/end` で掃除する。
+  - クライアントは listener の `promoteRequested` を状態ポーリング/参加応答から反映し、同意待ちカード
+    (同意してスピーカーになる / 断る)を表示。同意成功後は `setKeyNudge` で即時ポーリングし、既存の
+    ロール変化経路(`/token` 再取得→`reconnectWithToken`)で話者 JWT に切り替える。同意待ち中は
+    リスナーの挙手ボタンを隠す。ホストの roster は同意待ち表示と「昇格依頼を取り消す」を出す。
+  - カメラ ON 時は `window.confirm` で映像共有の確認を挟む(キャンセルならカメラを取得しない)。
+  - テスト: `space::tests::speak_request_promote_demote_and_step_down`(同意待ち・断る・依頼無し accept・
+    取り消し・同意後の昇格と JWT)、`promotion_consent_rechecks_speaker_capacity`(同意時の満杯拒否)。

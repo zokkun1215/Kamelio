@@ -156,6 +156,8 @@ struct Room {
     banned_accounts: HashSet<String>,
     /// 挙手しているリスナーの参加者 ID。
     speak_requests: HashSet<String>,
+    /// ホストが昇格を依頼し、リスナーの同意待ちになっている参加者 ID。
+    promote_requests: HashSet<String>,
 }
 
 impl Room {
@@ -811,6 +813,8 @@ fn dispatch(service: &SpaceService, method: &str, path: &str, body: &[u8]) -> Sp
                 "speak-request" => set_speak_request(service, id, body, now),
                 "decline-speak" => decline_speak_request(service, id, body, now),
                 "role" => update_member_role(service, id, body, now),
+                "promote-accept" => accept_promotion(service, id, body, now),
+                "promote-decline" => decline_promotion(service, id, body, now),
                 "step-down" => step_down_from_speaker(service, id, body, now),
                 "leave" => leave_member(service, id, body, now),
                 "roster" => host_roster(service, id, body, now),
@@ -890,6 +894,7 @@ fn create_room(service: &SpaceService, body: &[u8], now: u64) -> SpaceReply {
         rotation_id: None,
         banned_accounts: HashSet::new(),
         speak_requests: HashSet::new(),
+        promote_requests: HashSet::new(),
     };
     let view = room.public_view();
     let mut rooms = match service.rooms.lock() {
@@ -1175,6 +1180,7 @@ fn issue_member_token(
         "envelopes": envelopes,
         "linkEnvelope": link_envelope,
         "speakRequested": room.speak_requests.contains(&member.id),
+        "promoteRequested": member.role == "listener" && room.promote_requests.contains(&member.id),
     }))
 }
 
@@ -1715,13 +1721,47 @@ fn update_member_role(service: &SpaceService, id: &str, body: &[u8], now: u64) -
         );
     }
     if target.role == role {
+        // 同じ役割への操作は、同意待ちの昇格依頼(リスナー)や挙手の取り消しとして扱う。
+        room.promote_requests.remove(&target.id);
+        if role == "listener" {
+            room.speak_requests.remove(&target.id);
+        }
         return SpaceReply::json(
             200,
             "OK",
-            json!({ "ok": true, "memberId": target.id, "role": role }),
+            json!({
+                "ok": true,
+                "memberId": target.id,
+                "role": role,
+                "promotionRequested": false,
+            }),
         );
     }
     if role == "speaker" {
+        // リスナーが自分から挙手している場合は本人の意思が確認できているので、そのまま承認する。
+        // 挙手していないリスナーへの一方的な昇格は同意待ちにし、本人の承認後にロールを変える。
+        if !room.speak_requests.contains(&target.id) {
+            let speakers = room.speaker_accounts();
+            if !speakers.contains(target.account.as_str()) && speakers.len() >= MAX_SPEAKERS {
+                return SpaceReply::error(
+                    409,
+                    "Conflict",
+                    "speaker_full",
+                    "話者の上限(5人)に達しています",
+                );
+            }
+            room.promote_requests.insert(target.id.clone());
+            return SpaceReply::json(
+                200,
+                "OK",
+                json!({
+                    "ok": true,
+                    "memberId": target.id,
+                    "role": "listener",
+                    "promotionRequested": true,
+                }),
+            );
+        }
         let speakers = room.speaker_accounts();
         if !speakers.contains(target.account.as_str()) && speakers.len() >= MAX_SPEAKERS {
             return SpaceReply::error(
@@ -1755,10 +1795,169 @@ fn update_member_role(service: &SpaceService, id: &str, body: &[u8], now: u64) -
         }
     }
     room.speak_requests.remove(&target.id);
+    room.promote_requests.remove(&target.id);
     SpaceReply::json(
         200,
         "OK",
-        json!({ "ok": true, "memberId": target.id, "role": role }),
+        json!({
+            "ok": true,
+            "memberId": target.id,
+            "role": role,
+            "promotionRequested": false,
+        }),
+    )
+}
+
+/// リスナーがホストからのスピーカー昇格依頼に同意し、実際にスピーカーへ切り替える。
+fn accept_promotion(service: &SpaceService, id: &str, body: &[u8], now: u64) -> SpaceReply {
+    let req = match parse_body(body) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let mut rooms = match service.rooms.lock() {
+        Ok(g) => g,
+        Err(_) => {
+            return SpaceReply::error(500, "Internal Server Error", "lock", "更新に失敗しました")
+        }
+    };
+    cleanup(&mut rooms, now);
+    let Some(room) = rooms.get_mut(id) else {
+        return SpaceReply::error(
+            404,
+            "Not Found",
+            "room_not_found",
+            "スペースが見つかりません",
+        );
+    };
+    if !room.active {
+        return SpaceReply::error(410, "Gone", "room_ended", "このスペースは終了しています");
+    }
+    let token = req.get("memberToken").and_then(Value::as_str).unwrap_or("");
+    let Some(member) = room.member_by_token(token).cloned() else {
+        return SpaceReply::error(
+            403,
+            "Forbidden",
+            "member_invalid",
+            "このスペースの参加権限がありません",
+        );
+    };
+    if member.role == "host" {
+        return SpaceReply::error(
+            400,
+            "Bad Request",
+            "cannot_change_host",
+            "ホストの役割は変更できません",
+        );
+    }
+    if member.role == "speaker" {
+        room.promote_requests.remove(&member.id);
+        return SpaceReply::json(
+            200,
+            "OK",
+            json!({
+                "ok": true,
+                "memberId": member.id,
+                "role": "speaker",
+                "promotionRequested": false,
+            }),
+        );
+    }
+    if !room.promote_requests.contains(&member.id) {
+        return SpaceReply::error(
+            409,
+            "Conflict",
+            "promotion_not_requested",
+            "スピーカーへの昇格リクエストはありません",
+        );
+    }
+    let speakers = room.speaker_accounts();
+    if !speakers.contains(member.account.as_str()) && speakers.len() >= MAX_SPEAKERS {
+        room.promote_requests.remove(&member.id);
+        return SpaceReply::error(
+            409,
+            "Conflict",
+            "speaker_full",
+            "話者の上限(5人)に達しています",
+        );
+    }
+    if let Some(m) = room.members.get_mut(&member.token) {
+        m.role = "speaker".to_string();
+    }
+    if let Some(inv_token) = member.invite_token.as_deref() {
+        if let Some(inv) = room
+            .invites
+            .values_mut()
+            .find(|i| i.token == inv_token && i.account == member.account)
+        {
+            inv.role = "speaker".to_string();
+        }
+    }
+    room.speak_requests.remove(&member.id);
+    room.promote_requests.remove(&member.id);
+    SpaceReply::json(
+        200,
+        "OK",
+        json!({
+            "ok": true,
+            "memberId": member.id,
+            "role": "speaker",
+            "promotionRequested": false,
+        }),
+    )
+}
+
+/// リスナーがホストからのスピーカー昇格依頼を断る(リスナーのまま)。
+fn decline_promotion(service: &SpaceService, id: &str, body: &[u8], now: u64) -> SpaceReply {
+    let req = match parse_body(body) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let mut rooms = match service.rooms.lock() {
+        Ok(g) => g,
+        Err(_) => {
+            return SpaceReply::error(500, "Internal Server Error", "lock", "更新に失敗しました")
+        }
+    };
+    cleanup(&mut rooms, now);
+    let Some(room) = rooms.get_mut(id) else {
+        return SpaceReply::error(
+            404,
+            "Not Found",
+            "room_not_found",
+            "スペースが見つかりません",
+        );
+    };
+    if !room.active {
+        return SpaceReply::error(410, "Gone", "room_ended", "このスペースは終了しています");
+    }
+    let token = req.get("memberToken").and_then(Value::as_str).unwrap_or("");
+    let Some(member) = room.member_by_token(token).cloned() else {
+        return SpaceReply::error(
+            403,
+            "Forbidden",
+            "member_invalid",
+            "このスペースの参加権限がありません",
+        );
+    };
+    if member.role == "host" {
+        return SpaceReply::error(
+            400,
+            "Bad Request",
+            "cannot_change_host",
+            "ホストの役割は変更できません",
+        );
+    }
+    room.promote_requests.remove(&member.id);
+    let role = member.role.clone();
+    SpaceReply::json(
+        200,
+        "OK",
+        json!({
+            "ok": true,
+            "memberId": member.id,
+            "role": role,
+            "promotionRequested": false,
+        }),
     )
 }
 
@@ -1831,6 +2030,7 @@ fn step_down_from_speaker(service: &SpaceService, id: &str, body: &[u8], now: u6
         }
     }
     room.speak_requests.remove(&member.id);
+    room.promote_requests.remove(&member.id);
     SpaceReply::json(200, "OK", json!({ "ok": true, "role": "listener" }))
 }
 
@@ -1862,6 +2062,7 @@ fn leave_member(service: &SpaceService, id: &str, body: &[u8], now: u64) -> Spac
     if member.via_link {
         room.members.remove(token);
         room.speak_requests.remove(&member.id);
+        room.promote_requests.remove(&member.id);
     }
     SpaceReply::json(200, "OK", json!({ "ok": true }))
 }
@@ -1927,6 +2128,7 @@ fn member_state(service: &SpaceService, id: &str, body: &[u8], now: u64) -> Spac
             "name": member.name,
             "avatar": member.avatar,
             "speakRequested": room.speak_requests.contains(&member.id),
+            "promoteRequested": member.role == "listener" && room.promote_requests.contains(&member.id),
             "envelopes": envelopes,
             "linkEnvelope": link_envelope,
             "linkToken": link_token,
@@ -1991,6 +2193,7 @@ fn host_roster(service: &SpaceService, id: &str, body: &[u8], now: u64) -> Space
                 "name": m.name,
                 "avatar": m.avatar,
                 "viaLink": m.via_link,
+                "promoteRequested": m.role == "listener" && room.promote_requests.contains(&m.id),
                 "joinedAt": m.joined_at,
             })
         })
@@ -2280,6 +2483,7 @@ fn rotate_key(service: &SpaceService, id: &str, body: &[u8], now: u64) -> SpaceR
         room.invites.remove(&account);
         let live_ids: HashSet<String> = room.members.values().map(|m| m.id.clone()).collect();
         room.speak_requests.retain(|mid| live_ids.contains(mid));
+        room.promote_requests.retain(|mid| live_ids.contains(mid));
         // 退出させられたアカウントは共有 URL からも再参加できない。
         room.banned_accounts.insert(account);
     }
@@ -2331,6 +2535,7 @@ fn end_room(service: &SpaceService, id: &str, body: &[u8], now: u64) -> SpaceRep
     room.key_envelopes.clear();
     room.link = None;
     room.speak_requests.clear();
+    room.promote_requests.clear();
     // 参加者の memberToken は state 問い合わせで ended を受け取れるよう残す
     // (ルームごと期限切れで消えるまでは最大 12 時間)。
     SpaceReply::json(200, "OK", json!({ "ok": true, "room": room.public_view() }))
@@ -3127,20 +3332,16 @@ mod tests {
         let jwt = decode_jwt_payload(refreshed["livekitToken"].as_str().unwrap());
         assert_eq!(jwt["video"]["canPublish"], false);
 
-        // ホストによる降格も同様。
-        call(
+        // 挙手していないリスナーへのホスト昇格は同意待ちになる。
+        let (st, v) = call(
             &s,
             "POST",
             &format!("/space/rooms/{id}/role"),
             json!({ "hostKey": host_key, "memberId": member_id, "role": "speaker" }),
         );
-        let (st, v) = call(
-            &s,
-            "POST",
-            &format!("/space/rooms/{id}/role"),
-            json!({ "hostKey": host_key, "memberId": member_id, "role": "listener" }),
-        );
         assert_eq!(st, 200, "{v}");
+        assert_eq!(v["role"], "listener");
+        assert_eq!(v["promotionRequested"], true);
         let (_, state) = call(
             &s,
             "POST",
@@ -3148,6 +3349,189 @@ mod tests {
             json!({ "memberToken": member_token }),
         );
         assert_eq!(state["role"], "listener");
+        assert_eq!(state["promoteRequested"], true);
+        let (_, roster) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/roster"),
+            json!({ "hostKey": host_key }),
+        );
+        let row = roster["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["memberId"].as_str() == Some(member_id.as_str()))
+            .unwrap();
+        assert_eq!(row["promoteRequested"], true);
+        // 同意前は話者権限を配らない。
+        let (_, refreshed) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/token"),
+            json!({ "memberToken": member_token }),
+        );
+        assert_eq!(refreshed["role"], "listener");
+        let jwt = decode_jwt_payload(refreshed["livekitToken"].as_str().unwrap());
+        assert_eq!(jwt["video"]["canPublish"], false);
+
+        // リスナーが断るとリスナーのまま。
+        let (st, v) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/promote-decline"),
+            json!({ "memberToken": member_token }),
+        );
+        assert_eq!(st, 200, "{v}");
+        assert_eq!(v["role"], "listener");
+        let (_, state) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/state"),
+            json!({ "memberToken": member_token }),
+        );
+        assert_eq!(state["promoteRequested"], false);
+
+        // 依頼がないのに accept はできない。
+        let (st, v) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/promote-accept"),
+            json!({ "memberToken": member_token }),
+        );
+        assert_eq!(st, 409, "{v}");
+        assert_eq!(v["error"], "promotion_not_requested");
+
+        // ホストが依頼を取り消す(リスナーへの role 指定)。
+        let (st, v) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/role"),
+            json!({ "hostKey": host_key, "memberId": member_id, "role": "speaker" }),
+        );
+        assert_eq!(st, 200, "{v}");
+        assert_eq!(v["promotionRequested"], true);
+        let (st, v) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/role"),
+            json!({ "hostKey": host_key, "memberId": member_id, "role": "listener" }),
+        );
+        assert_eq!(st, 200, "{v}");
+        assert_eq!(v["role"], "listener");
+        assert_eq!(v["promotionRequested"], false);
+
+        // 再度依頼し、リスナーが同意するとスピーカーになる。
+        let (st, v) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/role"),
+            json!({ "hostKey": host_key, "memberId": member_id, "role": "speaker" }),
+        );
+        assert_eq!(st, 200, "{v}");
+        assert_eq!(v["promotionRequested"], true);
+        let (st, v) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/promote-accept"),
+            json!({ "memberToken": member_token }),
+        );
+        assert_eq!(st, 200, "{v}");
+        assert_eq!(v["role"], "speaker");
+        let (_, state) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/state"),
+            json!({ "memberToken": member_token }),
+        );
+        assert_eq!(state["role"], "speaker");
+        assert_eq!(state["promoteRequested"], false);
+        let (_, refreshed) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/token"),
+            json!({ "memberToken": member_token }),
+        );
+        assert_eq!(refreshed["role"], "speaker");
+        let jwt = decode_jwt_payload(refreshed["livekitToken"].as_str().unwrap());
+        assert_eq!(jwt["video"]["canPublish"], true);
+        let (_, roster) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/roster"),
+            json!({ "hostKey": host_key }),
+        );
+        assert_eq!(roster["speakerSeatsUsed"], 2);
+        assert_eq!(roster["listenerSeatsUsed"], 0);
+    }
+
+    #[test]
+    fn promotion_consent_rechecks_speaker_capacity() {
+        let s = service();
+        let host = "a".repeat(64);
+        let (id, host_key) = create(&s, &host);
+        call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/share-link"),
+            json!({
+                "hostKey": host_key,
+                "epoch": 1,
+                "envelope": fake_link_envelope(&id, 1, &host, 1),
+            }),
+        );
+        let (_, roster) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/roster"),
+            json!({ "hostKey": host_key }),
+        );
+        let link_token = roster["link"]["linkToken"].as_str().unwrap().to_string();
+        let (st, joined) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/join-link"),
+            json!({ "link": link_token, "account": "b".repeat(64), "name": "ゲスト" }),
+        );
+        assert_eq!(st, 200, "{joined}");
+        let member_token = joined["memberToken"].as_str().unwrap().to_string();
+        let member_id = joined["memberId"].as_str().unwrap().to_string();
+
+        // 同意待ちにした後で話者枠が埋まると、同意時にも上限を検査して拒否する。
+        let (st, v) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/role"),
+            json!({ "hostKey": host_key, "memberId": member_id, "role": "speaker" }),
+        );
+        assert_eq!(st, 200, "{v}");
+        assert_eq!(v["promotionRequested"], true);
+        for i in 0..4u8 {
+            let acc = hex_encode(&[0x30 + i; 32]);
+            let env = fake_envelope(&id, 1, &host, &acc, i + 1);
+            let (st, v) = call(
+                &s,
+                "POST",
+                &format!("/space/rooms/{id}/invites"),
+                json!({ "hostKey": host_key, "account": acc, "role": "speaker", "name": "S", "envelopes": [env] }),
+            );
+            assert_eq!(st, 200, "{v}");
+        }
+        let (st, v) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/promote-accept"),
+            json!({ "memberToken": member_token }),
+        );
+        assert_eq!(st, 409, "{v}");
+        assert_eq!(v["error"], "speaker_full");
+        let (_, state) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/state"),
+            json!({ "memberToken": member_token }),
+        );
+        assert_eq!(state["role"], "listener");
+        assert_eq!(state["promoteRequested"], false);
     }
 
     #[test]

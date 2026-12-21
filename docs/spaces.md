@@ -163,10 +163,27 @@ await room.connect(wsUrl, livekitToken);
   リスナーは `canPublish: false` / **`canPublishData: true`** で、音声は publish できませんが、
   E2EE のデータストリームでスペース内チャット・リアクションを送れます。
 - 挙手は `POST /space/rooms/:id/speak-request` でノードに記録し、ホストの roster に `speakRequests` として出ます。
-  ホストが `role` で speaker に承認（または却下）すると、対象のクライアントは状態ポーリングで
+  挙手済みのリスナーをホストが `role` で speaker に承認すると、対象のクライアントは状態ポーリングで
   役割変化を検知し、`/token` で新しい JWT を取得して同じ identity のまま接続し直します
   （LiveKit の `canPublish` は JWT に固定されるため）。スピーカー自身の `step-down` と
   ホストによるリスナー降格も同じ経路です。
+- **挙手していないリスナーへのホスト昇格は本人の同意待ち**: `/role` で `role:"speaker"` を指定しても、
+  対象が `speakRequests` にいなければ即座にスピーカーにせず、ノードの `promote_requests` に参加者 ID を
+  記録して `role:"listener", promotionRequested:true` を返す。対象の `/state`・`/token` 応答には
+  `promoteRequested:true` が入り、クライアントは「スピーカーへの昇格リクエスト」と
+  「同意してスピーカーになる」「断る(リスナーのまま)」ボタンを表示する。
+  - 同意: `POST /space/rooms/:id/promote-accept`（`memberToken`）。依頼が無ければ
+    `promotion_not_requested`(409)。席上限を再検査し、満杯なら依頼を消して `speaker_full`(409)。
+    成功時はメンバー（と対応する招待）の役割を speaker にし、`speakRequests`/`promote_requests` を
+    消して `{role:"speaker", promotionRequested:false}` を返す。クライアントは応答後に状態確認を
+    即時化してロール変化を検知し、`/token` で話者用 JWT を取得して再接続する。
+  - 断る: `POST /space/rooms/:id/promote-decline`（`memberToken`）。依頼を消してリスナーのまま
+    `{role:"listener", promotionRequested:false}` を返す。
+  - ホストの取り消し: リスナーへ `role:"listener"` を指定すると同意待ちを解除して
+    挙手も取り除く。対象が退出（`/leave`）・キック（`/rotate`）されたときは
+    `promote_requests` も掃除する。ホストの roster の各メンバーには `promoteRequested` が入り、
+    同意待ちの間は「昇格の同意待ち」と「昇格依頼を取り消す」ボタンを出す。
+  - 挙手済みのリスナーは本人が発言を希望しているため、従来どおりホストの承認で即座に昇格する。
 - 共有 URL のメンバーは 1 アカウントにつき 1 メンバーだけ。アカウント指定の招待が既にある相手は
   共有 URL から二重参加できず、共有 URL から参加済みの相手へアカウント招待も発行できない
   (`invite_exists` / `member_link_exists`)。役割変更はホストの昇格・降格で行います。
@@ -235,7 +252,9 @@ kamelio-node 0.0.0.0:9393 \
 | `POST /space/rooms/:id/token` | `memberToken` | 現在の役割に応じた LiveKit JWT を再取得（昇格・降格後の再接続用） |
 | `POST /space/rooms/:id/speak-request` | `memberToken` | リスナーの挙手・取り下げ |
 | `POST /space/rooms/:id/decline-speak` | `hostKey` | 挙手の却下 |
-| `POST /space/rooms/:id/role` | `hostKey` | 参加者をスピーカーへ承認・リスナーへ降格（席数上限を検査） |
+| `POST /space/rooms/:id/role` | `hostKey` | 参加者をスピーカーへ承認・リスナーへ降格（席数上限を検査。挙手していないリスナーへの speaker 指定は同意待ちを作る） |
+| `POST /space/rooms/:id/promote-accept` | `memberToken` | ホストからのスピーカー昇格依頼に同意（席数を再検査して speaker へ変更） |
+| `POST /space/rooms/:id/promote-decline` | `memberToken` | ホストからのスピーカー昇格依頼を断る（リスナーのまま） |
 | `POST /space/rooms/:id/step-down` | `memberToken` | スピーカー自身がリスナーへ戻る |
 | `POST /space/rooms/:id/leave` | `memberToken` | 共有 URL から参加したメンバーが退出して席を空ける（冪等、アカウント招待は登録を残す） |
 | `POST /space/rooms/:id/roster` | `hostKey` | 参加者・招待・挙手一覧・共有リンク情報・席使用状況の一覧 |
@@ -369,7 +388,11 @@ Chrome / Edge（`chrome://settings/content/microphone` を許可）で `http://1
   - スピーカー/ホスト: 「ミュート解除して発言」でマイクを取得・publish（開始時はミュート）。
     スピーカーは「リスナーに戻る」で自主降格
   - リスナー: 「挙手して話す」→ ホストの「話者に承認」でスピーカーへ昇格（`/token` 再取得→再接続）。
-    「挙手を取り下げる」、ホストは「却下」
+    「挙手を取り下げる」、ホストは「却下」。ホストが挙手していないリスナーを「話者に昇格」した場合は
+    即座に昇格させず、リスナー画面に「スピーカーへの昇格リクエスト」カードと
+    「同意してスピーカーになる」「断る(リスナーのまま)」ボタンを表示し、同意後にスピーカーへ切り替える。
+    同意待ちの間はリスナーの挙手ボタンを隠し、ホスト側の参加者一覧には「昇格の同意待ち」と
+    「昇格依頼を取り消す」ボタンを表示する。
   - 自動再生制限で音声が止まった場合の「音声を有効にする」ボタン
   - 参加 URL カード: ホストは入室後に自動発行、コピー・作り直し（リンク鍵は維持し、接続中のリンク参加者も
     状態ポーリングで新しい URL に追従）。共有 URL からの参加者もコピー可
@@ -377,8 +400,9 @@ Chrome / Edge（`chrome://settings/content/microphone` を許可）で `http://1
     Enter で送信、Shift+Enter 改行、残り文字数・オーバー表示、送信エラー表示。
     同じタブで退出・再入室し、ルームがまだ開いていれば、そのタブで前に見ていた履歴を復元する
     (アカウント+ルームで分離、平文、タブを閉じる・ルーム終了・退出させられたときに消える)
-  - カメラ(話者・ホストのみ): マイク操作横の「カメラをオン」でカメラ映像を E2EE のまま
-    LiveKit へ publish し、スピーカー一覧のカードに表示する(カメラ OF​​F 時はアバター)。
+  - カメラ(話者・ホストのみ): マイク操作横の「カメラをオン」を押すと確認ダイアログ
+    (「カメラの映像は、接続中のスペース参加者に共有されます」)を挟み、確認後だけカメラ映像を E2EE のまま
+    LiveKit へ publish してスピーカー一覧のカードに表示する(カメラ OFF 時はアバター)。
     キャプチャは 640×360・15fps、VP8 単一レイヤー・最大 300kbps・simulcast なしに制限する。
     既定はオフ。リスナーは publish 不可(トークンの `canPublish: false`。昇格後に可能)。
     ルーム切断・役割変更時はカメラトラックを停止する。E2EE の Insertable Streams で映像も
