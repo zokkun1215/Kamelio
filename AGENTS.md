@@ -2172,3 +2172,9 @@ release.mjs の公開確認が失敗する場合は、ファイルのアップ�
   - `reconnectWithToken`・`disconnect` で `stopCameraTrack` を呼び、役割変更・退出時にカメラ端末を解放する。
   - 帯域注意: 5 話者 × 30 リスナーが全映像を購読すると最大数十 Mbps。本番前に実ブラウザでの
     E2EE 映像確認と負荷試験・同時カメラ数/購読制御の検討が必要(docs/spaces.md の残課題・制限に記載)。
+- **スペース共有 URL のアプリ内遷移**(`spaceLink.ts`, `external-link.tsx`): `LinkifiedText`(投稿・DM・
+  グループチャット)は Web 版で同一オリジンの `#/spaces/<id>?...` URL をクリックされた場合、外部リンク
+  警告・新しいタブを出さず `navigate` でそのまま `/spaces/<id>?...` に遷移して参加する。
+  `spaceRouteFromUrl` は同一 origin(protocol/host/port)と `/spaces/<roomId>` だけを受け付け、roomId の
+  デコード・長さ・制御文字/スラッシュを検証し、クエリは `invite` / `link` / `k` のみ残す。
+  他オリジン・他ルートは従来どおり外部リンク警告。テストは `ui/src/spaceLink.test.ts`。

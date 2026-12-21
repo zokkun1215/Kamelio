@@ -1,5 +1,7 @@
 import React from "react";
+import { useNavigate } from "react-router-dom";
 import { runtime } from "./transport";
+import { spaceRouteFromUrl } from "./spaceLink";
 
 // 外部 URL のリンク化と警告(§利用者要求 2026-12-09)。
 // http/https だけをリンクにする(javascript: や data: は対象外)。
@@ -213,6 +215,7 @@ export function useExternalLinkWarning(): {
 /** テキスト中の URL をクリック可能なリンクにし、クリック時は警告ダイアログを出す。 */
 export function LinkifiedText({ text, linkColor }: { text: string; linkColor?: string }) {
   const { warnExternalLink, externalLinkDialog } = useExternalLinkWarning();
+  const navigate = useNavigate();
   const segments = React.useMemo(() => splitUrls(text), [text]);
   return (
     <>
@@ -233,7 +236,16 @@ export function LinkifiedText({ text, linkColor }: { text: string; linkColor?: s
             }}
             onClick={(e) => {
               e.stopPropagation();
-              warnExternalLink(s.url as string);
+              const url = s.url as string;
+              // 同じ kamelio のスペース共有 URL は外部サイト扱いにせず、そのまま参加画面へ。
+              if (runtime() === "web" && typeof window !== "undefined") {
+                const route = spaceRouteFromUrl(url, window.location.origin);
+                if (route) {
+                  navigate(route);
+                  return;
+                }
+              }
+              warnExternalLink(url);
             }}
           >
             {s.text}
