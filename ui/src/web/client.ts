@@ -5,6 +5,7 @@
 // 中継口として使う(HTTPS のページから http:// のノードを直接は呼べないため)。
 
 import { classifyGatewayResponse } from "./gateway";
+import { rememberMediaBlobUrl } from "../mediaObjectUrls";
 
 type Pending = { resolve: (v: unknown) => void; reject: (e: unknown) => void };
 type QueuedCall =
@@ -296,7 +297,7 @@ function start() {
           for (const item of m.value) {
             if (typeof item?.r !== "string") continue;
             const blob = blobs[item.r];
-            out[item.r] = blob ? URL.createObjectURL(blob) : null;
+            out[item.r] = blob ? rememberMediaBlobUrl(URL.createObjectURL(blob), blob) : null;
           }
         }
         p.resolve(out);

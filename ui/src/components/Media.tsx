@@ -1,6 +1,7 @@
 import React from "react";
 import { getMediaBatch } from "../backend";
 import { reportQuiet } from "../format";
+import { forgetMediaBlobUrl } from "../mediaObjectUrls";
 import {
   invalidateAutoModerationCache,
   screenPublicImage,
@@ -23,7 +24,10 @@ let cacheGen = 0;
 
 /** object URL は参照カウントされないので、キャッシュから外すときに解放する。 */
 function releaseUrl(url: string) {
-  if (url.startsWith("blob:")) URL.revokeObjectURL(url);
+  if (url.startsWith("blob:")) {
+    forgetMediaBlobUrl(url);
+    URL.revokeObjectURL(url);
+  }
 }
 
 function evictOverflow() {

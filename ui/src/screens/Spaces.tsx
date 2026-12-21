@@ -124,12 +124,12 @@ export function SpacesScreen() {
         <ScreenHeader title="音声スペース" />
         <div style={{ padding: 24, color: "var(--text-secondary)", lineHeight: 1.7 }}>
           <p style={{ marginTop: 0 }}>
-            音声スペースは <strong style={{ color: "var(--text-primary)" }}>Web 版限定</strong> の機能です。
-            Chrome / Edge などのデスクトップまたは Android のブラウザから kamelio.top を開いてください。
+            音声スペースは <strong style={{ color: "var(--text-primary)" }}>Web 版だけ</strong> の機能です。
+            Chrome または Edge で kamelio.top を開いてください。
           </p>
           <p>
-            話者は最大 {SPACE_MAX_SPEAKERS} 人(ホスト含む)、リスナーは最大 {SPACE_MAX_LISTENERS} 人。
-            参加URLからリスナーとして参加でき、話者は招待リンクまたは挙手の承認で参加します。音声とチャットは端末間で暗号化されます。
+            話者はホストを含めて最大 {SPACE_MAX_SPEAKERS} 人、リスナーは最大 {SPACE_MAX_LISTENERS} 人です。
+            参加URLからリスナーとして参加でき、話者は招待リンクか挙手の承認で参加します。音声とチャットは暗号化されます。
           </p>
         </div>
       </div>
@@ -141,7 +141,7 @@ export function SpacesScreen() {
 
   return (
     <div>
-      <ScreenHeader title="音声スペース" subtitle="URLで参加できる E2EE の音声ルーム(Web版)" />
+      <ScreenHeader title="音声スペース" subtitle="URLで参加できる音声スペース(Web版)" />
       <div style={{ padding: "16px 16px 48px", display: "flex", flexDirection: "column", gap: 16 }}>
         <section
           style={{
@@ -153,18 +153,18 @@ export function SpacesScreen() {
         >
           <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 800, fontSize: 16 }}>
             <Icon name="shield" size={20} />
-            <span>音声は端末間で暗号化(E2EE)</span>
+            <span>音声とチャットは暗号化</span>
           </div>
           <p style={{ margin: "8px 0 0", color: "var(--text-secondary)", fontSize: 14, lineHeight: 1.7 }}>
-            ルーム鍵はホストのブラウザで作り、招待された相手の端末鍵または共有 URL のリンク鍵へ包んで渡します。
-            中継サーバー(SFU)は暗号化された音声・チャットを転送するだけで、復号・ミックス・録音をしません。
-            挙手して話す・スペース内チャット・リアクションに対応しています。録音・文字起こし・バックグラウンド再生には未対応です。
+            音声とチャットは端末間で暗号化され、サーバーでは内容を読めません。
+            挙手して話す、スペース内チャット、リアクションが使えます。
+            録音・文字起こし・バックグラウンド再生には対応していません。
           </p>
           <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 12, fontSize: 12 }}>
             <Pill>話者 最大 {SPACE_MAX_SPEAKERS} 人(ホスト含む)</Pill>
             <Pill>リスナー 最大 {SPACE_MAX_LISTENERS} 人</Pill>
             <Pill>共有 URL でリスナー参加</Pill>
-            <Pill>招待リンクでスピーカー招待</Pill>
+            <Pill>招待リンクでスピーカーを招待</Pill>
             <Pill>スペース内チャット・リアクション</Pill>
             <Pill>録音なし</Pill>
           </div>
@@ -172,16 +172,13 @@ export function SpacesScreen() {
 
         {!supported && (
           <div style={noticeBox("var(--yellow)")}>
-            このブラウザは Insertable Streams E2EE に対応していないか、必要な WebRTC / WebCrypto
-            機能が使えません。Chrome または Edge の最新版でお試しください。
+            このブラウザは音声スペースに対応していません。Chrome または Edge の最新版でお試しください。
           </div>
         )}
         {configError && <div style={noticeBox("var(--red)")}>{configError}</div>}
         {config && !config.enabled && (
           <div style={noticeBox("var(--yellow)")}>
-            接続中のノードでは音声スペースが有効になっていません(ノード設定に
-            <code> --space-ws-url / --space-api-key / --space-api-secret </code>
-            が必要です)。
+            現在の接続先では音声スペースを利用できません。
           </div>
         )}
 
@@ -204,7 +201,7 @@ export function SpacesScreen() {
               {creating ? "準備中…" : "スペースを開始"}
             </Button>
             <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
-              ホストとして発言でき、招待リンクの発行・退出させることができます。
+              ホストとして発言でき、招待リンクの発行や参加者の退出を行えます。
             </span>
           </div>
           {formError && (
@@ -218,7 +215,7 @@ export function SpacesScreen() {
           <h2 style={{ fontSize: 16, margin: "0 0 8px" }}>このタブでホスト中のスペース</h2>
           {myHosted.length === 0 ? (
             <p style={{ color: "var(--text-secondary)", fontSize: 14, margin: 0 }}>
-              ホスト中のスペースはありません。ホスト権限はこのタブを閉じると破棄されます(同じタブ内の再読み込みでは復元できます)。
+              ホスト中のスペースはありません。開始したスペースは、このタブを閉じるまで管理できます。
             </p>
           ) : (
             <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
@@ -264,11 +261,12 @@ export function SpacesScreen() {
         <section style={{ fontSize: 13, color: "var(--text-secondary)", lineHeight: 1.8 }}>
           <h2 style={{ fontSize: 15, color: "var(--text-primary)", margin: "0 0 6px" }}>使い方</h2>
           <ol style={{ margin: 0, paddingLeft: 20 }}>
-            <li>スペースを開始すると、まずホストがルームに入室し、「参加URL」が自動で発行されます。</li>
+            <li>スペースを開始すると、ホストが入室して参加URLが自動で発行されます。</li>
             <li>参加URLを共有すると、URLを知っている人はサインイン後にリスナーとして参加できます。</li>
-            <li>話者として招きたい相手には「招待を発行」でアカウント指定の招待リンクを送れます。</li>
-            <li>リスナーは「挙手して話す」→ ホストの承認でスピーカーになれます(最大 5 人・ホスト含む)。</li>
-            <li>退出させるとルーム鍵を新しい世代へ更新し、そのアカウントでは以降の音声・チャットを復号できなくなります。ただし退出はアカウント単位の拒否なので、参加URLを知っている相手は別のアカウントで再び参加できます。完全に入れないようにするには、退出のあと参加URLの作り直しも行ってください。</li>
+            <li>話者として招きたい相手には「招待を発行」から招待リンクを発行できます。</li>
+            <li>リスナーは「挙手して話す」からホストに承認されるとスピーカーになれます(最大 5 人・ホスト含む)。</li>
+            <li>退出させた相手は、そのスペースに参加できなくなります。ただし参加URLを知っている人は別のアカウントで参加できるため、完全に締め出すには参加URLも作り直してください。</li>
+            <li>一度でもほかの参加者が入室したあと、誰もいなくなると、スペースは 10 秒後に自動で終了します。その間に誰かが入室すれば継続します。</li>
           </ol>
         </section>
       </div>

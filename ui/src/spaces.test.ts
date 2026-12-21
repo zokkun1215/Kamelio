@@ -146,6 +146,116 @@ describe("spaces storage and key helpers", () => {
     expect(restored.linkToken).toBeUndefined();
     expect(restored.linkSecret).toBeUndefined();
   });
+
+  it("persists a pending link secret before the first share-link request", async () => {
+    const storage = new MemoryStorage();
+    installStorage(storage);
+    const now = Math.floor(Date.now() / 1000);
+    const spaces = await import("./spaces");
+    spaces.rememberHostedSpace(record("room-pending", now));
+    const secret = "e".repeat(64);
+    spaces.updateHostedSpaceLinkSecret("room-pending", secret);
+    let loaded = spaces.readHostedSpaces()[0];
+    expect(loaded.linkSecret).toBe(secret);
+    expect(loaded.linkToken).toBeUndefined();
+    expect(spaces.reuseOrGenerateLinkSecret(loaded.linkSecret)).toBe(secret);
+    // 読み直し(別モジュール読み込み)でもトークン無しの秘密が残る。
+    vi.resetModules();
+    const fresh = await import("./spaces");
+    loaded = fresh.readHostedSpaces()[0];
+    expect(loaded.linkSecret).toBe(secret);
+    expect(loaded.linkToken).toBeUndefined();
+    // 不正な形式の秘密は保存しない。
+    fresh.updateHostedSpaceLinkSecret("room-pending", "not-hex");
+    expect(fresh.readHostedSpaces()[0].linkSecret).toBe(secret);
+  });
+
+  it("generates rotation ids and link-secret commitments", async () => {
+    const spaces = await import("./spaces");
+    const a = spaces.generateRotationId();
+    const b = spaces.generateRotationId();
+    expect(a).toMatch(/^[0-9a-f]{32}$/);
+    expect(a).not.toBe(b);
+    const c1 = await spaces.linkSecretCommitment("a".repeat(64));
+    const c2 = await spaces.linkSecretCommitment("b".repeat(64));
+    expect(c1).toMatch(/^[0-9a-f]{64}$/);
+    expect(c1).not.toBe(c2);
+    expect(c1).toBe(await spaces.linkSecretCommitment("a".repeat(64)));
+  });
+
+  it("persists rotation ids and link commitments in hosted records", async () => {
+    const storage = new MemoryStorage();
+    installStorage(storage);
+    const now = Math.floor(Date.now() / 1000);
+    const spaces = await import("./spaces");
+    spaces.rememberHostedSpace(record("room-r", now));
+    spaces.updateHostedSpaceKey("room-r", 5, [], "1".repeat(32));
+    spaces.updateHostedSpaceLinkSecret("room-r", "d".repeat(64), "e".repeat(64));
+    const loaded = spaces.readHostedSpaces()[0];
+    expect(loaded.epoch).toBe(5);
+    expect(loaded.rotationId).toBe("1".repeat(32));
+    expect(loaded.linkSecret).toBe("d".repeat(64));
+    expect(loaded.linkCommit).toBe("e".repeat(64));
+    spaces.updateHostedSpaceLink("room-r", "c".repeat(48), "d".repeat(64), 5, "f".repeat(64));
+    expect(spaces.readHostedSpaces()[0].linkCommit).toBe("f".repeat(64));
+    vi.resetModules();
+    const fresh = await import("./spaces");
+    const restored = fresh.readHostedSpaces()[0];
+    expect(restored.rotationId).toBe("1".repeat(32));
+    expect(restored.linkCommit).toBe("f".repeat(64));
+    // 不正な形式は読み込み時に捨てる。
+    const raw = JSON.parse(storage.getItem("kamelio.spaces.hosted.v1") ?? "[]");
+    raw[0].rotationId = "short";
+    raw[0].linkCommit = "not-hex";
+    storage.setItem("kamelio.spaces.hosted.v1", JSON.stringify(raw));
+    vi.resetModules();
+    const normal = await import("./spaces");
+    const cleaned = normal.readHostedSpaces()[0];
+    expect(cleaned.rotationId).toBeUndefined();
+    expect(cleaned.linkCommit).toBeUndefined();
+  });
+
+  it("keeps the request timeout active while reading the response body", async () => {
+    vi.useFakeTimers();
+    let signal: AbortSignal | undefined;
+    const fetchMock = vi.fn((_path: string, init?: RequestInit) => {
+      signal = init?.signal as AbortSignal | undefined;
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        json: () =>
+          new Promise((_resolve, reject) => {
+            const rejectAbort = () => {
+              const err = new Error("aborted");
+              err.name = "AbortError";
+              reject(err);
+            };
+            if (signal?.aborted) rejectAbort();
+            else signal?.addEventListener("abort", rejectAbort, { once: true });
+          }),
+      });
+    });
+    try {
+      vi.stubGlobal("fetch", fetchMock);
+      vi.resetModules();
+      const spaces = await import("./spaces");
+      const pending = spaces.getSpaceConfig();
+      const assertion = expect(pending).rejects.toMatchObject({
+        name: "SpaceApiError",
+        code: "network",
+        message: "ノードからの応答がありませんでした",
+      });
+      await vi.advanceTimersByTimeAsync(14_999);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(signal?.aborted).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      await assertion;
+      expect(signal?.aborted).toBe(true);
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  });
 });
 
 describe("spaceRotationTargetAccounts", () => {

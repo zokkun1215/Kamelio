@@ -6,6 +6,7 @@ import { Icon } from "./Icon";
 import { isVideoRef, loadMediaUrl, MediaGrid, useInView } from "./Media";
 import { computePdqForImageUrl, invalidateAutoModerationCache, PDQ_MIN_QUALITY } from "../moderation/imageSafety";
 import { RichText } from "./RichText";
+import { copyPostContent } from "../copyPost";
 import { OperatorBadge } from "./OperatorBadge";
 import { onSessionReset, shortId, useUiStore } from "../store";
 import { extractModListAccount, fallbackOnError, friendlyError, fullDateTime, logFailure, reltime } from "../format";
@@ -981,9 +982,24 @@ function PostBody({
   };
 
   const share = async () => {
+    const images = state.atts
+      .map((ref, i) => ({ ref, alt: state.alt_texts?.[i] }))
+      .filter((img) => !isVideoRef(img.ref));
     try {
-      await navigator.clipboard.writeText(state.body);
-      showToast("投稿の本文をコピーしました");
+      const result = await copyPostContent(state.body, images, { loadMediaUrl });
+      if (!result.copied) {
+        showToast("コピーできませんでした");
+      } else if (result.imagesIncluded === 0) {
+        showToast(
+          result.imagesRequested > 0 && result.imagesLoaded === 0
+            ? "画像を読み込めなかったため、本文だけコピーしました"
+            : "投稿の本文をコピーしました",
+        );
+      } else if (result.imagesIncluded < result.imagesRequested) {
+        showToast("投稿の本文と画像をコピーしました(一部の画像は読み込めませんでした)");
+      } else {
+        showToast("投稿の本文と画像をコピーしました");
+      }
     } catch {
       showToast("コピーできませんでした");
     }

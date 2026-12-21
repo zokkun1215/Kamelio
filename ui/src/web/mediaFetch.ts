@@ -12,6 +12,7 @@
 //   (GET 配信を知らない古いノード・届かないノードのための後方互換)
 
 import { decryptMediaBinary } from "kamelio:web-engine";
+import { rememberMediaBlobUrl } from "../mediaObjectUrls";
 
 interface ParsedRef {
   mime: string;
@@ -229,7 +230,8 @@ export async function fetchMediaParallel(
         // Uint8Array をそのまま渡す(.buffer だとビューの裏付け全体が入る。
         // 現状のワーカーは正確なバッファを返すが、ここで前提にしない)。
         // ワーカーからの転移なので裏付けは必ず ArrayBuffer(共有ではない)。
-        out[r] = URL.createObjectURL(new Blob([plain as Uint8Array<ArrayBuffer>], { type: p.mime }));
+        const blob = new Blob([plain as Uint8Array<ArrayBuffer>], { type: p.mime });
+        out[r] = rememberMediaBlobUrl(URL.createObjectURL(blob), blob);
       }
     } catch {
       // 復号・検証に落ちたものは壊れている。ハッシュ照合を通った暗号文が復号に

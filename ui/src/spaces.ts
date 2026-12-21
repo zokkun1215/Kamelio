@@ -25,6 +25,8 @@ export interface SpaceRoomView {
   hostName: string;
   active: boolean;
   epoch: number;
+  /** 直近のローテーション要求 ID(応答消失時の同一性確認に使う)。 */
+  rotationId?: string | null;
   createdAt: number;
   expiresAt: number;
 }
@@ -133,7 +135,12 @@ export interface SpaceRosterResponse {
   invites: SpaceInviteInfo[];
   members: SpaceMemberInfo[];
   speakRequests?: SpaceSpeakRequest[];
-  link?: { linkToken: string; epoch: number; createdAt: number } | null;
+  link?: {
+    linkToken: string;
+    epoch: number;
+    commitment?: string | null;
+    createdAt: number;
+  } | null;
 }
 
 export class SpaceApiError extends Error {
@@ -152,40 +159,47 @@ const SPACE_REQUEST_TIMEOUT_MS = 15_000;
 async function spaceRequest<T>(path: string, body?: unknown): Promise<T> {
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), SPACE_REQUEST_TIMEOUT_MS);
-  let res: Response;
   try {
-    res = await fetch(path, {
-      method: body === undefined ? "GET" : "POST",
-      cache: "no-store",
-      headers: body === undefined ? undefined : { "Content-Type": "application/json" },
-      body: body === undefined ? undefined : JSON.stringify(body),
-      signal: ctl.signal,
-    });
-  } catch (e) {
-    throw new SpaceApiError(
-      0,
-      "network",
-      e instanceof Error && e.name === "AbortError"
-        ? "ノードからの応答がありませんでした"
-        : "ノードに接続できませんでした",
-    );
+    let res: Response;
+    try {
+      res = await fetch(path, {
+        method: body === undefined ? "GET" : "POST",
+        cache: "no-store",
+        headers: body === undefined ? undefined : { "Content-Type": "application/json" },
+        body: body === undefined ? undefined : JSON.stringify(body),
+        signal: ctl.signal,
+      });
+    } catch (e) {
+      throw new SpaceApiError(
+        0,
+        "network",
+        e instanceof Error && e.name === "AbortError"
+          ? "ノードからの応答がありませんでした"
+          : "ノードに接続できませんでした",
+      );
+    }
+    let data: unknown = null;
+    try {
+      // 応答本文の読み取りまでタイムアウトの猶予に入れる(ヘッダーだけ返して
+      // 本文を送り続けないノードで Promise が永久に残らないようにする)。
+      data = await res.json();
+    } catch (e) {
+      if (ctl.signal.aborted || (e instanceof Error && e.name === "AbortError")) {
+        throw new SpaceApiError(0, "network", "ノードからの応答がありませんでした");
+      }
+      data = null;
+    }
+    if (!res.ok) {
+      const obj = (data ?? {}) as { error?: unknown; message?: unknown };
+      const code = typeof obj.error === "string" ? obj.error : `http_${res.status}`;
+      const message =
+        typeof obj.message === "string" ? obj.message : "スペースの操作に失敗しました";
+      throw new SpaceApiError(res.status, code, message);
+    }
+    return data as T;
   } finally {
     clearTimeout(timer);
   }
-  let data: unknown = null;
-  try {
-    data = await res.json();
-  } catch {
-    data = null;
-  }
-  if (!res.ok) {
-    const obj = (data ?? {}) as { error?: unknown; message?: unknown };
-    const code = typeof obj.error === "string" ? obj.error : `http_${res.status}`;
-    const message =
-      typeof obj.message === "string" ? obj.message : "スペースの操作に失敗しました";
-    throw new SpaceApiError(res.status, code, message);
-  }
-  return data as T;
 }
 
 export function isSpaceRuntime(): boolean {
@@ -250,10 +264,13 @@ export async function createSpaceShareLink(
     epoch: number;
     envelope: SpaceLinkEnvelope;
     newToken?: boolean;
+    /** リンク秘密の SHA-256 コミットメント(64 桁 16 進)。 */
+    commitment?: string;
   },
 ): Promise<{
   linkToken: string;
   epoch: number;
+  commitment?: string | null;
   createdAt: number;
   expiresAt: number;
   regenerated: boolean;
@@ -339,8 +356,11 @@ export async function rotateSpaceKey(
     kickAccount?: string;
     envelopes: SpaceKeyEnvelope[];
     linkEnvelope?: SpaceLinkEnvelope;
+    /** ローテーション応答消失時に同じ要求のコミットを識別するランダム ID。 */
+    rotationId?: string;
+    linkCommitment?: string;
   },
-): Promise<{ ok: boolean; epoch: number; keyAccounts: number }> {
+): Promise<{ ok: boolean; epoch: number; rotationId?: string | null; keyAccounts: number }> {
   return spaceRequest(`/space/rooms/${encodeURIComponent(roomId)}/rotate`, body);
 }
 
@@ -417,6 +437,20 @@ export function generateRoomKeyHex(): string {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
+/** ローテーション要求を識別する 16 バイト乱数の 16 進(32 文字)。 */
+export function generateRotationId(): string {
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/** リンク秘密の SHA-256 コミットメント(64 桁 16 進)。秘密自体はノードへ送らない。 */
+export async function linkSecretCommitment(secret: string): Promise<string> {
+  const data = new TextEncoder().encode(`kamelio-space-link-secret-v1|${secret}`);
+  const digest = await crypto.subtle.digest("SHA-256", data);
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
 /**
  * 鍵ローテーションで端末宛てラップが必要なアカウントを選ぶ(サーバーの required と一致させる)。
  * 対象は「残る招待」と「ホスト以外・共有 URL 経由でない参加者」。共有 URL 参加者は
@@ -487,8 +521,12 @@ export interface HostedSpaceRecord {
   /** 共有 URL の参加トークンと、ノードへ送らないリンク秘密(タブ内のホスト操作にだけ使う)。 */
   linkToken?: string;
   linkSecret?: string;
+  /** 候補として保存したローテーションの自分用ラップに対応する要求 ID。 */
+  rotationId?: string;
   /** linkSecret で包んだルーム鍵の世代。現在の世代と違えば包み直す。 */
   linkEpoch?: number;
+  /** リンク秘密の SHA-256 コミットメント(別タブの秘密食い違い検出用)。 */
+  linkCommit?: string;
 }
 
 // sessionStorage が使えない環境(容量超過・無効化)でも、同じタブ内では
@@ -529,18 +567,23 @@ function normalizeHostedSpaces(parsed: unknown, cutoff: number): HostedSpaceReco
       wsUrl: r.wsUrl,
       selfEnvelopes: Array.isArray(r.selfEnvelopes) ? r.selfEnvelopes : [],
     };
-    if (
-      typeof r.linkToken === "string" &&
-      /^[0-9a-f]{48}$/.test(r.linkToken) &&
-      typeof r.linkSecret === "string" &&
-      /^[0-9a-f]{64}$/.test(r.linkSecret)
-    ) {
-      normalized.linkToken = r.linkToken;
+    if (typeof r.rotationId === "string" && /^[0-9a-f]{16,64}$/.test(r.rotationId)) {
+      normalized.rotationId = r.rotationId;
+    }
+    if (typeof r.linkSecret === "string" && /^[0-9a-f]{64}$/.test(r.linkSecret)) {
+      // リンクの発行リクエスト前に秘密だけ先に保存することがあるため、
+      // トークンがまだ無くても(または不正でも)正しい形式の秘密は残す。
       normalized.linkSecret = r.linkSecret;
-      normalized.linkEpoch =
-        typeof r.linkEpoch === "number" && Number.isInteger(r.linkEpoch) && r.linkEpoch > 0
-          ? r.linkEpoch
-          : 0;
+      if (typeof r.linkCommit === "string" && /^[0-9a-f]{64}$/.test(r.linkCommit)) {
+        normalized.linkCommit = r.linkCommit;
+      }
+      if (typeof r.linkToken === "string" && /^[0-9a-f]{48}$/.test(r.linkToken)) {
+        normalized.linkToken = r.linkToken;
+        normalized.linkEpoch =
+          typeof r.linkEpoch === "number" && Number.isInteger(r.linkEpoch) && r.linkEpoch > 0
+            ? r.linkEpoch
+            : 0;
+      }
     }
     out.push(normalized);
   }
@@ -593,12 +636,36 @@ export function updateHostedSpaceKey(
   roomId: string,
   epoch: number,
   selfEnvelopes: SpaceKeyEnvelope[],
+  rotationId?: string,
 ): void {
   const list = readHostedSpaces();
   const hit = list.find((r) => r.roomId === roomId);
   if (!hit) return;
   hit.epoch = epoch;
   hit.selfEnvelopes = selfEnvelopes;
+  if (rotationId && /^[0-9a-f]{16,64}$/.test(rotationId)) {
+    hit.rotationId = rotationId;
+  } else if (rotationId === undefined) {
+    delete hit.rotationId;
+  }
+  writeHostedSpaces(list);
+}
+
+/** 発行リクエストの前にリンク秘密(とコミットメント)を保存する(再試行で同じ秘密を使う)。 */
+export function updateHostedSpaceLinkSecret(
+  roomId: string,
+  linkSecret: string,
+  linkCommit?: string,
+): void {
+  if (!/^[0-9a-f]{64}$/.test(linkSecret)) return;
+  const list = readHostedSpaces();
+  const hit = list.find((r) => r.roomId === roomId);
+  if (!hit) return;
+  hit.linkSecret = linkSecret;
+  if (linkCommit !== undefined) {
+    if (/^[0-9a-f]{64}$/.test(linkCommit)) hit.linkCommit = linkCommit;
+    else delete hit.linkCommit;
+  }
   writeHostedSpaces(list);
 }
 
@@ -607,6 +674,7 @@ export function updateHostedSpaceLink(
   linkToken: string,
   linkSecret: string,
   linkEpoch: number,
+  linkCommit?: string,
 ): void {
   const list = readHostedSpaces();
   const hit = list.find((r) => r.roomId === roomId);
@@ -614,6 +682,10 @@ export function updateHostedSpaceLink(
   hit.linkToken = linkToken;
   hit.linkSecret = linkSecret;
   hit.linkEpoch = linkEpoch;
+  if (linkCommit !== undefined) {
+    if (/^[0-9a-f]{64}$/.test(linkCommit)) hit.linkCommit = linkCommit;
+    else delete hit.linkCommit;
+  }
   writeHostedSpaces(list);
 }
 

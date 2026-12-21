@@ -6,6 +6,7 @@ import { MediaPreview, prepareMedia } from "./Media";
 import { useUiStore } from "../store";
 import { fallbackOnError, friendlyError, reltime } from "../format";
 import { countGraphemes } from "../graphemes";
+import { pastedImageFiles } from "../clipboardPaste";
 import {
   listContacts,
   listFollowers,
@@ -197,7 +198,7 @@ export function ComposeModal() {
     setComposeOpen(false);
   }, [hasDraft, confirmDiscard, posting, setComposeOpen]);
 
-  const addFiles = async (files: FileList | null) => {
+  const addFiles = async (files: FileList | File[] | null) => {
     if (!files) return;
     const room = MAX_MEDIA - media.length;
     const picked = Array.from(files).slice(0, room);
@@ -217,6 +218,35 @@ export function ComposeModal() {
         showToast(friendlyError(e, "このファイルは添付できません"));
       }
     }
+  };
+
+  // コピーした画像(スクリーンショット等)や、このアプリの「本文をコピー」で
+  // 置かれた画像を貼り付けて添付できるようにする。画像を含む貼り付けだけを
+  // 横取りし、通常のテキスト貼り付けはそのまま textarea に任せる。
+  const handlePaste = (e: React.ClipboardEvent<HTMLDivElement>) => {
+    if (posting) return;
+    // 本文欄だけを対象にする(ALT・投票・CW 等の入力欄の通常貼り付けを奪わない)。
+    const target = e.target;
+    if (!(target instanceof HTMLTextAreaElement)) return;
+    const label = target.getAttribute("aria-label") ?? "";
+    const isBody =
+      label === "投稿の本文" || label === "返信の本文" || /^スレッドの \d+ 件目$/.test(label);
+    if (!isBody) return;
+    const data = e.clipboardData;
+    const files = pastedImageFiles(data, MAX_MEDIA);
+    if (files.length === 0) return;
+    const plain = (() => {
+      try {
+        return data.getData("text/plain") ?? "";
+      } catch {
+        return "";
+      }
+    })();
+    // 本文テキストが同時に入っているクリップボード(このアプリの「本文をコピー」等)は
+    // 通常の文字列貼り付けも通し、画像だけ添付する。画像だけのクリップボードでは
+    // 既定の貼り付けを止め、URL 等の余計な文字列が本文へ混ざらないようにする。
+    if (plain.trim().length === 0) e.preventDefault();
+    void addFiles(files);
   };
 
   const pickMention = (u: UserHit) => {
@@ -337,6 +367,7 @@ export function ComposeModal() {
         aria-modal="true"
         aria-label={title}
         onClick={(e) => e.stopPropagation()}
+        onPaste={handlePaste}
         style={{
           backgroundColor: "var(--black)",
           borderRadius: "var(--radius-card)",
@@ -647,7 +678,7 @@ export function ComposeModal() {
             <button
               type="button"
               aria-label="画像を添付"
-              title="画像を添付"
+              title="画像を添付(貼り付け可)"
               disabled={media.length >= MAX_MEDIA || !!posting}
               onClick={() => fileRef.current?.click()}
               className="nav-item"

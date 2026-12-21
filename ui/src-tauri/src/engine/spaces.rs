@@ -495,7 +495,7 @@ fn open_link_envelope_json(
     host_account_hex: &str,
     link_secret: &[u8; 32],
     envelope: &Value,
-) -> Result<[u8; 32], String> {
+) -> Result<Zeroizing<[u8; 32]>, String> {
     let obj = envelope
         .as_object()
         .ok_or_else(|| "共有リンク用の鍵ラップの形式が不正です".to_string())?;
@@ -529,7 +529,7 @@ fn open_link_envelope_json(
     let context = link_key_context(room, epoch, &sender);
     let key = open_room_key_for_link(link_secret, &context, &wrap)
         .map_err(|_| "共有リンク用のルーム鍵を復号できませんでした".to_string())?;
-    Ok(*key)
+    Ok(key)
 }
 
 /// ルーム鍵を共有 URL 用のリンク秘密で包み、ノードへ預けるラップ文を返す。
@@ -595,13 +595,13 @@ pub fn space_open_room_key_for_link(
         let host_account_hex = host_account_hex.to_ascii_lowercase();
         let value: Value = serde_json::from_str(&envelope_json)
             .map_err(|_| "共有リンク用の鍵ラップを解釈できません".to_string())?;
-        let key = Zeroizing::new(open_link_envelope_json(
+        let key = open_link_envelope_json(
             &room_id,
             epoch,
             &host_account_hex,
             &secret,
             &value,
-        )?);
+        )?;
         Ok(hex_encode(&*key))
     })()
 }
@@ -617,7 +617,10 @@ mod tests {
         let key = [0x44; 32];
         let env = link_envelope_json("room-link-1", 1, &host, &secret, &key).unwrap();
         assert_eq!(env["alg"], LINK_WRAP_ALG);
-        assert_eq!(open_link_envelope_json("room-link-1", 1, &host, &secret, &env).unwrap(), key);
+        assert_eq!(
+            &*open_link_envelope_json("room-link-1", 1, &host, &secret, &env).unwrap(),
+            &key
+        );
         assert!(open_link_envelope_json("room-link-2", 1, &host, &secret, &env).is_err());
         assert!(open_link_envelope_json("room-link-1", 2, &host, &secret, &env).is_err());
         assert!(open_link_envelope_json("room-link-1", 1, &host, &[0x55; 32], &env).is_err());

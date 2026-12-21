@@ -36,6 +36,14 @@ const MAX_BODY_BYTES: usize = 1_900_000;
 const MAX_ENVELOPES_PER_ACCOUNT: usize = 16;
 /// 1 回のローテーションで預かるラップ文の上限。
 const MAX_ENVELOPES_PER_ROTATE: usize = 256;
+/// 1 室あたりに保管するラップ文の総数上限(招待・参加者全員ぶん)。
+/// 端末 16 台 × 34 アカウント(話者 4 + リスナー 30)の 544 個より低く抑え、
+/// 無認証の招待発行でノードのメモリを増やされ続けないようにする。
+const MAX_ENVELOPES_PER_ROOM: usize = 256;
+/// ノード全体で保管するラップ文の総数上限(全ルーム合計。1 個約 8 KiB)。
+const MAX_TOTAL_ENVELOPES: usize = 2048;
+/// 1 室あたりの退出済み(拒否)アカウント数の上限。
+const MAX_BANNED_ACCOUNTS: usize = 256;
 /// ラップ文のアルゴリズム識別子。
 pub const KEY_WRAP_ALG: &str = "x25519-mlkem1024-camellia256gcm-v1";
 /// 共有 URL 用ラップ文のアルゴリズム識別子(`kamelio_core::space` と共用。二重定義で
@@ -113,6 +121,9 @@ struct Member {
 struct LinkJoin {
     token: String,
     envelope: Value,
+    /// リンク秘密の SHA-256 コミットメント(クライアント申告)。ホスト端末が
+    /// 複製タブ等で別のリンク秘密に食い違ったとき検出するための公開値。
+    commitment: Option<String>,
     created_at: u64,
 }
 
@@ -136,6 +147,9 @@ struct Room {
     key_envelopes: HashMap<String, Vec<Value>>,
     /// 共有 URL(リンク)で参加できるリスナー用のリンクと、リンク秘密で包んだルーム鍵。
     link: Option<LinkJoin>,
+    /// 直近のローテーションを要求したクライアントのランダム ID。
+    /// 同じ newEpoch を狙った別ローテーションの成功と取り違えないために返す。
+    rotation_id: Option<String>,
     /// 退出させられたアカウント。共有 URL からの再参加も拒否する。
     banned_accounts: HashSet<String>,
     /// 挙手しているリスナーの参加者 ID。
@@ -200,10 +214,19 @@ impl Room {
             "hostName": self.host_name,
             "active": self.active,
             "epoch": self.epoch,
+            "rotationId": self.rotation_id,
             "createdAt": self.created_at,
             "expiresAt": self.expires_at,
         })
     }
+}
+
+fn envelope_count(envelopes: &HashMap<String, Vec<Value>>) -> usize {
+    envelopes.values().map(Vec::len).sum()
+}
+
+fn total_envelopes(rooms: &HashMap<String, Room>) -> usize {
+    rooms.values().map(|r| envelope_count(&r.key_envelopes)).sum()
 }
 
 fn now_secs() -> u64 {
@@ -459,6 +482,32 @@ fn normalize_link_envelope(
         "nonce": nonce,
         "ct": ct,
     }))
+}
+
+/// クライアントが申告する 64 桁 16 進のコミットメント(任意)。
+fn normalize_commitment(value: Option<&Value>) -> Result<Option<String>, &'static str> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s))
+            if s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit()) =>
+        {
+            Ok(Some(s.to_ascii_lowercase()))
+        }
+        Some(_) => Err("bad link commitment"),
+    }
+}
+
+/// ローテーション要求のランダム ID(任意、16〜64 桁の 16 進)。
+fn normalize_rotation_id(value: Option<&Value>) -> Result<Option<String>, &'static str> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s))
+            if (16..=64).contains(&s.len()) && s.bytes().all(|c| c.is_ascii_hexdigit()) =>
+        {
+            Ok(Some(s.to_ascii_lowercase()))
+        }
+        Some(_) => Err("bad rotation id"),
+    }
 }
 
 /// HTTP ハンドラから返す JSON 応答。
@@ -776,6 +825,7 @@ fn create_room(service: &SpaceService, body: &[u8], now: u64) -> SpaceReply {
         host_member_id: None,
         key_envelopes: HashMap::new(),
         link: None,
+        rotation_id: None,
         banned_accounts: HashSet::new(),
         speak_requests: HashSet::new(),
     };
@@ -849,6 +899,7 @@ fn create_invite(service: &SpaceService, id: &str, body: &[u8], now: u64) -> Spa
         }
     };
     cleanup(&mut rooms, now);
+    let total_before = total_envelopes(&rooms);
     let Some(room) = rooms.get_mut(id) else {
         return SpaceReply::error(
             404,
@@ -970,6 +1021,27 @@ fn create_invite(service: &SpaceService, id: &str, body: &[u8], now: u64) -> Spa
         .map(|i| i.token.clone())
         .unwrap_or_else(random_hex::<24>);
     let stored: Vec<Value> = envelopes.into_iter().map(|(_, v)| v).collect();
+    // ラップ文は 1 個あたり数 KiB あり、無認証の招待発行でノードのメモリを
+    // 増やされ続けないよう、ルーム単位・ノード全体で保管数を有界化する。
+    let room_before = envelope_count(&room.key_envelopes);
+    let replacing = room.key_envelopes.get(&account).map(Vec::len).unwrap_or(0);
+    let room_after = room_before.saturating_sub(replacing) + stored.len();
+    if room_after > MAX_ENVELOPES_PER_ROOM {
+        return SpaceReply::error(
+            409,
+            "Conflict",
+            "envelope_capacity",
+            "このルームの鍵配布データの保管上限に達しました。不要な招待を取り消してから再試行してください",
+        );
+    }
+    if total_before.saturating_sub(room_before) + room_after > MAX_TOTAL_ENVELOPES {
+        return SpaceReply::error(
+            429,
+            "Too Many Requests",
+            "envelope_capacity",
+            "ノード全体の鍵配布データの保管上限に達しました。しばらくしてから再試行してください",
+        );
+    }
     // 現世代の配布用ラップとして保持する(参加時にここから返す)。
     room.key_envelopes.insert(account.clone(), stored);
     room.invites.insert(
@@ -1227,6 +1299,10 @@ fn create_share_link(service: &SpaceService, id: &str, body: &[u8], now: u64) ->
         Ok(v) => v,
         Err(e) => return SpaceReply::error(400, "Bad Request", "bad_link_envelope", e),
     };
+    let commitment = match normalize_commitment(req.get("commitment")) {
+        Ok(v) => v,
+        Err(e) => return SpaceReply::error(400, "Bad Request", "bad_link_commitment", e),
+    };
     let new_token = req.get("newToken").and_then(Value::as_bool).unwrap_or(false);
     let (token, created_at, regenerated) = match &room.link {
         Some(l) if !new_token => (l.token.clone(), l.created_at, false),
@@ -1235,6 +1311,7 @@ fn create_share_link(service: &SpaceService, id: &str, body: &[u8], now: u64) ->
     room.link = Some(LinkJoin {
         token: token.clone(),
         envelope,
+        commitment: commitment.clone(),
         created_at,
     });
     SpaceReply::json(
@@ -1243,6 +1320,7 @@ fn create_share_link(service: &SpaceService, id: &str, body: &[u8], now: u64) ->
         json!({
             "linkToken": token,
             "epoch": room.epoch,
+            "commitment": commitment,
             "createdAt": created_at,
             "expiresAt": room.expires_at,
             "regenerated": regenerated,
@@ -1843,6 +1921,7 @@ fn host_roster(service: &SpaceService, id: &str, body: &[u8], now: u64) -> Space
         json!({
             "linkToken": l.token,
             "epoch": l.envelope["epoch"],
+            "commitment": l.commitment,
             "createdAt": l.created_at,
         })
     });
@@ -1875,6 +1954,7 @@ fn rotate_key(service: &SpaceService, id: &str, body: &[u8], now: u64) -> SpaceR
         }
     };
     cleanup(&mut rooms, now);
+    let total_before = total_envelopes(&rooms);
     let Some(room) = rooms.get_mut(id) else {
         return SpaceReply::error(
             404,
@@ -1900,6 +1980,14 @@ fn rotate_key(service: &SpaceService, id: &str, body: &[u8], now: u64) -> SpaceR
             "ルームの世代が変わっています。読み直してください",
         );
     }
+    let rotation_id = match normalize_rotation_id(req.get("rotationId")) {
+        Ok(v) => v,
+        Err(e) => return SpaceReply::error(400, "Bad Request", "bad_rotation_id", e),
+    };
+    let link_commitment = match normalize_commitment(req.get("linkCommitment")) {
+        Ok(v) => v,
+        Err(e) => return SpaceReply::error(400, "Bad Request", "bad_link_commitment", e),
+    };
 
     // 先にキック対象(参加者 ID またはアカウント ID)を検証し、
     // ローテーションと 1 回で確定する。
@@ -1958,6 +2046,16 @@ fn rotate_key(service: &SpaceService, id: &str, body: &[u8], now: u64) -> SpaceR
     } else {
         None
     };
+    if let Some(acc) = kicked_account.as_deref() {
+        if !room.banned_accounts.contains(acc) && room.banned_accounts.len() >= MAX_BANNED_ACCOUNTS {
+            return SpaceReply::error(
+                409,
+                "Conflict",
+                "ban_capacity",
+                "退出させられるアカウント数の上限に達しました。スペースを終了して作り直してください",
+            );
+        }
+    }
 
     // 新しい世代で鍵ラップが必要なアカウント(残る招待と参加者)。
     let mut required_accounts: Vec<String> = Vec::new();
@@ -2001,6 +2099,17 @@ fn rotate_key(service: &SpaceService, id: &str, body: &[u8], now: u64) -> SpaceR
                 "Bad Request",
                 "unexpected_link_envelope",
                 "共有URLが無いルームにリンク用の鍵ラップは指定できません",
+            );
+        }
+        if req
+            .get("linkCommitment")
+            .is_some_and(|v| !v.is_null())
+        {
+            return SpaceReply::error(
+                400,
+                "Bad Request",
+                "unexpected_link_commitment",
+                "共有URLが無いルームにリンク秘密のコミットメントは指定できません",
             );
         }
         None
@@ -2055,6 +2164,19 @@ fn rotate_key(service: &SpaceService, id: &str, body: &[u8], now: u64) -> SpaceR
             "残る参加者全員ぶんの鍵ラップが揃っていません。端末リストを取得してからやり直してください",
         );
     }
+    // 差し替え後の保管数が上限を超えないことを、状態を変更する前に確かめる。
+    let room_before = envelope_count(&room.key_envelopes);
+    let new_count: usize = by_account.values().map(Vec::len).sum();
+    if new_count > MAX_ENVELOPES_PER_ROOM
+        || total_before.saturating_sub(room_before) + new_count > MAX_TOTAL_ENVELOPES
+    {
+        return SpaceReply::error(
+            429,
+            "Too Many Requests",
+            "envelope_capacity",
+            "ノードの鍵配布データの保管上限に達しました。しばらくしてから再試行してください",
+        );
+    }
 
     if let Some(account) = kicked_account {
         room.members.retain(|_, m| m.account != account);
@@ -2065,9 +2187,11 @@ fn rotate_key(service: &SpaceService, id: &str, body: &[u8], now: u64) -> SpaceR
         room.banned_accounts.insert(account);
     }
     room.epoch = new_epoch;
+    room.rotation_id = rotation_id.clone();
     room.key_envelopes = by_account;
     if let (Some(link), Some(env)) = (room.link.as_mut(), next_link_envelope) {
         link.envelope = env;
+        link.commitment = link_commitment;
     }
     SpaceReply::json(
         200,
@@ -2075,6 +2199,7 @@ fn rotate_key(service: &SpaceService, id: &str, body: &[u8], now: u64) -> SpaceR
         json!({
             "ok": true,
             "epoch": room.epoch,
+            "rotationId": room.rotation_id,
             "room": room.public_view(),
             "keyAccounts": required_accounts.len(),
         }),
@@ -3269,5 +3394,200 @@ mod tests {
             json!({ "hostKey": "0".repeat(64), "account": peer, "role": "listener", "name": "L", "envelopes": [fake_envelope(&id, 1, &host, &peer, 1)] }),
         );
         assert_eq!(st, 403);
+    }
+
+    #[test]
+    fn envelope_storage_is_bounded_per_room_and_node_wide() {
+        let s = service();
+        let host = "a".repeat(64);
+        let (id, host_key) = create(&s, &host);
+        let peer = "b".repeat(64);
+        let env = fake_envelope(&id, 1, &host, &peer, 7);
+
+        // ルーム単位: 既に上限まで保管されているルームへは追加できない。
+        {
+            let mut rooms = s.rooms.lock().unwrap();
+            let room = rooms.get_mut(&id).unwrap();
+            room.key_envelopes
+                .insert("f".repeat(64), vec![Value::Null; MAX_ENVELOPES_PER_ROOM]);
+        }
+        let (st, body) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/invites"),
+            json!({
+                "hostKey": host_key,
+                "account": peer,
+                "role": "listener",
+                "name": "L",
+                "envelopes": [env.clone()],
+            }),
+        );
+        assert_eq!(st, 409, "{body}");
+        assert_eq!(body["error"], "envelope_capacity");
+        {
+            let rooms = s.rooms.lock().unwrap();
+            assert!(!rooms[&id].invites.contains_key(&peer));
+            assert!(!rooms[&id].key_envelopes.contains_key(&peer));
+        }
+
+        // ノード全体: 別ルームが全体上限まで使っていれば、新しい保管を拒否する。
+        let (id2, _host_key2) = create(&s, &host);
+        {
+            let mut rooms = s.rooms.lock().unwrap();
+            let room = rooms.get_mut(&id).unwrap();
+            room.key_envelopes.clear();
+            let other = rooms.get_mut(&id2).unwrap();
+            other.key_envelopes.insert(
+                "e".repeat(64),
+                vec![Value::Null; MAX_TOTAL_ENVELOPES],
+            );
+        }
+        let (st, body) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/invites"),
+            json!({
+                "hostKey": host_key,
+                "account": peer,
+                "role": "listener",
+                "name": "L",
+                "envelopes": [env],
+            }),
+        );
+        assert_eq!(st, 429, "{body}");
+        assert_eq!(body["error"], "envelope_capacity");
+        let rooms = s.rooms.lock().unwrap();
+        assert!(!rooms[&id].invites.contains_key(&peer));
+    }
+
+    #[test]
+    fn banned_accounts_are_bounded_per_room() {
+        let s = service();
+        let host = "a".repeat(64);
+        let (id, host_key) = create(&s, &host);
+        let peer = "b".repeat(64);
+        let (st, _) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/invites"),
+            json!({
+                "hostKey": host_key,
+                "account": peer,
+                "role": "listener",
+                "name": "L",
+                "envelopes": [fake_envelope(&id, 1, &host, &peer, 7)],
+            }),
+        );
+        assert_eq!(st, 200);
+        {
+            let mut rooms = s.rooms.lock().unwrap();
+            let room = rooms.get_mut(&id).unwrap();
+            for i in 0..MAX_BANNED_ACCOUNTS {
+                room.banned_accounts.insert(format!("{i:064x}"));
+            }
+        }
+        let (st, body) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/rotate"),
+            json!({
+                "hostKey": host_key,
+                "epoch": 2,
+                "kickAccount": peer,
+                "envelopes": [],
+            }),
+        );
+        assert_eq!(st, 409, "{body}");
+        assert_eq!(body["error"], "ban_capacity");
+        let rooms = s.rooms.lock().unwrap();
+        assert_eq!(rooms[&id].epoch, 1);
+        assert!(rooms[&id].invites.contains_key(&peer));
+        assert_eq!(rooms[&id].banned_accounts.len(), MAX_BANNED_ACCOUNTS);
+    }
+
+    #[test]
+    fn rotation_id_and_link_commitment_roundtrip() {
+        let s = service();
+        let host = "a".repeat(64);
+        let (id, host_key) = create(&s, &host);
+        let commit = "c".repeat(64);
+        let (st, link) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/share-link"),
+            json!({
+                "hostKey": host_key,
+                "epoch": 1,
+                "envelope": fake_link_envelope(&id, 1, &host, 1),
+                "commitment": commit,
+            }),
+        );
+        assert_eq!(st, 200, "{link}");
+        assert_eq!(link["commitment"], commit);
+        let (st, roster) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/roster"),
+            json!({ "hostKey": host_key }),
+        );
+        assert_eq!(st, 200);
+        assert_eq!(roster["link"]["commitment"], commit);
+        assert!(roster["room"]["rotationId"].is_null());
+
+        let rid = "ab".repeat(16);
+        let (st, rot) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/rotate"),
+            json!({
+                "hostKey": host_key,
+                "epoch": 2,
+                "rotationId": rid,
+                "linkEnvelope": fake_link_envelope(&id, 2, &host, 2),
+                "linkCommitment": "d".repeat(64),
+                "envelopes": [],
+            }),
+        );
+        assert_eq!(st, 200, "{rot}");
+        assert_eq!(rot["rotationId"], rid);
+        let (st, roster) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/roster"),
+            json!({ "hostKey": host_key }),
+        );
+        assert_eq!(st, 200);
+        assert_eq!(roster["room"]["rotationId"], rid);
+        assert_eq!(roster["link"]["epoch"], 2);
+        assert_eq!(roster["link"]["commitment"], "d".repeat(64));
+
+        let (st, bad) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/rotate"),
+            json!({
+                "hostKey": host_key,
+                "epoch": 3,
+                "rotationId": "xyz",
+                "linkEnvelope": fake_link_envelope(&id, 3, &host, 3),
+                "envelopes": [],
+            }),
+        );
+        assert_eq!(st, 400);
+        assert_eq!(bad["error"], "bad_rotation_id");
+        let (st, bad) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/share-link"),
+            json!({
+                "hostKey": host_key,
+                "epoch": 2,
+                "envelope": fake_link_envelope(&id, 2, &host, 4),
+                "commitment": "not-hex",
+            }),
+        );
+        assert_eq!(st, 400);
+        assert_eq!(bad["error"], "bad_link_commitment");
     }
 }
