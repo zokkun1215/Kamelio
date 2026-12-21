@@ -225,6 +225,7 @@ export function SpaceRoomScreen() {
   const [encryptionError, setEncryptionError] = React.useState("");
   const [keyNudge, setKeyNudge] = React.useState(0);
   const [micBusy, setMicBusy] = React.useState(false);
+  const [cameraBusy, setCameraBusy] = React.useState(false);
   const [noiseMode, setNoiseMode] = React.useState<SpaceNoiseMode>(() => readSpaceNoiseMode());
   const [noiseBusy, setNoiseBusy] = React.useState(false);
   const [roster, setRoster] = React.useState<SpaceRosterResponse | null>(null);
@@ -346,6 +347,7 @@ export function SpaceRoomScreen() {
     setInviteBusy(false);
     setSpeakBusy(false);
     setMicBusy(false);
+    setCameraBusy(false);
     setPhase("loading");
     setErrorMsg("");
     setEndedReason("スペースは終了しました");
@@ -1323,9 +1325,25 @@ export function SpaceRoomScreen() {
     finishLeaving(tokenToLeave);
   };
 
+  const toggleCamera = async () => {
+    const session = sessionRef.current;
+    if (!session || cameraBusy || micBusy || noiseBusy) return;
+    const gen = roomGenRef.current;
+    setCameraBusy(true);
+    try {
+      await session.setCameraEnabled(!local?.videoTrack);
+    } catch (e) {
+      if (roomGenRef.current === gen) {
+        showToast(friendlyError(e, "カメラを使用できませんでした。ブラウザのカメラ許可を確認してください"));
+      }
+    } finally {
+      if (roomGenRef.current === gen) setCameraBusy(false);
+    }
+  };
+
   const toggleMic = async () => {
     const session = sessionRef.current;
-    if (!session || micBusy || noiseBusy) return;
+    if (!session || micBusy || noiseBusy || cameraBusy) return;
     const gen = roomGenRef.current;
     setMicBusy(true);
     try {
@@ -1718,6 +1736,8 @@ export function SpaceRoomScreen() {
 
   const connecting = phase === "joining" || connection === "connecting";
   const localMicOn = local?.micEnabled ?? false;
+  const localCameraOn = !!local?.videoTrack;
+  const hasSpeakerVideo = speakers.some((p) => p.videoTrack);
   const rosterMembers = roster?.members ?? [];
   const rosterInvites = roster?.invites ?? [];
 
@@ -1818,7 +1838,7 @@ export function SpaceRoomScreen() {
                 </div>
                 <div style={{ marginTop: 6, fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.6 }}>
                   URL を知っている人は、サインイン後にリスナーとして参加できます。
-                  URL を共有した範囲の人は音声を聞けるため、共有先にご注意ください。
+                  URL を共有した範囲の人は音声・映像を受け取れるため、共有先にご注意ください。
                 </div>
               </>
             ) : (
@@ -1870,7 +1890,7 @@ export function SpaceRoomScreen() {
               スピーカーが入室するとここに表示されます。
             </div>
           ) : (
-            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(150px, 1fr))", gap: 10 }}>
+            <div style={{ display: "grid", gridTemplateColumns: `repeat(auto-fit, minmax(${hasSpeakerVideo ? 220 : 150}px, 1fr))`, gap: 10 }}>
               {speakers.map((p) => {
                 const m = roster?.members.find((x) => x.identity === p.identity);
                 const busyRole = m ? actionBusy === `role:${m.memberId}:listener` : false;
@@ -2508,10 +2528,17 @@ export function SpaceRoomScreen() {
             <>
               <Button
                 variant={localMicOn ? "secondary" : "primary"}
-                disabled={micBusy || noiseBusy || roleSwitching || connection !== "connected" || !e2eeEnabled || !!encryptionError}
+                disabled={micBusy || cameraBusy || noiseBusy || roleSwitching || connection !== "connected" || !e2eeEnabled || !!encryptionError}
                 onClick={() => void toggleMic()}
               >
                 {micBusy ? "マイク準備中…" : localMicOn ? "マイクをミュート" : "ミュート解除して発言"}
+              </Button>
+              <Button
+                variant={localCameraOn ? "secondary" : "primary"}
+                disabled={cameraBusy || micBusy || noiseBusy || roleSwitching || connection !== "connected" || !e2eeEnabled || !!encryptionError}
+                onClick={() => void toggleCamera()}
+              >
+                {cameraBusy ? "カメラ準備中…" : localCameraOn ? "カメラをオフ" : "カメラをオン"}
               </Button>
               <label
                 title="標準: ブラウザ標準の抑制 / 強め: 環境音をさらに抑える / オフ: ノイズ抑制なし(エコーキャンセルと自動音量調整は有効)"
@@ -2610,15 +2637,28 @@ function SpeakerCard({ p, avatarRef }: { p: SpaceAudioParticipant; avatarRef?: s
         minWidth: 0,
       }}
     >
-      <div
-        style={{
-          borderRadius: "var(--radius-pill)",
-          padding: 3,
-          boxShadow: p.isSpeaking ? "0 0 0 3px rgba(0,186,124,0.35)" : "none",
-        }}
-      >
-        <Avatar name={p.name} seed={p.identity} avatarRef={avatarRef} size={54} />
-      </div>
+      {p.videoTrack ? (
+        <div
+          style={{
+            width: "100%",
+            borderRadius: "var(--radius-control)",
+            overflow: "hidden",
+            boxShadow: p.isSpeaking ? "0 0 0 3px rgba(0,186,124,0.35)" : "none",
+          }}
+        >
+          <SpaceVideoView track={p.videoTrack} label={`${p.name} のカメラ映像`} mirrored={p.isLocal} />
+        </div>
+      ) : (
+        <div
+          style={{
+            borderRadius: "var(--radius-pill)",
+            padding: 3,
+            boxShadow: p.isSpeaking ? "0 0 0 3px rgba(0,186,124,0.35)" : "none",
+          }}
+        >
+          <Avatar name={p.name} seed={p.identity} avatarRef={avatarRef} size={54} />
+        </div>
+      )}
       <div className="truncate" style={{ fontWeight: 700, fontSize: 14, maxWidth: "100%" }}>
         {p.name}
         {p.isLocal ? "(あなた)" : ""}
@@ -2673,6 +2713,45 @@ function SpeakerCard({ p, avatarRef }: { p: SpaceAudioParticipant; avatarRef?: s
         )}
       </div>
     </div>
+  );
+}
+
+function SpaceVideoView({
+  track,
+  label,
+  mirrored,
+}: {
+  track: MediaStreamTrack;
+  label: string;
+  mirrored?: boolean;
+}) {
+  const videoRef = React.useRef<HTMLVideoElement | null>(null);
+  React.useEffect(() => {
+    const el = videoRef.current;
+    if (!el) return;
+    el.srcObject = new MediaStream([track]);
+    el.muted = true;
+    void el.play().catch(() => undefined);
+    return () => {
+      el.srcObject = null;
+    };
+  }, [track]);
+  return (
+    <video
+      ref={videoRef}
+      autoPlay
+      playsInline
+      muted
+      aria-label={label}
+      style={{
+        display: "block",
+        width: "100%",
+        aspectRatio: "16 / 9",
+        objectFit: "cover",
+        background: "#000",
+        transform: mirrored ? "scaleX(-1)" : undefined,
+      }}
+    />
   );
 }
 

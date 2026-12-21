@@ -2161,3 +2161,14 @@ release.mjs の公開確認が失敗する場合は、ファイルのアップ�
   - テスト: `ui/src/spaceNoise.test.ts` が設定の検証・フォールバックと、Worklet の構文/適応ゲート
     (定常音の減衰・発話相当のバースト通過)を検証する。`ui/src/spaceChatHistory.test.ts` が
     履歴の分離・検証・容量・TTL・メモリフォールバックを検証する。
+- **スペースのカメラ映像**(`spaceAudio.ts`, `SpaceRoom.tsx`): 話者/ホストのみカメラを ON/OFF できる。
+  `SpaceAudioParticipant.videoTrack` にカメラ公開中の `MediaStreamTrack` を載せ、`SpeakerCard` が
+  `SpaceVideoView`(`<video>` + `MediaStream`)で表示する。ローカルはプレビューを鏡像表示。
+  - `LocalParticipant.setCameraEnabled(true, capture, publish)` で 640×360/15fps、VP8 単一レイヤー、
+    `videoEncoding.maxBitrate=300000`、simulcast/backupCodec なし。E2EE 有効時のみ許可。
+    リスナーは `localRole === "listener"` で拒否し、サーバーの JWT も `canPublish:false`。
+  - リモートのカメラ ON/OFF を取りこぼさないよう、Room の `TrackPublished` / `TrackUnpublished` でも
+    `emitParticipants` する(既存の TrackSubscribed/TrackMuted/TrackUnmuted/Unsubscribed と併用)。
+  - `reconnectWithToken`・`disconnect` で `stopCameraTrack` を呼び、役割変更・退出時にカメラ端末を解放する。
+  - 帯域注意: 5 話者 × 30 リスナーが全映像を購読すると最大数十 Mbps。本番前に実ブラウザでの
+    E2EE 映像確認と負荷試験・同時カメラ数/購読制御の検討が必要(docs/spaces.md の残課題・制限に記載)。

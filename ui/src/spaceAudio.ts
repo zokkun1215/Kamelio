@@ -58,6 +58,8 @@ export interface SpaceAudioParticipant {
   isSpeaking: boolean;
   micEnabled: boolean;
   hasAudio: boolean;
+  /** カメラ映像が有効なときの映像トラック(端末内プレビュー/受信用)。 */
+  videoTrack?: MediaStreamTrack;
 }
 
 /** LiveKit participant metadata から役割・アカウント・アバター参照を読む。 */
@@ -106,6 +108,19 @@ function participantView(
   } catch {
     // 内部状態の過渡期は「マイクなし」として扱う。
   }
+  let videoTrack: MediaStreamTrack | undefined;
+  try {
+    for (const pub of p.videoTrackPublications.values()) {
+      if (pub.source !== Track.Source.Camera || pub.isMuted) continue;
+      const track = pub.videoTrack?.mediaStreamTrack;
+      if (track && track.readyState === "live") {
+        videoTrack = track;
+        break;
+      }
+    }
+  } catch {
+    // 過渡期の映像状態は「カメラなし」として扱う。
+  }
   const meta = parseMetadata(p.metadata);
   return {
     identity: p.identity,
@@ -117,6 +132,7 @@ function participantView(
     isSpeaking: p.isSpeaking,
     micEnabled,
     hasAudio,
+    ...(videoTrack ? { videoTrack } : {}),
   };
 }
 
@@ -206,6 +222,17 @@ export class SpaceAudioSession {
   private noiseMode: SpaceNoiseMode;
   /** 現在公開中のマイクトラックを作ったときのノイズ設定(未作成なら null)。 */
   private appliedMicMode: SpaceNoiseMode | null = null;
+  /** カメラ映像の公開設定。スペースは音声中心なので低解像度・低ビットレートに絞る。 */
+  private readonly cameraCaptureOptions = {
+    resolution: { width: 640, height: 360, frameRate: 15 },
+    facingMode: "user" as const,
+  };
+  private readonly cameraPublishOptions = {
+    videoCodec: "vp8" as const,
+    videoEncoding: { maxBitrate: 300_000, maxFramerate: 15 },
+    simulcast: false,
+    backupCodec: false as const,
+  };
 
   constructor(opts: {
     roomId: string;
@@ -510,6 +537,12 @@ export class SpaceAudioSession {
     room.on(RoomEvent.ParticipantConnected, () => {
       if (this.isActive(room)) this.emitParticipants();
     });
+    room.on(RoomEvent.TrackPublished, () => {
+      if (this.isActive(room)) this.emitParticipants();
+    });
+    room.on(RoomEvent.TrackUnpublished, () => {
+      if (this.isActive(room)) this.emitParticipants();
+    });
     room.on(RoomEvent.ParticipantDisconnected, () => {
       if (this.isActive(room)) this.emitParticipants();
     });
@@ -640,6 +673,7 @@ export class SpaceAudioSession {
     this.keyGraceUntil = 0;
     try {
       if (old) {
+        this.stopCameraTrack(old);
         try {
           await old.dispose();
         } catch {
@@ -860,6 +894,38 @@ export class SpaceAudioSession {
     await this.createAndEnableMicrophone(room);
   }
 
+  /** 話者・ホストのみ: カメラ映像のオン/オフ。E2EE が有効でなければ公開しない。 */
+  async setCameraEnabled(enabled: boolean): Promise<void> {
+    const room = this.room;
+    if (!room) throw new Error("接続していません");
+    if (enabled && !room.isE2EEEnabled) {
+      throw new Error("E2EE が有効になるまでカメラを使用できません");
+    }
+    if (enabled && this.localRole === "listener") {
+      throw new Error("話者のみカメラを使用できます");
+    }
+    if (!enabled) {
+      await room.localParticipant.setCameraEnabled(false);
+      if (this.isActive(room)) this.emitParticipants();
+      return;
+    }
+    await room.localParticipant.setCameraEnabled(
+      true,
+      this.cameraCaptureOptions,
+      this.cameraPublishOptions,
+    );
+    if (this.isActive(room)) this.emitParticipants();
+  }
+
+  /** ルーム切断・再接続時にカメラ端末を確実に解放する。 */
+  private stopCameraTrack(room: Room): void {
+    try {
+      room.localParticipant.getTrackPublication(Track.Source.Camera)?.videoTrack?.stop();
+    } catch {
+      // すでに停止済みなら無視する。
+    }
+  }
+
   /**
    * ノイズキャンセル設定を切り替える。マイク公開中なら新しい設定でトラックを作り直す。
    * ミュート中・未作成なら次のマイクオン時に新しい設定が使われる。
@@ -903,6 +969,7 @@ export class SpaceAudioSession {
     this.seenStreams.clear();
     this.dataKeys = null;
     if (room) {
+      this.stopCameraTrack(room);
       try {
         await room.dispose();
       } catch {
