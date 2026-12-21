@@ -80,6 +80,11 @@ import {
   writeSpaceNoiseMode,
   type SpaceNoiseMode,
 } from "../spaceNoise";
+import {
+  clearSpaceMediaSession,
+  setSpaceMediaSession,
+  setSpaceMediaSessionPlaybackState,
+} from "../spaceMediaSession";
 
 type Phase = "loading" | "prejoin" | "joining" | "in-room" | "ended" | "error";
 
@@ -210,6 +215,7 @@ export function SpaceRoomScreen() {
   const linkSecretParam = (searchParams.get("k") ?? "").toLowerCase();
   const navigate = useNavigate();
   const showToast = useUiStore((s) => s.showToast);
+  const setSpaceActive = useUiStore((s) => s.setSpaceActive);
   const mobile = useViewportWidth() < 688;
 
   const [phase, setPhase] = React.useState<Phase>("loading");
@@ -225,6 +231,8 @@ export function SpaceRoomScreen() {
   const [participants, setParticipants] = React.useState<SpaceAudioParticipant[]>([]);
   const [connection, setConnection] = React.useState<SpaceConnectionUiState>("disconnected");
   const [audioBlocked, setAudioBlocked] = React.useState(false);
+  /** OS のメディア通知などからローカル音声出力だけを一時停止しているか。 */
+  const [audioPaused, setAudioPaused] = React.useState(false);
   const [e2eeEnabled, setE2eeEnabled] = React.useState(false);
   const [encryptionError, setEncryptionError] = React.useState("");
   const [keyNudge, setKeyNudge] = React.useState(0);
@@ -265,6 +273,7 @@ export function SpaceRoomScreen() {
   >([]);
 
   const sessionRef = React.useRef<SpaceAudioSession | null>(null);
+  const audioPausedRef = React.useRef(false);
   const epochRef = React.useRef(0);
   const keyRef = React.useRef("");
   const hostAccountRef = React.useRef("");
@@ -365,6 +374,8 @@ export function SpaceRoomScreen() {
     setInviteError("");
     setConnection("disconnected");
     setAudioBlocked(false);
+    audioPausedRef.current = false;
+    setAudioPaused(false);
     setE2eeEnabled(false);
     setHostKey(null);
     setMemberToken("");
@@ -1136,6 +1147,71 @@ export function SpaceRoomScreen() {
     };
   }, [phase, role, hostKey, roomId, epoch, issueShareLink]);
 
+  // バックグラウンド再生: スペース中は自動ロックを抑止し、OS のメディア通知/ロック画面に
+  // スペース名と再生/一時停止を出す。一時停止はローカル出力だけを止め、接続は維持する。
+  const pauseMediaOutput = React.useCallback(() => {
+    audioPausedRef.current = true;
+    setAudioPaused(true);
+    const s = sessionRef.current;
+    if (s) {
+      void s.setOutputPaused(true).catch((e) => reportQuiet("space pause output", e, "debug"));
+    }
+  }, []);
+
+  const resumeMediaOutput = React.useCallback(() => {
+    audioPausedRef.current = false;
+    setAudioPaused(false);
+    const s = sessionRef.current;
+    if (s) {
+      void s.setOutputPaused(false).catch((e) => reportQuiet("space resume output", e, "debug"));
+    }
+  }, []);
+
+  React.useEffect(() => {
+    if (phase !== "in-room") return;
+    setSpaceActive(true);
+    return () => setSpaceActive(false);
+  }, [phase, setSpaceActive]);
+
+  React.useEffect(() => {
+    if (phase !== "in-room") return;
+    const title = room?.title?.trim() || "音声スペース";
+    const host = room?.hostName?.trim() || "";
+    setSpaceMediaSession(
+      {
+        title,
+        artist: host ? `${host} の音声スペース` : "kamelio 音声スペース",
+      },
+      { onPlay: resumeMediaOutput, onPause: pauseMediaOutput },
+    );
+    setSpaceMediaSessionPlaybackState(audioPausedRef.current ? "paused" : "playing");
+    return () => clearSpaceMediaSession();
+  }, [phase, room?.title, room?.hostName, pauseMediaOutput, resumeMediaOutput]);
+
+  React.useEffect(() => {
+    if (phase !== "in-room") return;
+    setSpaceMediaSessionPlaybackState(audioPaused ? "paused" : "playing");
+  }, [phase, audioPaused]);
+
+  React.useEffect(() => {
+    if (phase !== "in-room") return;
+    const onForeground = () => {
+      if (document.visibilityState === "hidden") return;
+      const s = sessionRef.current;
+      if (s) {
+        void s.ensureAudioPlayback().catch((e) => reportQuiet("space resume audio", e, "debug"));
+      }
+    };
+    document.addEventListener("visibilitychange", onForeground);
+    window.addEventListener("pageshow", onForeground);
+    window.addEventListener("focus", onForeground);
+    return () => {
+      document.removeEventListener("visibilitychange", onForeground);
+      window.removeEventListener("pageshow", onForeground);
+      window.removeEventListener("focus", onForeground);
+    };
+  }, [phase]);
+
   const isHost = role === "host";
   const canManage = isHost || cohost;
   const isSpeaker = role === "host" || role === "speaker";
@@ -1442,6 +1518,8 @@ export function SpaceRoomScreen() {
 
   const enableAudio = async () => {
     const gen = roomGenRef.current;
+    audioPausedRef.current = false;
+    setAudioPaused(false);
     try {
       await sessionRef.current?.startAudio();
     } catch (e) {
@@ -1945,6 +2023,16 @@ export function SpaceRoomScreen() {
             </span>
             <Button variant="secondary" size="sm" onClick={() => void enableAudio()}>
               音声を有効にする
+            </Button>
+          </div>
+        )}
+        {audioPaused && (
+          <div role="status" style={{ ...alertBox("var(--yellow)"), display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+            <span style={{ flex: 1, minWidth: 180 }}>
+              音声の再生を一時停止しています。接続は続いているので、通知の再生ボタンまたはここから再開できます。
+            </span>
+            <Button variant="secondary" size="sm" onClick={resumeMediaOutput}>
+              音声を再開
             </Button>
           </div>
         )}

@@ -30,8 +30,9 @@ SFU（LiveKit）は暗号化フレームを中継するだけで復号・ミッ�
 - **URL 参加（共有リンク）**: ホストは入室後に参加 URL を発行します。URL のフラグメントに
   リンク参加トークンとリンク鍵が入り、URL を知っている人はリスナーとして参加できます（後述）。
 - **X Spaces に寄せた操作**: 共有 URL、挙手→ホスト承認でスピーカー昇格、スピーカーの降格・
-  リスナーへの降格、ホストによるミュート指示、スペース内チャット、リアクション、共同ホスト。
-- **録音・文字起こし・バックグラウンド再生・Safari/Firefox 対応・フォロー限定の自動判定・
+  リスナーへの降格、ホストによるミュート指示、スペース内チャット、リアクション、共同ホスト、
+  バックグラウンド再生。
+- **録音・文字起こし・Safari/Firefox 対応・フォロー限定の自動判定・
   スケジュール/リマインダー**はこのスライスには含めていません（後述の残課題）。
 
 ## E2EE の仕組み
@@ -412,6 +413,13 @@ Chrome / Edge（`chrome://settings/content/microphone` を許可）で `http://1
     同意待ちの間はリスナーの挙手ボタンを隠し、ホスト側の参加者一覧には「昇格の同意待ち」と
     「昇格依頼を取り消す」ボタンを表示する。
   - 自動再生制限で音声が止まった場合の「音声を有効にする」ボタン
+  - バックグラウンド再生: スペース参加中は、別タブ・別アプリへ切り替えても受信音声を再生し続ける。
+    音声は通常の `<audio>` 要素で再生するため、デスクトップブラウザの非表示タブと Android Chrome の
+    バックグラウンド再生で動く（iOS Safari は E2EE 非対応のため対象外。Android は端末・OS による差がある）。
+    Media Session API で OS のメディア通知・ロック画面にスペース名・ホスト名・ロゴと再生/一時停止を表示し、
+    一時停止は接続・マイクを維持したままローカル出力だけを止める（アプリ内にも「音声を再開」バナーを表示）。
+    画面復帰時は自動再生状態と音声要素を確かめ直して再生を再開する。スペース参加中は自動ロックを抑止し、
+    退出後に自動ロックの計時をやり直す（Settings の自動ロック説明にも明記）。
   - 参加 URL カード: ホストは入室後に自動発行、コピー・作り直し（リンク鍵は維持し、接続中のリンク参加者も
     状態ポーリングで新しい URL に追従）。共有 URL からの参加者もコピー可
   - スペース内チャット: 全ロール送信可、1000 書記素/8192 バイト、最大 200 件を表示。
@@ -453,7 +461,7 @@ Chrome / Edge（`chrome://settings/content/microphone` を許可）で `http://1
   - 退出: 共有 URL からの参加者は `/leave` でメンバー登録を削除して席を空ける
     （画面のアンマウント時も best-effort。アカウント招待の参加者は登録を残す）
 - ロック・アカウント切り替え・タブ終了でルーム画面がアンマウントされると `room.dispose()` と
-  Worker 終了、鍵・リアクション・リンク鍵の破棄が走ります。同じタブのチャット履歴
+  Worker 終了、鍵・リアクション・リンク鍵の破棄、Media Session 表示の消去が走ります。同じタブのチャット履歴
   (`sessionStorage`)は退出・画面移動では残し、タブ終了・ルーム終了・退出させられたときに消えます。
 
 ## セキュリティ上の前提と限界
@@ -523,8 +531,14 @@ Chrome / Edge（`chrome://settings/content/microphone` を許可）で `http://1
   他クライアントはポーリングで終了を検知して退出し、SFU のルームも空になれば消える。
   RoomService の `DeleteRoom` を追加すれば即時削除できる。
 - **ブラウザ対応**: 検証は Chrome 系（`RTCRtpScriptTransform` と `createEncodedStreams` の両方をサポート）のみ。
-  Safari / Firefox は E2EE 対応差があるため対象外。Android Chrome も同じ API を持つが未検証。
-- **iOS の制約**: 画面ロック・バックグラウンドで音声が止まる場合がある（バックグラウンド再生は MVP 外）。
+  Safari / Firefox は E2EE 対応差があるため対象外。Android Chrome も同じ API を持つが、バックグラウンド再生を
+  含む実機確認はまだ残っている。
+- **iOS の制約**: 画面ロック・バックグラウンドで音声が止まる場合がある。iOS Safari は E2EE 非対応のため
+  バックグラウンド再生の対象外。
+- **バックグラウンド再生の制約**: スペース参加中は自動ロックが作動しない（放置端末でもロックされないため、
+  端末を離れるときはスペースを退出すること）。バックグラウンド中はブラウザにより状態ポーリングのタイマーが
+  間引かれ、鍵更新・退出通知・終了の反映が遅れることがある。音声の継続はブラウザのバックグラウンド実行に
+  依存し、OS の省電力設定・メモリ不足によるタブ破棄などで止まることがある。
 - **フォロー限定**: 現在は「アカウント指定の招待」と「共有 URL」のみ実装。フォロワー全員への一括配布や
   フォロー関係のサーバー検証はまだ無い（アカウント ID を知っていれば招待できる）。
 - **映像の負荷**: カメラは話者/ホストのみ・640×360/15fps/最大300kbpsに抑えているが、
@@ -576,6 +590,7 @@ Chrome / Edge（`chrome://settings/content/microphone` を許可）で `http://1
 | [ui/src/spaceChatHistory.ts](../ui/src/spaceChatHistory.ts) | 同じタブ内のチャット履歴スナップショット(sessionStorage・検証・容量上限) |
 | [ui/src/spaceNoise.ts](../ui/src/spaceNoise.ts) | ノイズキャンセル設定の保存と AudioWorklet プロセッサ |
 | [ui/src/spaceNoiseWorklet.js](../ui/src/spaceNoiseWorklet.js) | 強めのノイズキャンセル用 AudioWorklet(ハイパス・低減・適応ゲート) |
+| [ui/src/spaceMediaSession.ts](../ui/src/spaceMediaSession.ts) | バックグラウンド再生用の Media Session 登録(スペース名・ロゴ・再生/一時停止) |
 | [ui/src/screens/Spaces.tsx](../ui/src/screens/Spaces.tsx) | スペースロビー |
 | [ui/src/screens/SpaceRoom.tsx](../ui/src/screens/SpaceRoom.tsx) | ルーム画面（参加 URL・チャット・挙手・役割変更・ホスト/共同ホスト操作・状態ポーリング） |
 | [ui/src/components/Icon.tsx](../ui/src/components/Icon.tsx) / [Sidebar.tsx](../ui/src/components/Sidebar.tsx) / [AppLayout.tsx](../ui/src/components/AppLayout.tsx) | スペースアイコンと Web 限定ナビ |

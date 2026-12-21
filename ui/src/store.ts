@@ -57,6 +57,9 @@ interface UiState {
   /** 自動ロックまでの分数(Settings から更新、App のタイマーが参照)。 */
   lockMins: number;
   setLockMinsState: (mins: number) => void;
+  /** 音声スペース参加中(バックグラウンド再生を続けるため自動ロックを抑止する)。 */
+  spaceActive: boolean;
+  setSpaceActive: (active: boolean) => void;
 
   /** グループ会話が開いているか(モバイルで FAB と送信欄の重なりを防ぐ)。 */
   groupChatOpen: boolean;
@@ -169,6 +172,8 @@ export const useUiStore = create<UiState>((set) => ({
 
   lockMins: 15,
   setLockMinsState: (mins) => set({ lockMins: mins }),
+  spaceActive: false,
+  setSpaceActive: (active) => set({ spaceActive: active }),
 
   groupChatOpen: false,
   setGroupChatOpen: (open) => set({ groupChatOpen: open }),
@@ -260,6 +265,7 @@ export const useUiStore = create<UiState>((set) => ({
       addingAccount: false,
       groupChatOpen: false,
       lockMins: 15,
+      spaceActive: false,
       homeTab: "following",
       unreadDm: 0,
       unreadGroups: 0,

@@ -165,6 +165,7 @@ export default function App() {
   const sessionEpoch = useUiStore((s) => s.sessionEpoch);
   const resetSession = useUiStore((s) => s.resetSession);
   const setLockMinsState = useUiStore((s) => s.setLockMinsState);
+  const spaceActive = useUiStore((s) => s.spaceActive);
   const unreadTotal = useUiStore((s) => s.unreadTotal);
   const navigate = useNavigate();
   const [phase, setPhase] = React.useState<"loading" | "ready" | "error">("loading");
@@ -271,8 +272,9 @@ export default function App() {
   // 自動ロック(全プラットフォーム): ロック解除中かつ操作しない時間が設定時間続いたら鍵を消す。
   // マウス・キー・タッチの入力を活動とみなし、一定時間なければロックする。
   // オンボーディング中・ロック中は動かさない(作成中の pending を消さないため)。
+  // 音声スペース参加中はバックグラウンド再生を続けるため自動ロックを止め、退出後に計時をやり直す。
   React.useEffect(() => {
-    if (runtime() === "mock" || !onboarded || !unlocked) return;
+    if (runtime() === "mock" || !onboarded || !unlocked || spaceActive) return;
     let alive = true;
     let lastActivity = Date.now();
     let firing = false;
@@ -322,7 +324,7 @@ export default function App() {
       events.forEach((e) => document.removeEventListener(e, onActivity));
       window.clearInterval(tick);
     };
-  }, [onboarded, unlocked, sessionEpoch, setUnlocked, resetSession, setLockMinsState]);
+  }, [onboarded, unlocked, sessionEpoch, spaceActive, setUnlocked, resetSession, setLockMinsState]);
 
   React.useEffect(() => {
     if (runtime() !== "desktop" && runtime() !== "android") return;

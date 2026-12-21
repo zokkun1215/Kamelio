@@ -1360,6 +1360,11 @@ advance_profile_version、端末リストは Vault 内で単調増加管理す�
   厳しい方向にしか働かないので残してある
 - 任意設定 `lock_on_close`(既定 off): オンにすると閉じるボタンでトレイに隠した時点で即ロック
   (デスクトップのみ。ブラウザ版はタブを閉じれば必ずロックされるため対象外)。CBOR キー "lco" で永続化
+- **音声スペース参加中は自動ロックを抑止**: `useUiStore.spaceActive`(SpaceRoom が in-room の間 true、
+  cleanup で false)を App.tsx の自動ロック effect が参照し、true の間は effect 自体を止める。依存に
+  `spaceActive` を含めるので退出時は effect が再セットアップされ `lastActivity` がリセットされる
+  (スペース内で長時間操作なし→退出直後に即ロックされるのを防ぐ)。`resetSession` でも false に戻す。
+  Settings の自動ロック説明にもスペース中は抑止される旨を表示する
 
 
 ## ロック画面でのアカウント切り替え
@@ -2207,3 +2212,23 @@ release.mjs の公開確認が失敗する場合は、ファイルのアップ�
   `reconnectWithToken(..., role, cohost)`。共同ホストは roster を 2 秒ごとに追加取得し、
   ホストは roster 行に共同ホスト付与/取消ボタンを出す。回帰テスト:
   `cohost_can_manage_speakers_but_not_host_key_actions`。
+
+## スペースのバックグラウンド再生(2026-12-21)
+
+- `ui/src/spaceMediaSession.ts` が Media Session API に metadata(スペース名・ホスト名・
+  `/icons/icon-256.png`・`icon-512.png`)と play/pause ハンドラを登録する。`SpaceRoom` が
+  `phase === "in-room"` の間だけ `setSpaceMediaSession` / `setSpaceMediaSessionPlaybackState` を呼び、
+  cleanup で `clearSpaceMediaSession`(退出・終了・アンマウントで OS 通知も消える)。非対応環境・
+  headless では何もしない。回帰テスト: `ui/src/spaceMediaSession.test.ts`。
+- `SpaceAudioSession.setOutputPaused(true)` は接続・マイク・E2EE を維持したまま、`audioRoot` 内の
+  `<audio>` 要素だけを pause する。再開は `ensureAudioPlayback`(room.startAudio + 音声要素の play +
+  `onAudioBlocked` 再判定)。RemoteAudioTrack は `webAudioMix` 未使用(=audioContext なし)で
+  `<audio>` 要素から実音声を出しているため、要素の pause/play が実際の出力に効く。
+  `TrackSubscribed` は `outputPaused` 中なら autoplay を切って pause 状態で追加する。
+  `outputPaused` は再接続でも維持し、`disconnect` で false に戻す。`RoomEvent.AudioPlaybackStatusChanged`
+  でも `onAudioBlocked` を更新する(一時停止中は無視)。
+- OS の再生/一時停止ハンドラは `audioPaused` state を切り替え、アプリ内にも「音声を再開」バナーを出す。
+  画面復帰(`visibilitychange` visible / `pageshow` / `focus`)で `ensureAudioPlayback` を呼び、
+  自動再生制限で止まった場合も「音声を有効にする」で復帰できる。
+- テストは `ui/src/spaceMediaSession.test.ts`。iOS Safari は E2EE 非対応のため対象外。
+  Android Chrome の実機での画面ロック・アプリ切替は未検証(ブラウザのバックグラウンド実行に依存)。

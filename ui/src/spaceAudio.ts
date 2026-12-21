@@ -221,6 +221,8 @@ export class SpaceAudioSession {
   private switching = false;
   /** 鍵更新直後は旧世代のフレームが届くため、その間の復号失敗は通知しない。 */
   private keyGraceUntil = 0;
+  /** 受信音声のローカル出力を一時停止しているか(接続・マイクは維持する)。 */
+  private outputPaused = false;
   /** 同じ配信ストリームの重複表示を防ぐ(送信者 ID + ストリーム ID)。 */
   private readonly seenStreams = new Set<string>();
   /** 現在世代のルーム鍵から導出したデータ用 AES-GCM 鍵(用途別)。 */
@@ -526,6 +528,10 @@ export class SpaceAudioSession {
           if (this.isActive(room)) this.callbacks.onAudioBlocked(true);
         });
     });
+    room.on(RoomEvent.AudioPlaybackStatusChanged, (playing: boolean) => {
+      if (!this.isActive(room) || this.outputPaused) return;
+      this.callbacks.onAudioBlocked(!playing);
+    });
     room.on(RoomEvent.ParticipantEncryptionStatusChanged, (enabled, participant) => {
       if (!this.isActive(room)) return;
       if (participant === room.localParticipant) this.callbacks.onE2ee(enabled);
@@ -582,9 +588,16 @@ export class SpaceAudioSession {
       if (track.kind === Track.Kind.Audio) {
         try {
           const el = track.attach();
-          el.autoplay = true;
+          el.autoplay = !this.outputPaused;
           el.setAttribute("playsinline", "true");
           audioRoot.appendChild(el);
+          if (this.outputPaused) {
+            try {
+              el.pause();
+            } catch {
+              // 再生開始前の pause 失敗は無視(要素は DOM に残して後で再開する)。
+            }
+          }
         } catch {
           this.callbacks.onEncryptionError("音声トラックを再生できませんでした");
         }
@@ -969,12 +982,68 @@ export class SpaceAudioSession {
     }
   }
 
+  private audioElements(): HTMLAudioElement[] {
+    const root = this.audioRoot;
+    if (!root) return [];
+    return Array.from(root.querySelectorAll("audio"));
+  }
+
+  private pauseAudioElements(): void {
+    for (const el of this.audioElements()) {
+      try {
+        el.pause();
+      } catch {
+        // すでに停止している場合などは無視。
+      }
+    }
+  }
+
+  private playAudioElements(): void {
+    for (const el of this.audioElements()) {
+      try {
+        void el.play().catch(() => undefined);
+      } catch {
+        // 自動再生制限で失敗した場合は onAudioBlocked で「音声を有効にする」を出す。
+      }
+    }
+  }
+
+  /**
+   * 受信音声のローカル出力だけを一時停止/再開する(接続・マイク・E2EE は維持)。
+   * OS のメディア通知の再生/一時停止から呼ばれる。
+   */
+  async setOutputPaused(paused: boolean): Promise<void> {
+    this.outputPaused = paused;
+    if (paused) {
+      this.pauseAudioElements();
+      return;
+    }
+    await this.ensureAudioPlayback();
+  }
+
+  /** 画面復帰時などに、利用者が一時停止していなければ音声出力を再開する。 */
+  async ensureAudioPlayback(): Promise<void> {
+    const room = this.room;
+    if (!room || this.outputPaused) return;
+    try {
+      await room.startAudio();
+    } catch {
+      if (this.isActive(room) && !this.outputPaused) this.callbacks.onAudioBlocked(true);
+      return;
+    }
+    if (!this.isActive(room) || this.outputPaused) return;
+    this.playAudioElements();
+    this.callbacks.onAudioBlocked(!room.canPlaybackAudio);
+  }
+
   /** ブラウザの自動再生制限を解除する(利用者操作の中で呼ぶ)。 */
   async startAudio(): Promise<void> {
     const room = this.room;
     if (!room) return;
+    this.outputPaused = false;
     await room.startAudio();
     if (!this.isActive(room)) return;
+    this.playAudioElements();
     this.callbacks.onAudioBlocked(!room.canPlaybackAudio);
   }
 
@@ -987,6 +1056,7 @@ export class SpaceAudioSession {
     this.keyProvider = null;
     this.currentKeyHex = "";
     this.keyGraceUntil = 0;
+    this.outputPaused = false;
     this.seenStreams.clear();
     this.dataKeys = null;
     if (room) {
