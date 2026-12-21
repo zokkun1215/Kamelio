@@ -94,4 +94,46 @@ describe("spaces storage and key helpers", () => {
     expect(spaces.shortAccount("abcd")).toBe("abcd");
     expect(spaces.shortAccount("a".repeat(64))).toBe(`${"a".repeat(8)}…aaaa`);
   });
+
+  it("builds a share URL whose token and link secret stay in the fragment", async () => {
+    const storage = new MemoryStorage();
+    installStorage(storage);
+    Object.defineProperty(globalThis, "window", {
+      value: { location: { href: "https://kamelio.top/#/spaces/old" } },
+      configurable: true,
+      writable: true,
+    });
+    const spaces = await import("./spaces");
+    const link = spaces.spaceJoinLink("room-a", "a".repeat(48), "b".repeat(64));
+    expect(link).toBe(
+      `https://kamelio.top/#/spaces/room-a?link=${"a".repeat(48)}&k=${"b".repeat(64)}`,
+    );
+    const fragment = link.slice(link.indexOf("#"));
+    expect(fragment).toContain(`link=${"a".repeat(48)}`);
+    expect(fragment).toContain(`k=${"b".repeat(64)}`);
+  });
+
+  it("persists and validates hosted share-link fields", async () => {
+    const storage = new MemoryStorage();
+    installStorage(storage);
+    const now = Math.floor(Date.now() / 1000);
+    const spaces = await import("./spaces");
+    spaces.rememberHostedSpace(record("room-link", now));
+    spaces.updateHostedSpaceLink("room-link", "c".repeat(48), "d".repeat(64), 2);
+    const loaded = spaces.readHostedSpaces()[0];
+    expect(loaded.linkToken).toBe("c".repeat(48));
+    expect(loaded.linkSecret).toBe("d".repeat(64));
+    expect(loaded.linkEpoch).toBe(2);
+    // 不正な形式のリンク情報は読み込み時に捨てる。
+    const raw = JSON.parse(storage.getItem("kamelio.spaces.hosted.v1") ?? "[]");
+    raw[0].linkToken = "short";
+    raw[0].linkSecret = "not-hex";
+    storage.setItem("kamelio.spaces.hosted.v1", JSON.stringify(raw));
+    vi.resetModules();
+    const fresh = await import("./spaces");
+    const restored = fresh.readHostedSpaces()[0];
+    expect(restored.roomId).toBe("room-link");
+    expect(restored.linkToken).toBeUndefined();
+    expect(restored.linkSecret).toBeUndefined();
+  });
 });

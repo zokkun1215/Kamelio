@@ -18,7 +18,7 @@
 use kamelio_crypto::mac::hmac_sha256;
 use kamelio_crypto::rng::random_bytes;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use web_time::{SystemTime, UNIX_EPOCH};
 
@@ -38,6 +38,8 @@ const MAX_ENVELOPES_PER_ACCOUNT: usize = 16;
 const MAX_ENVELOPES_PER_ROTATE: usize = 256;
 /// ラップ文のアルゴリズム識別子。
 pub const KEY_WRAP_ALG: &str = "x25519-mlkem1024-camellia256gcm-v1";
+/// 共有 URL 用ラップ文のアルゴリズム識別子(`kamelio_core::space::LINK_WRAP_ALG` と同じ)。
+pub const LINK_WRAP_ALG: &str = "pwhkdf-sha256-camellia256gcm-v1";
 
 /// スペース API の設定。`api_secret` は LiveKit の API キー対の秘密。
 #[derive(Clone)]
@@ -101,7 +103,16 @@ struct Member {
     role: String,
     name: String,
     invite_token: Option<String>,
+    /// 共有 URL(リンク)から参加したメンバー。true なら鍵は link_envelope で配る。
+    via_link: bool,
     joined_at: u64,
+}
+
+#[derive(Clone)]
+struct LinkJoin {
+    token: String,
+    envelope: Value,
+    created_at: u64,
 }
 
 struct Room {
@@ -122,12 +133,15 @@ struct Room {
     host_member_id: Option<String>,
     /// 現在世代のラップ文(アカウント → ラップ文配列)。
     key_envelopes: HashMap<String, Vec<Value>>,
+    /// 共有 URL(リンク)で参加できるリスナー用のリンクと、リンク秘密で包んだルーム鍵。
+    link: Option<LinkJoin>,
+    /// 退出させられたアカウント。共有 URL からの再参加も拒否する。
+    banned_accounts: HashSet<String>,
+    /// 挙手しているリスナーの参加者 ID。
+    speak_requests: HashSet<String>,
 }
 
 impl Room {
-    fn invite_count(&self, role: &str) -> usize {
-        self.invites.values().filter(|i| i.role == role).count()
-    }
     fn invite_by_token(&self, token: &str) -> Option<&Invite> {
         self.invites.values().find(|i| i.token == token)
     }
@@ -138,6 +152,45 @@ impl Room {
     }
     fn member_by_id<'a>(&'a self, id: &str) -> Option<&'a Member> {
         self.members.values().find(|m| m.id == id)
+    }
+    fn member_by_link_account<'a>(&'a self, account: &str) -> Option<&'a Member> {
+        self.members
+            .values()
+            .find(|m| m.via_link && m.account == account)
+    }
+    fn member_by_token<'a>(&'a self, token: &str) -> Option<&'a Member> {
+        self.members.get(token)
+    }
+    /// 話者席を使っているアカウント(ホスト + 話者招待 + 話者メンバー)。
+    fn speaker_accounts(&self) -> HashSet<&str> {
+        let mut set: HashSet<&str> = HashSet::new();
+        set.insert(self.host_account.as_str());
+        for i in self.invites.values() {
+            if i.role == "speaker" {
+                set.insert(i.account.as_str());
+            }
+        }
+        for m in self.members.values() {
+            if m.role == "speaker" {
+                set.insert(m.account.as_str());
+            }
+        }
+        set
+    }
+    /// リスナー席を使っているアカウント(リスナー招待 + リスナーメンバー)。
+    fn listener_accounts(&self) -> HashSet<&str> {
+        let mut set: HashSet<&str> = HashSet::new();
+        for i in self.invites.values() {
+            if i.role == "listener" {
+                set.insert(i.account.as_str());
+            }
+        }
+        for m in self.members.values() {
+            if m.role == "listener" {
+                set.insert(m.account.as_str());
+            }
+        }
+        set
     }
     fn public_view(&self) -> Value {
         json!({
@@ -359,6 +412,54 @@ fn normalize_envelopes(
     Ok(out)
 }
 
+/// 共有 URL 用ラップ文の形状だけを検証し、既知の項目だけの正準 JSON に直す。
+/// リンク秘密はノードに渡らないため、暗号文の中身は検証できない。
+fn normalize_link_envelope(
+    value: &Value,
+    room_id: &str,
+    epoch: u64,
+    host_account: &str,
+) -> Result<Value, &'static str> {
+    let obj = value.as_object().ok_or("linkEnvelope must be an object")?;
+    if obj.get("v").and_then(Value::as_u64) != Some(1) {
+        return Err("unsupported link envelope version");
+    }
+    if obj.get("alg").and_then(Value::as_str) != Some(LINK_WRAP_ALG) {
+        return Err("unsupported link envelope algorithm");
+    }
+    if obj.get("room").and_then(Value::as_str) != Some(room_id) {
+        return Err("link envelope room mismatch");
+    }
+    if obj.get("epoch").and_then(Value::as_u64) != Some(epoch) {
+        return Err("link envelope epoch mismatch");
+    }
+    let sender = obj
+        .get("sender")
+        .and_then(Value::as_str)
+        .filter(|s| valid_account(s))
+        .ok_or("bad link envelope sender")?;
+    if sender != host_account {
+        return Err("link envelope sender is not the room host");
+    }
+    let nonce = obj.get("nonce").and_then(Value::as_str).unwrap_or("");
+    if !b64u_len(nonce, 12) {
+        return Err("bad link envelope nonce");
+    }
+    let ct = obj.get("ct").and_then(Value::as_str).unwrap_or("");
+    if !b64u_len(ct, 48) {
+        return Err("bad link envelope ciphertext");
+    }
+    Ok(json!({
+        "v": 1,
+        "alg": LINK_WRAP_ALG,
+        "room": room_id,
+        "epoch": epoch,
+        "sender": sender,
+        "nonce": nonce,
+        "ct": ct,
+    }))
+}
+
 /// HTTP ハンドラから返す JSON 応答。
 pub struct SpaceReply {
     pub status: u16,
@@ -440,7 +541,8 @@ fn issue_livekit_token(
             "roomAdmin": role == "host",
             "canPublish": can_publish,
             "canSubscribe": true,
-            "canPublishData": can_publish,
+            // リスナーもスペース内チャット・リアクションを E2EE データストリームで送れる。
+            "canPublishData": true,
             "canUpdateOwnMetadata": false,
             "hidden": false,
             "recorder": false,
@@ -590,7 +692,14 @@ fn dispatch(service: &SpaceService, method: &str, path: &str, body: &[u8]) -> Sp
                 "invites" => create_invite(service, id, body, now),
                 "join" => join_with_invite(service, id, body, now),
                 "join-host" => join_host(service, id, body, now),
+                "join-link" => join_with_link(service, id, body, now),
+                "share-link" => create_share_link(service, id, body, now),
                 "state" => member_state(service, id, body, now),
+                "token" => refresh_member_token(service, id, body, now),
+                "speak-request" => set_speak_request(service, id, body, now),
+                "decline-speak" => decline_speak_request(service, id, body, now),
+                "role" => update_member_role(service, id, body, now),
+                "step-down" => step_down_from_speaker(service, id, body, now),
                 "roster" => host_roster(service, id, body, now),
                 "rotate" => rotate_key(service, id, body, now),
                 "end" => end_room(service, id, body, now),
@@ -664,6 +773,9 @@ fn create_room(service: &SpaceService, body: &[u8], now: u64) -> SpaceReply {
         members: HashMap::new(),
         host_member_id: None,
         key_envelopes: HashMap::new(),
+        link: None,
+        banned_accounts: HashSet::new(),
+        speak_requests: HashSet::new(),
     };
     let view = room.public_view();
     let mut rooms = match service.rooms.lock() {
@@ -817,26 +929,30 @@ fn create_invite(service: &SpaceService, id: &str, body: &[u8], now: u64) -> Spa
             }
         }
     }
-    let speaker_used = room.invite_count("speaker");
-    let listener_used = room.invite_count("listener");
     let same_role = existing.as_ref().is_some_and(|i| i.role == role);
     if !same_role {
-        if role == "speaker" && speaker_used + 1 >= MAX_SPEAKERS {
-            // ホスト + 既存の話者招待で MAX_SPEAKERS を超える。
-            return SpaceReply::error(
-                409,
-                "Conflict",
-                "speaker_full",
-                "話者の上限(5人)に達しています",
-            );
+        if role == "speaker" {
+            let speakers = room.speaker_accounts();
+            if !speakers.contains(account.as_str()) && speakers.len() >= MAX_SPEAKERS {
+                // ホスト + 既存の話者招待/メンバーで MAX_SPEAKERS を超える。
+                return SpaceReply::error(
+                    409,
+                    "Conflict",
+                    "speaker_full",
+                    "話者の上限(5人)に達しています",
+                );
+            }
         }
-        if role == "listener" && listener_used >= MAX_LISTENERS {
-            return SpaceReply::error(
-                409,
-                "Conflict",
-                "listener_full",
-                "リスナーの上限(30人)に達しています",
-            );
+        if role == "listener" {
+            let listeners = room.listener_accounts();
+            if !listeners.contains(account.as_str()) && listeners.len() >= MAX_LISTENERS {
+                return SpaceReply::error(
+                    409,
+                    "Conflict",
+                    "listener_full",
+                    "リスナーの上限(30人)に達しています",
+                );
+            }
         }
     }
     let token = existing
@@ -885,13 +1001,18 @@ fn issue_member_token(
         &member.account,
         now,
     )?;
-    let envelopes = if member.role == "host" {
+    let envelopes = if member.role == "host" || member.via_link {
         Vec::new()
     } else {
         room.key_envelopes
             .get(&member.account)
             .cloned()
             .unwrap_or_default()
+    };
+    let link_envelope = if member.via_link {
+        room.link.as_ref().map(|l| l.envelope.clone())
+    } else {
+        None
     };
     Ok(json!({
         "livekitToken": jwt,
@@ -903,8 +1024,11 @@ fn issue_member_token(
         "memberToken": member.token,
         "role": member.role,
         "name": member.name,
+        "viaLink": member.via_link,
         "epoch": room.epoch,
         "envelopes": envelopes,
+        "linkEnvelope": link_envelope,
+        "speakRequested": room.speak_requests.contains(&member.id),
     }))
 }
 
@@ -973,6 +1097,7 @@ fn join_with_invite(service: &SpaceService, id: &str, body: &[u8], now: u64) -> 
             role: invite.role.clone(),
             name: invite.name.clone(),
             invite_token: Some(invite.token.clone()),
+            via_link: false,
             joined_at: now,
         };
         room.members.insert(member.token.clone(), member.clone());
@@ -1031,6 +1156,7 @@ fn join_host(service: &SpaceService, id: &str, body: &[u8], now: u64) -> SpaceRe
             role: "host".to_string(),
             name: room.host_name.clone(),
             invite_token: None,
+            via_link: false,
             joined_at: now,
         };
         room.host_member_id = Some(member.id.clone());
@@ -1046,6 +1172,467 @@ fn join_host(service: &SpaceService, id: &str, body: &[u8], now: u64) -> SpaceRe
             "参加トークンを発行できません",
         ),
     }
+}
+
+fn create_share_link(service: &SpaceService, id: &str, body: &[u8], now: u64) -> SpaceReply {
+    let req = match parse_body(body) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let mut rooms = match service.rooms.lock() {
+        Ok(g) => g,
+        Err(_) => {
+            return SpaceReply::error(500, "Internal Server Error", "lock", "作成に失敗しました")
+        }
+    };
+    cleanup(&mut rooms, now);
+    let Some(room) = rooms.get_mut(id) else {
+        return SpaceReply::error(
+            404,
+            "Not Found",
+            "room_not_found",
+            "スペースが見つかりません",
+        );
+    };
+    if let Err(r) = verify_host(room, req.get("hostKey").unwrap_or(&Value::Null)) {
+        return r;
+    }
+    if !room.active {
+        return SpaceReply::error(410, "Gone", "room_ended", "このスペースは終了しています");
+    }
+    if req.get("epoch").and_then(Value::as_u64) != Some(room.epoch) {
+        return SpaceReply::error(
+            409,
+            "Conflict",
+            "epoch_mismatch",
+            "ルームの世代が変わっています。読み直してください",
+        );
+    }
+    let envelope = match normalize_link_envelope(
+        req.get("envelope").unwrap_or(&Value::Null),
+        &room.id,
+        room.epoch,
+        &room.host_account,
+    ) {
+        Ok(v) => v,
+        Err(e) => return SpaceReply::error(400, "Bad Request", "bad_link_envelope", e),
+    };
+    let new_token = req.get("newToken").and_then(Value::as_bool).unwrap_or(false);
+    let (token, created_at, regenerated) = match &room.link {
+        Some(l) if !new_token => (l.token.clone(), l.created_at, false),
+        _ => (random_hex::<24>(), now, true),
+    };
+    room.link = Some(LinkJoin {
+        token: token.clone(),
+        envelope,
+        created_at,
+    });
+    SpaceReply::json(
+        200,
+        "OK",
+        json!({
+            "linkToken": token,
+            "epoch": room.epoch,
+            "createdAt": created_at,
+            "expiresAt": room.expires_at,
+            "regenerated": regenerated,
+        }),
+    )
+}
+
+fn join_with_link(service: &SpaceService, id: &str, body: &[u8], now: u64) -> SpaceReply {
+    let req = match parse_body(body) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let mut rooms = match service.rooms.lock() {
+        Ok(g) => g,
+        Err(_) => {
+            return SpaceReply::error(500, "Internal Server Error", "lock", "参加に失敗しました")
+        }
+    };
+    cleanup(&mut rooms, now);
+    let Some(room) = rooms.get_mut(id) else {
+        return SpaceReply::error(
+            404,
+            "Not Found",
+            "room_not_found",
+            "スペースが見つかりません",
+        );
+    };
+    if !room.active {
+        return SpaceReply::error(410, "Gone", "room_ended", "このスペースは終了しています");
+    }
+    let link_token = req.get("link").and_then(Value::as_str).unwrap_or("");
+    let Some(link) = room.link.as_ref() else {
+        return SpaceReply::error(
+            403,
+            "Forbidden",
+            "link_invalid",
+            "参加URLが無効です。ホストに新しいURLを確認してください",
+        );
+    };
+    if link.token != link_token {
+        return SpaceReply::error(
+            403,
+            "Forbidden",
+            "link_invalid",
+            "参加URLが無効です。ホストに新しいURLを確認してください",
+        );
+    }
+    let account = req
+        .get("account")
+        .and_then(Value::as_str)
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !valid_account(&account) {
+        return SpaceReply::error(400, "Bad Request", "bad_account", "アカウント ID が不正です");
+    }
+    if account == room.host_account {
+        return SpaceReply::error(
+            400,
+            "Bad Request",
+            "host_via_link",
+            "ホストは参加URLからは参加できません",
+        );
+    }
+    if room.banned_accounts.contains(&account) {
+        return SpaceReply::error(
+            403,
+            "Forbidden",
+            "link_banned",
+            "このスペースから退出させられているため参加できません",
+        );
+    }
+    let name = clean_text(req.get("name").and_then(Value::as_str).unwrap_or(""), 40);
+    if name.is_empty() {
+        return SpaceReply::error(400, "Bad Request", "name_required", "表示名がありません");
+    }
+    let member = if let Some(existing) = room.member_by_link_account(&account).cloned() {
+        if existing.name != name {
+            if let Some(m) = room.members.get_mut(&existing.token) {
+                m.name = name.clone();
+            }
+        }
+        existing
+    } else {
+        let listeners = room.listener_accounts();
+        if !listeners.contains(account.as_str()) && listeners.len() >= MAX_LISTENERS {
+            return SpaceReply::error(
+                409,
+                "Conflict",
+                "listener_full",
+                "リスナーの上限(30人)に達しています",
+            );
+        }
+        let member = Member {
+            token: random_hex::<24>(),
+            id: random_hex::<8>(),
+            identity: format!("m_{}", random_hex::<8>()),
+            account: account.clone(),
+            role: "listener".to_string(),
+            name,
+            invite_token: None,
+            via_link: true,
+            joined_at: now,
+        };
+        room.members.insert(member.token.clone(), member.clone());
+        member
+    };
+    match issue_member_token(service, room, &member, now) {
+        Ok(v) => SpaceReply::json(200, "OK", v),
+        Err(_) => SpaceReply::error(
+            500,
+            "Internal Server Error",
+            "token",
+            "参加トークンを発行できません",
+        ),
+    }
+}
+
+fn refresh_member_token(service: &SpaceService, id: &str, body: &[u8], now: u64) -> SpaceReply {
+    let req = match parse_body(body) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let mut rooms = match service.rooms.lock() {
+        Ok(g) => g,
+        Err(_) => {
+            return SpaceReply::error(500, "Internal Server Error", "lock", "取得に失敗しました")
+        }
+    };
+    cleanup(&mut rooms, now);
+    let Some(room) = rooms.get(id) else {
+        return SpaceReply::json(
+            200,
+            "OK",
+            json!({ "active": false, "ended": true, "epoch": 0 }),
+        );
+    };
+    if !room.active {
+        return SpaceReply::error(410, "Gone", "room_ended", "このスペースは終了しています");
+    }
+    let token = req.get("memberToken").and_then(Value::as_str).unwrap_or("");
+    let Some(member) = room.member_by_token(token).cloned() else {
+        return SpaceReply::error(
+            403,
+            "Forbidden",
+            "member_invalid",
+            "このスペースの参加権限がありません",
+        );
+    };
+    match issue_member_token(service, room, &member, now) {
+        Ok(v) => SpaceReply::json(200, "OK", v),
+        Err(_) => SpaceReply::error(
+            500,
+            "Internal Server Error",
+            "token",
+            "参加トークンを発行できません",
+        ),
+    }
+}
+
+fn set_speak_request(service: &SpaceService, id: &str, body: &[u8], now: u64) -> SpaceReply {
+    let req = match parse_body(body) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let mut rooms = match service.rooms.lock() {
+        Ok(g) => g,
+        Err(_) => {
+            return SpaceReply::error(500, "Internal Server Error", "lock", "更新に失敗しました")
+        }
+    };
+    cleanup(&mut rooms, now);
+    let Some(room) = rooms.get_mut(id) else {
+        return SpaceReply::error(
+            404,
+            "Not Found",
+            "room_not_found",
+            "スペースが見つかりません",
+        );
+    };
+    if !room.active {
+        return SpaceReply::error(410, "Gone", "room_ended", "このスペースは終了しています");
+    }
+    let token = req.get("memberToken").and_then(Value::as_str).unwrap_or("");
+    let Some(member) = room.member_by_token(token).cloned() else {
+        return SpaceReply::error(
+            403,
+            "Forbidden",
+            "member_invalid",
+            "このスペースの参加権限がありません",
+        );
+    };
+    if member.role != "listener" {
+        room.speak_requests.remove(&member.id);
+        return SpaceReply::json(200, "OK", json!({ "ok": true, "requested": false }));
+    }
+    let requested = req.get("requested").and_then(Value::as_bool).unwrap_or(false);
+    if requested {
+        room.speak_requests.insert(member.id.clone());
+    } else {
+        room.speak_requests.remove(&member.id);
+    }
+    SpaceReply::json(200, "OK", json!({ "ok": true, "requested": requested }))
+}
+
+fn decline_speak_request(service: &SpaceService, id: &str, body: &[u8], now: u64) -> SpaceReply {
+    let req = match parse_body(body) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let mut rooms = match service.rooms.lock() {
+        Ok(g) => g,
+        Err(_) => {
+            return SpaceReply::error(500, "Internal Server Error", "lock", "更新に失敗しました")
+        }
+    };
+    cleanup(&mut rooms, now);
+    let Some(room) = rooms.get_mut(id) else {
+        return SpaceReply::error(
+            404,
+            "Not Found",
+            "room_not_found",
+            "スペースが見つかりません",
+        );
+    };
+    if let Err(r) = verify_host(room, req.get("hostKey").unwrap_or(&Value::Null)) {
+        return r;
+    }
+    if !room.active {
+        return SpaceReply::error(410, "Gone", "room_ended", "このスペースは終了しています");
+    }
+    let member_id = req.get("memberId").and_then(Value::as_str).unwrap_or("");
+    room.speak_requests.remove(member_id);
+    SpaceReply::json(200, "OK", json!({ "ok": true, "memberId": member_id }))
+}
+
+fn update_member_role(service: &SpaceService, id: &str, body: &[u8], now: u64) -> SpaceReply {
+    let req = match parse_body(body) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let mut rooms = match service.rooms.lock() {
+        Ok(g) => g,
+        Err(_) => {
+            return SpaceReply::error(500, "Internal Server Error", "lock", "更新に失敗しました")
+        }
+    };
+    cleanup(&mut rooms, now);
+    let Some(room) = rooms.get_mut(id) else {
+        return SpaceReply::error(
+            404,
+            "Not Found",
+            "room_not_found",
+            "スペースが見つかりません",
+        );
+    };
+    if let Err(r) = verify_host(room, req.get("hostKey").unwrap_or(&Value::Null)) {
+        return r;
+    }
+    if !room.active {
+        return SpaceReply::error(410, "Gone", "room_ended", "このスペースは終了しています");
+    }
+    let member_id = req.get("memberId").and_then(Value::as_str).unwrap_or("");
+    let role = req.get("role").and_then(Value::as_str).unwrap_or("");
+    if role != "speaker" && role != "listener" {
+        return SpaceReply::error(400, "Bad Request", "bad_role", "役割が不正です");
+    }
+    let Some(target) = room.member_by_id(member_id).cloned() else {
+        return SpaceReply::error(
+            404,
+            "Not Found",
+            "member_not_found",
+            "対象の参加者が見つかりません",
+        );
+    };
+    if target.role == "host" {
+        return SpaceReply::error(
+            400,
+            "Bad Request",
+            "cannot_change_host",
+            "ホストの役割は変更できません",
+        );
+    }
+    if target.role == role {
+        return SpaceReply::json(
+            200,
+            "OK",
+            json!({ "ok": true, "memberId": target.id, "role": role }),
+        );
+    }
+    if role == "speaker" {
+        let speakers = room.speaker_accounts();
+        if !speakers.contains(target.account.as_str()) && speakers.len() >= MAX_SPEAKERS {
+            return SpaceReply::error(
+                409,
+                "Conflict",
+                "speaker_full",
+                "話者の上限(5人)に達しています",
+            );
+        }
+    } else {
+        let listeners = room.listener_accounts();
+        if !listeners.contains(target.account.as_str()) && listeners.len() >= MAX_LISTENERS {
+            return SpaceReply::error(
+                409,
+                "Conflict",
+                "listener_full",
+                "リスナーの上限(30人)に達しています",
+            );
+        }
+    }
+    if let Some(m) = room.members.get_mut(&target.token) {
+        m.role = role.to_string();
+    }
+    if let Some(inv_token) = target.invite_token.as_deref() {
+        if let Some(inv) = room
+            .invites
+            .values_mut()
+            .find(|i| i.token == inv_token && i.account == target.account)
+        {
+            inv.role = role.to_string();
+        }
+    }
+    room.speak_requests.remove(&target.id);
+    SpaceReply::json(
+        200,
+        "OK",
+        json!({ "ok": true, "memberId": target.id, "role": role }),
+    )
+}
+
+fn step_down_from_speaker(service: &SpaceService, id: &str, body: &[u8], now: u64) -> SpaceReply {
+    let req = match parse_body(body) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let mut rooms = match service.rooms.lock() {
+        Ok(g) => g,
+        Err(_) => {
+            return SpaceReply::error(500, "Internal Server Error", "lock", "更新に失敗しました")
+        }
+    };
+    cleanup(&mut rooms, now);
+    let Some(room) = rooms.get_mut(id) else {
+        return SpaceReply::error(
+            404,
+            "Not Found",
+            "room_not_found",
+            "スペースが見つかりません",
+        );
+    };
+    if !room.active {
+        return SpaceReply::error(410, "Gone", "room_ended", "このスペースは終了しています");
+    }
+    let token = req.get("memberToken").and_then(Value::as_str).unwrap_or("");
+    let Some(member) = room.member_by_token(token).cloned() else {
+        return SpaceReply::error(
+            403,
+            "Forbidden",
+            "member_invalid",
+            "このスペースの参加権限がありません",
+        );
+    };
+    if member.role == "host" {
+        return SpaceReply::error(
+            400,
+            "Bad Request",
+            "cannot_change_host",
+            "ホストはリスナーに変更できません",
+        );
+    }
+    if member.role != "speaker" {
+        return SpaceReply::json(
+            200,
+            "OK",
+            json!({ "ok": true, "role": member.role }),
+        );
+    }
+    let listeners = room.listener_accounts();
+    if !listeners.contains(member.account.as_str()) && listeners.len() >= MAX_LISTENERS {
+        return SpaceReply::error(
+            409,
+            "Conflict",
+            "listener_full",
+            "リスナーの上限(30人)に達しているためリスナーに戻れません",
+        );
+    }
+    if let Some(m) = room.members.get_mut(&member.token) {
+        m.role = "listener".to_string();
+    }
+    if let Some(inv_token) = member.invite_token.as_deref() {
+        if let Some(inv) = room
+            .invites
+            .values_mut()
+            .find(|i| i.token == inv_token && i.account == member.account)
+        {
+            inv.role = "listener".to_string();
+        }
+    }
+    room.speak_requests.remove(&member.id);
+    SpaceReply::json(200, "OK", json!({ "ok": true, "role": "listener" }))
 }
 
 fn member_state(service: &SpaceService, id: &str, body: &[u8], now: u64) -> SpaceReply {
@@ -1079,13 +1666,19 @@ fn member_state(service: &SpaceService, id: &str, body: &[u8], now: u64) -> Spac
     // クライアントが既に同じ世代のラップ文を持っていれば再送しない
     // (常時ポーリングで数万バイトのラップ文を運び続けない)。
     let known_epoch = req.get("knownEpoch").and_then(Value::as_u64);
-    let envelopes = if member.role == "host" || known_epoch == Some(room.epoch) {
+    let same_epoch = known_epoch == Some(room.epoch);
+    let envelopes = if member.role == "host" || member.via_link || same_epoch {
         Vec::new()
     } else {
         room.key_envelopes
             .get(&member.account)
             .cloned()
             .unwrap_or_default()
+    };
+    let link_envelope = if member.via_link && !same_epoch {
+        room.link.as_ref().map(|l| l.envelope.clone())
+    } else {
+        None
     };
     SpaceReply::json(
         200,
@@ -1095,7 +1688,10 @@ fn member_state(service: &SpaceService, id: &str, body: &[u8], now: u64) -> Spac
             "ended": !room.active,
             "epoch": room.epoch,
             "role": member.role,
+            "name": member.name,
+            "speakRequested": room.speak_requests.contains(&member.id),
             "envelopes": envelopes,
+            "linkEnvelope": link_envelope,
             "room": room.public_view(),
         }),
     )
@@ -1155,11 +1751,36 @@ fn host_roster(service: &SpaceService, id: &str, body: &[u8], now: u64) -> Space
                 "account": m.account,
                 "role": m.role,
                 "name": m.name,
+                "viaLink": m.via_link,
                 "joinedAt": m.joined_at,
             })
         })
         .collect();
     members.sort_by(|a, b| a["joinedAt"].as_u64().cmp(&b["joinedAt"].as_u64()));
+    let mut speak_requests: Vec<Value> = room
+        .speak_requests
+        .iter()
+        .filter_map(|mid| room.member_by_id(mid))
+        .filter(|m| m.role == "listener")
+        .map(|m| {
+            json!({
+                "memberId": m.id,
+                "identity": m.identity,
+                "account": m.account,
+                "name": m.name,
+                "viaLink": m.via_link,
+                "joinedAt": m.joined_at,
+            })
+        })
+        .collect();
+    speak_requests.sort_by(|a, b| a["joinedAt"].as_u64().cmp(&b["joinedAt"].as_u64()));
+    let link_view = room.link.as_ref().map(|l| {
+        json!({
+            "linkToken": l.token,
+            "epoch": l.envelope["epoch"],
+            "createdAt": l.created_at,
+        })
+    });
     SpaceReply::json(
         200,
         "OK",
@@ -1167,10 +1788,12 @@ fn host_roster(service: &SpaceService, id: &str, body: &[u8], now: u64) -> Space
             "room": room.public_view(),
             "maxSpeakers": MAX_SPEAKERS,
             "maxListeners": MAX_LISTENERS,
-            "speakerSeatsUsed": 1 + room.invite_count("speaker"),
-            "listenerSeatsUsed": room.invite_count("listener"),
+            "speakerSeatsUsed": room.speaker_accounts().len(),
+            "listenerSeatsUsed": room.listener_accounts().len(),
             "invites": invites,
             "members": members,
+            "speakRequests": speak_requests,
+            "link": link_view,
         }),
     )
 }
@@ -1282,13 +1905,41 @@ fn rotate_key(service: &SpaceService, id: &str, body: &[u8], now: u64) -> SpaceR
         }
     }
     for m in room.members.values() {
-        if m.role == "host" || kicked_account.as_deref() == Some(m.account.as_str()) {
+        if m.role == "host"
+            || m.via_link
+            || kicked_account.as_deref() == Some(m.account.as_str())
+        {
             continue;
         }
         if !required_accounts.contains(&m.account) {
             required_accounts.push(m.account.clone());
         }
     }
+    // 共有 URL が発行済みなら、新しい世代のリンク用ラップも必須。
+    let next_link_envelope = if room.link.is_some() {
+        match normalize_link_envelope(
+            req.get("linkEnvelope").unwrap_or(&Value::Null),
+            &room.id,
+            new_epoch,
+            &room.host_account,
+        ) {
+            Ok(v) => Some(v),
+            Err(e) => return SpaceReply::error(400, "Bad Request", "bad_link_envelope", e),
+        }
+    } else {
+        if req
+            .get("linkEnvelope")
+            .is_some_and(|v| !v.is_null())
+        {
+            return SpaceReply::error(
+                400,
+                "Bad Request",
+                "unexpected_link_envelope",
+                "共有URLが無いルームにリンク用の鍵ラップは指定できません",
+            );
+        }
+        None
+    };
     // 残る参加者がホストだけなら空配列(または省略)を許す。
     let envelopes = if required_accounts.is_empty() {
         match req.get("envelopes") {
@@ -1343,9 +1994,16 @@ fn rotate_key(service: &SpaceService, id: &str, body: &[u8], now: u64) -> SpaceR
     if let Some(account) = kicked_account {
         room.members.retain(|_, m| m.account != account);
         room.invites.remove(&account);
+        let live_ids: HashSet<String> = room.members.values().map(|m| m.id.clone()).collect();
+        room.speak_requests.retain(|mid| live_ids.contains(mid));
+        // 退出させられたアカウントは共有 URL からも再参加できない。
+        room.banned_accounts.insert(account);
     }
     room.epoch = new_epoch;
     room.key_envelopes = by_account;
+    if let (Some(link), Some(env)) = (room.link.as_mut(), next_link_envelope) {
+        link.envelope = env;
+    }
     SpaceReply::json(
         200,
         "OK",
@@ -1384,6 +2042,8 @@ fn end_room(service: &SpaceService, id: &str, body: &[u8], now: u64) -> SpaceRep
     room.active = false;
     room.invites.clear();
     room.key_envelopes.clear();
+    room.link = None;
+    room.speak_requests.clear();
     // 参加者の memberToken は state 問い合わせで ended を受け取れるよう残す
     // (ルームごと期限切れで消えるまでは最大 12 時間)。
     SpaceReply::json(200, "OK", json!({ "ok": true, "room": room.public_view() }))
@@ -1502,6 +2162,7 @@ mod tests {
         assert_eq!(v["video"]["roomJoin"], true);
         assert_eq!(v["video"]["canPublish"], false);
         assert_eq!(v["video"]["canSubscribe"], true);
+        assert_eq!(v["video"]["canPublishData"], true);
         assert_eq!(v["video"]["roomAdmin"], false);
         assert_eq!(v["exp"], 4600);
         let sig = hmac_sha256(
@@ -1517,6 +2178,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(hp["video"]["canPublish"], true);
+        assert_eq!(hp["video"]["canPublishData"], true);
         assert_eq!(hp["video"]["roomAdmin"], true);
     }
 
@@ -1682,6 +2344,441 @@ mod tests {
         );
         assert_eq!(st, 409);
         assert_eq!(v["error"], "listener_full");
+    }
+
+    fn fake_link_envelope(room: &str, epoch: u64, host: &str, seed: u8) -> Value {
+        json!({
+            "v": 1,
+            "alg": LINK_WRAP_ALG,
+            "room": room,
+            "epoch": epoch,
+            "sender": host,
+            "nonce": kamelio_core::space::b64u_encode(&[seed; 12]),
+            "ct": kamelio_core::space::b64u_encode(&[seed.wrapping_mul(3); 48]),
+        })
+    }
+
+    fn decode_jwt_payload(token: &str) -> Value {
+        let payload = token.split('.').nth(1).unwrap();
+        serde_json::from_slice(&kamelio_core::space::b64u_decode(payload).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn share_link_join_rotation_and_ban() {
+        let s = service();
+        let host = "a".repeat(64);
+        let (id, host_key) = create(&s, &host);
+        let (st, link) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/share-link"),
+            json!({
+                "hostKey": host_key,
+                "epoch": 1,
+                "envelope": fake_link_envelope(&id, 1, &host, 1),
+            }),
+        );
+        assert_eq!(st, 200, "{link}");
+        let link_token = link["linkToken"].as_str().unwrap().to_string();
+        assert_eq!(link_token.len(), 48);
+
+        // 共有 URL から誰でも(アカウント単位で)リスナー参加できる。
+        let peer = "b".repeat(64);
+        let (st, joined) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/join-link"),
+            json!({ "link": link_token, "account": peer, "name": "ゲスト" }),
+        );
+        assert_eq!(st, 200, "{joined}");
+        assert_eq!(joined["role"], "listener");
+        assert_eq!(joined["viaLink"], true);
+        assert_eq!(joined["envelopes"].as_array().unwrap().len(), 0);
+        assert_eq!(joined["linkEnvelope"]["epoch"], 1);
+        let jwt = decode_jwt_payload(joined["livekitToken"].as_str().unwrap());
+        assert_eq!(jwt["video"]["canPublish"], false);
+        assert_eq!(jwt["video"]["canPublishData"], true);
+        let member_token = joined["memberToken"].as_str().unwrap().to_string();
+        let member_id = joined["memberId"].as_str().unwrap().to_string();
+
+        let (st, state) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/state"),
+            json!({ "memberToken": member_token, "knownEpoch": 1 }),
+        );
+        assert_eq!(st, 200);
+        assert_eq!(state["linkEnvelope"], Value::Null);
+        let (st, state) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/state"),
+            json!({ "memberToken": member_token }),
+        );
+        assert_eq!(st, 200);
+        assert_eq!(state["linkEnvelope"]["epoch"], 1);
+
+        let (st, roster) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/roster"),
+            json!({ "hostKey": host_key }),
+        );
+        assert_eq!(st, 200, "{roster}");
+        assert_eq!(roster["listenerSeatsUsed"], 1);
+        assert_eq!(roster["speakerSeatsUsed"], 1);
+        assert_eq!(roster["link"]["linkToken"], link_token);
+        assert_eq!(roster["members"][0]["viaLink"], true);
+
+        // 共有 URL が有効なら、リンク経由メンバーだけの世代更新にも linkEnvelope が要る。
+        let (st, v) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/rotate"),
+            json!({ "hostKey": host_key, "epoch": 2, "envelopes": [] }),
+        );
+        assert_eq!(st, 400, "{v}");
+        assert_eq!(v["error"], "bad_link_envelope");
+        let (st, v) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/rotate"),
+            json!({
+                "hostKey": host_key,
+                "epoch": 2,
+                "envelopes": [],
+                "linkEnvelope": fake_link_envelope(&id, 2, &host, 2),
+            }),
+        );
+        assert_eq!(st, 200, "{v}");
+        assert_eq!(v["epoch"], 2);
+        assert_eq!(v["keyAccounts"], 0);
+        let (st, state) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/state"),
+            json!({ "memberToken": member_token, "knownEpoch": 1 }),
+        );
+        assert_eq!(st, 200);
+        assert_eq!(state["epoch"], 2);
+        assert_eq!(state["linkEnvelope"]["epoch"], 2);
+
+        // 退出させたアカウントは共有 URL からも再参加できない。
+        let (st, v) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/rotate"),
+            json!({
+                "hostKey": host_key,
+                "epoch": 3,
+                "kickMemberId": member_id,
+                "envelopes": [],
+                "linkEnvelope": fake_link_envelope(&id, 3, &host, 3),
+            }),
+        );
+        assert_eq!(st, 200, "{v}");
+        let (st, v) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/join-link"),
+            json!({ "link": link_token, "account": peer, "name": "ゲスト" }),
+        );
+        assert_eq!(st, 403, "{v}");
+        assert_eq!(v["error"], "link_banned");
+
+        // 別アカウントは引き続き同じ URL で参加できる。
+        let other = "c".repeat(64);
+        let (st, v) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/join-link"),
+            json!({ "link": link_token, "account": other, "name": "別ゲスト" }),
+        );
+        assert_eq!(st, 200, "{v}");
+        assert_eq!(v["role"], "listener");
+        assert_eq!(v["linkEnvelope"]["epoch"], 3);
+    }
+
+    #[test]
+    fn share_link_regeneration_invalidates_old_link() {
+        let s = service();
+        let host = "a".repeat(64);
+        let (id, host_key) = create(&s, &host);
+        let make = |seed: u8, new_token: bool| {
+            call(
+                &s,
+                "POST",
+                &format!("/space/rooms/{id}/share-link"),
+                json!({
+                    "hostKey": host_key,
+                    "epoch": 1,
+                    "newToken": new_token,
+                    "envelope": fake_link_envelope(&id, 1, &host, seed),
+                }),
+            )
+        };
+        let (st, first) = make(1, false);
+        assert_eq!(st, 200);
+        let old_token = first["linkToken"].as_str().unwrap().to_string();
+        let (st, same) = make(2, false);
+        assert_eq!(st, 200);
+        assert_eq!(same["linkToken"], old_token);
+        assert_eq!(same["regenerated"], false);
+        let (st, second) = make(3, true);
+        assert_eq!(st, 200);
+        let new_token = second["linkToken"].as_str().unwrap().to_string();
+        assert_ne!(new_token, old_token);
+        assert_eq!(second["regenerated"], true);
+
+        let (st, v) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/join-link"),
+            json!({ "link": old_token, "account": "b".repeat(64), "name": "旧" }),
+        );
+        assert_eq!(st, 403, "{v}");
+        assert_eq!(v["error"], "link_invalid");
+        let (st, v) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/join-link"),
+            json!({ "link": new_token, "account": "c".repeat(64), "name": "新" }),
+        );
+        assert_eq!(st, 200, "{v}");
+    }
+
+    #[test]
+    fn link_join_and_promotion_respect_seat_limits() {
+        let s = service();
+        let host = "a".repeat(64);
+        let (id, host_key) = create(&s, &host);
+        for i in 0..4u8 {
+            let acc = hex_encode(&[0x10 + i; 32]);
+            let env = fake_envelope(&id, 1, &host, &acc, i + 1);
+            let (st, v) = call(
+                &s,
+                "POST",
+                &format!("/space/rooms/{id}/invites"),
+                json!({ "hostKey": host_key, "account": acc, "role": "speaker", "name": "S", "envelopes": [env] }),
+            );
+            assert_eq!(st, 200, "{v}");
+        }
+        let (st, _) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/share-link"),
+            json!({
+                "hostKey": host_key,
+                "epoch": 1,
+                "envelope": fake_link_envelope(&id, 1, &host, 1),
+            }),
+        );
+        assert_eq!(st, 200);
+        let (_, roster) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/roster"),
+            json!({ "hostKey": host_key }),
+        );
+        let link_token = roster["link"]["linkToken"].as_str().unwrap().to_string();
+        let peer = "b".repeat(64);
+        let (st, joined) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/join-link"),
+            json!({ "link": link_token, "account": peer, "name": "ゲスト" }),
+        );
+        assert_eq!(st, 200, "{joined}");
+        let member_id = joined["memberId"].as_str().unwrap().to_string();
+        // 話者枠はホスト + 4 人で満杯なので、挙手しても承認できない。
+        let (st, v) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/role"),
+            json!({ "hostKey": host_key, "memberId": member_id, "role": "speaker" }),
+        );
+        assert_eq!(st, 409, "{v}");
+        assert_eq!(v["error"], "speaker_full");
+
+        // 30 人ぶんのリスナー招待が埋まると共有 URL からも参加できない。
+        let s2 = service();
+        let (id2, host_key2) = create(&s2, &host);
+        for i in 0..30u8 {
+            let mut raw = [0u8; 32];
+            raw[0] = 0x80;
+            raw[1] = i;
+            let acc = hex_encode(&raw);
+            let env = fake_envelope(&id2, 1, &host, &acc, i + 20);
+            let (st, v) = call(
+                &s2,
+                "POST",
+                &format!("/space/rooms/{id2}/invites"),
+                json!({ "hostKey": host_key2, "account": acc, "role": "listener", "name": "L", "envelopes": [env] }),
+            );
+            assert_eq!(st, 200, "{v}");
+        }
+        call(
+            &s2,
+            "POST",
+            &format!("/space/rooms/{id2}/share-link"),
+            json!({
+                "hostKey": host_key2,
+                "epoch": 1,
+                "envelope": fake_link_envelope(&id2, 1, &host, 1),
+            }),
+        );
+        let (_, roster2) = call(
+            &s2,
+            "POST",
+            &format!("/space/rooms/{id2}/roster"),
+            json!({ "hostKey": host_key2 }),
+        );
+        let link2 = roster2["link"]["linkToken"].as_str().unwrap().to_string();
+        let (st, v) = call(
+            &s2,
+            "POST",
+            &format!("/space/rooms/{id2}/join-link"),
+            json!({ "link": link2, "account": "f".repeat(64), "name": "満杯" }),
+        );
+        assert_eq!(st, 409, "{v}");
+        assert_eq!(v["error"], "listener_full");
+    }
+
+    #[test]
+    fn speak_request_promote_demote_and_step_down() {
+        let s = service();
+        let host = "a".repeat(64);
+        let (id, host_key) = create(&s, &host);
+        call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/share-link"),
+            json!({
+                "hostKey": host_key,
+                "epoch": 1,
+                "envelope": fake_link_envelope(&id, 1, &host, 1),
+            }),
+        );
+        let (_, roster) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/roster"),
+            json!({ "hostKey": host_key }),
+        );
+        let link_token = roster["link"]["linkToken"].as_str().unwrap().to_string();
+        let (st, joined) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/join-link"),
+            json!({ "link": link_token, "account": "b".repeat(64), "name": "ゲスト" }),
+        );
+        assert_eq!(st, 200, "{joined}");
+        let member_token = joined["memberToken"].as_str().unwrap().to_string();
+        let member_id = joined["memberId"].as_str().unwrap().to_string();
+
+        let (st, v) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/speak-request"),
+            json!({ "memberToken": member_token, "requested": true }),
+        );
+        assert_eq!(st, 200, "{v}");
+        assert_eq!(v["requested"], true);
+        let (_, state) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/state"),
+            json!({ "memberToken": member_token }),
+        );
+        assert_eq!(state["speakRequested"], true);
+        let (_, roster) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/roster"),
+            json!({ "hostKey": host_key }),
+        );
+        assert_eq!(roster["speakRequests"][0]["memberId"], member_id);
+
+        let (st, v) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/role"),
+            json!({ "hostKey": host_key, "memberId": member_id, "role": "speaker" }),
+        );
+        assert_eq!(st, 200, "{v}");
+        let (_, state) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/state"),
+            json!({ "memberToken": member_token }),
+        );
+        assert_eq!(state["role"], "speaker");
+        assert_eq!(state["speakRequested"], false);
+        let (st, refreshed) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/token"),
+            json!({ "memberToken": member_token }),
+        );
+        assert_eq!(st, 200, "{refreshed}");
+        assert_eq!(refreshed["role"], "speaker");
+        let jwt = decode_jwt_payload(refreshed["livekitToken"].as_str().unwrap());
+        assert_eq!(jwt["video"]["canPublish"], true);
+        assert_eq!(jwt["video"]["canPublishData"], true);
+        let (_, roster) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/roster"),
+            json!({ "hostKey": host_key }),
+        );
+        assert_eq!(roster["speakerSeatsUsed"], 2);
+        assert_eq!(roster["listenerSeatsUsed"], 0);
+
+        // スピーカー自身がリスナーに降りる。
+        let (st, v) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/step-down"),
+            json!({ "memberToken": member_token }),
+        );
+        assert_eq!(st, 200, "{v}");
+        let (_, state) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/state"),
+            json!({ "memberToken": member_token }),
+        );
+        assert_eq!(state["role"], "listener");
+        let (_, refreshed) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/token"),
+            json!({ "memberToken": member_token }),
+        );
+        let jwt = decode_jwt_payload(refreshed["livekitToken"].as_str().unwrap());
+        assert_eq!(jwt["video"]["canPublish"], false);
+
+        // ホストによる降格も同様。
+        call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/role"),
+            json!({ "hostKey": host_key, "memberId": member_id, "role": "speaker" }),
+        );
+        let (st, v) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/role"),
+            json!({ "hostKey": host_key, "memberId": member_id, "role": "listener" }),
+        );
+        assert_eq!(st, 200, "{v}");
+        let (_, state) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/state"),
+            json!({ "memberToken": member_token }),
+        );
+        assert_eq!(state["role"], "listener");
     }
 
     #[test]

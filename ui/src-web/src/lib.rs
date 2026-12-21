@@ -133,6 +133,8 @@ fn handler() -> tauri::Handler {
             engine::groups::decline_group_invite,
             engine::spaces::space_seal_room_key,
             engine::spaces::space_open_room_key,
+            engine::spaces::space_seal_room_key_for_link,
+            engine::spaces::space_open_room_key_for_link,
             engine::devices::list_devices,
             engine::devices::rename_device,
             engine::devices::revoke_device,

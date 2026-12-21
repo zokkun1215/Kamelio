@@ -11,8 +11,9 @@
 use super::*;
 use kamelio_core::keys::{device_id_of, DevicePublicKeys};
 use kamelio_core::space::{
-    b64u_decode, b64u_encode, key_wrap_context, open_room_key, seal_room_key, RoomKeyWrap,
-    KEY_WRAP_SIGN_LABEL,
+    b64u_decode, b64u_encode, key_wrap_context, link_key_context, open_room_key,
+    open_room_key_for_link, seal_room_key, seal_room_key_for_link, LinkKeyWrap, RoomKeyWrap,
+    KEY_WRAP_SIGN_LABEL, LINK_WRAP_ALG,
 };
 use serde_json::{json, Value};
 use zeroize::{Zeroize, Zeroizing};
@@ -438,9 +439,189 @@ pub fn space_open_room_key(
     Ok(key_hex)
 }
 
+fn valid_link_secret_hex(hex: &str) -> bool {
+    hex.len() == 64 && hex.bytes().all(|c| c.is_ascii_hexdigit())
+}
+
+fn parse_link_secret(mut text: String) -> Result<Zeroizing<[u8; 32]>, String> {
+    let result = (|| {
+        if !valid_link_secret_hex(&text) {
+            return Err("共有リンクの鍵の形式が不正です".to_string());
+        }
+        let bytes = hex_decode(&text).ok_or_else(|| "共有リンクの鍵の形式が不正です".to_string())?;
+        if bytes.len() != 32 {
+            return Err("共有リンクの鍵の形式が不正です".into());
+        }
+        let mut out = Zeroizing::new([0u8; 32]);
+        out.copy_from_slice(&bytes);
+        Ok(out)
+    })();
+    text.zeroize();
+    result
+}
+
+fn link_envelope_json(
+    room: &str,
+    epoch: u64,
+    sender_hex: &str,
+    link_secret: &[u8; 32],
+    room_key: &[u8; 32],
+) -> Result<Value, String> {
+    let sender = hex_to_account(sender_hex).ok_or_else(|| "ホストのアカウント ID が不正です".to_string())?;
+    let context = link_key_context(room, epoch, &sender);
+    let wrap = seal_room_key_for_link(link_secret, &context, room_key)
+        .map_err(|_| "共有リンク用の鍵ラップを作成できませんでした".to_string())?;
+    Ok(json!({
+        "v": 1,
+        "alg": LINK_WRAP_ALG,
+        "room": room,
+        "epoch": epoch,
+        "sender": sender_hex,
+        "nonce": b64u_encode(&wrap.nonce),
+        "ct": b64u_encode(&wrap.ciphertext),
+    }))
+}
+
+fn open_link_envelope_json(
+    room: &str,
+    epoch: u64,
+    host_account_hex: &str,
+    link_secret: &[u8; 32],
+    envelope: &Value,
+) -> Result<[u8; 32], String> {
+    let obj = envelope
+        .as_object()
+        .ok_or_else(|| "共有リンク用の鍵ラップの形式が不正です".to_string())?;
+    if obj.get("v").and_then(Value::as_u64) != Some(1)
+        || obj.get("alg").and_then(Value::as_str) != Some(LINK_WRAP_ALG)
+        || obj.get("room").and_then(Value::as_str) != Some(room)
+        || obj.get("epoch").and_then(Value::as_u64) != Some(epoch)
+        || obj.get("sender").and_then(Value::as_str) != Some(host_account_hex)
+    {
+        return Err("共有リンク用の鍵ラップがこのルーム・世代と一致しません".into());
+    }
+    let nonce = obj
+        .get("nonce")
+        .and_then(Value::as_str)
+        .and_then(b64u_decode)
+        .filter(|b| b.len() == 12)
+        .ok_or_else(|| "共有リンク用の鍵ラップの形式が不正です".to_string())?;
+    let ct = obj
+        .get("ct")
+        .and_then(Value::as_str)
+        .and_then(b64u_decode)
+        .filter(|b| b.len() == 48)
+        .ok_or_else(|| "共有リンク用の鍵ラップの形式が不正です".to_string())?;
+    let sender = hex_to_account(host_account_hex).ok_or_else(|| "ホストのアカウント ID が不正です".to_string())?;
+    let mut wrap_nonce = [0u8; 12];
+    wrap_nonce.copy_from_slice(&nonce);
+    let wrap = LinkKeyWrap {
+        nonce: wrap_nonce,
+        ciphertext: ct,
+    };
+    let context = link_key_context(room, epoch, &sender);
+    let key = open_room_key_for_link(link_secret, &context, &wrap)
+        .map_err(|_| "共有リンク用のルーム鍵を復号できませんでした".to_string())?;
+    Ok(*key)
+}
+
+/// ルーム鍵を共有 URL 用のリンク秘密で包み、ノードへ預けるラップ文を返す。
+///
+/// 呼び出し側は結果を `POST /space/rooms/:id/share-link` または `/rotate` の
+/// `linkEnvelope` に載せる。リンク秘密そのものはノードへ送らない。
+#[tauri::command(async)]
+pub fn space_seal_room_key_for_link(
+    room_id: String,
+    epoch: u64,
+    mut key_hex: String,
+    mut link_secret_hex: String,
+    state: tauri::State<AppState>,
+) -> Result<String, String> {
+    let secret = parse_link_secret(link_secret_hex.clone());
+    link_secret_hex.zeroize();
+    let result = (|| {
+        if !valid_room_id(&room_id) {
+            return Err("スペース ID が不正です".into());
+        }
+        if epoch == 0 {
+            return Err("世代が不正です".into());
+        }
+        let secret = secret?;
+        let key_bytes = Zeroizing::new(hex_decode(&key_hex).ok_or("ルーム鍵の形式が不正です")?);
+        if key_bytes.len() != 32 {
+            return Err("ルーム鍵の形式が不正です".into());
+        }
+        let mut room_key = Zeroizing::new([0u8; 32]);
+        room_key.copy_from_slice(&key_bytes);
+        let sender_hex = with_client(&state, |c| Ok(hex_encode(&c.account().account_id())))?;
+        let env = link_envelope_json(&room_id, epoch, &sender_hex, &secret, &room_key)?;
+        serde_json::to_string(&env).map_err(|_| "共有リンク用の鍵ラップを書き出せません".to_string())
+    })();
+    key_hex.zeroize();
+    result
+}
+
+/// 共有 URL のリンク秘密で包まれたラップ文を検証して開き、ルーム鍵を 16 進で返す。
+/// リンク秘密は URL のフラグメントから受け取り、ノードへは送らない。
+#[tauri::command(async)]
+pub fn space_open_room_key_for_link(
+    room_id: String,
+    epoch: u64,
+    host_account_hex: String,
+    mut link_secret_hex: String,
+    envelope_json: String,
+) -> Result<String, String> {
+    let secret = parse_link_secret(link_secret_hex.clone());
+    link_secret_hex.zeroize();
+    (|| {
+        if !valid_room_id(&room_id) {
+            return Err("スペース ID が不正です".into());
+        }
+        if epoch == 0 || !valid_account_hex(&host_account_hex) {
+            return Err("共有リンク用の鍵ラップの指定が不正です".into());
+        }
+        const MAX_LINK_ENVELOPE_BYTES: usize = 4096;
+        if envelope_json.len() > MAX_LINK_ENVELOPE_BYTES {
+            return Err("共有リンク用の鍵ラップが大きすぎます".into());
+        }
+        let secret = secret?;
+        let host_account_hex = host_account_hex.to_ascii_lowercase();
+        let value: Value = serde_json::from_str(&envelope_json)
+            .map_err(|_| "共有リンク用の鍵ラップを解釈できません".to_string())?;
+        let key = Zeroizing::new(open_link_envelope_json(
+            &room_id,
+            epoch,
+            &host_account_hex,
+            &secret,
+            &value,
+        )?);
+        Ok(hex_encode(&*key))
+    })()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn link_envelope_roundtrip_and_binding() {
+        let host = hex_encode(&[0xaa; 32]);
+        let secret = [0x33; 32];
+        let key = [0x44; 32];
+        let env = link_envelope_json("room-link-1", 1, &host, &secret, &key).unwrap();
+        assert_eq!(env["alg"], LINK_WRAP_ALG);
+        assert_eq!(open_link_envelope_json("room-link-1", 1, &host, &secret, &env).unwrap(), key);
+        assert!(open_link_envelope_json("room-link-2", 1, &host, &secret, &env).is_err());
+        assert!(open_link_envelope_json("room-link-1", 2, &host, &secret, &env).is_err());
+        assert!(open_link_envelope_json("room-link-1", 1, &host, &[0x55; 32], &env).is_err());
+        let mut tampered = env.clone();
+        let ct = tampered["ct"].as_str().unwrap().to_string();
+        let mut bytes = b64u_decode(&ct).unwrap();
+        bytes[0] ^= 0x01;
+        tampered["ct"] = Value::String(b64u_encode(&bytes));
+        assert!(open_link_envelope_json("room-link-1", 1, &host, &secret, &tampered).is_err());
+    }
+
 
     #[test]
     fn wrap_canonical_is_unambiguous() {

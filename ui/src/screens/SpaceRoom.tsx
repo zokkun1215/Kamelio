@@ -6,32 +6,52 @@ import { Icon } from "../components/Icon";
 import { Avatar } from "../components/Avatar";
 import { useViewportWidth } from "../components/AppLayout";
 import { useUiStore } from "../store";
-import { getAccountId, listContacts, type ContactInfo } from "../backend";
-import { friendlyError, reportQuiet } from "../format";
+import { getAccountId, getMyProfile, listContacts, type ContactInfo } from "../backend";
+import { friendlyError, messageTime, reportQuiet } from "../format";
+import { countGraphemes } from "../graphemes";
+import {
+  SPACE_CHAT_HISTORY_LIMIT,
+  SPACE_CHAT_MAX_GRAPHEMES,
+  SPACE_REACTIONS,
+  type SpaceChatMessage,
+  type SpaceReactionEvent,
+} from "../spaceChat";
 import {
   SpaceApiError,
   createSpaceInvite,
+  createSpaceShareLink,
+  declineSpaceSpeakRequest,
   e2eeBrowserSupported,
   endSpace,
   forgetHostedSpace,
   generateRoomKeyHex,
   getSpaceConfig,
+  getSpaceMemberToken,
   getSpaceRoom,
   getSpaceRoster,
   getSpaceState,
   isSpaceRuntime,
   joinSpaceAsHost,
   joinSpaceWithInvite,
+  joinSpaceWithLink,
   openRoomKey,
+  openRoomKeyForLink,
   readHostedSpaces,
   rotateSpaceKey,
   sealRoomKeyForAccount,
+  sealRoomKeyForLink,
+  setSpaceSpeakRequest,
   shortAccount,
   spaceInviteLink,
+  spaceJoinLink,
+  stepDownFromSpeaker,
   updateHostedSpaceKey,
+  updateHostedSpaceLink,
+  updateSpaceMemberRole,
   type HostedSpaceRecord,
   type SpaceJoinResponse,
   type SpaceKeyEnvelope,
+  type SpaceLinkEnvelope,
   type SpaceRole,
   type SpaceRoomView,
   type SpaceRosterResponse,
@@ -101,14 +121,29 @@ async function rotateRoomKeyHostSide(opts: {
   );
   const envelopes = await sealForAccounts(roomId, newEpoch, keyHex, remaining);
   const selfEnvelopes = await sealRoomKeyForAccount(roomId, newEpoch, keyHex, hostAccount);
+  // 共有 URL が発行済みなら、残るリンク参加者・今後の参加者のため新しい世代で包み直す。
+  const hosted = readHostedSpaces().find(
+    (r) => r.roomId === roomId && r.hostAccount === hostAccount,
+  );
+  const sharedLinkSecret =
+    hosted?.linkToken && hosted.linkSecret && /^[0-9a-f]{64}$/.test(hosted.linkSecret)
+      ? hosted.linkSecret
+      : null;
+  const linkEnvelope: SpaceLinkEnvelope | undefined = sharedLinkSecret
+    ? await sealRoomKeyForLink(roomId, newEpoch, keyHex, sharedLinkSecret)
+    : undefined;
   await rotateSpaceKey(roomId, {
     hostKey,
     epoch: newEpoch,
     kickAccount: opts.kickAccount,
     kickMemberId: opts.kickMemberId,
     envelopes,
+    ...(linkEnvelope ? { linkEnvelope } : {}),
   });
   updateHostedSpaceKey(roomId, newEpoch, selfEnvelopes);
+  if (hosted?.linkToken && sharedLinkSecret) {
+    updateHostedSpaceLink(roomId, hosted.linkToken, sharedLinkSecret, newEpoch);
+  }
   return { epoch: newEpoch, keyHex };
 }
 
@@ -117,6 +152,8 @@ export function SpaceRoomScreen() {
   const roomId = params.id ?? "";
   const [searchParams] = useSearchParams();
   const inviteToken = searchParams.get("invite") ?? "";
+  const linkTokenParam = searchParams.get("link") ?? "";
+  const linkSecretParam = (searchParams.get("k") ?? "").toLowerCase();
   const navigate = useNavigate();
   const showToast = useUiStore((s) => s.showToast);
   const mobile = useViewportWidth() < 688;
@@ -153,14 +190,59 @@ export function SpaceRoomScreen() {
     role: string;
   } | null>(null);
   const [actionBusy, setActionBusy] = React.useState<string | null>(null);
+  const [shareLink, setShareLink] = React.useState("");
+  const [shareLinkBusy, setShareLinkBusy] = React.useState(false);
+  const [speakRequested, setSpeakRequested] = React.useState(false);
+  const [speakBusy, setSpeakBusy] = React.useState(false);
+  const [roleSwitching, setRoleSwitching] = React.useState(false);
+  const [chatMessages, setChatMessages] = React.useState<SpaceChatMessage[]>([]);
+  const [chatDraft, setChatDraft] = React.useState("");
+  const [chatSending, setChatSending] = React.useState(false);
+  const [chatError, setChatError] = React.useState("");
+  const [reactions, setReactions] = React.useState<
+    Array<SpaceReactionEvent & { key: string; expiresAt: number }>
+  >([]);
 
   const sessionRef = React.useRef<SpaceAudioSession | null>(null);
   const epochRef = React.useRef(0);
   const keyRef = React.useRef("");
   const hostAccountRef = React.useRef("");
   const lastKeyNudgeRef = React.useRef(0);
+  const roleRef = React.useRef<SpaceRole>("listener");
+  const viaLinkRef = React.useRef(false);
+  const linkSecretRef = React.useRef("");
+  const wsUrlRef = React.useRef("");
+  const chatListRef = React.useRef<HTMLDivElement | null>(null);
 
-  // 入室(招待リンク / ホスト再入室 / 招待なしの案内)。依存はルートと招待だけ。
+  const pushReaction = React.useCallback((reaction: SpaceReactionEvent) => {
+    const key = `${reaction.from}:${reaction.id}:${reaction.at}`;
+    setReactions((prev) => [
+      ...prev.slice(-15),
+      { ...reaction, key, expiresAt: Date.now() + 3600 },
+    ]);
+  }, []);
+
+  // リアクションは数秒で自動的に消す。
+  React.useEffect(() => {
+    if (reactions.length === 0) return;
+    const timers = reactions.map((r) =>
+      window.setTimeout(
+        () => setReactions((prev) => prev.filter((x) => x.key !== r.key)),
+        Math.max(0, r.expiresAt - Date.now()),
+      ),
+    );
+    return () => {
+      for (const t of timers) window.clearTimeout(t);
+    };
+  }, [reactions]);
+
+  // チャットの新着で一番下へスクロールする。
+  React.useEffect(() => {
+    const el = chatListRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [chatMessages]);
+
+  // 入室(招待リンク / 共有URL / ホスト再入室 / 招待なしの案内)。
   React.useEffect(() => {
     let alive = true;
     let session: SpaceAudioSession | null = null;
@@ -179,6 +261,19 @@ export function SpaceRoomScreen() {
     setHostKey(null);
     setMemberToken("");
     setRole("listener");
+    setShareLink("");
+    setShareLinkBusy(false);
+    setSpeakRequested(false);
+    setRoleSwitching(false);
+    setChatMessages([]);
+    setChatDraft("");
+    setChatSending(false);
+    setChatError("");
+    setReactions([]);
+    roleRef.current = "listener";
+    viaLinkRef.current = false;
+    linkSecretRef.current = "";
+    wsUrlRef.current = "";
     lastKeyNudgeRef.current = 0;
     sessionRef.current = null;
 
@@ -213,6 +308,7 @@ export function SpaceRoomScreen() {
       let join: SpaceJoinResponse;
       let keyHex: string;
       let joinedAsHost = false;
+      let joinedViaLink = false;
 
       if (inviteToken) {
         join = await joinSpaceWithInvite(roomId, inviteToken, account);
@@ -226,46 +322,73 @@ export function SpaceRoomScreen() {
         let hosted: HostedSpaceRecord | undefined = readHostedSpaces().find(
           (r) => r.roomId === roomId && r.hostAccount === account,
         );
-        if (!hosted) {
+        if (hosted) {
+          join = await joinSpaceAsHost(roomId, hosted.hostKey);
+          if (!alive) return;
+          joinedAsHost = true;
+          let opened: string | null = null;
+          if (hosted.epoch === join.epoch && hosted.selfEnvelopes.length > 0) {
+            try {
+              opened = await openRoomKey(roomId, join.epoch, account, hosted.selfEnvelopes);
+            } catch (e) {
+              reportQuiet("space open own key", e, "debug");
+            }
+          }
+          if (opened) {
+            keyHex = opened;
+          } else {
+            // 鍵を復元できない(別タブで世代が進んだ等)ときは、残る全員へ
+            // 新しい鍵を配り直して現在の世代としてやり直す。
+            if (!alive) return;
+            const freshRoster = await getSpaceRoster(roomId, hosted.hostKey);
+            if (!alive) return;
+            const rotated = await rotateRoomKeyHostSide({
+              roomId,
+              hostKey: hosted.hostKey,
+              hostAccount: account,
+              roster: freshRoster,
+            });
+            if (!alive) return;
+            keyHex = rotated.keyHex;
+            join = {
+              ...join,
+              epoch: rotated.epoch,
+              room: { ...join.room, epoch: rotated.epoch },
+            };
+            hosted = { ...hosted, epoch: rotated.epoch };
+          }
+        } else if (linkTokenParam) {
+          if (!/^[0-9a-f]{64}$/.test(linkSecretParam)) {
+            throw new Error("参加URLが不完全です。共有されたURLをそのまま開いてください");
+          }
+          const profile = await getMyProfile().catch(() => null);
+          if (!alive) return;
+          const guestName = ((profile?.name || "").trim() || `ゲスト ${shortAccount(account)}`).slice(0, 40);
+          join = await joinSpaceWithLink(roomId, {
+            link: linkTokenParam,
+            account,
+            name: guestName,
+          });
+          if (!alive) return;
+          if (!join.linkEnvelope) {
+            throw new Error("共有URLのルーム鍵が届いていません。ホストに新しいURLを確認してください");
+          }
+          keyHex = await openRoomKeyForLink(
+            roomId,
+            join.epoch,
+            join.hostAccount,
+            linkSecretParam,
+            join.linkEnvelope,
+          );
+          if (!alive) return;
+          linkSecretRef.current = linkSecretParam;
+          joinedViaLink = true;
+        } else {
           const pub = await getSpaceRoom(roomId);
           if (!alive) return;
           setRoom(pub.room);
           setPhase("prejoin");
           return;
-        }
-        join = await joinSpaceAsHost(roomId, hosted.hostKey);
-        if (!alive) return;
-        joinedAsHost = true;
-        let opened: string | null = null;
-        if (hosted.epoch === join.epoch && hosted.selfEnvelopes.length > 0) {
-          try {
-            opened = await openRoomKey(roomId, join.epoch, account, hosted.selfEnvelopes);
-          } catch (e) {
-            reportQuiet("space open own key", e, "debug");
-          }
-        }
-        if (opened) {
-          keyHex = opened;
-        } else {
-          // 鍵を復元できない(別タブで世代が進んだ等)ときは、残る全員へ
-          // 新しい鍵を配り直して現在の世代としてやり直す。
-          if (!alive) return;
-          const freshRoster = await getSpaceRoster(roomId, hosted.hostKey);
-          if (!alive) return;
-          const rotated = await rotateRoomKeyHostSide({
-            roomId,
-            hostKey: hosted.hostKey,
-            hostAccount: account,
-            roster: freshRoster,
-          });
-          if (!alive) return;
-          keyHex = rotated.keyHex;
-          join = {
-            ...join,
-            epoch: rotated.epoch,
-            room: { ...join.room, epoch: rotated.epoch },
-          };
-          hosted = { ...hosted, epoch: rotated.epoch };
         }
       }
       if (!alive) return;
@@ -275,9 +398,16 @@ export function SpaceRoomScreen() {
         : null;
 
       setRoom(join.room);
+      roleRef.current = join.role;
+      viaLinkRef.current = joinedViaLink || join.viaLink === true;
+      wsUrlRef.current = join.wsUrl;
       setRole(join.role);
       setDisplayName(join.name);
       setEpoch(join.epoch);
+      setSpeakRequested(join.speakRequested === true);
+      if (viaLinkRef.current && linkTokenParam && linkSecretRef.current) {
+        setShareLink(spaceJoinLink(roomId, linkTokenParam, linkSecretRef.current));
+      }
       epochRef.current = join.epoch;
       keyRef.current = keyHex;
       hostAccountRef.current = join.hostAccount;
@@ -286,6 +416,7 @@ export function SpaceRoomScreen() {
       setPhase("joining");
 
       session = new SpaceAudioSession({
+        roomId,
         role: join.role,
         identity: join.identity,
         name: join.name,
@@ -313,6 +444,20 @@ export function SpaceRoomScreen() {
               lastKeyNudgeRef.current = t;
               setKeyNudge((n) => n + 1);
             }
+          },
+          onChat: (message) => {
+            if (!alive) return;
+            setChatMessages((prev) => {
+              const key = `${message.from}:${message.id}`;
+              if (prev.some((m) => `${m.from}:${m.id}` === key)) return prev;
+              return [...prev, message].slice(-SPACE_CHAT_HISTORY_LIMIT);
+            });
+          },
+          onReaction: (reaction) => {
+            if (alive) pushReaction(reaction);
+          },
+          onHostMuted: () => {
+            if (alive) showToast("ホストによりマイクがミュートされました");
           },
         },
       });
@@ -356,11 +501,12 @@ export function SpaceRoomScreen() {
       alive = false;
       keyRef.current = "";
       epochRef.current = 0;
+      linkSecretRef.current = "";
       const s = sessionRef.current;
       sessionRef.current = null;
       if (s) void s.disconnect();
     };
-  }, [roomId, inviteToken]);
+  }, [roomId, inviteToken, linkTokenParam, linkSecretParam, pushReaction, showToast]);
 
   const refreshRoster = React.useCallback(async () => {
     if (!hostKey) return;
@@ -383,6 +529,8 @@ export function SpaceRoomScreen() {
       if (!alive) return;
       keyRef.current = "";
       epochRef.current = 0;
+      linkSecretRef.current = "";
+      setSpeakRequested(false);
       const s = sessionRef.current;
       sessionRef.current = null;
       if (s) void s.disconnect();
@@ -414,32 +562,95 @@ export function SpaceRoomScreen() {
             finish("スペースが終了しました");
             return;
           }
-          if (st.epoch > epochRef.current) {
-            const envs = st.envelopes ?? [];
-            if (envs.length === 0) {
-              setEncryptionError("新しいルーム鍵がまだ届いていません。ホストの操作を待っています…");
-            } else {
-              try {
-                const nextKey = await openRoomKey(
-                  roomId,
-                  st.epoch,
-                  hostAccountRef.current,
-                  envs,
-                );
-                if (!alive) return;
-                if (sessionRef.current) await sessionRef.current.updateKey(nextKey);
-                if (!alive) return;
-                keyRef.current = nextKey;
-                epochRef.current = st.epoch;
-                setEpoch(st.epoch);
-                setEncryptionError("");
-                setKeyNudge(0);
-              } catch (e) {
-                reportQuiet("space update key", e, "warn");
+          if (typeof st.speakRequested === "boolean") {
+            setSpeakRequested(st.speakRequested);
+          }
+          // 挙手の承認・却下やホスト操作で役割が変わったら、新しいトークンで接続し直す。
+          if (st.role && st.role !== roleRef.current) {
+            const nextRole = st.role;
+            setRoleSwitching(true);
+            try {
+              const refreshed = await getSpaceMemberToken(roomId, memberToken);
+              if (!alive) return;
+              const s = sessionRef.current;
+              if (!s) return;
+              await s.reconnectWithToken(
+                refreshed.wsUrl || wsUrlRef.current,
+                refreshed.livekitToken,
+                nextRole,
+              );
+              if (!alive) return;
+              roleRef.current = nextRole;
+              setRole(nextRole);
+              setSpeakRequested(false);
+              setEncryptionError("");
+              showToast(
+                nextRole === "speaker"
+                  ? "スピーカーに承認されました。「ミュート解除して発言」から話せます"
+                  : "リスナーに戻りました",
+              );
+            } catch (e) {
+              reportQuiet("space role switch", e, "warn");
+              if (alive) {
                 setEncryptionError(
-                  "新しいルーム鍵を確認できませんでした。ホストに再招待を依頼してください。",
+                  `役割の切り替えに失敗しました。少し待って自動で再試行します: ${friendlyError(e)}`,
                 );
               }
+            } finally {
+              if (alive) setRoleSwitching(false);
+            }
+            if (!alive) return;
+          }
+          if (st.epoch > epochRef.current) {
+            let nextKey: string | null = null;
+            if (viaLinkRef.current) {
+              if (!st.linkEnvelope) {
+                setEncryptionError("新しいルーム鍵がまだ届いていません。ホストの操作を待っています…");
+              } else {
+                try {
+                  nextKey = await openRoomKeyForLink(
+                    roomId,
+                    st.epoch,
+                    hostAccountRef.current,
+                    linkSecretRef.current,
+                    st.linkEnvelope,
+                  );
+                } catch (e) {
+                  reportQuiet("space update link key", e, "warn");
+                  setEncryptionError(
+                    "新しいルーム鍵を確認できませんでした。共有URLを開き直すか、ホストに再確認してください。",
+                  );
+                }
+              }
+            } else {
+              const envs = st.envelopes ?? [];
+              if (envs.length === 0) {
+                setEncryptionError("新しいルーム鍵がまだ届いていません。ホストの操作を待っています…");
+              } else {
+                try {
+                  nextKey = await openRoomKey(
+                    roomId,
+                    st.epoch,
+                    hostAccountRef.current,
+                    envs,
+                  );
+                } catch (e) {
+                  reportQuiet("space update key", e, "warn");
+                  setEncryptionError(
+                    "新しいルーム鍵を確認できませんでした。ホストに再招待を依頼してください。",
+                  );
+                }
+              }
+            }
+            if (nextKey) {
+              if (!alive) return;
+              if (sessionRef.current) await sessionRef.current.updateKey(nextKey);
+              if (!alive) return;
+              keyRef.current = nextKey;
+              epochRef.current = st.epoch;
+              setEpoch(st.epoch);
+              setEncryptionError("");
+              setKeyNudge(0);
             }
           }
         }
@@ -464,7 +675,7 @@ export function SpaceRoomScreen() {
       if (alive) {
         // keyNudge はエフェクト再始動直後の初回だけ即時確認に使う。
         // 失敗時に短い間隔で連打しないよう、ここからは通常の間隔に戻す。
-        timer = window.setTimeout(() => void tick(), role === "host" ? 4000 : 1500);
+        timer = window.setTimeout(() => void tick(), role === "host" ? 2000 : 1500);
       }
     };
 
@@ -473,7 +684,7 @@ export function SpaceRoomScreen() {
       alive = false;
       if (timer !== undefined) window.clearTimeout(timer);
     };
-  }, [phase, roomId, memberToken, role, hostKey, keyNudge]);
+  }, [phase, roomId, memberToken, role, hostKey, keyNudge, showToast]);
 
   // ホストの招待候補(連絡先)。
   React.useEffect(() => {
@@ -489,11 +700,79 @@ export function SpaceRoomScreen() {
     };
   }, [phase, role]);
 
+  const issueShareLink = React.useCallback(
+    async (reissue: boolean): Promise<string | null> => {
+      if (!hostKey) return null;
+      const keyHex = keyRef.current;
+      const epochNow = epochRef.current;
+      const hostAcc = hostAccountRef.current;
+      if (!keyHex || !hostAcc) return null;
+      const hosted = readHostedSpaces().find(
+        (r) => r.roomId === roomId && r.hostAccount === hostAcc,
+      );
+      const secret =
+        !reissue && hosted?.linkSecret && /^[0-9a-f]{64}$/.test(hosted.linkSecret)
+          ? hosted.linkSecret
+          : generateRoomKeyHex();
+      const envelope = await sealRoomKeyForLink(roomId, epochNow, keyHex, secret);
+      const res = await createSpaceShareLink(roomId, {
+        hostKey,
+        epoch: epochNow,
+        envelope,
+        newToken: reissue,
+      });
+      if (epochRef.current !== epochNow) return null;
+      updateHostedSpaceLink(roomId, res.linkToken, secret, res.epoch);
+      return spaceJoinLink(roomId, res.linkToken, secret);
+    },
+    [roomId, hostKey],
+  );
+
+  // ホストは入室後すぐ共有 URL(リスナー参加用)を用意する。世代が変わったら包み直す。
+  React.useEffect(() => {
+    if (phase !== "in-room" || role !== "host" || !hostKey) return;
+    let alive = true;
+    const hosted = readHostedSpaces().find(
+      (r) => r.roomId === roomId && r.hostAccount === hostAccountRef.current,
+    );
+    if (
+      hosted?.linkToken &&
+      hosted.linkSecret &&
+      /^[0-9a-f]{64}$/.test(hosted.linkSecret) &&
+      hosted.linkEpoch === epochRef.current
+    ) {
+      setShareLink(spaceJoinLink(roomId, hosted.linkToken, hosted.linkSecret));
+      setShareLinkBusy(false);
+      return;
+    }
+    setShareLinkBusy(true);
+    issueShareLink(false)
+      .then((link) => {
+        if (alive) setShareLink(link ?? "");
+      })
+      .catch((e) => {
+        if (alive) reportQuiet("space share link", e, "warn");
+      })
+      .finally(() => {
+        if (alive) setShareLinkBusy(false);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [phase, role, hostKey, roomId, epoch, issueShareLink]);
+
   const isHost = role === "host";
   const isSpeaker = role === "host" || role === "speaker";
   const local = participants.find((p) => p.isLocal);
   const speakers = participants.filter((p) => p.role === "host" || p.role === "speaker");
   const listeners = participants.filter((p) => p.role === "listener");
+  const localIdentity = local?.identity ?? "";
+  const draftLen = countGraphemes(chatDraft.trim());
+  const chatOverLimit = draftLen > SPACE_CHAT_MAX_GRAPHEMES;
+  const canChat = phase === "in-room" && connection === "connected" && e2eeEnabled;
+  const speakRequests = roster?.speakRequests ?? [];
+  const requestedIdentities = new Set(speakRequests.map((r) => r.identity));
+  const canReaction = canChat && !roleSwitching;
 
   const pickContact = (value: string) => {
     setContactPick(value);
@@ -601,6 +880,7 @@ export function SpaceRoomScreen() {
       forgetHostedSpace(roomId);
       keyRef.current = "";
       epochRef.current = 0;
+      linkSecretRef.current = "";
       const s = sessionRef.current;
       sessionRef.current = null;
       if (s) await s.disconnect();
@@ -617,6 +897,7 @@ export function SpaceRoomScreen() {
   const leaveRoom = () => {
     keyRef.current = "";
     epochRef.current = 0;
+    linkSecretRef.current = "";
     const s = sessionRef.current;
     sessionRef.current = null;
     if (s) void s.disconnect();
@@ -655,6 +936,195 @@ export function SpaceRoomScreen() {
     showToast(copied ? "招待リンクをコピーしました" : "コピーできませんでした。リンクを長押ししてコピーしてください");
   };
 
+  const copyShareLink = async () => {
+    if (!shareLink) return;
+    const copied = await copyText(shareLink);
+    showToast(copied ? "参加URLをコピーしました" : "コピーできませんでした。URLを長押ししてコピーしてください");
+  };
+
+  const ensureShareLinkNow = async () => {
+    if (shareLinkBusy || !isHost) return;
+    setShareLinkBusy(true);
+    try {
+      const link = await issueShareLink(false);
+      if (!link) throw new Error("共有URLを発行できませんでした");
+      setShareLink(link);
+      const copied = await copyText(link);
+      showToast(copied ? "参加URLを発行してコピーしました" : "参加URLを発行しました");
+    } catch (e) {
+      showToast(friendlyError(e, "参加URLを発行できませんでした"));
+    } finally {
+      setShareLinkBusy(false);
+    }
+  };
+
+  const reissueShareLink = async () => {
+    if (!hostKey || shareLinkBusy) return;
+    const ok = window.confirm(
+      "参加URLを作り直しますか?\nこれまでに共有したURLは使えなくなります(接続中の参加者はそのままです)。",
+    );
+    if (!ok) return;
+    setShareLinkBusy(true);
+    try {
+      const link = await issueShareLink(true);
+      if (!link) throw new Error("共有URLを発行できませんでした");
+      setShareLink(link);
+      const copied = await copyText(link);
+      showToast(copied ? "新しい参加URLを発行してコピーしました" : "新しい参加URLを発行しました");
+    } catch (e) {
+      showToast(friendlyError(e, "参加URLを作り直せませんでした"));
+    } finally {
+      setShareLinkBusy(false);
+    }
+  };
+
+  const toggleSpeakRequest = async () => {
+    if (!memberToken || speakBusy) return;
+    const next = !speakRequested;
+    setSpeakBusy(true);
+    try {
+      const res = await setSpaceSpeakRequest(roomId, memberToken, next);
+      setSpeakRequested(res.requested);
+      showToast(
+        res.requested
+          ? "挙手しました。ホストの承認を待っています"
+          : "挙手を取り下げました",
+      );
+    } catch (e) {
+      showToast(friendlyError(e, "挙手を送れませんでした"));
+    } finally {
+      setSpeakBusy(false);
+    }
+  };
+
+  const stepDownAsSpeaker = async () => {
+    if (!memberToken || roleSwitching) return;
+    const ok = window.confirm("リスナーに戻りますか?\nマイクはオフになり、以後は発言できなくなります。");
+    if (!ok) return;
+    setRoleSwitching(true);
+    try {
+      const res = await stepDownFromSpeaker(roomId, memberToken);
+      if (res.role !== "listener") throw new Error("リスナーに戻れませんでした");
+      const refreshed = await getSpaceMemberToken(roomId, memberToken);
+      const s = sessionRef.current;
+      if (s) {
+        await s.reconnectWithToken(
+          refreshed.wsUrl || wsUrlRef.current,
+          refreshed.livekitToken,
+          "listener",
+        );
+      }
+      roleRef.current = "listener";
+      setRole("listener");
+      setSpeakRequested(false);
+      showToast("リスナーに戻りました");
+    } catch (e) {
+      showToast(friendlyError(e, "リスナーに戻れませんでした"));
+    } finally {
+      setRoleSwitching(false);
+    }
+  };
+
+  const changeMemberRole = async (
+    memberId: string,
+    name: string,
+    nextRole: "speaker" | "listener",
+  ) => {
+    if (!hostKey || actionBusy) return;
+    setActionBusy(`role:${memberId}:${nextRole}`);
+    try {
+      await updateSpaceMemberRole(roomId, { hostKey, memberId, role: nextRole });
+      await refreshRoster();
+      showToast(
+        nextRole === "speaker"
+          ? `${name} さんをスピーカーに承認しました`
+          : `${name} さんをリスナーに戻しました`,
+      );
+    } catch (e) {
+      showToast(friendlyError(e, "役割を変更できませんでした"));
+    } finally {
+      setActionBusy(null);
+    }
+  };
+
+  const declineSpeak = async (memberId: string, name: string) => {
+    if (!hostKey || actionBusy) return;
+    setActionBusy(`decline:${memberId}`);
+    try {
+      await declineSpaceSpeakRequest(roomId, { hostKey, memberId });
+      await refreshRoster();
+      showToast(`${name} さんの挙手を却下しました`);
+    } catch (e) {
+      showToast(friendlyError(e, "挙手を却下できませんでした"));
+    } finally {
+      setActionBusy(null);
+    }
+  };
+
+  const muteSpeaker = async (identity: string) => {
+    const session = sessionRef.current;
+    if (!session || actionBusy) return;
+    setActionBusy(`mute:${identity}`);
+    try {
+      await session.muteSpeakerByHost(identity);
+      showToast("ミュート指示を送りました");
+    } catch (e) {
+      showToast(friendlyError(e, "ミュート指示を送れませんでした"));
+    } finally {
+      setActionBusy(null);
+    }
+  };
+
+  const muteAllSpeakers = async () => {
+    const session = sessionRef.current;
+    if (!session || actionBusy) return;
+    const targets = speakers.filter((p) => !p.isLocal && p.micEnabled);
+    if (targets.length === 0) {
+      showToast("ミュートするスピーカーはいません");
+      return;
+    }
+    setActionBusy("mute:all");
+    try {
+      for (const t of targets) {
+        await session.muteSpeakerByHost(t.identity);
+      }
+      showToast(`${targets.length} 人へミュート指示を送りました`);
+    } catch (e) {
+      showToast(friendlyError(e, "ミュート指示を送れませんでした"));
+    } finally {
+      setActionBusy(null);
+    }
+  };
+
+  const sendChat = async () => {
+    if (chatSending) return;
+    const session = sessionRef.current;
+    if (!session) {
+      setChatError("接続していません");
+      return;
+    }
+    setChatSending(true);
+    setChatError("");
+    try {
+      await session.sendChat(chatDraft);
+      setChatDraft("");
+    } catch (e) {
+      setChatError(friendlyError(e, "チャットを送信できませんでした"));
+    } finally {
+      setChatSending(false);
+    }
+  };
+
+  const sendReaction = async (emoji: string) => {
+    const session = sessionRef.current;
+    if (!session) return;
+    try {
+      await session.sendReaction(emoji);
+    } catch (e) {
+      showToast(friendlyError(e, "リアクションを送れませんでした"));
+    }
+  };
+
   // ---- 画面 ----
   if (phase === "loading") {
     return (
@@ -687,7 +1157,7 @@ export function SpaceRoomScreen() {
   if (phase === "prejoin") {
     return (
       <div>
-        <ScreenHeader title={room?.title || "スペース"} subtitle="招待制の音声スペース" />
+        <ScreenHeader title={room?.title || "スペース"} subtitle="URL参加できる音声スペース" />
         <div style={{ padding: 16, display: "flex", flexDirection: "column", gap: 14 }}>
           <div style={cardBox}>
             <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 800, fontSize: 18 }}>
@@ -704,12 +1174,14 @@ export function SpaceRoomScreen() {
             ) : (
               <>
                 <p style={{ margin: "12px 0 0", color: "var(--text-secondary)", lineHeight: 1.7 }}>
-                  このスペースは招待制です。ホストから届いた招待リンクを、招待されたアカウントでサインインした
-                  状態で開くと参加できます。リンクにはルーム鍵は含まれず、あなたの端末宛てに暗号化して配布されます。
+                  このスペースに参加するには、ホストから届いた招待リンク、または共有された参加URLを、
+                  サインインした状態で開いてください。参加URLからはリスナーとして参加できます。
+                  リンクにルーム鍵は含まれず、あなたの端末宛てに暗号化して配布されます。
                 </p>
                 <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 12 }}>
-                  <span style={pill}>E2EE 必須</span>
-                  <span style={pill}>招待されたアカウントのみ</span>
+                  <span style={pill}>参加 URL でリスナー参加</span>
+                  <span style={pill}>招待リンクで話者参加</span>
+                  <span style={pill}>挙手・チャット・リアクション</span>
                   <span style={pill}>話者 最大 5 人 / リスナー 最大 30 人</span>
                 </div>
               </>
@@ -767,9 +1239,14 @@ export function SpaceRoomScreen() {
               borderColor: e2eeEnabled ? "var(--green)" : "var(--yellow)",
             }}
           >
-            <Icon name="shield" size={14} /> {e2eeEnabled ? "E2EE 有効(音声は端末間で暗号化)" : "E2EE 準備中"}
+            <Icon name="shield" size={14} /> {e2eeEnabled ? "E2EE 有効(音声・チャットは端末間で暗号化)" : "E2EE 準備中"}
           </span>
           <span style={pill}>{roleLabel(role)}</span>
+          {roleSwitching && (
+            <span style={{ ...pill, color: "var(--yellow)", borderColor: "var(--yellow)" }}>
+              役割を切り替え中…
+            </span>
+          )}
           {connection === "reconnecting" && (
             <span style={{ ...pill, color: "var(--yellow)", borderColor: "var(--yellow)" }}>
               再接続中…
@@ -811,13 +1288,85 @@ export function SpaceRoomScreen() {
           </div>
         )}
 
+        {/* 参加URL(共有リンク)。ホストは入室後に自動発行、リンク参加者も再共有できる。 */}
+        {(isHost || shareLink) && (
+          <section className="card" style={{ padding: 12 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 700, fontSize: 14, marginBottom: 6 }}>
+              <Icon name="share" size={16} />
+              <span>参加URL(リスナーとして参加できます)</span>
+            </div>
+            {shareLink ? (
+              <>
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                  <input
+                    readOnly
+                    value={shareLink}
+                    aria-label="スペースの参加URL"
+                    onFocus={(e) => e.currentTarget.select()}
+                    style={{ ...inputStyle, fontSize: 12, flex: "1 1 220px", minWidth: 0 }}
+                  />
+                  <Button variant="secondary" size="sm" onClick={() => void copyShareLink()}>
+                    コピー
+                  </Button>
+                  {isHost && (
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={shareLinkBusy}
+                      onClick={() => void reissueShareLink()}
+                    >
+                      {shareLinkBusy ? "発行中…" : "作り直す"}
+                    </Button>
+                  )}
+                </div>
+                <div style={{ marginTop: 6, fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.6 }}>
+                  URL を知っている人は、サインイン後にリスナーとして参加できます。URL のフラグメントに E2EE
+                  用のリンク鍵が含まれ、ノードには送られません。URL を共有した範囲の人は音声を復号できます。
+                </div>
+              </>
+            ) : (
+              <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+                <span style={{ fontSize: 13, color: "var(--text-secondary)" }}>
+                  {shareLinkBusy ? "参加URLを準備中…" : "参加URLをまだ発行できていません。"}
+                </span>
+                {isHost && !shareLinkBusy && (
+                  <Button variant="secondary" size="sm" onClick={() => void ensureShareLinkNow()}>
+                    参加URLを発行
+                  </Button>
+                )}
+              </div>
+            )}
+          </section>
+        )}
+
         {/* スピーカー */}
         <section>
-          <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between", marginBottom: 8 }}>
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 8,
+              marginBottom: 8,
+              flexWrap: "wrap",
+            }}
+          >
             <h2 style={{ margin: 0, fontSize: 16 }}>スピーカー</h2>
-            <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
-              接続中 {speakers.length} 人(最大 5 人・ホスト含む)
-            </span>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+              <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                接続中 {speakers.length} 人(最大 5 人・ホスト含む)
+              </span>
+              {isHost && (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  disabled={actionBusy !== null}
+                  onClick={() => void muteAllSpeakers()}
+                >
+                  {actionBusy === "mute:all" ? "送信中…" : "全員ミュート"}
+                </Button>
+              )}
+            </div>
           </div>
           {speakers.length === 0 ? (
             <div style={{ ...cardBox, color: "var(--text-secondary)", fontSize: 14 }}>
@@ -825,9 +1374,38 @@ export function SpaceRoomScreen() {
             </div>
           ) : (
             <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(150px, 1fr))", gap: 10 }}>
-              {speakers.map((p) => (
-                <SpeakerCard key={p.identity} p={p} />
-              ))}
+              {speakers.map((p) => {
+                const m = roster?.members.find((x) => x.identity === p.identity);
+                const busyRole = m ? actionBusy === `role:${m.memberId}:listener` : false;
+                const busyMute = actionBusy === `mute:${p.identity}`;
+                return (
+                  <div key={p.identity} style={{ display: "flex", flexDirection: "column", gap: 6, minWidth: 0 }}>
+                    <SpeakerCard p={p} />
+                    {isHost && p.role === "speaker" && !p.isLocal && (
+                      <div style={{ display: "flex", gap: 6, justifyContent: "center", flexWrap: "wrap" }}>
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          disabled={actionBusy !== null}
+                          onClick={() => void muteSpeaker(p.identity)}
+                        >
+                          {busyMute ? "送信中…" : "ミュート"}
+                        </Button>
+                        {m && (
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            disabled={actionBusy !== null}
+                            onClick={() => void changeMemberRole(m.memberId, p.name, "listener")}
+                          >
+                            {busyRole ? "変更中…" : "リスナーに戻す"}
+                          </Button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
             </div>
           )}
         </section>
@@ -846,30 +1424,240 @@ export function SpaceRoomScreen() {
             </div>
           ) : (
             <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
-              {listeners.map((p) => (
-                <span
-                  key={p.identity}
-                  style={{
-                    display: "inline-flex",
-                    alignItems: "center",
-                    gap: 6,
-                    padding: "4px 10px 4px 4px",
-                    borderRadius: "var(--radius-pill)",
-                    background: "var(--surface)",
-                    border: "1px solid var(--border)",
-                    fontSize: 13,
-                    maxWidth: "100%",
-                  }}
-                >
-                  <Avatar name={p.name} seed={p.identity} size={26} />
-                  <span className="truncate" style={{ maxWidth: 160 }}>
-                    {p.name}
-                    {p.isLocal ? "(あなた)" : ""}
+              {listeners.map((p) => {
+                const handUp =
+                  (p.isLocal && speakRequested) || (isHost && requestedIdentities.has(p.identity));
+                return (
+                  <span
+                    key={p.identity}
+                    style={{
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 6,
+                      padding: "4px 10px 4px 4px",
+                      borderRadius: "var(--radius-pill)",
+                      background: "var(--surface)",
+                      border: handUp ? "1px solid var(--blue)" : "1px solid var(--border)",
+                      fontSize: 13,
+                      maxWidth: "100%",
+                    }}
+                  >
+                    <Avatar name={p.name} seed={p.identity} size={26} />
+                    <span className="truncate" style={{ maxWidth: 160 }}>
+                      {p.name}
+                      {p.isLocal ? "(あなた)" : ""}
+                    </span>
+                    {handUp && (
+                      <span style={{ fontSize: 11, color: "var(--blue)", fontWeight: 700 }}>挙手中</span>
+                    )}
                   </span>
-                </span>
-              ))}
+                );
+              })}
             </div>
           )}
+        </section>
+
+        {/* 挙手の承認待ち(ホストのみ) */}
+        {isHost && speakRequests.length > 0 && (
+          <section
+            className="card"
+            style={{ padding: 14, border: "1px solid rgba(29,155,240,0.55)" }}
+          >
+            <h2 style={{ margin: 0, fontSize: 16 }}>
+              挙手して発言したい人({speakRequests.length} 人)
+            </h2>
+            <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 10 }}>
+              {speakRequests.map((req) => {
+                const busyRole = actionBusy === `role:${req.memberId}:speaker`;
+                const busyDecline = actionBusy === `decline:${req.memberId}`;
+                return (
+                  <div key={req.memberId} style={rosterRow}>
+                    <Avatar name={req.name} seed={req.identity} size={30} />
+                    <div style={{ minWidth: 0, flex: 1 }}>
+                      <div className="truncate" style={{ fontSize: 14, fontWeight: 600 }}>
+                        {req.name}
+                        <span style={{ marginLeft: 6, fontSize: 11, color: "var(--blue)" }}>挙手中</span>
+                      </div>
+                      <div className="truncate" style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                        リスナー ・ @{shortAccount(req.account)}
+                      </div>
+                    </div>
+                    <Button
+                      size="sm"
+                      disabled={actionBusy !== null}
+                      onClick={() => void changeMemberRole(req.memberId, req.name, "speaker")}
+                    >
+                      {busyRole ? "承認中…" : "話者に承認"}
+                    </Button>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={actionBusy !== null}
+                      onClick={() => void declineSpeak(req.memberId, req.name)}
+                    >
+                      {busyDecline ? "却下中…" : "却下"}
+                    </Button>
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+        )}
+
+        {/* スペース内チャット(E2EE データストリーム。接続中の参加者だけに届く) */}
+        <section className="card" style={{ padding: 14 }}>
+          <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+            <h2 style={{ margin: 0, fontSize: 16 }}>スペース内チャット</h2>
+            <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+              接続中の参加者だけに届きます(履歴は残りません)
+            </span>
+          </div>
+          <div
+            ref={chatListRef}
+            aria-live="polite"
+            style={{
+              marginTop: 10,
+              height: 220,
+              overflowY: "auto",
+              display: "flex",
+              flexDirection: "column",
+              gap: 10,
+              padding: "10px 8px",
+              borderRadius: "var(--radius-control)",
+              border: "1px solid var(--border)",
+              background: "rgba(255,255,255,0.02)",
+            }}
+          >
+            {chatMessages.length === 0 ? (
+              <div style={{ margin: "auto", textAlign: "center", fontSize: 13, color: "var(--text-secondary)", lineHeight: 1.7 }}>
+                まだメッセージはありません。
+                <br />
+                リスナーも送信できます(1000 文字まで)。
+              </div>
+            ) : (
+              chatMessages.map((m) => {
+                const p = participants.find((x) => x.identity === m.from);
+                const isLocalMsg = m.from === localIdentity;
+                const name = p?.name || (isLocalMsg ? displayName : "参加者") || "参加者";
+                return (
+                  <div key={`${m.from}:${m.id}`} style={{ display: "flex", gap: 8, alignItems: "flex-start" }}>
+                    <Avatar name={name} seed={m.from} size={26} />
+                    <div style={{ minWidth: 0, flex: 1 }}>
+                      <div style={{ display: "flex", alignItems: "baseline", gap: 6, flexWrap: "wrap" }}>
+                        <span style={{ fontWeight: 700, fontSize: 13 }}>
+                          {name}
+                          {isLocalMsg ? "(あなた)" : ""}
+                        </span>
+                        <span style={{ fontSize: 11, color: "var(--text-secondary)" }}>
+                          {roleLabel(p?.role ?? (isLocalMsg ? role : "listener"))} ・{" "}
+                          {messageTime(Math.floor(m.at / 1000))}
+                        </span>
+                      </div>
+                      <div
+                        style={{
+                          fontSize: 14,
+                          lineHeight: 1.55,
+                          whiteSpace: "pre-wrap",
+                          wordBreak: "break-word",
+                          overflowWrap: "anywhere",
+                        }}
+                      >
+                        {m.body}
+                      </div>
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+
+          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", marginTop: 10 }}>
+            <span style={{ fontSize: 12, color: "var(--text-secondary)", marginRight: 2 }}>リアクション</span>
+            {SPACE_REACTIONS.map((emoji) => (
+              <button
+                key={emoji}
+                type="button"
+                disabled={!canReaction}
+                aria-label={`リアクション ${emoji} を送る`}
+                title={`${emoji} を送る`}
+                onClick={() => void sendReaction(emoji)}
+                style={reactionButtonStyle}
+              >
+                {emoji}
+              </button>
+            ))}
+          </div>
+
+          <div style={{ display: "flex", alignItems: "flex-end", gap: 8, flexWrap: "wrap", marginTop: 8 }}>
+            <textarea
+              value={chatDraft}
+              onChange={(e) => {
+                setChatDraft(e.target.value);
+                if (chatError) setChatError("");
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                  e.preventDefault();
+                  if (!chatSending && canChat && !chatOverLimit && draftLen > 0) void sendChat();
+                }
+              }}
+              aria-label="スペース内チャットのメッセージ"
+              placeholder={
+                canChat
+                  ? "メッセージを入力(Enter で送信、Shift+Enter で改行)"
+                  : "接続と E2EE の準備ができると送信できます"
+              }
+              rows={2}
+              disabled={!canChat || chatSending}
+              style={{
+                ...inputStyle,
+                flex: "1 1 220px",
+                minHeight: 54,
+                resize: "vertical",
+                fontFamily: "inherit",
+                lineHeight: 1.5,
+              }}
+            />
+            <Button
+              onClick={() => void sendChat()}
+              disabled={!canChat || chatSending || draftLen === 0 || chatOverLimit}
+            >
+              {chatSending ? "送信中…" : "送信"}
+            </Button>
+          </div>
+          <div
+            style={{
+              display: "flex",
+              justifyContent: "space-between",
+              gap: 8,
+              flexWrap: "wrap",
+              marginTop: 6,
+              fontSize: 12,
+              color: "var(--text-secondary)",
+            }}
+          >
+            <span>
+              {!canChat
+                ? connection === "connected"
+                  ? "E2EE の準備ができるまで送信できません"
+                  : "接続が完了すると送信できます"
+                : chatOverLimit
+                  ? null
+                  : draftLen > SPACE_CHAT_MAX_GRAPHEMES - 20
+                    ? `残り ${SPACE_CHAT_MAX_GRAPHEMES - draftLen} 文字`
+                    : "E2EE のデータストリームで送信"}
+              {chatOverLimit && canChat && (
+                <span style={{ color: "var(--red)", fontWeight: 700 }}>
+                  {draftLen - SPACE_CHAT_MAX_GRAPHEMES} 文字オーバー
+                </span>
+              )}
+            </span>
+            {chatError && (
+              <span role="alert" style={{ color: "var(--red)" }}>
+                {chatError}
+              </span>
+            )}
+          </div>
         </section>
 
         {/* ホスト操作 */}
@@ -1030,6 +1818,8 @@ export function SpaceRoomScreen() {
                     .map((m) => {
                       const online = participants.some((p) => p.identity === m.identity);
                       const busy = actionBusy === `remove:${m.account}`;
+                      const busyRole = actionBusy === `role:${m.memberId}:${m.role === "speaker" ? "listener" : "speaker"}`;
+                      const busyMute = actionBusy === `mute:${m.identity}`;
                       return (
                         <div key={m.memberId} style={rosterRow}>
                           <Avatar name={m.name} seed={m.account} size={30} />
@@ -1044,6 +1834,35 @@ export function SpaceRoomScreen() {
                               {roleLabel(m.role)} ・ @{shortAccount(m.account)}
                             </div>
                           </div>
+                          {m.role === "speaker" && online && (
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              disabled={actionBusy !== null}
+                              onClick={() => void muteSpeaker(m.identity)}
+                            >
+                              {busyMute ? "送信中…" : "ミュート"}
+                            </Button>
+                          )}
+                          {m.role === "speaker" ? (
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              disabled={actionBusy !== null}
+                              onClick={() => void changeMemberRole(m.memberId, m.name, "listener")}
+                            >
+                              {busyRole ? "変更中…" : "リスナーに戻す"}
+                            </Button>
+                          ) : (
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              disabled={actionBusy !== null}
+                              onClick={() => void changeMemberRole(m.memberId, m.name, "speaker")}
+                            >
+                              {busyRole ? "承認中…" : "話者に昇格"}
+                            </Button>
+                          )}
                           <Button
                             variant="danger"
                             size="sm"
@@ -1110,12 +1929,44 @@ export function SpaceRoomScreen() {
         {!isHost && (
           <p style={{ margin: 0, fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.7 }}>
             {isSpeaker
-              ? "スピーカーとして入室しています。「ミュート解除」を押すとマイクからの音声が暗号化されて配信されます。"
-              : "リスナーとして入室しています。音声は聴けますが、発言はできません。"}
+              ? isHost
+                ? "ホストとして入室しています。「ミュート解除して発言」を押すとマイクからの音声が暗号化されて配信されます。"
+                : "スピーカーとして入室しています。「ミュート解除して発言」を押すとマイクからの音声が暗号化されて配信されます。"
+              : "リスナーとして入室しています。音声は聴けますが、発言するには挙手してホストの承認が必要です。チャットには送信できます。"}
             録音・文字起こしはありません。
           </p>
         )}
       </div>
+
+      {/* リアクションの演出(名前は出さず、絵文字だけを短く浮かせる) */}
+      {reactions.length > 0 && (
+        <div
+          aria-hidden
+          style={{
+            position: "fixed",
+            right: mobile ? 10 : 24,
+            bottom: mobile
+              ? "calc(140px + env(safe-area-inset-bottom, 0px))"
+              : 96,
+            zIndex: 260,
+            display: "flex",
+            flexDirection: "column",
+            alignItems: "flex-end",
+            gap: 4,
+            pointerEvents: "none",
+          }}
+        >
+          {reactions.map((r) => (
+            <div
+              key={r.key}
+              className="space-reaction-float"
+              style={{ fontSize: 26, lineHeight: 1, filter: "drop-shadow(0 2px 4px rgba(0,0,0,0.45))" }}
+            >
+              {r.emoji}
+            </div>
+          ))}
+        </div>
+      )}
 
       {/* 下部コントロール */}
       <div
@@ -1150,17 +2001,45 @@ export function SpaceRoomScreen() {
           }}
         >
           {isSpeaker ? (
-            <Button
-              variant={localMicOn ? "secondary" : "primary"}
-              disabled={micBusy || connection !== "connected" || !e2eeEnabled || !!encryptionError}
-              onClick={() => void toggleMic()}
-            >
-              {micBusy ? "マイク準備中…" : localMicOn ? "マイクをミュート" : "ミュート解除して発言"}
-            </Button>
+            <>
+              <Button
+                variant={localMicOn ? "secondary" : "primary"}
+                disabled={micBusy || roleSwitching || connection !== "connected" || !e2eeEnabled || !!encryptionError}
+                onClick={() => void toggleMic()}
+              >
+                {micBusy ? "マイク準備中…" : localMicOn ? "マイクをミュート" : "ミュート解除して発言"}
+              </Button>
+              {!isHost && (
+                <Button
+                  variant="secondary"
+                  disabled={roleSwitching}
+                  onClick={() => void stepDownAsSpeaker()}
+                >
+                  {roleSwitching ? "切り替え中…" : "リスナーに戻る"}
+                </Button>
+              )}
+            </>
           ) : (
-            <span style={{ fontSize: 13, color: "var(--text-secondary)", padding: "0 6px" }}>
-              リスナー(聴くだけ)
-            </span>
+            <>
+              <span style={{ fontSize: 13, color: "var(--text-secondary)", padding: "0 6px" }}>
+                {roleSwitching
+                  ? "役割を切り替え中…"
+                  : speakRequested
+                    ? "挙手中(ホストの承認待ち)"
+                    : "リスナー(聴くだけ)"}
+              </span>
+              <Button
+                variant={speakRequested ? "secondary" : "primary"}
+                disabled={speakBusy || roleSwitching || connection === "disconnected"}
+                onClick={() => void toggleSpeakRequest()}
+              >
+                {speakBusy
+                  ? "送信中…"
+                  : speakRequested
+                    ? "挙手を取り下げる"
+                    : "挙手して話す"}
+              </Button>
+            </>
           )}
           {audioBlocked && (
             <Button variant="secondary" onClick={() => void enableAudio()}>
@@ -1322,4 +2201,19 @@ const rosterRow: React.CSSProperties = {
   border: "1px solid var(--border)",
   background: "rgba(255,255,255,0.02)",
   flexWrap: "wrap",
+};
+
+const reactionButtonStyle: React.CSSProperties = {
+  display: "inline-flex",
+  alignItems: "center",
+  justifyContent: "center",
+  width: 34,
+  height: 30,
+  padding: 0,
+  borderRadius: "var(--radius-pill)",
+  border: "1px solid var(--border)",
+  background: "var(--surface)",
+  fontSize: 16,
+  lineHeight: 1,
+  cursor: "pointer",
 };

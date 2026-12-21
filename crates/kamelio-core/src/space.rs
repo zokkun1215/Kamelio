@@ -26,6 +26,10 @@ pub const ROOM_KEY_LEN: usize = 32;
 pub const KEY_WRAP_DOMAIN: &str = "kamelio-space-key-wrap-v1";
 /// ホスト端末がラップ文へ付ける署名ラベル。
 pub const KEY_WRAP_SIGN_LABEL: &str = "kamelio-space-key-wrap-sig-v1";
+/// 共有 URL(リンク)用にルーム鍵を包むときのドメイン分離ラベル。
+pub const LINK_KEY_WRAP_DOMAIN: &str = "kamelio-space-link-key-wrap-v1";
+/// 共有 URL 用ラップ文のアルゴリズム識別子(サーバーも形状検査に使う)。
+pub const LINK_WRAP_ALG: &str = "pwhkdf-sha256-camellia256gcm-v1";
 
 const NONCE_LEN: usize = 12;
 
@@ -35,6 +39,13 @@ const NONCE_LEN: usize = 12;
 pub struct RoomKeyWrap {
     pub epk: [u8; 32],
     pub pq_ct: Vec<u8>,
+    pub nonce: [u8; NONCE_LEN],
+    pub ciphertext: Vec<u8>,
+}
+
+/// 共有 URL のリンク秘密(URL のフラグメントにだけ置く)で包んだルーム鍵。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkKeyWrap {
     pub nonce: [u8; NONCE_LEN],
     pub ciphertext: Vec<u8>,
 }
@@ -130,6 +141,62 @@ pub fn open_room_key(
     );
     if plain.len() != ROOM_KEY_LEN {
         return Err(CoreError::MalformedObject("space room key length"));
+    }
+    let mut key = Zeroizing::new([0u8; ROOM_KEY_LEN]);
+    key.copy_from_slice(&plain);
+    Ok(key)
+}
+
+/// 共有 URL 用の文脈。ルーム ID・世代・ホストアカウントを束縛する。
+pub fn link_key_context(room_id: &str, epoch: u64, sender: &AccountId) -> Vec<u8> {
+    let mut out = Vec::with_capacity(64 + room_id.len());
+    push_len_prefixed(&mut out, LINK_KEY_WRAP_DOMAIN.as_bytes());
+    push_len_prefixed(&mut out, room_id.as_bytes());
+    out.extend_from_slice(&epoch.to_be_bytes());
+    out.extend_from_slice(sender);
+    out
+}
+
+fn derive_link_wrap_key(
+    context: &[u8],
+    link_secret: &[u8; 32],
+) -> CoreResult<Zeroizing<[u8; 32]>> {
+    let salt = kamelio_crypto::hash::sha256(context);
+    derive_key32(Some(&salt), link_secret, LINK_KEY_WRAP_DOMAIN, context).map_err(CoreError::Crypto)
+}
+
+/// 共有 URL のリンク秘密(32 バイト)でルーム鍵を包む。
+/// リンク秘密は URL のフラグメントにだけ置き、ノードへは送らない。
+/// `context` は `link_key_context` で作った正準文脈と一致していること。
+pub fn seal_room_key_for_link(
+    link_secret: &[u8; 32],
+    context: &[u8],
+    room_key: &[u8; ROOM_KEY_LEN],
+) -> CoreResult<LinkKeyWrap> {
+    let wrap_key = derive_link_wrap_key(context, link_secret)?;
+    let nonce: [u8; NONCE_LEN] = kamelio_crypto::rng::random_bytes();
+    let ciphertext =
+        aead::encrypt(&wrap_key, &nonce, context, room_key).map_err(CoreError::Crypto)?;
+    Ok(LinkKeyWrap { nonce, ciphertext })
+}
+
+/// 共有 URL のリンク秘密で包まれたルーム鍵を開く。
+/// 文脈が一致しない・改ざんされたラップ文は失敗する。
+pub fn open_room_key_for_link(
+    link_secret: &[u8; 32],
+    context: &[u8],
+    wrap: &LinkKeyWrap,
+) -> CoreResult<Zeroizing<[u8; ROOM_KEY_LEN]>> {
+    if wrap.ciphertext.len() != ROOM_KEY_LEN + aead::TAG_LEN {
+        return Err(CoreError::MalformedObject("space link key wrap"));
+    }
+    let wrap_key = derive_link_wrap_key(context, link_secret)?;
+    let plain = Zeroizing::new(
+        aead::decrypt(&wrap_key, &wrap.nonce, context, &wrap.ciphertext)
+            .map_err(CoreError::Crypto)?,
+    );
+    if plain.len() != ROOM_KEY_LEN {
+        return Err(CoreError::MalformedObject("space link room key length"));
     }
     let mut key = Zeroizing::new([0u8; ROOM_KEY_LEN]);
     key.copy_from_slice(&plain);
@@ -285,6 +352,29 @@ mod tests {
         let mut bad = wrap.clone();
         bad.epk[0] ^= 1;
         assert!(open_room_key(&dk, &context, &bad).is_err());
+    }
+
+    #[test]
+    fn link_wrap_roundtrip_and_context_binding() {
+        let sender = [1u8; 32];
+        let secret = [7u8; 32];
+        let key = [9u8; 32];
+        let ctx = link_key_context("room-link", 1, &sender);
+        let wrap = seal_room_key_for_link(&secret, &ctx, &key).unwrap();
+        let opened = open_room_key_for_link(&secret, &ctx, &wrap).unwrap();
+        assert_eq!(*opened, key);
+
+        for bad in [
+            link_key_context("room-other", 1, &sender),
+            link_key_context("room-link", 2, &sender),
+            link_key_context("room-link", 1, &[2u8; 32]),
+        ] {
+            assert!(open_room_key_for_link(&secret, &bad, &wrap).is_err());
+        }
+        assert!(open_room_key_for_link(&[8u8; 32], &ctx, &wrap).is_err());
+        let mut tampered = wrap.clone();
+        tampered.ciphertext[0] ^= 1;
+        assert!(open_room_key_for_link(&secret, &ctx, &tampered).is_err());
     }
 
     #[test]

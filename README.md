@@ -111,12 +111,13 @@ cargo run -p kamelio-node --release -- \
 
 VPS での詳しい運用手順は [docs/official-node.md](docs/official-node.md) にまとめています。
 
-## 音声スペース（Web 版限定・招待制・E2EE）
+## 音声スペース（Web 版限定・URL参加・E2EE）
 
-Web 版だけの音声スペース MVP を実装しています。話者はホストを含め最大 5 人、リスナーは最大 30 人、
-参加は招待されたアカウントに限定し、音声は WebRTC Insertable Streams E2EE で端末間暗号化します。
+Web 版だけの音声スペース MVP を実装しています。話者はホストを含め最大 5 人、リスナーは最大 30 人。
+ホストが発行する参加 URL からリスナーとして参加でき、話者は招待リンクまたは挙手の承認で参加します。
+音声・スペース内チャット・リアクションは WebRTC Insertable Streams E2EE で端末間暗号化します。
 中継は LiveKit（SFU）で、復号・ミックス・録音は行いません。ルーム鍵はホストのブラウザで生成し、
-招待相手の検証済み端末公開鍵（X25519 + ML-KEM-1024）へラップして渡します。
+招待相手の検証済み端末公開鍵（X25519 + ML-KEM-1024）または共有 URL のリンク鍵へ包んで渡します。
 
 ```sh
 kamelio-node 0.0.0.0:9393 --advertise <IP>:9393 \

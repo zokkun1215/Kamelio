@@ -129,7 +129,7 @@ export function SpacesScreen() {
           </p>
           <p>
             話者は最大 {SPACE_MAX_SPEAKERS} 人(ホスト含む)、リスナーは最大 {SPACE_MAX_LISTENERS} 人。
-            招待されたアカウントだけが参加でき、音声は端末間で暗号化されます。
+            参加URLからリスナーとして参加でき、話者は招待リンクまたは挙手の承認で参加します。音声とチャットは端末間で暗号化されます。
           </p>
         </div>
       </div>
@@ -141,7 +141,7 @@ export function SpacesScreen() {
 
   return (
     <div>
-      <ScreenHeader title="音声スペース" subtitle="招待制・E2EE の音声ルーム(Web版)" />
+      <ScreenHeader title="音声スペース" subtitle="URLで参加できる E2EE の音声ルーム(Web版)" />
       <div style={{ padding: "16px 16px 48px", display: "flex", flexDirection: "column", gap: 16 }}>
         <section
           style={{
@@ -156,14 +156,16 @@ export function SpacesScreen() {
             <span>音声は端末間で暗号化(E2EE)</span>
           </div>
           <p style={{ margin: "8px 0 0", color: "var(--text-secondary)", fontSize: 14, lineHeight: 1.7 }}>
-            ルーム鍵はホストのブラウザで作り、招待された相手の端末鍵へラップして渡します。中継サーバー(SFU)は
-            暗号化された音声フレームを転送するだけで、復号・ミックス・録音をしません。
-            録音・文字起こし・バックグラウンド再生には未対応です。
+            ルーム鍵はホストのブラウザで作り、招待された相手の端末鍵または共有 URL のリンク鍵へ包んで渡します。
+            中継サーバー(SFU)は暗号化された音声・チャットを転送するだけで、復号・ミックス・録音をしません。
+            挙手して話す・スペース内チャット・リアクションに対応しています。録音・文字起こし・バックグラウンド再生には未対応です。
           </p>
           <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 12, fontSize: 12 }}>
             <Pill>話者 最大 {SPACE_MAX_SPEAKERS} 人(ホスト含む)</Pill>
             <Pill>リスナー 最大 {SPACE_MAX_LISTENERS} 人</Pill>
-            <Pill>招待されたアカウントのみ</Pill>
+            <Pill>共有 URL でリスナー参加</Pill>
+            <Pill>招待リンクでスピーカー招待</Pill>
+            <Pill>スペース内チャット・リアクション</Pill>
             <Pill>録音なし</Pill>
           </div>
         </section>
@@ -262,10 +264,11 @@ export function SpacesScreen() {
         <section style={{ fontSize: 13, color: "var(--text-secondary)", lineHeight: 1.8 }}>
           <h2 style={{ fontSize: 15, color: "var(--text-primary)", margin: "0 0 6px" }}>使い方</h2>
           <ol style={{ margin: 0, paddingLeft: 20 }}>
-            <li>スペースを開始すると、まずホストがルームに入室します。</li>
-            <li>ルーム画面の「招待」から相手のアカウントを選ぶと、その端末宛てに鍵をラップした招待リンクを発行できます。</li>
-            <li>招待された相手は、同じアカウントでサインインした状態でリンクを開くと参加できます。</li>
-            <li>相手を退出させるとルーム鍵を新しい世代へ更新し、退出させた相手は以降の音声を復号できなくなります。</li>
+            <li>スペースを開始すると、まずホストがルームに入室し、「参加URL」が自動で発行されます。</li>
+            <li>参加URLを共有すると、URLを知っている人はサインイン後にリスナーとして参加できます。</li>
+            <li>話者として招きたい相手には「招待を発行」でアカウント指定の招待リンクを送れます。</li>
+            <li>リスナーは「挙手して話す」→ ホストの承認でスピーカーになれます(最大 5 人・ホスト含む)。</li>
+            <li>退出させるとルーム鍵を新しい世代へ更新し、退出させた相手は以降の音声・チャットを復号できなくなります。</li>
           </ol>
         </section>
       </div>

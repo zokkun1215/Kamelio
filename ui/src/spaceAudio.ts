@@ -4,9 +4,14 @@
 // 使い、ルーム鍵は必ず ExternalE2EEKeyProvider に ArrayBuffer で渡す。
 // E2EE を有効にしないまま接続することはない(設定失敗・非対応ブラウザでは
 // 接続前に中断する)。切断時は Worker ごと破棄する。
+//
+// スペース内チャット・リアクション・ホストのミュート指示も同じ E2EE の
+// データストリーム(テキストストリーム)で送る。受信側は暗号化種別が GCM の
+// ストリームだけを受け付け、平文で届いたものは表示しない。
 
 import {
   ConnectionState,
+  Encryption_Type,
   ExternalE2EEKeyProvider,
   Room,
   RoomEvent,
@@ -16,6 +21,18 @@ import {
 } from "livekit-client";
 import E2EEWorker from "livekit-client/e2ee-worker?worker";
 import { roomKeyBytes, type SpaceRole } from "./spaces";
+import {
+  SPACE_CHAT_TOPIC,
+  SPACE_CONTROL_TOPIC,
+  SPACE_REACTION_TOPIC,
+  encodeSpaceControlMessage,
+  normalizeSpaceChatText,
+  normalizeSpaceReaction,
+  parseSpaceControlMessage,
+  validateIncomingSpaceChat,
+  type SpaceChatMessage,
+  type SpaceReactionEvent,
+} from "./spaceChat";
 
 export type SpaceConnectionUiState =
   | "connecting"
@@ -41,6 +58,12 @@ export interface SpaceAudioCallbacks {
   onEncryptionError: (message: string) => void;
   /** 鍵世代の切り替え中に起きる復号失敗。状態をすぐ確認しにいくための合図。 */
   onKeyMismatch: () => void;
+  /** 接続中のスペース内チャット(自分が送ったものも含む)。 */
+  onChat: (message: SpaceChatMessage) => void;
+  /** 接続中のスペース内リアクション。 */
+  onReaction: (reaction: SpaceReactionEvent) => void;
+  /** ホストからミュート指示を受けてマイクを切った。 */
+  onHostMuted: () => void;
 }
 
 function parseRole(metadata: string | undefined): SpaceRole {
@@ -94,29 +117,163 @@ function connectionUiState(state: ConnectionState): SpaceConnectionUiState {
   }
 }
 
+/** データストリームで受ける最大ペイロード。チャット上限 + 圧縮前後の余裕。 */
+const DATA_STREAM_MAX_PAYLOAD_BYTES = 16 * 1024;
+const DATA_STREAM_MAX_OPEN_STREAMS = 16;
+const SEEN_STREAM_LIMIT = 512;
+/** ルーム鍵からデータ用サブ鍵を導出するドメイン分離ラベル。 */
+const DATA_KEY_DOMAIN = "kamelio-space-data-v1";
+
+function bytesToB64u(bytes: Uint8Array): string {
+  let binary = "";
+  for (const b of bytes) binary += String.fromCharCode(b);
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function b64uToBytes(text: string): Uint8Array<ArrayBuffer> | null {
+  if (!/^[A-Za-z0-9_-]*$/.test(text) || text.length % 4 === 1) return null;
+  try {
+    const padded = text.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - (text.length % 4)) % 4);
+    const binary = atob(padded);
+    const buf = new ArrayBuffer(binary.length);
+    const out = new Uint8Array(buf);
+    for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i);
+    return out;
+  } catch {
+    return null;
+  }
+}
+
 export class SpaceAudioSession {
   private room: Room | null = null;
   private keyProvider: ExternalE2EEKeyProvider | null = null;
   private audioRoot: HTMLDivElement | null = null;
   private readonly callbacks: SpaceAudioCallbacks;
-  private readonly localRole: SpaceRole;
+  private readonly roomId: string;
+  private localRole: SpaceRole;
   private readonly localIdentity: string;
   private localName: string;
   private disposed = false;
   private currentKeyHex = "";
   /** 鍵更新直後は旧世代のフレームが届くため、その間の復号失敗は通知しない。 */
   private keyGraceUntil = 0;
+  /** 同じ配信ストリームの重複表示を防ぐ(送信者 ID + ストリーム ID)。 */
+  private readonly seenStreams = new Set<string>();
+  /** 現在世代のルーム鍵から導出したデータ用 AES-GCM 鍵(用途別)。 */
+  private dataKeys: { keyHex: string; keys: Map<string, CryptoKey> } | null = null;
 
   constructor(opts: {
+    roomId: string;
     role: SpaceRole;
     identity: string;
     name: string;
     callbacks: SpaceAudioCallbacks;
   }) {
     this.callbacks = opts.callbacks;
+    this.roomId = opts.roomId;
     this.localRole = opts.role;
     this.localIdentity = opts.identity;
     this.localName = opts.name;
+  }
+
+  private dataAad(usage: string): Uint8Array<ArrayBuffer> {
+    const encoded = new TextEncoder().encode(`${DATA_KEY_DOMAIN}|${this.roomId}|${usage}`);
+    const buf = new ArrayBuffer(encoded.length);
+    const out = new Uint8Array(buf);
+    out.set(encoded);
+    return out;
+  }
+
+  private async dataKeyFor(keyHex: string, usage: string): Promise<CryptoKey> {
+    if (!this.dataKeys || this.dataKeys.keyHex !== keyHex) {
+      this.dataKeys = { keyHex, keys: new Map() };
+    }
+    const cached = this.dataKeys.keys.get(usage);
+    if (cached) return cached;
+    const enc = new TextEncoder();
+    // ルーム鍵を HKDF の入力鍵にし、用途(チャット/リアクション/制御)ごとに別鍵を導出する。
+    const base = await crypto.subtle.importKey("raw", roomKeyBytes(keyHex), "HKDF", false, [
+      "deriveKey",
+    ]);
+    const key = await crypto.subtle.deriveKey(
+      {
+        name: "HKDF",
+        hash: "SHA-256",
+        salt: enc.encode(`${DATA_KEY_DOMAIN}:${this.roomId}`),
+        info: enc.encode(usage),
+      },
+      base,
+      { name: "AES-GCM", length: 256 },
+      false,
+      ["encrypt", "decrypt"],
+    );
+    if (this.dataKeys?.keyHex === keyHex) this.dataKeys.keys.set(usage, key);
+    return key;
+  }
+
+  /**
+   * データストリームのペイロードをルーム鍵由来のサブ鍵で AEAD 包みする。
+   * livekit-client 2.26.3 は送信側 EncryptedPacket に encryptionType を設定せず、
+   * 受信 info.encryptionType だけでは暗号化判定が不確実なため、アプリ層でも
+   * 認証付き暗号化して平文注入を拒否する(外側も LiveKit E2EE で暗号化される)。
+   */
+  private async sealData(usage: string, keyHex: string, plaintext: string): Promise<string> {
+    const key = await this.dataKeyFor(keyHex, usage);
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const ct = await crypto.subtle.encrypt(
+      { name: "AES-GCM", iv, additionalData: this.dataAad(usage) },
+      key,
+      new TextEncoder().encode(plaintext),
+    );
+    return JSON.stringify({
+      v: 1,
+      n: bytesToB64u(iv),
+      c: bytesToB64u(new Uint8Array(ct)),
+    });
+  }
+
+  private async openData(usage: string, keyHex: string, raw: string): Promise<string | null> {
+    if (raw.length > DATA_STREAM_MAX_PAYLOAD_BYTES) return null;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return null;
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const env = parsed as { v?: unknown; n?: unknown; c?: unknown };
+    if (env.v !== 1 || typeof env.n !== "string" || typeof env.c !== "string") return null;
+    const iv = b64uToBytes(env.n);
+    const ct = b64uToBytes(env.c);
+    if (!iv || iv.length !== 12 || !ct || ct.length < 16 || ct.length > DATA_STREAM_MAX_PAYLOAD_BYTES) {
+      return null;
+    }
+    try {
+      const key = await this.dataKeyFor(keyHex, usage);
+      const plain = await crypto.subtle.decrypt(
+        { name: "AES-GCM", iv, additionalData: this.dataAad(usage) },
+        key,
+        ct,
+      );
+      return new TextDecoder("utf-8", { fatal: true }).decode(plain);
+    } catch {
+      return null;
+    }
+  }
+
+  private isActive(room: Room): boolean {
+    return !this.disposed && this.room === room;
+  }
+
+  private markStreamSeen(from: string, id: string): boolean {
+    const key = `${from}:${id}`;
+    if (this.seenStreams.has(key)) return false;
+    this.seenStreams.add(key);
+    if (this.seenStreams.size > SEEN_STREAM_LIMIT) {
+      const oldest = this.seenStreams.values().next().value;
+      if (typeof oldest === "string") this.seenStreams.delete(oldest);
+    }
+    return true;
   }
 
   private emitParticipants(): void {
@@ -142,10 +299,96 @@ export class SpaceAudioSession {
     this.callbacks.onParticipants(out);
   }
 
-  /** ルーム鍵を設定した E2EE ルームへ接続する。E2EE なしでは接続しない。 */
-  async connect(wsUrl: string, token: string, keyHex: string): Promise<void> {
-    if (this.room) throw new Error("すでに接続しています");
-    this.currentKeyHex = keyHex;
+  private registerDataStreamHandlers(room: Room): void {
+    room.registerTextStreamHandler(SPACE_CHAT_TOPIC, (reader, participant) => {
+      if (
+        typeof reader.info.size === "number" &&
+        reader.info.size > DATA_STREAM_MAX_PAYLOAD_BYTES
+      ) {
+        return;
+      }
+      void reader
+        .readAll()
+        .then(async (raw) => {
+          if (!this.isActive(room)) return;
+          const keyHex = this.currentKeyHex;
+          if (!keyHex) return;
+          const plain = await this.openData(SPACE_CHAT_TOPIC, keyHex, raw);
+          if (plain === null || !this.isActive(room)) return;
+          const body = validateIncomingSpaceChat(plain);
+          if (body === null) return;
+          if (!this.markStreamSeen(participant.identity, reader.info.id)) return;
+          this.callbacks.onChat({
+            id: reader.info.id,
+            from: participant.identity,
+            body,
+            at: Date.now(),
+          });
+        })
+        .catch(() => undefined);
+    });
+
+    room.registerTextStreamHandler(SPACE_REACTION_TOPIC, (reader, participant) => {
+      if (
+        typeof reader.info.size === "number" &&
+        reader.info.size > DATA_STREAM_MAX_PAYLOAD_BYTES
+      ) {
+        return;
+      }
+      void reader
+        .readAll()
+        .then(async (raw) => {
+          if (!this.isActive(room)) return;
+          const keyHex = this.currentKeyHex;
+          if (!keyHex) return;
+          const plain = await this.openData(SPACE_REACTION_TOPIC, keyHex, raw);
+          if (plain === null || !this.isActive(room)) return;
+          const emoji = normalizeSpaceReaction(plain);
+          if (!emoji) return;
+          if (!this.markStreamSeen(participant.identity, reader.info.id)) return;
+          this.callbacks.onReaction({
+            id: reader.info.id,
+            from: participant.identity,
+            emoji,
+            at: Date.now(),
+          });
+        })
+        .catch(() => undefined);
+    });
+
+    room.registerTextStreamHandler(SPACE_CONTROL_TOPIC, (reader, participant) => {
+      if (
+        typeof reader.info.size === "number" &&
+        reader.info.size > DATA_STREAM_MAX_PAYLOAD_BYTES
+      ) {
+        return;
+      }
+      void reader
+        .readAll()
+        .then(async (raw) => {
+          if (!this.isActive(room)) return;
+          const keyHex = this.currentKeyHex;
+          if (!keyHex) return;
+          const plain = await this.openData(SPACE_CONTROL_TOPIC, keyHex, raw);
+          if (plain === null || !this.isActive(room)) return;
+          const control = parseSpaceControlMessage(plain);
+          if (!control) return;
+          // 制御メッセージの送信者がホストであることを LiveKit の署名済みトークン由来の
+          // role メタデータで確かめる(参加者 identity は SFU が付ける)。
+          const sender = room.getParticipantByIdentity(participant.identity);
+          if (!sender || parseRole(sender.metadata) !== "host") return;
+          if (control.t === "mute" && this.localRole !== "host") {
+            if (room.localParticipant.isMicrophoneEnabled) {
+              void this.setMicrophoneEnabled(false).catch(() => undefined);
+            }
+            this.callbacks.onHostMuted();
+          }
+        })
+        .catch(() => undefined);
+    });
+  }
+
+  private async openRoom(wsUrl: string, token: string, keyHex: string): Promise<void> {
     const keyProvider = new ExternalE2EEKeyProvider();
     const worker = new E2EEWorker();
     this.keyProvider = keyProvider;
@@ -153,57 +396,94 @@ export class SpaceAudioSession {
     this.audioRoot.setAttribute("data-kamelio-space-audio", "");
     this.audioRoot.style.display = "none";
     document.body.appendChild(this.audioRoot);
+    const audioRoot = this.audioRoot;
 
     const room = new Room({
       encryption: { keyProvider, worker },
       adaptiveStream: false,
       dynacast: false,
       stopLocalTrackOnUnpublish: true,
+      dataStream: {
+        maxPayloadByteLength: DATA_STREAM_MAX_PAYLOAD_BYTES,
+        maxOpenStreamsPerParticipant: DATA_STREAM_MAX_OPEN_STREAMS,
+      },
     });
     this.room = room;
+    this.registerDataStreamHandlers(room);
 
     room.on(RoomEvent.ConnectionStateChanged, (state) => {
+      if (!this.isActive(room)) return;
       this.callbacks.onConnection(connectionUiState(state));
       this.emitParticipants();
     });
     room.on(RoomEvent.Connected, () => {
+      if (!this.isActive(room)) return;
       this.callbacks.onConnection("connected");
       this.callbacks.onE2ee(room.isE2EEEnabled);
       this.emitParticipants();
       // 自動再生ポリシーで止まった場合は UI の「音声を有効にする」で再開する。
       void room
         .startAudio()
-        .then(() => this.callbacks.onAudioBlocked(!room.canPlaybackAudio))
-        .catch(() => this.callbacks.onAudioBlocked(true));
+        .then(() => {
+          if (this.isActive(room)) this.callbacks.onAudioBlocked(!room.canPlaybackAudio);
+        })
+        .catch(() => {
+          if (this.isActive(room)) this.callbacks.onAudioBlocked(true);
+        });
     });
     room.on(RoomEvent.ParticipantEncryptionStatusChanged, (enabled, participant) => {
+      if (!this.isActive(room)) return;
       if (participant === room.localParticipant) this.callbacks.onE2ee(enabled);
     });
-    room.on(RoomEvent.Reconnecting, () => this.callbacks.onConnection("reconnecting"));
+    room.on(RoomEvent.Reconnecting, () => {
+      if (!this.isActive(room)) return;
+      this.callbacks.onConnection("reconnecting");
+    });
     room.on(RoomEvent.Reconnected, () => {
+      if (!this.isActive(room)) return;
       this.callbacks.onConnection("connected");
       this.emitParticipants();
     });
     room.on(RoomEvent.Disconnected, () => {
+      if (!this.isActive(room)) return;
       this.callbacks.onConnection("disconnected");
       this.emitParticipants();
     });
-    room.on(RoomEvent.ParticipantConnected, () => this.emitParticipants());
-    room.on(RoomEvent.ParticipantDisconnected, () => this.emitParticipants());
-    room.on(RoomEvent.ActiveSpeakersChanged, () => this.emitParticipants());
-    room.on(RoomEvent.TrackMuted, () => this.emitParticipants());
-    room.on(RoomEvent.TrackUnmuted, () => this.emitParticipants());
-    room.on(RoomEvent.LocalTrackPublished, () => this.emitParticipants());
-    room.on(RoomEvent.LocalTrackUnpublished, () => this.emitParticipants());
-    room.on(RoomEvent.ParticipantMetadataChanged, () => this.emitParticipants());
-    room.on(RoomEvent.ParticipantNameChanged, () => this.emitParticipants());
+    room.on(RoomEvent.ParticipantConnected, () => {
+      if (this.isActive(room)) this.emitParticipants();
+    });
+    room.on(RoomEvent.ParticipantDisconnected, () => {
+      if (this.isActive(room)) this.emitParticipants();
+    });
+    room.on(RoomEvent.ActiveSpeakersChanged, () => {
+      if (this.isActive(room)) this.emitParticipants();
+    });
+    room.on(RoomEvent.TrackMuted, () => {
+      if (this.isActive(room)) this.emitParticipants();
+    });
+    room.on(RoomEvent.TrackUnmuted, () => {
+      if (this.isActive(room)) this.emitParticipants();
+    });
+    room.on(RoomEvent.LocalTrackPublished, () => {
+      if (this.isActive(room)) this.emitParticipants();
+    });
+    room.on(RoomEvent.LocalTrackUnpublished, () => {
+      if (this.isActive(room)) this.emitParticipants();
+    });
+    room.on(RoomEvent.ParticipantMetadataChanged, () => {
+      if (this.isActive(room)) this.emitParticipants();
+    });
+    room.on(RoomEvent.ParticipantNameChanged, () => {
+      if (this.isActive(room)) this.emitParticipants();
+    });
     room.on(RoomEvent.TrackSubscribed, (track: RemoteTrack) => {
+      if (!this.isActive(room)) return;
       if (track.kind === Track.Kind.Audio) {
         try {
           const el = track.attach();
           el.autoplay = true;
           el.setAttribute("playsinline", "true");
-          this.audioRoot?.appendChild(el);
+          audioRoot.appendChild(el);
         } catch {
           this.callbacks.onEncryptionError("音声トラックを再生できませんでした");
         }
@@ -216,9 +496,10 @@ export class SpaceAudioSession {
       } catch {
         // すでに外れている場合は無視。
       }
-      this.emitParticipants();
+      if (this.isActive(room)) this.emitParticipants();
     });
     room.on(RoomEvent.EncryptionError, (err: Error) => {
+      if (!this.isActive(room)) return;
       const detail = `${err?.name ?? ""} ${err?.message ?? ""}`;
       if (/decrypt|invalidkey|operationerror/i.test(detail)) {
         if (Date.now() < this.keyGraceUntil) return;
@@ -228,7 +509,7 @@ export class SpaceAudioSession {
       }
       // 暗号化処理そのものの異常。平文で送り続ける事故を防ぐためマイクを止める。
       this.callbacks.onEncryptionError("音声の暗号化処理でエラーが発生しました");
-      if (this.room?.localParticipant.isMicrophoneEnabled) {
+      if (room.localParticipant.isMicrophoneEnabled) {
         void this.setMicrophoneEnabled(false).catch(() => undefined);
       }
     });
@@ -239,15 +520,64 @@ export class SpaceAudioSession {
       await keyProvider.setKey(roomKeyBytes(keyHex));
       await room.setE2EEEnabled(true);
       await room.connect(wsUrl, token);
-      if (this.disposed) {
+      if (this.disposed || this.room !== room) {
         await room.dispose();
         return;
       }
       this.callbacks.onE2ee(room.isE2EEEnabled);
       this.emitParticipants();
     } catch (e) {
-      this.callbacks.onE2ee(false);
-      await this.disconnect();
+      if (this.room === room) {
+        this.callbacks.onE2ee(false);
+        await this.disconnect();
+      } else {
+        try {
+          await room.dispose();
+        } catch {
+          // 失敗した接続の後片付け。
+        }
+      }
+      throw e;
+    }
+  }
+
+  /** ルーム鍵を設定した E2EE ルームへ接続する。E2EE なしでは接続しない。 */
+  async connect(wsUrl: string, token: string, keyHex: string): Promise<void> {
+    if (this.room) throw new Error("すでに接続しています");
+    this.disposed = false;
+    this.currentKeyHex = keyHex;
+    await this.openRoom(wsUrl, token, keyHex);
+  }
+
+  /**
+   * 役割(リスナー⇔スピーカー)が変わったときに、同じルーム鍵のまま新しい
+   * LiveKit トークンで接続し直す。古いルームのイベントは無視する。
+   */
+  async reconnectWithToken(wsUrl: string, token: string, role: SpaceRole): Promise<void> {
+    const old = this.room;
+    const keyHex = this.currentKeyHex;
+    if (!keyHex) throw new Error("接続していません");
+    this.room = null;
+    this.keyProvider = null;
+    this.seenStreams.clear();
+    this.keyGraceUntil = 0;
+    if (old) {
+      try {
+        await old.dispose();
+      } catch {
+        // 古い接続の後片付け失敗は無視(鍵・Worker は破棄済み)。
+      }
+    }
+    this.audioRoot?.remove();
+    this.audioRoot = null;
+    this.disposed = false;
+    this.localRole = role;
+    try {
+      await this.openRoom(wsUrl, token, keyHex);
+    } catch (e) {
+      // 再接続に失敗しても、次のポーリングで同じ鍵を使って再試行できるようにする。
+      this.disposed = false;
+      this.currentKeyHex = keyHex;
       throw e;
     }
   }
@@ -260,6 +590,90 @@ export class SpaceAudioSession {
     this.currentKeyHex = keyHex;
     this.keyGraceUntil = Date.now() + 6000;
     this.callbacks.onEncryptionError("");
+  }
+
+  private requireDataRoom(what: string): Room {
+    const room = this.room;
+    if (!room) throw new Error("接続していません");
+    if (room.state !== ConnectionState.Connected) {
+      throw new Error(`接続が完了してから${what}してください`);
+    }
+    if (!room.isE2EEEnabled) {
+      throw new Error(`E2EE が有効になるまで${what}を送信できません`);
+    }
+    return room;
+  }
+
+  /** スペース内チャットを E2EE データストリームで全参加者へ送る。 */
+  async sendChat(body: string): Promise<void> {
+    const normalized = normalizeSpaceChatText(body);
+    if (!normalized.ok) throw new Error(normalized.error);
+    const room = this.requireDataRoom("チャット");
+    const keyHex = this.currentKeyHex;
+    if (!keyHex) throw new Error("ルーム鍵がありません");
+    const sealed = await this.sealData(SPACE_CHAT_TOPIC, keyHex, normalized.text);
+    const info = await room.localParticipant.sendText(sealed, {
+      topic: SPACE_CHAT_TOPIC,
+      compress: false,
+    });
+    if (info.encryptionType !== Encryption_Type.GCM) {
+      throw new Error("E2EE が有効なチャットのみ送信できます");
+    }
+    if (!this.isActive(room)) return;
+    if (!this.markStreamSeen(this.localIdentity, info.id)) return;
+    this.callbacks.onChat({
+      id: info.id,
+      from: this.localIdentity,
+      body: normalized.text,
+      at: Date.now(),
+    });
+  }
+
+  /** スペース内リアクションを E2EE データストリームで全参加者へ送る。 */
+  async sendReaction(emoji: string): Promise<void> {
+    const value = normalizeSpaceReaction(emoji);
+    if (!value) throw new Error("このリアクションは送信できません");
+    const room = this.requireDataRoom("リアクション");
+    const keyHex = this.currentKeyHex;
+    if (!keyHex) throw new Error("ルーム鍵がありません");
+    const sealed = await this.sealData(SPACE_REACTION_TOPIC, keyHex, value);
+    const info = await room.localParticipant.sendText(sealed, {
+      topic: SPACE_REACTION_TOPIC,
+      compress: false,
+    });
+    if (info.encryptionType !== Encryption_Type.GCM) {
+      throw new Error("E2EE が有効なリアクションのみ送信できます");
+    }
+    if (!this.isActive(room)) return;
+    if (!this.markStreamSeen(this.localIdentity, info.id)) return;
+    this.callbacks.onReaction({
+      id: info.id,
+      from: this.localIdentity,
+      emoji: value,
+      at: Date.now(),
+    });
+  }
+
+  /** ホストのみ: 指定したスピーカーへミュート指示を送る(E2EE 制御メッセージ)。 */
+  async muteSpeakerByHost(identity: string): Promise<void> {
+    if (this.localRole !== "host") throw new Error("ホストのみ操作できます");
+    if (identity === this.localIdentity) return;
+    const room = this.requireDataRoom("ミュート操作");
+    const keyHex = this.currentKeyHex;
+    if (!keyHex) throw new Error("ルーム鍵がありません");
+    const sealed = await this.sealData(
+      SPACE_CONTROL_TOPIC,
+      keyHex,
+      encodeSpaceControlMessage({ v: 1, t: "mute" }),
+    );
+    const info = await room.localParticipant.sendText(sealed, {
+      topic: SPACE_CONTROL_TOPIC,
+      destinationIdentities: [identity],
+      compress: false,
+    });
+    if (info.encryptionType !== Encryption_Type.GCM) {
+      throw new Error("E2EE が有効な制御メッセージのみ送信できます");
+    }
   }
 
   /** 話者・ホストのみ: マイクのオン/オフ。E2EE が有効でなければマイクを公開しない。 */
@@ -291,6 +705,8 @@ export class SpaceAudioSession {
     this.keyProvider = null;
     this.currentKeyHex = "";
     this.keyGraceUntil = 0;
+    this.seenStreams.clear();
+    this.dataKeys = null;
     if (room) {
       try {
         await room.dispose();

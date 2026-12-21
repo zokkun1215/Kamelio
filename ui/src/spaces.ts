@@ -53,6 +53,16 @@ export interface SpaceKeyEnvelope {
   sig: string;
 }
 
+export interface SpaceLinkEnvelope {
+  v: number;
+  alg: string;
+  room: string;
+  epoch: number;
+  sender: string;
+  nonce: string;
+  ct: string;
+}
+
 export interface SpaceJoinResponse {
   livekitToken: string;
   wsUrl: string;
@@ -65,6 +75,9 @@ export interface SpaceJoinResponse {
   name: string;
   epoch: number;
   envelopes: SpaceKeyEnvelope[];
+  linkEnvelope?: SpaceLinkEnvelope | null;
+  viaLink?: boolean;
+  speakRequested?: boolean;
 }
 
 export interface SpaceStateResponse {
@@ -72,7 +85,10 @@ export interface SpaceStateResponse {
   ended?: boolean;
   epoch: number;
   role?: SpaceRole;
+  name?: string;
+  speakRequested?: boolean;
   envelopes?: SpaceKeyEnvelope[];
+  linkEnvelope?: SpaceLinkEnvelope | null;
   room?: SpaceRoomView;
 }
 
@@ -95,6 +111,15 @@ export interface SpaceMemberInfo {
   joinedAt: number;
 }
 
+export interface SpaceSpeakRequest {
+  memberId: string;
+  identity: string;
+  account: string;
+  name: string;
+  viaLink?: boolean;
+  joinedAt: number;
+}
+
 export interface SpaceRosterResponse {
   room: SpaceRoomView;
   maxSpeakers: number;
@@ -103,6 +128,8 @@ export interface SpaceRosterResponse {
   listenerSeatsUsed: number;
   invites: SpaceInviteInfo[];
   members: SpaceMemberInfo[];
+  speakRequests?: SpaceSpeakRequest[];
+  link?: { linkToken: string; epoch: number; createdAt: number } | null;
 }
 
 export class SpaceApiError extends Error {
@@ -212,6 +239,70 @@ export async function joinSpaceAsHost(roomId: string, hostKey: string): Promise<
   return spaceRequest(`/space/rooms/${encodeURIComponent(roomId)}/join-host`, { hostKey });
 }
 
+export async function createSpaceShareLink(
+  roomId: string,
+  body: {
+    hostKey: string;
+    epoch: number;
+    envelope: SpaceLinkEnvelope;
+    newToken?: boolean;
+  },
+): Promise<{
+  linkToken: string;
+  epoch: number;
+  createdAt: number;
+  expiresAt: number;
+  regenerated: boolean;
+}> {
+  return spaceRequest(`/space/rooms/${encodeURIComponent(roomId)}/share-link`, body);
+}
+
+export async function joinSpaceWithLink(
+  roomId: string,
+  body: { link: string; account: string; name: string },
+): Promise<SpaceJoinResponse> {
+  return spaceRequest(`/space/rooms/${encodeURIComponent(roomId)}/join-link`, body);
+}
+
+export async function getSpaceMemberToken(
+  roomId: string,
+  memberToken: string,
+): Promise<SpaceJoinResponse> {
+  return spaceRequest(`/space/rooms/${encodeURIComponent(roomId)}/token`, { memberToken });
+}
+
+export async function setSpaceSpeakRequest(
+  roomId: string,
+  memberToken: string,
+  requested: boolean,
+): Promise<{ ok: boolean; requested: boolean }> {
+  return spaceRequest(`/space/rooms/${encodeURIComponent(roomId)}/speak-request`, {
+    memberToken,
+    requested,
+  });
+}
+
+export async function declineSpaceSpeakRequest(
+  roomId: string,
+  body: { hostKey: string; memberId: string },
+): Promise<{ ok: boolean; memberId: string }> {
+  return spaceRequest(`/space/rooms/${encodeURIComponent(roomId)}/decline-speak`, body);
+}
+
+export async function updateSpaceMemberRole(
+  roomId: string,
+  body: { hostKey: string; memberId: string; role: "speaker" | "listener" },
+): Promise<{ ok: boolean; memberId: string; role: SpaceRole }> {
+  return spaceRequest(`/space/rooms/${encodeURIComponent(roomId)}/role`, body);
+}
+
+export async function stepDownFromSpeaker(
+  roomId: string,
+  memberToken: string,
+): Promise<{ ok: boolean; role: SpaceRole }> {
+  return spaceRequest(`/space/rooms/${encodeURIComponent(roomId)}/step-down`, { memberToken });
+}
+
 export async function getSpaceState(
   roomId: string,
   memberToken: string,
@@ -235,6 +326,7 @@ export async function rotateSpaceKey(
     kickMemberId?: string;
     kickAccount?: string;
     envelopes: SpaceKeyEnvelope[];
+    linkEnvelope?: SpaceLinkEnvelope;
   },
 ): Promise<{ ok: boolean; epoch: number; keyAccounts: number }> {
   return spaceRequest(`/space/rooms/${encodeURIComponent(roomId)}/rotate`, body);
@@ -272,6 +364,41 @@ export async function openRoomKey(
   });
 }
 
+/** エンジン: ルーム鍵を共有 URL 用のリンク秘密(32 バイト 16 進)で包む。 */
+export async function sealRoomKeyForLink(
+  roomId: string,
+  epoch: number,
+  keyHex: string,
+  linkSecretHex: string,
+): Promise<SpaceLinkEnvelope> {
+  const json = await invoke<string>("space_seal_room_key_for_link", {
+    roomId,
+    epoch,
+    keyHex,
+    linkSecretHex,
+  });
+  const parsed: unknown = JSON.parse(json);
+  if (!parsed || typeof parsed !== "object") throw new Error("鍵ラップの形式が不正です");
+  return parsed as SpaceLinkEnvelope;
+}
+
+/** エンジン: 共有 URL 用のラップ文をリンク秘密で開く。 */
+export async function openRoomKeyForLink(
+  roomId: string,
+  epoch: number,
+  hostAccountHex: string,
+  linkSecretHex: string,
+  envelope: SpaceLinkEnvelope,
+): Promise<string> {
+  return invoke<string>("space_open_room_key_for_link", {
+    roomId,
+    epoch,
+    hostAccountHex,
+    linkSecretHex,
+    envelopeJson: JSON.stringify(envelope),
+  });
+}
+
 export function generateRoomKeyHex(): string {
   const bytes = new Uint8Array(32);
   crypto.getRandomValues(bytes);
@@ -285,9 +412,20 @@ export function roomKeyBytes(hex: string): ArrayBuffer {
   return out.buffer;
 }
 
+function spaceBaseUrl(): string {
+  return window.location.href.split("#")[0];
+}
+
 export function spaceInviteLink(roomId: string, inviteToken: string): string {
-  const base = window.location.href.split("#")[0];
-  return `${base}#/spaces/${encodeURIComponent(roomId)}?invite=${encodeURIComponent(inviteToken)}`;
+  return `${spaceBaseUrl()}#/spaces/${encodeURIComponent(roomId)}?invite=${encodeURIComponent(inviteToken)}`;
+}
+
+/**
+ * 共有 URL。`link` はノードが発行する参加トークン、`k` はノードへ送らないリンク秘密。
+ * `#` 以降のフラグメントに置くため、どちらも HTTP リクエストや Referer では送られない。
+ */
+export function spaceJoinLink(roomId: string, linkToken: string, linkSecret: string): string {
+  return `${spaceBaseUrl()}#/spaces/${encodeURIComponent(roomId)}?link=${encodeURIComponent(linkToken)}&k=${encodeURIComponent(linkSecret)}`;
 }
 
 // --- ホスト権限(hostKey)のタブ内記憶 --------------------------------------
@@ -307,6 +445,11 @@ export interface HostedSpaceRecord {
   wsUrl: string;
   /** ホスト自身の端末で開けるようラップしたルーム鍵(暗号文のみ。平文鍵は保存しない)。 */
   selfEnvelopes: SpaceKeyEnvelope[];
+  /** 共有 URL の参加トークンと、ノードへ送らないリンク秘密(タブ内のホスト操作にだけ使う)。 */
+  linkToken?: string;
+  linkSecret?: string;
+  /** linkSecret で包んだルーム鍵の世代。現在の世代と違えば包み直す。 */
+  linkEpoch?: number;
 }
 
 // sessionStorage が使えない環境(容量超過・無効化)でも、同じタブ内では
@@ -336,11 +479,31 @@ function normalizeHostedSpaces(parsed: unknown, cutoff: number): HostedSpaceReco
     ) {
       continue;
     }
-    out.push({
-      ...r,
+    const normalized: HostedSpaceRecord = {
+      roomId: r.roomId,
+      hostKey: r.hostKey,
+      title: r.title,
+      hostAccount: r.hostAccount,
+      hostName: r.hostName,
       epoch: typeof r.epoch === "number" ? r.epoch : 1,
+      createdAt: r.createdAt,
+      wsUrl: r.wsUrl,
       selfEnvelopes: Array.isArray(r.selfEnvelopes) ? r.selfEnvelopes : [],
-    });
+    };
+    if (
+      typeof r.linkToken === "string" &&
+      /^[0-9a-f]{48}$/.test(r.linkToken) &&
+      typeof r.linkSecret === "string" &&
+      /^[0-9a-f]{64}$/.test(r.linkSecret)
+    ) {
+      normalized.linkToken = r.linkToken;
+      normalized.linkSecret = r.linkSecret;
+      normalized.linkEpoch =
+        typeof r.linkEpoch === "number" && Number.isInteger(r.linkEpoch) && r.linkEpoch > 0
+          ? r.linkEpoch
+          : 0;
+    }
+    out.push(normalized);
   }
   return out;
 }
@@ -397,6 +560,21 @@ export function updateHostedSpaceKey(
   if (!hit) return;
   hit.epoch = epoch;
   hit.selfEnvelopes = selfEnvelopes;
+  writeHostedSpaces(list);
+}
+
+export function updateHostedSpaceLink(
+  roomId: string,
+  linkToken: string,
+  linkSecret: string,
+  linkEpoch: number,
+): void {
+  const list = readHostedSpaces();
+  const hit = list.find((r) => r.roomId === roomId);
+  if (!hit) return;
+  hit.linkToken = linkToken;
+  hit.linkSecret = linkSecret;
+  hit.linkEpoch = linkEpoch;
   writeHostedSpaces(list);
 }
 

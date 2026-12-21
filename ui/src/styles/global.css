@@ -758,6 +758,29 @@ select:focus-visible {
   outline: none;
 }
 
+/* スペース内リアクション(絵文字が下から浮かんで消える) */
+.space-reaction-float {
+  animation: space-reaction-float 3.4s ease-out forwards;
+}
+@keyframes space-reaction-float {
+  0% {
+    opacity: 0;
+    transform: translateY(14px) scale(0.7);
+  }
+  12% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+  75% {
+    opacity: 1;
+    transform: translateY(-48px) scale(1.08);
+  }
+  100% {
+    opacity: 0;
+    transform: translateY(-78px) scale(1.16);
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
