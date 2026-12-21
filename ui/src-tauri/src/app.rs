@@ -62,7 +62,7 @@ struct AppState {
     /// (セッション世代, 取得時刻, 投稿)。ローカルのタイムラインキャッシュから
     /// 押し出された古い自分の投稿もプロフィールで見返せるようにする。ロック・
     /// アカウント切り替えで捨てる。
-    own_profile_cache: Mutex<Option<(u64, u64, Vec<engine::CachedPost>)>>,
+    own_profile_cache: Mutex<Option<engine::social::OwnProfileCacheEntry>>,
     /// 「みんなの投稿」で署名検証済み(LISTED_VISIBILITY)の投稿キャッシュ(56 バイトキー → (挿入順, CachedPost))。
     /// 投稿オブジェクトは不変なので、再取得・ML-DSA 署名検証を繰り返さない(引退端末の連番制限は毎回照合)。
     listed_post_cache: Mutex<std::collections::HashMap<[u8; 56], (u64, engine::CachedPost)>>,

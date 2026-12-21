@@ -4517,6 +4517,11 @@ fn e2e_my_posts_recovers_old_posts_missing_from_local_timeline() {
         .iter()
         .any(|p| p.body == "古い投稿"));
 
+    // 手元だけの即時表示でも、残っている新しい投稿は返る。
+    let cached = social::cached_my_posts_core(&a.state).unwrap();
+    assert!(cached.iter().any(|p| p.body == "新しい投稿"));
+    assert!(!cached.iter().any(|p| p.body == "古い投稿"));
+
     let posts = social::my_posts_core(&a.state).unwrap();
     assert!(
         posts.iter().any(|p| p.key == old_key && p.body == "古い投稿"),
@@ -4524,6 +4529,35 @@ fn e2e_my_posts_recovers_old_posts_missing_from_local_timeline() {
         posts.iter().map(|p| p.body.as_str()).collect::<Vec<_>>()
     );
     assert!(posts.iter().any(|p| p.body == "新しい投稿"));
+}
+
+#[test]
+fn e2e_my_posts_cache_refetches_when_local_post_disappears() {
+    let node = start_node();
+    let a = device("pc", &node);
+    let a_hex = create_account(&a, &node, "Carol");
+    let post = social::publish_post_core(&a.state, "手元の投稿", Vec::new()).unwrap();
+    let key = social::cached_key(&post);
+
+    // 1 回目: 手元にある投稿はネットワーク取得から外れ、キャッシュに手元のキーが残る。
+    let first = social::my_posts_core(&a.state).unwrap();
+    assert!(first.iter().any(|p| p.key == key));
+
+    // 手元のどこからも消えたら、不完全なキャッシュを返さずノードから取り直す。
+    {
+        let mut d = a.state.app_data.lock().unwrap();
+        d.timeline.retain(|p| p.author_hex != a_hex);
+        d.inbound.retain(|p| p.author_hex != a_hex);
+    }
+    if let Ok(mut f) = a.state.foreign_posts.lock() {
+        f.retain(|p| p.author_hex != a_hex);
+    }
+    let again = social::my_posts_core(&a.state).unwrap();
+    assert!(
+        again.iter().any(|p| p.key == key && p.body == "手元の投稿"),
+        "手元から消えた投稿がキャッシュ無効化で取り直される: {:?}",
+        again.iter().map(|p| p.body.as_str()).collect::<Vec<_>>()
+    );
 }
 
 /// ユーザーページは最新のキーが反応だけの投稿(いいね・取り消しなど)でも、

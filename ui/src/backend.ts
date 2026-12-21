@@ -1365,6 +1365,12 @@ export async function myPosts(): Promise<PostInfo[]> {
   return applyCachedNodeCounts(mock.posts.filter((p) => p.from_me && !mock.isReaction(p)).map((p) => ({ ...p })));
 }
 
+/** ネットワーク同期なしで、手元にある自分の投稿だけを即座に返す(プロフィール画面の初期表示用)。 */
+export async function getCachedMyPosts(): Promise<PostInfo[]> {
+  if (inTauri()) return applyCachedNodeCounts(await invoke<PostInfo[]>("get_cached_my_posts"));
+  return applyCachedNodeCounts(mock.posts.filter((p) => p.from_me && !mock.isReaction(p)).map((p) => ({ ...p })));
+}
+
 export async function likedPosts(): Promise<PostInfo[]> {
   if (inTauri()) return applyCachedNodeCounts(await invoke<PostInfo[]>("liked_posts"));
   return applyCachedNodeCounts(mock.posts.filter((p) => p.liked).map((p) => ({ ...p })));

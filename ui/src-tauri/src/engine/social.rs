@@ -54,13 +54,23 @@ const USER_PAGE_FETCH_KEYS: usize = 256;
 /// 1 件ずつの取得になるため、小さめに区切って増幅を抑える)。
 const USER_PAGE_FETCH_CHUNK: usize = 64;
 /// 自分のプロフィール用にノードから取得する過去投稿のキャッシュ(取得時刻からこの秒数)。
-const OWN_PROFILE_CACHE_SECS: u64 = 60;
+const OWN_PROFILE_CACHE_SECS: u64 = 300;
 /// 自分のプロフィール用に取得する 1 端末あたりの最新キー数(反応投稿を含む)。
 const OWN_PROFILE_SEQS_PER_DEVICE: usize = 512;
 /// 自分のプロフィール用に取得するキー総数の上限(端末数で分配する)。
 const OWN_PROFILE_MAX_KEYS: usize = 4096;
 /// 「みんなの投稿」の 1 ページで表示名・アイコンを調べる投稿者の数(バッチ RPC 2 往復でまとめて取得)。
 const MAX_NAME_LOOKUPS: usize = 64;
+
+/// 自分のプロフィール用の過去投稿キャッシュ(セッション内に 1 件)。
+pub(crate) struct OwnProfileCacheEntry {
+    gen: u64,
+    at: u64,
+    posts: Vec<CachedPost>,
+    /// 取得時に手元にあった自分の投稿キー位置(キャッシュに入れた投稿の位置を除く)。
+    /// これらが手元から消えたら、キャッシュを使わず取り直す。
+    local_keys: Vec<(String, u64)>,
+}
 
 // ---------------------------------------------------------------------------
 // 投稿キー・参照
@@ -931,11 +941,11 @@ pub fn my_posts(state: tauri::State<AppState>) -> Result<Vec<PostInfo>, String> 
 pub(crate) fn my_posts_core(state: &AppState) -> Result<Vec<PostInfo>, String> {
     let scope = ViewerScope::capture(state)?;
     let self_hex = scope.viewer_hex.clone();
-    let fetched = own_profile_history(state, &scope).unwrap_or_default();
+    let (fetched, fresh) = own_profile_history(state, &scope).unwrap_or_default();
     if !scope.is_current(state) {
         return Err(ACCOUNT_SWITCHED.into());
     }
-    if !fetched.is_empty() {
+    if fresh && !fetched.is_empty() {
         // 別端末でした削除がノードから取得できたら、手元の削除の記録にも入れる
         // (期限延長で元の投稿を置き直さない・取消し済みの投票を戻さない)。
         {
@@ -962,15 +972,38 @@ pub(crate) fn my_posts_core(state: &AppState) -> Result<Vec<PostInfo>, String> {
             let _ = remember_foreign_for_viewer(state, &scope, &cacheable);
         }
     }
+    my_posts_view(state, &self_hex, &fetched)
+}
+
+/// ネットワーク同期を行わず、手元にある自分の投稿だけを返す(プロフィール画面の初期表示用)。
+#[tauri::command(async)]
+pub fn get_cached_my_posts(state: tauri::State<AppState>) -> Result<Vec<PostInfo>, String> {
+    cached_my_posts_core(&state)
+}
+
+pub(crate) fn cached_my_posts_core(state: &AppState) -> Result<Vec<PostInfo>, String> {
+    let scope = ViewerScope::capture(state)?;
+    let self_hex = scope.viewer_hex.clone();
+    if !scope.is_current(state) {
+        return Err(ACCOUNT_SWITCHED.into());
+    }
+    my_posts_view(state, &self_hex, &[])
+}
+
+fn my_posts_view(
+    state: &AppState,
+    self_hex: &str,
+    fetched: &[CachedPost],
+) -> Result<Vec<PostInfo>, String> {
     let d = state.app_data.lock().map_err(|_| "lock poisoned")?;
     let foreign = state.foreign_posts.lock().map_err(|_| "lock poisoned")?;
-    let mut agg = aggregate(&d, &self_hex);
+    let mut agg = aggregate(&d, self_hex);
     for p in fetched.iter().chain(foreign.iter()) {
         if p.author_hex != self_hex {
             continue;
         }
         for t in p.refs.iter().filter_map(|r| r.strip_prefix(REF_DELETE)) {
-            if t.split('.').next() == Some(self_hex.as_str()) {
+            if t.split('.').next() == Some(self_hex) {
                 agg.deleted.insert(identity_of_post_key(t));
             }
         }
@@ -981,25 +1014,81 @@ pub(crate) fn my_posts_core(state: &AppState) -> Result<Vec<PostInfo>, String> {
         .iter()
         .filter(|p| p.author_hex == self_hex)
         .chain(foreign.iter().filter(|p| p.author_hex == self_hex))
-        .chain(fetched.iter())
+        .chain(fetched.iter().filter(|p| p.author_hex == self_hex))
         .filter(|p| seen.insert((p.device_hex.clone(), p.id.clone())))
         .filter(|p| displayable(p, &agg))
-        .filter_map(|p| crate::engine::moderation::visible_post_info(&d, p, &self_hex, &agg))
+        .filter_map(|p| crate::engine::moderation::visible_post_info(&d, p, self_hex, &agg))
         .collect();
     out.sort_by_key(|p| std::cmp::Reverse(p.at));
     Ok(out)
 }
 
+/// 手元(timeline / inbound / foreign)にある自分の投稿のキー位置。
+fn collect_local_own_keys(
+    d: &AppData,
+    foreign: &std::collections::VecDeque<CachedPost>,
+    author_hex: &str,
+) -> HashSet<(String, u64)> {
+    let mut have = HashSet::new();
+    for p in d.timeline.iter().chain(d.inbound.iter()).chain(foreign.iter()) {
+        if p.author_hex == author_hex {
+            have.insert((p.device_hex.clone(), p.key_seq));
+        }
+    }
+    have
+}
+
+fn local_own_post_keys(state: &AppState, author_hex: &str) -> Option<HashSet<(String, u64)>> {
+    let d = state.app_data.lock().ok()?;
+    let foreign = state.foreign_posts.lock().ok()?;
+    Some(collect_local_own_keys(&d, &foreign, author_hex))
+}
+
+fn local_keys_vec(have: HashSet<(String, u64)>) -> Vec<(String, u64)> {
+    let mut v: Vec<(String, u64)> = have.into_iter().collect();
+    v.sort_unstable();
+    v
+}
+
 /// 自分のプロフィール用の過去投稿を返す(キャッシュが新しければ再利用し、
-/// 無ければノードから取り直す)。ネットワークに届かないときは None。
-fn own_profile_history(state: &AppState, scope: &ViewerScope) -> Option<Vec<CachedPost>> {
+/// 無ければノードから取り直す)。戻り値: (過去投稿, 今回取り直したか)。
+/// ネットワークに届かないときは None。
+fn own_profile_history(state: &AppState, scope: &ViewerScope) -> Option<(Vec<CachedPost>, bool)> {
     let t = now();
-    if let Ok(cache) = state.own_profile_cache.lock() {
-        if let Some((gen, at, posts)) = &*cache {
-            if *gen == scope.gen && t.saturating_sub(*at) < OWN_PROFILE_CACHE_SECS {
-                return Some(posts.clone());
+    let cached = match state.own_profile_cache.lock() {
+        Ok(cache) => match cache.as_ref() {
+            Some(e) if e.gen == scope.gen && t.saturating_sub(e.at) < OWN_PROFILE_CACHE_SECS => {
+                Some((e.at, e.posts.clone(), e.local_keys.clone()))
+            }
+            _ => None,
+        },
+        Err(_) => None,
+    };
+    if let Some((at, posts, local_keys)) = cached {
+        if let Some(mut current) = local_own_post_keys(state, &scope.viewer_hex) {
+            // キャッシュに入れた投稿は、あとで foreign キャッシュから消えても
+            // キャッシュ側に残っているので監視しない。
+            let cached_keys: HashSet<(String, u64)> =
+                posts.iter().map(|p| (p.device_hex.clone(), p.key_seq)).collect();
+            current.retain(|k| !cached_keys.contains(k));
+            if local_keys.iter().all(|k| current.contains(k)) {
+                if current.len() != local_keys.len() {
+                    // 取得後に増えた自分の投稿(手元にだけある)も監視対象に加える。
+                    // あとで押し出されて欠けたときに取り直せるように。
+                    let next_keys = local_keys_vec(current);
+                    if let Ok(mut cache) = state.own_profile_cache.lock() {
+                        if let Some(e) = cache.as_mut() {
+                            if e.gen == scope.gen && e.at == at {
+                                e.local_keys = next_keys;
+                            }
+                        }
+                    }
+                }
+                return Some((posts, false));
             }
         }
+        // 取得時に手元にあった投稿が消えている(タイムラインの押し出し等)。
+        // このキャッシュでは欠けたままになるので取り直す。
     }
     let fetched = fetch_own_profile_history(state, scope)?;
     if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) == scope.gen {
@@ -1007,11 +1096,22 @@ fn own_profile_history(state: &AppState, scope: &ViewerScope) -> Option<Vec<Cach
             // ネットワーク待ちの間にアカウントが切り替わっていたら書かない。
             // 世代を持たせてあるので、切り替え直後に古い結果が入っても読み出しで捨てる。
             if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) == scope.gen {
-                *cache = Some((scope.gen, t, fetched.clone()));
+                // 不完全な取得(ノード途切れ・一部欠け)はキャッシュしない
+                // (次のプロフィール表示で取り直す)。
+                *cache = if fetched.incomplete {
+                    None
+                } else {
+                    Some(OwnProfileCacheEntry {
+                        gen: scope.gen,
+                        at: t,
+                        posts: fetched.posts.clone(),
+                        local_keys: fetched.local_keys.clone(),
+                    })
+                };
             }
         }
     }
-    Some(fetched)
+    Some((fetched.posts, true))
 }
 
 type OwnProfileDevice = ([u8; 16], HybridVerifyingKey, Option<u64>, Vec<u64>);
@@ -1070,20 +1170,32 @@ fn list_newest_seqs(
     conns.list_seqs(prefix, start, pages)
 }
 
+/// 自分の過去投稿の取得結果。
+pub(crate) struct OwnProfileHistory {
+    pub(crate) posts: Vec<CachedPost>,
+    /// 取得時に手元にあった自分の投稿キー位置(ネットワーク取得から外したもの)。
+    local_keys: Vec<(String, u64)>,
+    /// ノードの応答が途切れた・一部を確かめられなかった。
+    incomplete: bool,
+}
+
 /// ノードに保管された自分の投稿(有効な端末・引退端末の許可連番)をバッチ取得し、
 /// 署名を検証して返す。ローカルのタイムラインキャッシュから押し出された投稿も含む。
-pub(crate) fn fetch_own_profile_history(state: &AppState, scope: &ViewerScope) -> Option<Vec<CachedPost>> {
+pub(crate) fn fetch_own_profile_history(state: &AppState, scope: &ViewerScope) -> Option<OwnProfileHistory> {
     let acc = hex_to_account(&scope.viewer_hex)?;
     let own = own_node_addrs(state);
     let (own_device_id, own_feed_seq) = with_same_client(state, scope.gen, |c| {
         Ok((c.account().device().device_id(), c.feed_sequence().0))
     })
     .ok()?;
-    let (nodes, route, mut hints) = {
+    let (nodes, route, mut hints, local_have) = {
         let d = state.app_data.lock().ok()?;
         let foreign = state.foreign_posts.lock().ok()?;
         let hints = author_device_hints(&d, &foreign, &scope.viewer_hex);
-        (search_nodes(&d, &own), scope.route, hints)
+        // 既に手元(timeline / inbound / foreign)にある自分の投稿のキー位置。
+        // これらは取得し直して署名検証しなくても表示できるので、ネットワーク取得から外す。
+        let have = collect_local_own_keys(&d, &foreign, &scope.viewer_hex);
+        (search_nodes(&d, &own), scope.route, hints, have)
     };
     if nodes.is_empty() {
         return None;
@@ -1148,13 +1260,21 @@ pub(crate) fn fetch_own_profile_history(state: &AppState, scope: &ViewerScope) -
     for (device_id, vk, max_seq, mut seqs) in device_seqs {
         seqs.sort_unstable();
         seqs.dedup();
+        let device_hex = hex_encode(&device_id);
         for &seq in seqs.iter().rev().take(per_device) {
+            if local_have.contains(&(device_hex.clone(), seq)) {
+                continue;
+            }
             keys.push(kamelio_client::social::post_key(&acc, &device_id, seq));
         }
         verify.insert(device_id, (vk, max_seq));
     }
     if keys.is_empty() {
-        return Some(Vec::new());
+        return Some(OwnProfileHistory {
+            posts: Vec::new(),
+            local_keys: local_keys_vec(local_have),
+            incomplete: false,
+        });
     }
     let key_verify = |key: &[u8], bytes: &[u8]| -> Option<CachedPost> {
         if key.len() != 56 {
@@ -1190,7 +1310,11 @@ pub(crate) fn fetch_own_profile_history(state: &AppState, scope: &ViewerScope) -
     if posts.is_empty() && incomplete {
         return None;
     }
-    Some(posts.into_values().collect())
+    Some(OwnProfileHistory {
+        posts: posts.into_values().collect(),
+        local_keys: local_keys_vec(local_have),
+        incomplete,
+    })
 }
 
 /// 自分がいいねした投稿(手元にあるものだけ)。

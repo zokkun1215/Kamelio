@@ -10,6 +10,7 @@ import { ProfileBanner, prepareAvatar, prepareImage } from "../components/Media"
 import { shortId, useUiStore } from "../store";
 import { friendlyError, reportQuiet } from "../format";
 import {
+  getCachedMyPosts,
   getInviteLink,
   likedPosts,
   listBookmarks,
@@ -20,11 +21,15 @@ import {
   uploadMedia,
   type PostInfo,
 } from "../backend";
+import { reconcilePosts } from "../postReconcile";
 
 type Tab = "posts" | "replies" | "likes" | "bookmarks";
 
 const MAX_NAME = 50;
 const MAX_BIO = 160;
+/** 初回にカードを作る件数。残りは画面内に入ったら段階的に増やす。 */
+const INITIAL_RENDER_COUNT = 30;
+const RENDER_STEP = 30;
 
 // DESIGN.md: バナー + アバターオーバーラップのプロフィールヘッダ
 export function ProfileScreen() {
@@ -36,38 +41,90 @@ export function ProfileScreen() {
   const [params, setParams] = useSearchParams();
   const [tab, setTab] = React.useState<Tab>("posts");
   const [list, setList] = React.useState<PostInfo[] | null>(null);
+  const [renderLimit, setRenderLimit] = React.useState(INITIAL_RENDER_COUNT);
   const editing = params.get("edit") === "1";
 
   const reqRef = React.useRef(0);
+  const filterForTab = React.useCallback(
+    (l: PostInfo[]) => {
+      if (tab === "posts") return l.filter((p) => !p.reply_to);
+      if (tab === "replies") return l.filter((p) => p.reply_to !== null);
+      return l;
+    },
+    [tab],
+  );
   const load = React.useCallback(() => {
     // タブを素早く切り替えたとき、前のタブの遅れた応答で一覧を上書きしない。
     const req = ++reqRef.current;
     const alive = () => reqRef.current === req;
+    let networkDone = false;
+    // 投稿一覧は手元にある分を先に表示し、ノードからの過去投稿取得を待たない。
+    // (取得結果が届いたら全体で置き換える。遅れて届いた手元の一覧で上書きしない)
+    if (tab === "posts" || tab === "replies") {
+      getCachedMyPosts()
+        .then((cached) => {
+          if (!alive() || networkDone) return;
+          const filtered = filterForTab(cached);
+          if (filtered.length > 0) {
+            setList((cur) => cur ?? filtered);
+          }
+        })
+        .catch((e) => reportQuiet("getCachedMyPosts", e, "debug"));
+    }
     const f = tab === "posts" || tab === "replies" ? myPosts : tab === "likes" ? likedPosts : listBookmarks;
     f()
       .then((l) => {
         if (!alive()) return;
-        const filtered = tab === "posts" ? l.filter((p) => !p.reply_to) : tab === "replies" ? l.filter((p) => p.reply_to !== null) : l;
-        setList(filtered);
+        networkDone = true;
+        const filtered = filterForTab(l);
+        setList((cur) => reconcilePosts(cur, filtered));
         patchNodeCountsAsync(filtered, alive, (updater) => setList((cur) => (cur ? updater(cur) : cur)));
       })
       .catch((e) => {
         reportQuiet("loadProfilePosts", e);
-        if (alive()) setList([]);
+        if (!alive()) return;
+        networkDone = true;
+        setList((cur) => cur ?? []);
       });
     return () => {
       reqRef.current += 1;
     };
-  }, [tab]);
+  }, [tab, filterForTab]);
   // タブ切り替え時だけスケルトンに戻し、同一タブの再読込(いいね・削除等)は位置を保つ。
   React.useEffect(() => {
     setList(null);
+    setRenderLimit(INITIAL_RENDER_COUNT);
   }, [tab]);
   const pinnedKey = tab === "posts" && me?.pinned ? me.pinned : null;
   // 自分の投稿一覧に同じ投稿があるときはそちらを使う(一覧は反応数をノードの数でも補正する)。
   const pinnedInList = pinnedKey ? list?.find((p) => p.key === pinnedKey) : undefined;
   const pinnedFallback = usePost(pinnedKey && list !== null && !pinnedInList ? pinnedKey : null);
   const pinned = pinnedInList ?? pinnedFallback;
+  const basePosts = React.useMemo(() => {
+    if (!list) return list;
+    return pinned ? list.filter((p) => p.key !== pinned.key) : list;
+  }, [list, pinned]);
+  const visiblePosts = React.useMemo(
+    () => (basePosts ? basePosts.slice(0, renderLimit) : basePosts),
+    [basePosts, renderLimit],
+  );
+  const hiddenPostCount = basePosts ? Math.max(0, basePosts.length - renderLimit) : 0;
+  const hasHiddenPosts = hiddenPostCount > 0;
+  const sentinelRef = React.useRef<HTMLDivElement | null>(null);
+  React.useEffect(() => {
+    const node = sentinelRef.current;
+    if (!node || !hasHiddenPosts || typeof IntersectionObserver === "undefined") return;
+    const obs = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          setRenderLimit((n) => n + RENDER_STEP);
+        }
+      },
+      { rootMargin: "600px 0px" },
+    );
+    obs.observe(node);
+    return () => obs.disconnect();
+  }, [hasHiddenPosts, tab, renderLimit]);
   React.useEffect(load, [load, feedVersion]);
   React.useEffect(() => {
     void refreshMe();
@@ -226,9 +283,16 @@ export function ProfileScreen() {
       ) : (
         <>
           {pinned && <PostCard key={pinned.key} post={pinned} onChanged={load} pinned />}
-          {list.filter((p) => p.key !== pinned?.key).map((p) => (
+          {visiblePosts?.map((p) => (
             <PostCard key={p.key} post={p} onChanged={load} />
           ))}
+          {hasHiddenPosts && (
+            <div ref={sentinelRef} style={{ display: "flex", justifyContent: "center", padding: "12px 16px" }}>
+              <Button variant="secondary" onClick={() => setRenderLimit((n) => n + RENDER_STEP)}>
+                さらに表示（残り {hiddenPostCount} 件）
+              </Button>
+            </div>
+          )}
         </>
       )}
       {editing && me && <EditProfileModal onClose={() => setParams({})} />}

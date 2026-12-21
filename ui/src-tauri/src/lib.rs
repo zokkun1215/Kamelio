@@ -293,6 +293,7 @@ pub fn run() {
             engine::get_cached_timeline,
             engine::set_contact_verified,
             engine::social::my_posts,
+            engine::social::get_cached_my_posts,
             engine::social::liked_posts,
             engine::social::fetch_public_timeline,
             engine::social::get_list_publicly,

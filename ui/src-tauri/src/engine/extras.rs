@@ -1615,6 +1615,7 @@ fn withdraw_vote_with(state: &AppState, target: &str, app: Option<&tauri::AppHan
     }
     if maybe_more {
         if let Some(history) = social::fetch_own_profile_history(state, &scope) {
+            let history = history.posts;
             let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
             if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
                 return Err(social::ACCOUNT_SWITCHED.into());
