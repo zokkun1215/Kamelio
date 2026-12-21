@@ -38,8 +38,9 @@ const MAX_ENVELOPES_PER_ACCOUNT: usize = 16;
 const MAX_ENVELOPES_PER_ROTATE: usize = 256;
 /// ラップ文のアルゴリズム識別子。
 pub const KEY_WRAP_ALG: &str = "x25519-mlkem1024-camellia256gcm-v1";
-/// 共有 URL 用ラップ文のアルゴリズム識別子(`kamelio_core::space::LINK_WRAP_ALG` と同じ)。
-pub const LINK_WRAP_ALG: &str = "pwhkdf-sha256-camellia256gcm-v1";
+/// 共有 URL 用ラップ文のアルゴリズム識別子(`kamelio_core::space` と共用。二重定義で
+/// 食い違わないよう向こうを参照する)。
+pub const LINK_WRAP_ALG: &str = kamelio_core::space::LINK_WRAP_ALG;
 
 /// スペース API の設定。`api_secret` は LiveKit の API キー対の秘密。
 #[derive(Clone)]

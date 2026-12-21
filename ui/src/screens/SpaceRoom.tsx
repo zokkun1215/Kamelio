@@ -25,6 +25,7 @@ import {
   endSpace,
   forgetHostedSpace,
   generateRoomKeyHex,
+  spaceRotationTargetAccounts,
   getSpaceConfig,
   getSpaceMemberToken,
   getSpaceRoom,
@@ -79,15 +80,6 @@ async function copyText(text: string): Promise<boolean> {
   }
 }
 
-function uniqueAccounts(accounts: string[], exclude?: string): string[] {
-  const out: string[] = [];
-  for (const a of accounts) {
-    if (a === exclude || out.includes(a)) continue;
-    out.push(a);
-  }
-  return out;
-}
-
 async function sealForAccounts(
   roomId: string,
   epoch: number,
@@ -114,13 +106,7 @@ async function rotateRoomKeyHostSide(opts: {
   const { roomId, hostKey, hostAccount, roster } = opts;
   const newEpoch = roster.room.epoch + 1;
   const keyHex = generateRoomKeyHex();
-  const remaining = uniqueAccounts(
-    [
-      ...roster.invites.map((i) => i.account),
-      ...roster.members.filter((m) => m.role !== "host").map((m) => m.account),
-    ],
-    opts.kickAccount,
-  );
+  const remaining = spaceRotationTargetAccounts(roster, opts.kickAccount);
   const envelopes = await sealForAccounts(roomId, newEpoch, keyHex, remaining);
   const selfEnvelopes = await sealRoomKeyForAccount(roomId, newEpoch, keyHex, hostAccount);
   // 共有 URL が発行済みなら、残るリンク参加者・今後の参加者のため新しい世代で包み直す。
@@ -697,7 +683,9 @@ export function SpaceRoomScreen() {
         if (!alive) return;
         if (e instanceof SpaceApiError) {
           if (e.code === "member_invalid") {
-            finish("ホストにより退出させられました");
+            // ホストに退出させられた場合だけでなく、同じアカウントで別のタブや
+            // 端末から参加し直した場合も旧いトークンは無効になる。
+            finish("このスペースの参加権限が無効になりました。ホストに退出させられたか、別のタブ・端末で参加し直した可能性があります");
             return;
           }
           if (e.code === "room_not_found" || e.code === "room_ended") {
@@ -900,6 +888,29 @@ export function SpaceRoomScreen() {
       }
       showToast(joined ? `${name} を退出させ、ルーム鍵を更新しました` : `${name} への招待を取り消し、ルーム鍵を更新しました`);
       await refreshRoster();
+      // 退出・取り消しはアカウント単位の拒否なので、相手が参加URLを知っていれば
+      // 別アカウントで再びリスナー参加できる(新しい世代も復号される)。
+      // 完全に入れないようにするには参加URLの作り直しが必要なことをホストへ明示し、
+      // その場で作り直せるようにする。
+      if (fresh.link) {
+        const reissue = window.confirm(
+          `${joined ? "退出" : "招待の取り消し"}はアカウント単位の拒否です。相手が参加URLを知っていれば、別のアカウントで再び参加し、新しい世代の音声・チャットも復号できます。\n\n完全に入れないようにするには参加URLの作り直しが必要です(現在の参加者はそのまま引き継がれ、新しいURLが画面の案内にも反映されます)。\n\n参加URLを今すぐ作り直しますか?`,
+        );
+        if (reissue) {
+          setShareLinkBusy(true);
+          try {
+            const link = await issueShareLink(true);
+            if (!link) throw new Error("参加URLを作り直せませんでした");
+            setShareLink(link);
+            const copied = await copyText(link);
+            showToast(copied ? "新しい参加URLを発行してコピーしました" : "新しい参加URLを発行しました");
+          } catch (e) {
+            showToast(friendlyError(e, "参加URLを作り直せませんでした"));
+          } finally {
+            setShareLinkBusy(false);
+          }
+        }
+      }
     } catch (e) {
       showToast(friendlyError(e, "退出させられませんでした"));
     } finally {

@@ -147,3 +147,60 @@ describe("spaces storage and key helpers", () => {
     expect(restored.linkSecret).toBeUndefined();
   });
 });
+
+describe("spaceRotationTargetAccounts", () => {
+  const invite = (account: string) => ({
+    inviteToken: "t",
+    account,
+    role: "listener" as const,
+    name: "",
+    joined: false,
+    hasKey: false,
+    createdAt: 0,
+  });
+  const member = (account: string, role: "host" | "speaker" | "listener", viaLink?: boolean) => ({
+    memberId: "m",
+    identity: "i",
+    account,
+    role,
+    name: "",
+    viaLink,
+    joinedAt: 0,
+  });
+
+  it("excludes via-link members so the server does not reject the rotation", async () => {
+    const spaces = await import("./spaces");
+    const invited = "aa".repeat(32);
+    const invitedJoined = "bb".repeat(32);
+    const linkMember = "cc".repeat(32);
+    const linkSpeaker = "ee".repeat(32);
+    const host = "dd".repeat(32);
+    const roster = {
+      invites: [invite(invited)],
+      members: [
+        member(host, "host"),
+        member(invitedJoined, "speaker"),
+        member(linkMember, "listener", true),
+        member(linkSpeaker, "speaker", true),
+      ],
+    };
+    const targets = spaces.spaceRotationTargetAccounts(roster as never);
+    expect(targets).toContain(invited);
+    expect(targets).toContain(invitedJoined);
+    expect(targets).not.toContain(linkMember);
+    expect(targets).not.toContain(linkSpeaker);
+    expect(targets).not.toContain(host);
+  });
+
+  it("excludes the kicked account and deduplicates", async () => {
+    const spaces = await import("./spaces");
+    const acc = "aa".repeat(32);
+    const other = "bb".repeat(32);
+    const roster = {
+      invites: [invite(acc)],
+      members: [member(acc, "listener"), member(other, "listener")],
+    };
+    expect(spaces.spaceRotationTargetAccounts(roster as never)).toEqual([acc, other]);
+    expect(spaces.spaceRotationTargetAccounts(roster as never, acc)).toEqual([other]);
+  });
+});

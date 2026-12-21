@@ -328,7 +328,12 @@ pub fn space_open_room_key(
         }
     }
     let Some(Value::Object(env)) = candidate else {
-        return Err("この端末宛てのルーム鍵がありません".into());
+        // 招待が作られたあとにリンクした端末などでは、その端末宛てのラップが無い。
+        // 回復にはホスト側の作(再招待または鍵の世代更新で端末リストを取り直す)が要る。
+        return Err(
+            "この端末宛てのルーム鍵がありません。招待の発行後に追加した端末では開けないため、ホストに再招待を依頼してください"
+                .into(),
+        );
     };
     let field = |name: &str, max: usize| -> Result<String, String> {
         env.get(name)
@@ -448,7 +453,9 @@ fn parse_link_secret(mut text: String) -> Result<Zeroizing<[u8; 32]>, String> {
         if !valid_link_secret_hex(&text) {
             return Err("共有リンクの鍵の形式が不正です".to_string());
         }
-        let bytes = hex_decode(&text).ok_or_else(|| "共有リンクの鍵の形式が不正です".to_string())?;
+        let bytes = Zeroizing::new(
+            hex_decode(&text).ok_or_else(|| "共有リンクの鍵の形式が不正です".to_string())?,
+        );
         if bytes.len() != 32 {
             return Err("共有リンクの鍵の形式が不正です".into());
         }

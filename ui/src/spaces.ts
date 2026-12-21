@@ -109,6 +109,9 @@ export interface SpaceMemberInfo {
   account: string;
   role: SpaceRole;
   name: string;
+  /** 共有 URL から参加したメンバー。ルーム鍵は端末宛てラップではなく
+   *  リンク用ラップで受け取るため、ローテーションの端末宛て配布対象から外す。 */
+  viaLink?: boolean;
   joinedAt: number;
 }
 
@@ -412,6 +415,28 @@ export function generateRoomKeyHex(): string {
   const bytes = new Uint8Array(32);
   crypto.getRandomValues(bytes);
   return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/**
+ * 鍵ローテーションで端末宛てラップが必要なアカウントを選ぶ(サーバーの required と一致させる)。
+ * 対象は「残る招待」と「ホスト以外・共有 URL 経由でない参加者」。共有 URL 参加者は
+ * リンク用ラップで受け取るため端末宛ては送らない(送るとサーバーが unexpected_envelope で拒否する)。
+ */
+export function spaceRotationTargetAccounts(
+  roster: Pick<SpaceRosterResponse, "invites" | "members">,
+  excludeAccount?: string,
+): string[] {
+  const out: string[] = [];
+  const exclude = excludeAccount?.toLowerCase();
+  for (const account of [
+    ...roster.invites.map((i) => i.account),
+    ...roster.members.filter((m) => m.role !== "host" && m.viaLink !== true).map((m) => m.account),
+  ]) {
+    const norm = account.toLowerCase();
+    if (norm === exclude || out.includes(norm)) continue;
+    out.push(norm);
+  }
+  return out;
 }
 
 /** 共有 URL のリンク鍵。作り直しでも既存の有効なリンク鍵を維持し、接続中参加者の復号を保つ。 */

@@ -627,7 +627,7 @@ fn posts_payload(node: &Arc<Mutex<MailboxNode>>, query: &str, limit: usize) -> V
     let q = query.trim().to_lowercase();
     struct Snap {
         key: Vec<u8>,
-        object: Vec<u8>,
+        post: PublicPost,
         expires_at: u64,
         quarantined: bool,
         denied_account: bool,
@@ -656,9 +656,15 @@ fn posts_payload(node: &Arc<Mutex<MailboxNode>>, query: &str, limit: usize) -> V
                 return;
             }
             count += 1;
+            // デコードは署名検証を伴わない軽いパースなのでロック内で行い、
+            // オブジェクト本体のバイト列は複製しない(大きなノードでストア全体ぶんの
+            // 一時メモリを確保してしまうのを避ける)。
+            let Ok(obj) = SignedObject::<PublicPost>::decode_envelope(&o.object) else {
+                return;
+            };
             snaps.push(Snap {
                 key: key.to_vec(),
-                object: o.object.clone(),
+                post: obj.payload,
                 expires_at: o.expires_at,
                 quarantined: o.quarantined,
                 denied_account: denied
@@ -677,10 +683,7 @@ fn posts_payload(node: &Arc<Mutex<MailboxNode>>, query: &str, limit: usize) -> V
     };
     let mut rows: Vec<(u64, String, Value)> = Vec::new();
     for snap in snaps {
-        let Ok(obj) = SignedObject::<PublicPost>::decode_envelope(&snap.object) else {
-            continue;
-        };
-        let p = obj.payload;
+        let p = snap.post;
         let author_hex = hex_lower(&p.author_id);
         let post_hex = hex_lower(&p.post_id);
         let key_hex = hex_lower(&snap.key);

@@ -29,6 +29,9 @@ pub const KEY_WRAP_SIGN_LABEL: &str = "kamelio-space-key-wrap-sig-v1";
 /// 共有 URL(リンク)用にルーム鍵を包むときのドメイン分離ラベル。
 pub const LINK_KEY_WRAP_DOMAIN: &str = "kamelio-space-link-key-wrap-v1";
 /// 共有 URL 用ラップ文のアルゴリズム識別子(サーバーも形状検査に使う)。
+/// 実際の鍵導出は 32 バイトの高エントロピー乱数に対する HKDF-SHA256 + Camellia-256/GCM。
+/// `pwhkdf` は導入時の歴史的な名前で、既存クライアント/ノードとの互換のため変更しない
+/// (識別子は形状確認のための表示で、暗号上の束縛は AEAD の文脈が担う)。
 pub const LINK_WRAP_ALG: &str = "pwhkdf-sha256-camellia256gcm-v1";
 
 const NONCE_LEN: usize = 12;
