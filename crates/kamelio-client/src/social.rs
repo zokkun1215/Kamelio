@@ -251,6 +251,7 @@ impl Client {
             following: None,
             followers: None,
             operator_nodes: Vec::new(),
+            legacy_operator_node: false,
         };
         let signed = SignedObject::sign(ext, self.account().root().signing_key()).map_err(ClientError::Core)?;
         let object = signed.encode_envelope().map_err(ClientError::Core)?;

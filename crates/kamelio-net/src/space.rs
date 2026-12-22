@@ -18,7 +18,7 @@
 use kamelio_crypto::mac::hmac_sha256;
 use kamelio_crypto::rng::random_bytes;
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
 use web_time::{SystemTime, UNIX_EPOCH};
 
@@ -30,6 +30,11 @@ pub const MAX_LISTENERS: usize = 30;
 pub const ROOM_TTL_SECS: u64 = 12 * 60 * 60;
 /// 同時に保持するルームの上限。
 const MAX_ROOMS: usize = 64;
+/// 1 アカウントが同時に作成できるルームの上限。
+const MAX_ROOMS_PER_ACCOUNT: usize = 8;
+/// ルーム作成のレート制限(期間と、その期間に作成できる数)。
+const ROOM_CREATE_WINDOW_SECS: u64 = 600;
+const ROOM_CREATE_MAX_PER_WINDOW: usize = 16;
 /// 1 リクエストの JSON 本文の上限。
 const MAX_BODY_BYTES: usize = 1_900_000;
 /// 1 アカウントあたりのラップ文の上限(端末数ぶん)。
@@ -76,12 +81,32 @@ impl std::fmt::Debug for SpaceConfig {
 pub struct SpaceService {
     config: SpaceConfig,
     rooms: Mutex<HashMap<String, Room>>,
+    /// 直近のルーム作成時刻(レート制限用)。無認証の作成 API で全体の
+    /// ルーム枠を一瞬で埋められないようにする。
+    room_creations: Mutex<VecDeque<u64>>,
 }
 
 impl SpaceService {
     /// ブラウザへ案内する LiveKit の WebSocket URL。
     pub fn ws_url(&self) -> &str {
         &self.config.ws_url
+    }
+
+    fn allow_room_create(&self, now: u64) -> bool {
+        let Ok(mut times) = self.room_creations.lock() else {
+            return false;
+        };
+        while times
+            .front()
+            .is_some_and(|t| now.saturating_sub(*t) >= ROOM_CREATE_WINDOW_SECS)
+        {
+            times.pop_front();
+        }
+        if times.len() >= ROOM_CREATE_MAX_PER_WINDOW {
+            return false;
+        }
+        times.push_back(now);
+        true
     }
 }
 
@@ -615,6 +640,7 @@ pub fn new_service(mut config: SpaceConfig) -> Result<SpaceService, String> {
     Ok(SpaceService {
         config,
         rooms: Mutex::new(HashMap::new()),
+        room_creations: Mutex::new(VecDeque::new()),
     })
 }
 
@@ -901,7 +927,7 @@ fn create_room(service: &SpaceService, body: &[u8], now: u64) -> SpaceReply {
     let room = Room {
         id: id.clone(),
         title,
-        host_account,
+        host_account: host_account.clone(),
         host_name,
         host_key_hash,
         created_at: now,
@@ -926,12 +952,47 @@ fn create_room(service: &SpaceService, body: &[u8], now: u64) -> SpaceReply {
         }
     };
     cleanup(&mut rooms, now);
-    if rooms.len() >= MAX_ROOMS {
+    if rooms
+        .values()
+        .filter(|r| r.host_account == host_account)
+        .count()
+        >= MAX_ROOMS_PER_ACCOUNT
+    {
         return SpaceReply::error(
-            503,
-            "Service Unavailable",
-            "room_capacity",
-            "現在スペースを作成できません(ノードのルーム上限)",
+            429,
+            "Too Many Requests",
+            "room_account_limit",
+            "このアカウントで同時に作成できるスペースの上限に達しています",
+        );
+    }
+    if rooms.len() >= MAX_ROOMS {
+        // 終了済みルームは状態確認のため残すが、満杯時は最も古い終了済みルームを
+        // 空けて新しいルームを作れるようにする(終了済みルームで枠を塞がない)。
+        let ended = rooms
+            .iter()
+            .filter(|(_, r)| !r.active)
+            .min_by_key(|(_, r)| r.expires_at)
+            .map(|(id, _)| id.clone());
+        match ended {
+            Some(id) => {
+                rooms.remove(&id);
+            }
+            None => {
+                return SpaceReply::error(
+                    503,
+                    "Service Unavailable",
+                    "room_capacity",
+                    "現在スペースを作成できません(ノードのルーム上限)",
+                );
+            }
+        }
+    }
+    if !service.allow_room_create(now) {
+        return SpaceReply::error(
+            429,
+            "Too Many Requests",
+            "room_rate_limited",
+            "スペースの作成が集中しています。しばらくしてから再試行してください",
         );
     }
     rooms.insert(id.clone(), room);
@@ -1533,7 +1594,30 @@ fn join_with_link(service: &SpaceService, id: &str, body: &[u8], now: u64) -> Sp
     if name.is_empty() {
         return SpaceReply::error(400, "Bad Request", "name_required", "表示名がありません");
     }
+    let member_token = req
+        .get("memberToken")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let member = if let Some(mut existing) = room.member_by_link_account(&account).cloned() {
+        // 既存の共有リンク参加者は、現在の memberToken を知っている場合だけ再接続と
+        // して扱う。account は LiveKit メタデータ等で公開されているため、無認証で
+        // 引き継ぐとスピーカー・共同ホスト権限や席を第三者が乗っ取れる。
+        if member_token.is_empty() {
+            return SpaceReply::error(
+                409,
+                "Conflict",
+                "member_token_required",
+                "このアカウントはすでに参加しています。先に参加していたタブから再接続してください",
+            );
+        }
+        if member_token != existing.token {
+            return SpaceReply::error(
+                403,
+                "Forbidden",
+                "member_invalid",
+                "このスペースの参加権限がありません",
+            );
+        }
         // 同じアカウントの再入室は同じ memberId/identity を引き継ぎつつメンバートークンを
         // ローテーションする。旧タブの後片付け `/leave` が新しい接続の席を消さないため。
         let new_token = random_hex::<24>();
@@ -3818,12 +3902,26 @@ mod tests {
         assert_eq!(st, 200);
         assert_eq!(state["linkToken"], link_token);
 
-        // 同じアカウントが再度参加すると memberId/identity は同じままメンバートークンだけ回る。
-        let (st, refreshed) = call(
+        // 同じアカウントが再度参加するときは現在の memberToken を提示したときだけ
+        // 許可され、memberId/identity は同じままメンバートークンだけ回る。
+        let (st, unauthorized) = call(
             &s,
             "POST",
             &format!("/space/rooms/{id}/join-link"),
             json!({ "link": link_token, "account": peer, "name": "ゲスト" }),
+        );
+        assert_eq!(st, 409, "{unauthorized}");
+        assert_eq!(unauthorized["error"], "member_token_required");
+        let (st, refreshed) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/join-link"),
+            json!({
+                "link": link_token,
+                "account": peer,
+                "name": "ゲスト",
+                "memberToken": member_token,
+            }),
         );
         assert_eq!(st, 200, "{refreshed}");
         assert_eq!(refreshed["memberId"], first_id);

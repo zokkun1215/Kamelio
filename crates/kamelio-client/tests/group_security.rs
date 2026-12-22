@@ -129,8 +129,9 @@ fn invitation_with_unbound_creator_key_rejected() {
         !matches!(ev, GroupEvent::Invited { .. }),
         "unbound-creator invitation must NOT be accepted: {ev:?}"
     );
+    // 名簿の端末束縛(device_id = 鍵由来)で、チャネル鍵束縛より手前で拒否される。
     assert!(
-        matches!(&ev, GroupEvent::Error { reason, .. } if reason.contains("not bound")),
+        matches!(&ev, GroupEvent::Error { .. }),
         "expected creator key binding failure, got: {ev:?}"
     );
     assert!(bob.group_members(&gid).is_empty());

@@ -431,6 +431,7 @@ fn derive_vault_key(password: &[u8]) -> Result<VaultKey, String> {
 /// 現在のクライアント状態を Vault に書き出す(§24.4)。
 /// 永続化規律: ネットワーク送信は必ずこの成功後に行うこと。
 /// 書き出しは `persist_lock` で直列化され、後に export した状態が必ず後に書かれる。
+#[cfg(test)]
 pub(crate) fn persist_vault(state: &AppState) -> Result<(), String> {
     ensure_single_instance(state)?;
     let _guard = state.persist_lock.lock().map_err(|_| "lock poisoned")?;

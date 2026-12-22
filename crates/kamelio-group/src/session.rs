@@ -98,7 +98,12 @@ fn validate_roster(members: &[MemberEntry]) -> GroupResult<()> {
         if m.device_vk.len() != kamelio_core::hybrid::HYBRID_VK_LEN {
             return Err(err());
         }
-        HybridVerifyingKey::from_bytes(&m.device_vk).map_err(|_| err())?;
+        let vk = HybridVerifyingKey::from_bytes(&m.device_vk).map_err(|_| err())?;
+        // device_id は検証鍵由来の自己証明。一致しない鍵を別人の device_id に
+        // 載せると、署名の帰属と名簿の端末束縛がずれる。
+        if kamelio_core::keys::device_id_of(&vk) != m.device {
+            return Err(err());
+        }
         if !seen.insert((m.account, m.device)) {
             return Err(err());
         }
@@ -251,14 +256,20 @@ impl DistributionMessage {
             Some(1) => true,
             _ => return Err(err()),
         };
+        let roster = member_list_decode(v.get("roster").ok_or_else(err)?)?;
+        let sender_device = device_bytes(&v, "sender_device")?;
+        // sender_vk は sender_device の検証鍵でなければならない。
+        if kamelio_core::keys::device_id_of(sender_vk) != sender_device {
+            return Err(GroupError::InvalidSignature);
+        }
         Ok(DistributionMessage {
             group_id,
             epoch: v.get_uint("epoch").ok_or_else(err)?,
             sender: account_bytes(&v, "sender")?,
-            sender_device: device_bytes(&v, "sender_device")?,
+            sender_device,
             seed,
             roster_only,
-            roster: member_list_decode(v.get("roster").ok_or_else(err)?)?,
+            roster,
         })
     }
 }
@@ -600,9 +611,13 @@ impl GroupSession {
         if self.members.len() >= MAX_GROUP_MEMBERS {
             return Err(GroupError::CapacityExceeded);
         }
-        // 鍵は検証可能な形式であること(名簿のデコードと同じ基準)。不正な鍵を
-        // 載せると、自分のスナップショットが読み戻せなくなる。
-        HybridVerifyingKey::from_bytes(&entry.device_vk).map_err(GroupError::Core)?;
+        // 鍵は検証可能な形式で、device_id が鍵由来と一致すること(名簿のデコードと同じ基準)。
+        let vk = HybridVerifyingKey::from_bytes(&entry.device_vk).map_err(GroupError::Core)?;
+        if kamelio_core::keys::device_id_of(&vk) != entry.device {
+            return Err(GroupError::Core(kamelio_core::error::CoreError::MalformedObject(
+                "member device mismatch",
+            )));
+        }
         if self.members.iter().any(|m| m.account == entry.account && m.device == entry.device) {
             return Ok(()); // 既にメンバー
         }
@@ -628,7 +643,12 @@ impl GroupSession {
         }
         let mut additions: Vec<MemberEntry> = Vec::new();
         for entry in entries {
-            HybridVerifyingKey::from_bytes(&entry.device_vk).map_err(GroupError::Core)?;
+            let vk = HybridVerifyingKey::from_bytes(&entry.device_vk).map_err(GroupError::Core)?;
+            if kamelio_core::keys::device_id_of(&vk) != entry.device {
+                return Err(GroupError::Core(kamelio_core::error::CoreError::MalformedObject(
+                    "member device mismatch",
+                )));
+            }
             let duplicate = self
                 .members
                 .iter()
@@ -729,7 +749,7 @@ impl GroupSession {
     /// 検証順序: エポック → 署名(名簿の検証鍵) → AEAD → 平文。
     /// 署名検証により、他のグループメンバーによるなりすましを防ぐ
     /// (送信鍵は対称なので、署名がなければメンバーは互いに偽装できる)。
-    pub fn decrypt(&mut self, bytes: &[u8]) -> GroupResult<Vec<u8>> {
+    pub fn decrypt(&mut self, bytes: &[u8]) -> GroupResult<Zeroizing<Vec<u8>>> {
         let msg = GroupMessage::decode(bytes)?;
         if msg.group_id != self.group_id {
             return Err(GroupError::UnknownGroupOrSender);
@@ -766,7 +786,7 @@ impl GroupSession {
         ]))?;
         let pt = kamelio_crypto::aead::decrypt(&key, &nonce, &aad, &msg.ciphertext)?;
         *chain = work;
-        Ok(pt)
+        Ok(Zeroizing::new(pt))
     }
 
     /// 状態を CBOR にエクスポートする(永続化用、秘密情報を含む)。
@@ -1017,7 +1037,8 @@ mod tests {
                 ("vk", Value::bytes(vec![3u8; vk_len])),
             ])
         };
-        let ok = Value::Array(vec![one(kamelio_core::hybrid::HYBRID_VK_LEN)]);
+        let good_acc = Account::create(1000).unwrap().account;
+        let ok = member_list_encode(&[entry_of(&good_acc)]);
         assert!(member_list_decode(&ok).is_ok());
         let bad_vk = Value::Array(vec![one(1024 * 1024)]);
         assert!(member_list_decode(&bad_vk).is_err());
@@ -1041,8 +1062,8 @@ mod tests {
         let m1 = alice_gs.encrypt(b"m1", sk).unwrap();
         let m2 = alice_gs.encrypt(b"m2", sk).unwrap();
         // bob は m0, m1 を消費し、チェーンは iteration 2 まで進む。
-        assert_eq!(bob_gs.decrypt(&m0).unwrap(), b"m0");
-        assert_eq!(bob_gs.decrypt(&m1).unwrap(), b"m1");
+        assert_eq!(&*bob_gs.decrypt(&m0).unwrap(), b"m0");
+        assert_eq!(&*bob_gs.decrypt(&m1).unwrap(), b"m1");
         // 同じ配布が重複到着(store-and-forward の再送)。
         let dist = alice_gs.distribution_for_self();
         bob_gs
@@ -1050,7 +1071,7 @@ mod tests {
             .expect("duplicate distribution is a no-op, not an error");
         // チェーンがリセットされていなければ、次の新規メッセージは復号できる。
         assert_eq!(
-            bob_gs.decrypt(&m2).unwrap(),
+            &*bob_gs.decrypt(&m2).unwrap(),
             b"m2",
             "chain must continue after duplicate distribution"
         );
@@ -1073,7 +1094,7 @@ mod tests {
         let sk = alice.device().signing_key();
         let alice_seed = *alice_gs.own_chain.seed();
         let m0 = alice_gs.encrypt(b"past", sk).unwrap();
-        assert_eq!(bob_gs.decrypt(&m0).unwrap(), b"past");
+        assert_eq!(&*bob_gs.decrypt(&m0).unwrap(), b"past");
         let exported = bob_gs.export().unwrap();
         assert!(
             !contains_subslice(&exported, &alice_seed),
@@ -1088,7 +1109,7 @@ mod tests {
             "duplicate distribution after restore must not reset the chain"
         );
         let m1 = alice_gs.encrypt(b"next", sk).unwrap();
-        assert_eq!(restored.decrypt(&m1).unwrap(), b"next");
+        assert_eq!(&*restored.decrypt(&m1).unwrap(), b"next");
     }
 
     #[test]
@@ -1156,7 +1177,7 @@ mod tests {
         let (mut alice_gs, mut bob_gs, alice, _bob) = alice_creates_with_bob();
         let sk = alice.device().signing_key();
         let m0 = alice_gs.encrypt(b"secret", sk).unwrap();
-        assert_eq!(bob_gs.decrypt(&m0).unwrap(), b"secret");
+        assert_eq!(&*bob_gs.decrypt(&m0).unwrap(), b"secret");
         // 攻撃者(または混乱した配送層)が初期配布と m0 を再送する。
         let dist = alice_gs.distribution_for_self();
         bob_gs.apply_distribution(&dist).ok();
@@ -1216,7 +1237,7 @@ mod tests {
             .encrypt(b"group hello", alice.device().signing_key())
             .unwrap();
         let plaintext = bob_gs.decrypt(&msg).unwrap();
-        assert_eq!(plaintext, b"group hello");
+        assert_eq!(plaintext.as_slice(), b"group hello");
     }
 
     #[test]
@@ -1227,9 +1248,9 @@ mod tests {
         let m1 = alice_gs.encrypt(b"m1", sk).unwrap();
         let m2 = alice_gs.encrypt(b"m2", sk).unwrap();
         // 逆順で受信してもすべて復号できる。
-        assert_eq!(bob_gs.decrypt(&m2).unwrap(), b"m2");
-        assert_eq!(bob_gs.decrypt(&m0).unwrap(), b"m0");
-        assert_eq!(bob_gs.decrypt(&m1).unwrap(), b"m1");
+        assert_eq!(&*bob_gs.decrypt(&m2).unwrap(), b"m2");
+        assert_eq!(&*bob_gs.decrypt(&m0).unwrap(), b"m0");
+        assert_eq!(&*bob_gs.decrypt(&m1).unwrap(), b"m1");
     }
 
     #[test]
@@ -1441,26 +1462,26 @@ mod tests {
         );
     }
 
-    fn fill_group_to(gs: &mut GroupSession, total: usize, seed_account: &Account) {
-        assert!(total <= MAX_GROUP_MEMBERS);
-        while gs.members.len() < total {
-            let mut e = entry_of(seed_account);
-            let n = gs.members.len() as u8;
-            e.device[15] = e.device[15].wrapping_add(n);
-            e.device[14] = n;
-            gs.members.push(e);
+    fn synthetic_entry(account: AccountId) -> MemberEntry {
+        let dk = kamelio_core::keys::DeviceKeys::generate(1000);
+        let pk = dk.public_keys();
+        MemberEntry {
+            account,
+            device: pk.device_id(),
+            device_vk: pk.verify.to_bytes(),
         }
     }
 
-    fn batch_entries(seed_account: &Account, count: usize, salt: u8) -> Vec<MemberEntry> {
+    fn fill_group_to(gs: &mut GroupSession, total: usize, seed_account: &Account) {
+        assert!(total <= MAX_GROUP_MEMBERS);
+        while gs.members.len() < total {
+            gs.members.push(synthetic_entry(seed_account.account_id()));
+        }
+    }
+
+    fn batch_entries(seed_account: &Account, count: usize, _salt: u8) -> Vec<MemberEntry> {
         (0..count)
-            .map(|i| {
-                let mut e = entry_of(seed_account);
-                e.device[13] = salt;
-                e.device[14] = 0x80 + i as u8;
-                e.device[15] = e.device[15].wrapping_add(salt ^ i as u8);
-                e
-            })
+            .map(|_| synthetic_entry(seed_account.account_id()))
             .collect()
     }
 

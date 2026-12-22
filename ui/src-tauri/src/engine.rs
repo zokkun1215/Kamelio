@@ -21,7 +21,7 @@ use kamelio_tor::mode::CommMode;
 use serde::Serialize;
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::{now, persist_vault, AppState};
+use crate::{now, AppState};
 
 // 子モジュールのパスは明示する(ブラウザ版は #[path] でこのファイルを取り込むため、
 // 暗黙の探索位置がネイティブと変わる)。
@@ -3244,8 +3244,11 @@ pub fn set_comm_mode(mode: String, state: tauri::State<AppState>) -> Result<(), 
         }
         _ => return Err("unknown mode".into()),
     };
-    with_app_data(&state, |d| d.comm_mode = parsed)?;
-    persist_vault(&state)
+    let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
+    update_app_data_for_gen(&state, gen, |d| {
+        d.comm_mode = parsed;
+        Ok(((), true))
+    })
 }
 
 /// 組み込み Tor 接続の有効状態(UI 表示・更新確認の停止判定用)。
@@ -4317,6 +4320,24 @@ fn ensure_generation_locked(state: &AppState, gen: u64) -> Result<(), String> {
     Ok(())
 }
 
+/// 設定などのアプリデータ変更を、開始時のアカウント世代のまま persist_lock の下で
+/// 行い、変更があれば同じ critical section で Vault に永続化する。
+/// ロック外で変更してから persist すると、差し替えと競合して別アカウントの状態へ
+/// 混ざったり更新が失われたりする。
+fn update_app_data_for_gen<R>(
+    state: &AppState,
+    gen: u64,
+    f: impl FnOnce(&mut AppData) -> Result<(R, bool), String>,
+) -> Result<R, String> {
+    let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
+    ensure_generation_locked(state, gen)?;
+    let (out, changed) = with_app_data(state, |d| f(d))??;
+    if changed {
+        crate::persist_vault_locked(state)?;
+    }
+    Ok(out)
+}
+
 /// 送信系操作の共通ゲート。呼び出し側は persist_lock を保持していること。
 /// 解除済み端末からは公開・送信をせず、接続先の無いときはネットワーク発見を始めない。
 fn send_gate_locked(state: &AppState, own: &[String]) -> Result<Vec<String>, String> {
@@ -4350,7 +4371,7 @@ pub(crate) fn publish_identity_core(
     state: &AppState,
     profile: Option<ProfileInput>,
 ) -> Result<(), String> {
-    publish_identity_with(state, profile, None)
+    publish_identity_with_expected(state, profile, None, None)
 }
 
 pub(crate) fn publish_identity_with(
@@ -4358,12 +4379,24 @@ pub(crate) fn publish_identity_with(
     profile: Option<ProfileInput>,
     app: Option<&tauri::AppHandle>,
 ) -> Result<(), String> {
+    publish_identity_with_expected(state, profile, app, None)
+}
+
+pub(crate) fn publish_identity_with_expected(
+    state: &AppState,
+    profile: Option<ProfileInput>,
+    app: Option<&tauri::AppHandle>,
+    expected_gen: Option<u64>,
+) -> Result<(), String> {
     // 世代・保存済みの内容・接続先は、アカウント差し替えと同じ persist_lock の下で
     // 一緒に読む(新しい世代と古いアカウントのデータを組み合わせないように)。
     let own = own_node_addrs(state);
     let (gen, nodes, revoked, route) = {
         let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
         let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
+        if expected_gen.is_some_and(|expected| gen != expected) {
+            return Err(social::ACCOUNT_SWITCHED.into());
+        }
         let (nodes, revoked, route) = state
             .app_data
             .lock()
@@ -5525,7 +5558,8 @@ pub fn set_contact_verified(
     state: tauri::State<AppState>,
 ) -> Result<(), String> {
     let hex = account_hex.trim().to_ascii_lowercase();
-    with_app_data(&state, |d| {
+    let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
+    update_app_data_for_gen(&state, gen, |d| {
         let c = d
             .contacts
             .iter_mut()
@@ -5539,9 +5573,8 @@ pub fn set_contact_verified(
         } else {
             String::new()
         };
-        Ok::<(), String>(())
-    })??;
-    persist_vault(&state)
+        Ok(((), true))
+    })
 }
 
 /// DM を送信する。相手の全端末へ個別に暗号化し、相手の公開配送先すべてへ預け入れる。
@@ -5685,8 +5718,11 @@ fn deposit_to_dests(
 
 #[tauri::command(async)]
 pub fn create_group(state: tauri::State<AppState>) -> Result<String, String> {
-    let gid = with_client(&state, |c| Ok(c.create_group()))?;
-    persist_vault(&state)?;
+    let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
+    let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
+    ensure_generation_locked(&state, gen)?;
+    let gid = with_same_client(&state, gen, |c| Ok(c.create_group()))?;
+    crate::persist_vault_locked(&state)?;
     Ok(hex_encode(&gid))
 }
 
@@ -7496,21 +7532,6 @@ pub fn poll_messages(
 pub(crate) fn poll_messages_core(state: &AppState) -> Result<PollResult, String> {
     let notif_before = state.app_data.lock().ok().map(|d| notif_fingerprint(&d));
     let own = own_node_addrs(state);
-    let (nodes, route) = state
-        .app_data
-        .lock()
-        .map_err(|_| "lock poisoned")
-        .map(|d| (effective_nodes(&d, &own), NetRoute::from_data(&d)))?;
-    if nodes.is_empty() {
-        return Ok(PollResult {
-            received: 0,
-            errors: 0,
-            read_receipts_advanced: false,
-            notifications_changed: false,
-        });
-    }
-    let active_nodes = nodes;
-
     // 1. 全ノードからエンベロープを取得する(ack はまだしない)。
     struct Fetched {
         addr: String,
@@ -7526,13 +7547,19 @@ pub(crate) fn poll_messages_core(state: &AppState) -> Result<PollResult, String>
         mbox: Vec<u8>,
         cap: zeroize::Zeroizing<[u8; 32]>,
     }
-    // 世代はクライアントのロックの下で読む(読み取りの鍵と同じアカウントのもの)。
-    let mut gen = 0u64;
-    let make_targets = |list: &[String], gen_out: &mut u64| -> Result<Vec<ReadTarget>, String> {
-        with_client(state, |client| {
-            *gen_out = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
+    // ノード一覧・世代・読み取りの鍵は、アカウント差し替えと同じ persist_lock の下で
+    // まとめて確定する(途中で切り替わったアカウントの鍵とノード一覧を組み合わせない)。
+    let (gen, nodes, route, targets) = {
+        let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
+        let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
+        let (nodes, route) = {
+            let d = state.app_data.lock().map_err(|_| "lock poisoned")?;
+            (effective_nodes(&d, &own), NetRoute::from_data(&d))
+        };
+        let targets = with_same_client(state, gen, |client| -> Result<Vec<ReadTarget>, String> {
             let master = client.account().device().mailbox_master();
-            list.iter()
+            nodes
+                .iter()
                 .map(|addr| {
                     let node_id = addr.as_bytes();
                     let mbox = mailbox_id_for(master, node_id).to_vec();
@@ -7545,9 +7572,17 @@ pub(crate) fn poll_messages_core(state: &AppState) -> Result<PollResult, String>
                     })
                 })
                 .collect()
-        })
+        })?;
+        (gen, nodes, route, targets)
     };
-    let targets = make_targets(&active_nodes, &mut gen)?;
+    if nodes.is_empty() {
+        return Ok(PollResult {
+            received: 0,
+            errors: 0,
+            read_receipts_advanced: false,
+            notifications_changed: false,
+        });
+    }
     let same_session = || state.session_gen.load(std::sync::atomic::Ordering::SeqCst) == gen;
     let fetch_batch = |batch: &[ReadTarget]| -> Vec<Fetched> {
         nodes::par_map(batch, |t| -> Option<Fetched> {
@@ -9877,9 +9912,10 @@ fn vk_fingerprint_hex(vk_hex: &str) -> Option<String> {
 pub fn block_account(account_hex: String, state: tauri::State<AppState>) -> Result<(), String> {
     let hex = account_hex.trim().to_ascii_lowercase();
     hex_to_account(&hex).ok_or("invalid account id")?;
-    let changed = with_app_data(&state, |d| {
+    let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
+    update_app_data_for_gen(&state, gen, |d| {
         if d.blocked.contains(&hex) {
-            return Ok(false);
+            return Ok(((), false));
         }
         if d.blocked.len() >= MAX_BLOCKED {
             return Err("block list full".to_string());
@@ -9904,18 +9940,15 @@ pub fn block_account(account_hex: String, state: tauri::State<AppState>) -> Resu
                 d.blocked_vks.push(entry);
             }
         }
-        Ok(true)
-    })??;
-    if changed {
-        persist_vault(&state)?;
-    }
-    Ok(())
+        Ok(((), true))
+    })
 }
 
 #[tauri::command(async)]
 pub fn unblock_account(account_hex: String, state: tauri::State<AppState>) -> Result<(), String> {
     let hex = account_hex.trim().to_ascii_lowercase();
-    let changed = with_app_data(&state, |d| {
+    let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
+    update_app_data_for_gen(&state, gen, |d| {
         let before = d.blocked.len();
         d.blocked.retain(|b| *b != hex);
         d.blocked_vks.retain(|(a, _)| *a != hex);
@@ -9923,12 +9956,8 @@ pub fn unblock_account(account_hex: String, state: tauri::State<AppState>) -> Re
         if changed {
             d.profile_ext_dirty = true;
         }
-        changed
-    })?;
-    if changed {
-        persist_vault(&state)?;
-    }
-    Ok(())
+        Ok(((), changed))
+    })
 }
 
 #[tauri::command(async)]

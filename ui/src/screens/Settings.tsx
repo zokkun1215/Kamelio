@@ -2462,7 +2462,7 @@ export function SettingsScreen() {
 
       <DevicesSection />
 
-      <RecoverySection />
+      <RecoverySection active={tab === "security"} />
 
       {runtime() === "web" && <WebStorageSection />}
       </div>
@@ -3265,17 +3265,49 @@ function DevicesSection() {
 }
 
 /** リカバリーフレーズの再表示・保存(パスワードの再入力が必要)。 */
-function RecoverySection() {
+function RecoverySection({ active }: { active: boolean }) {
   const showToast = useUiStore((s) => s.showToast);
   const [password, setPassword] = React.useState("");
   const [phrase, setPhrase] = React.useState<string | null>(null);
   const [busy, setBusy] = React.useState(false);
 
+  const hide = React.useCallback(() => {
+    setPhrase(null);
+    setPassword("");
+  }, []);
+
+  // 設定タブを離れたら表示済みフレーズとパスワードを消す。
+  React.useEffect(() => {
+    if (!active) hide();
+  }, [active, hide]);
+
+  // 画面が隠れたら(Hidden タブ・アプリ切替)消す。
+  React.useEffect(() => {
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") hide();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("pagehide", hide);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("pagehide", hide);
+    };
+  }, [hide]);
+
+  // 放置時に表示・入力中のパスワードを自動で消す。
+  React.useEffect(() => {
+    if (!phrase && !password) return;
+    const timer = window.setTimeout(hide, 60_000);
+    return () => window.clearTimeout(timer);
+  }, [phrase, password, hide]);
+
   const reveal = async () => {
     if (!password || busy) return;
     setBusy(true);
     try {
-      setPhrase(await revealRecoveryPhrase(password));
+      const next = await revealRecoveryPhrase(password);
+      setPassword("");
+      setPhrase(next);
     } catch (e) {
       showToast(friendlyError(e));
     } finally {
@@ -3307,11 +3339,6 @@ function RecoverySection() {
     } finally {
       setBusy(false);
     }
-  };
-
-  const hide = () => {
-    setPhrase(null);
-    setPassword("");
   };
 
   return (

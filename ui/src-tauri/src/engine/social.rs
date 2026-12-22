@@ -2769,17 +2769,17 @@ pub fn toggle_bookmark(key: String, state: tauri::State<AppState>) -> Result<boo
 pub(crate) fn toggle_bookmark_core(state: &AppState, key: String) -> Result<bool, String> {
     let key = key.trim().to_ascii_lowercase();
     parse_post_key(&key).ok_or("bad post key")?;
-    let on = {
-        let mut d = state.app_data.lock().map_err(|_| "lock poisoned")?;
+    let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
+    update_app_data_for_gen(state, gen, |d| {
         // 表記の揃っていないキー(連番位置の違い)でも同じ投稿として扱う。
         // 厳密一致だとエイリアス表記で付けた印を正規表記から外せなくなる。
         let id = identity_of_post_key(&key);
-        if d.bookmarks.iter().any(|b| identity_of_post_key(&b.key) == id) {
+        let on = if d.bookmarks.iter().any(|b| identity_of_post_key(&b.key) == id) {
             d.bookmarks.retain(|b| identity_of_post_key(&b.key) != id);
             false
         } else {
             let foreign = state.foreign_posts.lock().map_err(|_| "lock poisoned")?;
-            let p = find_cached(&d, &foreign, &key).ok_or("post not found")?;
+            let p = find_cached(d, &foreign, &key).ok_or("post not found")?;
             drop(foreign);
             d.bookmarks.insert(
                 0,
@@ -2797,10 +2797,9 @@ pub(crate) fn toggle_bookmark_core(state: &AppState, key: String) -> Result<bool
             );
             d.bookmarks.truncate(MAX_BOOKMARKS);
             true
-        }
-    };
-    persist_vault(state)?;
-    Ok(on)
+        };
+        Ok((on, true))
+    })
 }
 
 #[tauri::command(async)]
@@ -5556,9 +5555,10 @@ pub(crate) fn list_notifications_core(state: &AppState) -> Result<Vec<NotifInfo>
 
 #[tauri::command(async)]
 pub fn mark_notifications_read(state: tauri::State<AppState>) -> Result<(), String> {
-    let changed = with_app_data(&state, |d| {
+    let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
+    update_app_data_for_gen(&state, gen, |d| {
         if !d.notifications.iter().any(|n| n.at > d.notif_seen_at) {
-            return false;
+            return Ok(((), false));
         }
         let latest = d
             .notifications
@@ -5569,12 +5569,8 @@ pub fn mark_notifications_read(state: tauri::State<AppState>) -> Result<(), Stri
             .max(now());
         let changed = latest > d.notif_seen_at;
         d.notif_seen_at = latest;
-        changed
-    })?;
-    if changed {
-        persist_vault(&state)?;
-    }
-    Ok(())
+        Ok(((), changed))
+    })
 }
 
 #[derive(Serialize)]
@@ -6309,8 +6305,11 @@ pub fn get_list_publicly(state: tauri::State<AppState>) -> bool {
 /// 「みんなの投稿」への掲載を切り替える(これからの投稿に効く。公開済みの投稿は変わらない)。
 #[tauri::command(async)]
 pub fn set_list_publicly(enabled: bool, state: tauri::State<AppState>) -> Result<(), String> {
-    with_app_data(&state, |d| d.list_publicly = enabled)?;
-    persist_vault(&state)
+    let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
+    update_app_data_for_gen(&state, gen, |d| {
+        d.list_publicly = enabled;
+        Ok(((), true))
+    })
 }
 
 /// 「みんな」で返信を省くか(手元の表示設定。投稿の公開範囲ではない)。
@@ -6326,8 +6325,11 @@ pub fn get_public_hide_replies(state: tauri::State<AppState>) -> bool {
 /// 「みんな」で返信を省く設定を切り替える。
 #[tauri::command(async)]
 pub fn set_public_hide_replies(enabled: bool, state: tauri::State<AppState>) -> Result<(), String> {
-    with_app_data(&state, |d| d.public_hide_replies = enabled)?;
-    persist_vault(&state)
+    let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
+    update_app_data_for_gen(&state, gen, |d| {
+        d.public_hide_replies = enabled;
+        Ok(((), true))
+    })
 }
 
 /// 連絡先でない相手からの DM を受け付けるか。
@@ -6339,8 +6341,11 @@ pub fn get_dm_open(state: tauri::State<AppState>) -> bool {
 /// 連絡先でない相手からの DM の受け付けを切り替える(これから届くものに効く)。
 #[tauri::command(async)]
 pub fn set_dm_open(enabled: bool, state: tauri::State<AppState>) -> Result<(), String> {
-    with_app_data(&state, |d| d.dm_open = enabled)?;
-    persist_vault(&state)
+    let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
+    update_app_data_for_gen(&state, gen, |d| {
+        d.dm_open = enabled;
+        Ok(((), true))
+    })
 }
 
 /// 既読水位を送るか。
@@ -6383,8 +6388,11 @@ pub fn get_notify_os(state: tauri::State<AppState>) -> bool {
 /// OS レベルの通知を出すかを切り替える。
 #[tauri::command(async)]
 pub fn set_notify_os(enabled: bool, state: tauri::State<AppState>) -> Result<(), String> {
-    with_app_data(&state, |d| d.notify_os = enabled)?;
-    persist_vault(&state)
+    let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
+    update_app_data_for_gen(&state, gen, |d| {
+        d.notify_os = enabled;
+        Ok(((), true))
+    })
 }
 
 /// OS 通知に本文の抜粋を出すか。
@@ -6396,8 +6404,11 @@ pub fn get_notify_body(state: tauri::State<AppState>) -> bool {
 /// OS 通知に本文の抜粋を出すかを切り替える。
 #[tauri::command(async)]
 pub fn set_notify_body(enabled: bool, state: tauri::State<AppState>) -> Result<(), String> {
-    with_app_data(&state, |d| d.notify_body = enabled)?;
-    persist_vault(&state)
+    let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
+    update_app_data_for_gen(&state, gen, |d| {
+        d.notify_body = enabled;
+        Ok(((), true))
+    })
 }
 
 /// 自動ロックまでの分数(0=ロックしない)。
@@ -6409,8 +6420,11 @@ pub fn get_lock_mins(state: tauri::State<AppState>) -> u64 {
 /// 自動ロックまでの分数を変える(操作がない時間が設定時間続くとロック)。
 #[tauri::command(async)]
 pub fn set_lock_mins(mins: u64, state: tauri::State<AppState>) -> Result<(), String> {
-    with_app_data(&state, |d| d.lock_mins = mins.min(43200))?;
-    persist_vault(&state)
+    let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
+    update_app_data_for_gen(&state, gen, |d| {
+        d.lock_mins = mins.min(43200);
+        Ok(((), true))
+    })
 }
 
 /// 閉じるボタンで隠した時点で即ロックするか。
@@ -6426,8 +6440,11 @@ pub fn get_lock_on_close(state: tauri::State<AppState>) -> bool {
 /// 閉じるボタンで隠した時点で即ロックするかを変える。
 #[tauri::command(async)]
 pub fn set_lock_on_close(on: bool, state: tauri::State<AppState>) -> Result<(), String> {
-    with_app_data(&state, |d| d.lock_on_close = on)?;
-    persist_vault(&state)
+    let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
+    update_app_data_for_gen(&state, gen, |d| {
+        d.lock_on_close = on;
+        Ok(((), true))
+    })
 }
 
 #[cfg(all(test, not(kamelio_web)))]

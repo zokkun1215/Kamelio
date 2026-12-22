@@ -16,10 +16,33 @@ if [[ $EUID -ne 0 ]]; then
   exit 1
 fi
 # アプリのシードは clearnet の IP リテラルのみ受け付ける(DNS 名・.onion は不可)。
-if ! [[ "$PUBLIC_IP" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+valid_ipv4() {
+  local ip="$1"
+  local -a octets
+  [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
+  IFS=. read -r -a octets <<< "$ip"
+  local o
+  for o in "${octets[@]}"; do
+    ((10#$o <= 255)) || return 1
+  done
+  return 0
+}
+if ! valid_ipv4 "$PUBLIC_IP"; then
   echo "パブリック IP は IPv4 リテラルで指定してください: $PUBLIC_IP" >&2
   exit 1
 fi
+for s in "${SEEDS[@]}"; do
+  if ! [[ "$s" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}:[0-9]{1,5}$ ]]; then
+    echo "シードは IPv4:ポート の形式で指定してください: $s" >&2
+    exit 1
+  fi
+  seed_ip="${s%:*}"
+  seed_port="${s##*:}"
+  if ! valid_ipv4 "$seed_ip" || ((10#$seed_port < 1 || 10#$seed_port > 65535)); then
+    echo "シードの IP またはポートが不正です: $s" >&2
+    exit 1
+  fi
+done
 
 REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 SUDO_USER_NAME="${SUDO_USER:-ubuntu}"
@@ -32,7 +55,7 @@ echo "== 2. ビルド(初回は 10〜20 分程度)"
 if ! sudo -u "$SUDO_USER_NAME" bash -lc 'command -v cargo' >/dev/null; then
   sudo -u "$SUDO_USER_NAME" bash -lc 'curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal'
 fi
-sudo -u "$SUDO_USER_NAME" bash -lc "cd '$REPO_DIR' && cargo build --release -p kamelio-node"
+sudo -u "$SUDO_USER_NAME" bash -lc 'cd "$1" && cargo build --release -p kamelio-node' _ "$REPO_DIR"
 install -m 0755 "$REPO_DIR/target/release/kamelio-node" /usr/local/bin/kamelio-node
 
 echo "== 3. 専用ユーザーとディレクトリ"
@@ -83,5 +106,5 @@ netfilter-persistent save
 echo
 echo "完了しました。次を確認してください:"
 echo "  - OCI コンソールの VCN セキュリティ・リストで TCP $PORT のイングレスを許可したか"
-echo "  - journalctl -u kamelio-node -f にオニオンアドレスが表示されるか(初回は数分)"
+echo "  - journalctl -u kamelio-node -f で起動ログに異常がないか"
 echo "  - 手元から: cargo run -p kamelio-net --example listnodes -- $PUBLIC_IP:$PORT"

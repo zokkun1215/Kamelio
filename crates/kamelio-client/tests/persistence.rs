@@ -65,7 +65,7 @@ fn group_state_survives_snapshot() {
     let pay = events[0].message.content.group_payload.clone().unwrap();
     let ev = bob.handle_group_payload(&pay);
     assert!(
-        matches!(&ev, GroupEvent::Message { body, .. } if body == b"after restore"),
+        matches!(&ev, GroupEvent::Message { body, .. } if body.as_slice() == b"after restore"),
         "group message decrypts after snapshot restore: {ev:?}"
     );
     let _ = alice_peer;

@@ -26,6 +26,7 @@ import {
   e2eeBrowserSupported,
   endSpace,
   forgetHostedSpace,
+  forgetSpaceLinkMemberToken,
   generateRoomKeyHex,
   generateRotationId,
   linkSecretCommitment,
@@ -43,6 +44,8 @@ import {
   openRoomKey,
   openRoomKeyForLink,
   readHostedSpaces,
+  readSpaceLinkMemberToken,
+  rememberSpaceLinkMemberToken,
   reuseOrGenerateLinkSecret,
   rotateSpaceKey,
   sealRoomKeyForAccount,
@@ -323,7 +326,10 @@ export function SpaceRoomScreen() {
   /** ルーム終了・退出させられたときに、そのタブの履歴を消す。 */
   const clearChatHistory = React.useCallback(() => {
     const account = myAccountRef.current;
-    if (account) forgetSpaceChatHistory(account, roomId);
+    if (account) {
+      forgetSpaceChatHistory(account, roomId);
+      forgetSpaceLinkMemberToken(account, roomId);
+    }
     chatMessagesRef.current = [];
     setChatMessages([]);
   }, [roomId]);
@@ -504,12 +510,31 @@ export function SpaceRoomScreen() {
             throw new Error("参加URLが不完全です。共有されたURLをそのまま開いてください");
           }
           const guestName = (profile?.name || "").trim() || `ゲスト ${shortAccount(account)}`;
-          join = await joinSpaceWithLink(roomId, {
-            link: linkTokenParam,
-            account,
-            name: guestName,
-            avatar: myAvatar,
-          });
+          const savedMemberToken = readSpaceLinkMemberToken(account, roomId);
+          const joinByLink = (memberToken?: string) =>
+            joinSpaceWithLink(roomId, {
+              link: linkTokenParam,
+              account,
+              name: guestName,
+              avatar: myAvatar,
+              ...(memberToken ? { memberToken } : {}),
+            });
+          try {
+            join = await joinByLink(savedMemberToken || undefined);
+          } catch (e) {
+            // 保存済みトークンが古い(別タブで再接続済み等)ときは一度だけ外して試す。
+            if (
+              savedMemberToken &&
+              e instanceof SpaceApiError &&
+              (e.code === "member_invalid" || e.code === "member_token_required")
+            ) {
+              forgetSpaceLinkMemberToken(account, roomId);
+              join = await joinByLink();
+            } else {
+              throw e;
+            }
+          }
+          rememberSpaceLinkMemberToken(account, roomId, join.memberToken);
           if (!alive) {
             // 応答到着前に画面を離れた場合も、発行された viaLink 席を残さない。
             void leaveSpace(roomId, join.memberToken).catch((err) =>
@@ -661,6 +686,8 @@ export function SpaceRoomScreen() {
         void leaveSpace(roomId, token).catch((err) =>
           reportQuiet("space leave after join failure", err, "debug"),
         );
+        const account = myAccountRef.current;
+        if (account) forgetSpaceLinkMemberToken(account, roomId);
         // 新しいルームの ref は消さず、この入室処理が書いた値のときだけ片付ける。
         if (memberTokenRef.current === token) {
           memberTokenRef.current = "";
@@ -691,6 +718,8 @@ export function SpaceRoomScreen() {
         void leaveSpace(roomId, token).catch((e) =>
           reportQuiet("space leave on unmount", e, "debug"),
         );
+        const account = myAccountRef.current;
+        if (account) forgetSpaceLinkMemberToken(account, roomId);
         if (memberTokenRef.current === token) {
           memberTokenRef.current = "";
           viaLinkRef.current = false;
@@ -1424,6 +1453,8 @@ export function SpaceRoomScreen() {
         reportQuiet("space leave", e, "debug"),
       );
     }
+    const account = myAccountRef.current;
+    if (account) forgetSpaceLinkMemberToken(account, roomId);
     memberTokenRef.current = "";
     keyRef.current = "";
     epochRef.current = 0;
@@ -1700,6 +1731,7 @@ export function SpaceRoomScreen() {
           refreshed.wsUrl || wsUrlRef.current,
           refreshed.livekitToken,
           "listener",
+          cohostRef.current,
         );
       }
       if (roomGenRef.current !== gen) return;

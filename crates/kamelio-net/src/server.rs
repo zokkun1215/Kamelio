@@ -1077,6 +1077,7 @@ mod tests {
                     following: None,
                     followers: None,
                     operator_nodes: Vec::new(),
+                    legacy_operator_node: false,
                 };
                 SignedObject::sign(p, signer)
                     .unwrap()

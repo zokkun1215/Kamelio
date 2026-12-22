@@ -12,6 +12,8 @@ const SHARE_MAX_FILES = 4;
 const SHARE_MAX_FILE_BYTES = 12 * 1024 * 1024;
 const SHARE_MAX_ENTRIES = 48;
 const SHARE_MAX_TOTAL_BYTES = 64 * 1024 * 1024;
+// manifest.webmanifest の share_target が受け付ける画像だけに限る。
+const SHARE_ALLOWED_TYPES = new Set(["image/jpeg", "image/png", "image/gif", "image/webp"]);
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
@@ -33,16 +35,37 @@ self.addEventListener("activate", (event) => {
       );
       // 内容ハッシュ付きアセットは現行ビルドに載っているものだけ残す
       // (古いハッシュのファイルが更新のたびに溜まり続けないようにする)。
+      // Keep current and previous build assets so old tabs can load lazy chunks.
       try {
         const cache = await caches.open(ASSET_CACHE);
+        const manifestKey = new URL("__asset-manifest__", self.registration.scope).href;
+        let previous = [];
+        try {
+          const prevRes = await cache.match(manifestKey);
+          if (prevRes) {
+            const parsed = await prevRes.json();
+            if (Array.isArray(parsed)) {
+              previous = parsed.filter((x) => typeof x === "string");
+            }
+          }
+        } catch {
+          // ignore missing/corrupt previous manifest
+        }
+        const keep = new Set([...ASSET_FILES, ...previous]);
         const reqs = await cache.keys();
         await Promise.all(
           reqs.map((req) => {
             const rel = scopeRelativePath(req.url);
-            if (rel && rel.startsWith("assets/") && !ASSET_FILES.has(rel)) {
+            if (rel && rel.startsWith("assets/") && !keep.has(rel)) {
               return cache.delete(req);
             }
             return undefined;
+          }),
+        );
+        await cache.put(
+          new Request(manifestKey),
+          new Response(JSON.stringify([...ASSET_FILES]), {
+            headers: { "content-type": "application/json" },
           }),
         );
       } catch {
@@ -85,6 +108,10 @@ async function handleShareTarget(request) {
         .getAll("media")
         .filter((f) => typeof File !== "undefined" && f instanceof File)
         .filter((f) => f.size > 0 && f.size <= SHARE_MAX_FILE_BYTES)
+        .filter(
+          (f) =>
+            typeof f.type === "string" && SHARE_ALLOWED_TYPES.has(f.type.toLowerCase()),
+        )
         .slice(0, SHARE_MAX_FILES)
     : [];
   const token = (crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(36).slice(2)}`)
@@ -182,6 +209,16 @@ self.addEventListener("fetch", (event) => {
     req.mode === "navigate" &&
     url.pathname.endsWith("/share-target")
   ) {
+    const site = req.headers.get("sec-fetch-site");
+    if (site && site !== "same-origin" && site !== "none") {
+      event.respondWith(
+        new Response("Forbidden", {
+          status: 403,
+          headers: { "cache-control": "no-store", "content-type": "text/plain; charset=utf-8" },
+        }),
+      );
+      return;
+    }
     event.respondWith(handleShareTarget(req));
     return;
   }

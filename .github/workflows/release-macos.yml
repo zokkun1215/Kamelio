@@ -17,15 +17,26 @@ permissions:
 jobs:
   build-macos:
     runs-on: macos-latest
+    timeout-minutes: 60
     steps:
+      - name: Validate input tag
+        if: github.event_name == 'workflow_dispatch' && inputs.tag != ''
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if ! [[ "$INPUT_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+            echo "invalid input tag: $INPUT_TAG" >&2
+            exit 1
+          fi
+
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           # workflow_dispatch で入力タグを指定したときは、そのタグのソースをビルドする。
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag != '' && inputs.tag || github.ref }}
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
           cache: "npm"
@@ -76,7 +87,7 @@ jobs:
           ls -l "$DMG_DIR"
 
       - name: Upload macOS artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: kamelio-macos-universal
           path: |
@@ -91,6 +102,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.tag != '' && inputs.tag || github.ref_name }}
         run: |
+          set -euo pipefail
+          if ! [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+            echo "invalid release tag: $RELEASE_TAG" >&2
+            exit 1
+          fi
           shopt -s nullglob
           FILES=(
             ui/src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg
@@ -101,8 +117,8 @@ jobs:
             echo "No release files found" >&2
             exit 1
           fi
-          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            gh release upload "$RELEASE_TAG" "${FILES[@]}" --clobber
+          if gh release view -- "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload --clobber -- "$RELEASE_TAG" "${FILES[@]}"
           else
-            gh release create "$RELEASE_TAG" "${FILES[@]}" --title "kamelio $RELEASE_TAG" --generate-notes
+            gh release create --title "kamelio $RELEASE_TAG" --generate-notes -- "$RELEASE_TAG" "${FILES[@]}"
           fi

@@ -17,9 +17,20 @@ permissions:
 jobs:
   build-node:
     runs-on: ubuntu-22.04
+    timeout-minutes: 45
     steps:
+      - name: Validate input tag
+        if: github.event_name == 'workflow_dispatch' && inputs.tag != ''
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if ! [[ "$INPUT_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+            echo "invalid input tag: $INPUT_TAG" >&2
+            exit 1
+          fi
+
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           # workflow_dispatch で入力タグを指定したときは、そのタグのソースをビルドする
           # (デフォルトブランチの HEAD を指定版としてビルド・添付しないため)。
@@ -96,15 +107,21 @@ jobs:
           (cd dist-node && sha256sum kamelio-node-*.tar.gz > kamelio-node-SHA256SUMS.txt)
           cat dist-node/kamelio-node-SHA256SUMS.txt
 
-      - name: Sign SHA256SUMS with minisign (when signing secret is configured)
+      - name: Sign SHA256SUMS with minisign (required for release builds)
         env:
           TAG: ${{ steps.ver.outputs.tag }}
           SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           SIGNING_PW: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          GITHUB_REF: ${{ github.ref }}
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          if [ -z "$SIGNING_KEY" ]; then
-            echo "TAURI_SIGNING_PRIVATE_KEY is not set; skipping minisign"
+          if [ -z "$SIGNING_KEY" ] || [ -z "$SIGNING_PW" ]; then
+            if [[ "$GITHUB_REF" == refs/tags/v* ]] || [ -n "$INPUT_TAG" ]; then
+              echo "release signing requires TAURI_SIGNING_PRIVATE_KEY and TAURI_SIGNING_PRIVATE_KEY_PASSWORD" >&2
+              exit 1
+            fi
+            echo "signing secret is not set; skipping minisign for non-release artifact build"
             exit 0
           fi
           KEY_FILE="$(mktemp)"
@@ -125,7 +142,7 @@ jobs:
             --verify-minisig dist-node/kamelio-node-SHA256SUMS.txt dist-node/kamelio-node-SHA256SUMS.txt.minisig
 
       - name: Upload workflow artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: kamelio-node-binaries
           path: dist-node/*
@@ -137,10 +154,19 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ steps.ver.outputs.tag }}
         run: |
+          set -euo pipefail
           shopt -s nullglob
           FILES=(dist-node/*)
-          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            gh release upload "$RELEASE_TAG" "${FILES[@]}" --clobber
+          if [ ${#FILES[@]} -eq 0 ]; then
+            echo "No release files found" >&2
+            exit 1
+          fi
+          if [ ! -f dist-node/kamelio-node-SHA256SUMS.txt.minisig ]; then
+            echo "missing minisign signature for release upload" >&2
+            exit 1
+          fi
+          if gh release view -- "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload --clobber -- "$RELEASE_TAG" "${FILES[@]}"
           else
-            gh release create "$RELEASE_TAG" "${FILES[@]}" --title "kamelio $RELEASE_TAG" --generate-notes
+            gh release create --title "kamelio $RELEASE_TAG" --generate-notes -- "$RELEASE_TAG" "${FILES[@]}"
           fi

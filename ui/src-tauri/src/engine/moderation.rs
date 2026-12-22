@@ -446,12 +446,16 @@ fn update_own_mod_list(
     add: Vec<ModTarget>,
     del: Vec<ModTarget>,
     app: Option<&tauri::AppHandle>,
+    expected_gen: Option<u64>,
 ) -> Result<bool, String> {
     let own = own_node_addrs(state);
     let (gen, nodes, object, account, seq, route) = {
         let _publishing = state.publish_lock.lock().map_err(|_| "lock poisoned")?;
         let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
         let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
+        if expected_gen.is_some_and(|expected| gen != expected) {
+            return Err(social::ACCOUNT_SWITCHED.into());
+        }
         let nodes = send_gate_locked(state, &own)?;
         let now = now();
         let (object, account, seq) = with_same_client(state, gen, |c| {
@@ -494,6 +498,22 @@ fn update_own_mod_list(
     Ok(true)
 }
 
+/// 他端末の更新を取り込んでから自分の ModList を編集する。同期の失敗
+/// (アカウント切り替えを含む)は握り潰さず、同じ世代のまま編集を確定する。
+fn sync_and_update_mod_list(
+    state: &AppState,
+    add: Vec<ModTarget>,
+    del: Vec<ModTarget>,
+    app: Option<&tauri::AppHandle>,
+) -> Result<bool, String> {
+    let gen = {
+        let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
+        state.session_gen.load(std::sync::atomic::Ordering::SeqCst)
+    };
+    sync_own_mod_list(state)?;
+    update_own_mod_list(state, add, del, app, Some(gen))
+}
+
 #[tauri::command(async)]
 pub fn mod_list_add_target(
     kind: String,
@@ -503,8 +523,7 @@ pub fn mod_list_add_target(
 ) -> Result<bool, String> {
     let target = target_from_input(&kind, &id_hex)?;
     // 他端末が先に自分の ModList を更新している場合に備え、編集前に最新を取り込む。
-    let _ = sync_own_mod_list(&state);
-    update_own_mod_list(&state, vec![target], Vec::new(), Some(&app))
+    sync_and_update_mod_list(&state, vec![target], Vec::new(), Some(&app))
 }
 
 /// 複数対象を 1 回の版更新でまとめて追加する(画像添付の PDQ 一括登録用)。
@@ -522,8 +541,7 @@ pub fn mod_list_add_targets(
     if parsed.is_empty() {
         return Ok(false);
     }
-    let _ = sync_own_mod_list(&state);
-    update_own_mod_list(&state, parsed, Vec::new(), Some(&app))
+    sync_and_update_mod_list(&state, parsed, Vec::new(), Some(&app))
 }
 
 #[tauri::command(async)]
@@ -534,8 +552,7 @@ pub fn mod_list_remove_target(
     state: tauri::State<AppState>,
 ) -> Result<bool, String> {
     let target = target_from_input(&kind, &id_hex)?;
-    let _ = sync_own_mod_list(&state);
-    update_own_mod_list(&state, Vec::new(), vec![target], Some(&app))
+    sync_and_update_mod_list(&state, Vec::new(), vec![target], Some(&app))
 }
 
 #[cfg(all(test, not(kamelio_web)))]
@@ -544,7 +561,7 @@ pub(crate) fn mod_list_update_core(
     add: Vec<ModTarget>,
     del: Vec<ModTarget>,
 ) -> Result<bool, String> {
-    update_own_mod_list(state, add, del, None)
+    update_own_mod_list(state, add, del, None, None)
 }
 
 /// 自分の ModList を TTL 更新のため新版として再公開する。
@@ -769,8 +786,8 @@ pub fn set_moderation_policy(
         "fold" => "fold".to_string(),
         _ => return Err("表示方針の指定が正しくありません".into()),
     };
-    let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
-    with_app_data(&state, |d| {
+    let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
+    update_app_data_for_gen(&state, gen, |d| {
         d.mod_flag_threshold = th;
         d.mod_sensitive_mode = mode;
         if let Some(v) = image_safety_enabled {
@@ -788,8 +805,8 @@ pub fn set_moderation_policy(
         if let Some(v) = pdq_threshold {
             d.mod_pdq_threshold = v.min(64);
         }
-    })?;
-    crate::persist_vault_locked(&state)
+        Ok(((), true))
+    })
 }
 
 pub(crate) fn mod_target_kind_rank(kind: &str) -> u8 {

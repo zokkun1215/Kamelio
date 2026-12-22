@@ -299,6 +299,28 @@ fn append(st: &mut Store, rec: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+/// 反対側のスロットへ書き直した内容を書く。戻り値は失敗後も現在のスロットへの
+/// 追記を続けてよいか(見出しの一部が残ったまま古いスロットへ追記すると、
+/// 再起動で新しい世代の側が選ばれて追記分が失われる = 巻き戻り)。
+fn write_compacted_slot(
+    other: u32,
+    gen: u64,
+    body: &[u8],
+    truncate: &mut dyn FnMut(u32, f64) -> bool,
+    write: &mut dyn FnMut(u32, f64, &[u8]) -> bool,
+) -> bool {
+    if !truncate(other, 0.0) {
+        // 反対側は古い世代のまま。今回の書き直しは始まっていないので続行してよい。
+        return true;
+    }
+    if write(other, HEADER_LEN as f64, body) && write(other, 0.0, &header(gen)) {
+        return true;
+    }
+    // body または見出しの書き込みが失敗した。host_store_write が false を返しても
+    // 見出しのバイト列が残っている可能性があるため、必ず空に戻す。
+    truncate(other, 0.0)
+}
+
 /// 書き直し: 生存データだけを反対側に書き、最後に見出しを書いて切り替える。
 /// 見出しを書く前に中断すれば、古い側がそのまま使われる。切り替えた後は古い側を
 /// 空にする(残すと、新しい側の見出しが壊れたときに古い世代 = 巻き戻った Vault で
@@ -318,10 +340,17 @@ fn compact(st: &mut Store) {
         body.extend_from_slice(&record(OP_PUT, p, d));
     }
     let gen = st.gen + 1;
-    if !host_store_truncate(other, 0.0)
-        || !host_store_write(other, HEADER_LEN as f64, &body)
-        || !host_store_write(other, 0.0, &header(gen))
-    {
+    let safe = write_compacted_slot(
+        other,
+        gen,
+        &body,
+        &mut |slot, len| host_store_truncate(slot, len),
+        &mut |slot, at, data| host_store_write(slot, at, data),
+    );
+    if !safe {
+        // 反対側の見出し残骸を消せなかった。古い側へ追記を続けると再起動で
+        // 新しい世代側が選ばれて追記分が消えるため、以後の書き込みを止める。
+        st.broken = true;
         return;
     }
     let old = st.slot;
@@ -587,5 +616,102 @@ mod tests {
         let mut broken = header(5);
         broken[0] ^= 1;
         assert_eq!(pick_slot(&[broken, partial]), Err(STORE_DAMAGED));
+    }
+
+    #[test]
+    fn compact_failure_clears_new_generation_header_or_blocks_writes() {
+        let body = record(OP_PUT, "/kamelio/a", b"vault");
+        fn put_at(buf: &mut Vec<u8>, at: usize, data: &[u8]) {
+            if buf.len() < at + data.len() {
+                buf.resize(at + data.len(), 0);
+            }
+            buf[at..at + data.len()].copy_from_slice(data);
+        }
+
+        // 見出しの書き込みが false を返しても実際には新しい世代の見出しが残る。
+        // 掃除の truncate も失敗したら追記を止める(false)。
+        let other = std::cell::RefCell::new(Vec::new());
+        let mut truncate_calls = 0;
+        let safe = write_compacted_slot(
+            1,
+            7,
+            &body,
+            &mut |_slot, len| {
+                truncate_calls += 1;
+                if len == 0.0 && truncate_calls == 1 {
+                    other.borrow_mut().clear();
+                    true
+                } else {
+                    false
+                }
+            },
+            &mut |_slot, at, data| {
+                put_at(&mut other.borrow_mut(), at as usize, data);
+                at != 0.0
+            },
+        );
+        assert!(!safe);
+        assert_eq!(parse_header(&other.borrow()), Some(7));
+
+        // 掃除に成功すれば新しい見出しは消え、古いスロットへ追記を続けてよい(true)。
+        let other = std::cell::RefCell::new(Vec::new());
+        let mut failed_header_once = false;
+        let safe = write_compacted_slot(
+            1,
+            7,
+            &body,
+            &mut |_slot, len| {
+                if len == 0.0 {
+                    other.borrow_mut().clear();
+                }
+                true
+            },
+            &mut |_slot, at, data| {
+                put_at(&mut other.borrow_mut(), at as usize, data);
+                if at == 0.0 && !failed_header_once {
+                    failed_header_once = true;
+                    false
+                } else {
+                    true
+                }
+            },
+        );
+        assert!(safe);
+        assert!(other.borrow().is_empty());
+
+        // body の書き込み失敗でも掃除できれば続行、最初の truncate 失敗なら
+        // 何も書いていないので続行。
+        let other = std::cell::RefCell::new(Vec::new());
+        let safe = write_compacted_slot(
+            1,
+            7,
+            &body,
+            &mut |_slot, len| {
+                if len == 0.0 {
+                    other.borrow_mut().clear();
+                }
+                true
+            },
+            &mut |_slot, at, data| {
+                put_at(&mut other.borrow_mut(), at as usize, data);
+                false
+            },
+        );
+        assert!(safe);
+        assert!(other.borrow().is_empty());
+
+        let mut wrote = false;
+        let safe = write_compacted_slot(
+            1,
+            7,
+            &body,
+            &mut |_slot, _len| false,
+            &mut |_slot, _at, _data| {
+                wrote = true;
+                true
+            },
+        );
+        assert!(safe);
+        assert!(!wrote);
     }
 }

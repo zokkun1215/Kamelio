@@ -264,13 +264,13 @@ fn three_person_group_over_tcp() {
     let bob_in = bob.poll(now + 5);
     let ev = process(&bob_in, &mut bob, &[&alice]);
     assert!(
-        ev.iter().any(|e| matches!(e, GroupEvent::Message { body, .. } if body == b"hello group")),
+        ev.iter().any(|e| matches!(e, GroupEvent::Message { body, .. } if body.as_slice() == b"hello group")),
         "bob decrypted group message: {ev:?}"
     );
     let carol_in = carol.poll(now + 5);
     let ev = process(&carol_in, &mut carol, &[&alice]);
     assert!(
-        ev.iter().any(|e| matches!(e, GroupEvent::Message { body, .. } if body == b"hello group")),
+        ev.iter().any(|e| matches!(e, GroupEvent::Message { body, .. } if body.as_slice() == b"hello group")),
         "carol decrypted group message: {ev:?}"
     );
 
@@ -289,7 +289,7 @@ fn three_person_group_over_tcp() {
     let a_in = alice.poll(now + 7);
     let ev = process(&a_in, &mut alice, &[&bob, &carol]);
     assert!(
-        ev.iter().any(|e| matches!(e, GroupEvent::Message { body, .. } if body == b"bob here")),
+        ev.iter().any(|e| matches!(e, GroupEvent::Message { body, .. } if body.as_slice() == b"bob here")),
         "alice decrypted bob's message: {ev:?}"
     );
 
@@ -345,13 +345,13 @@ fn three_person_group_over_tcp() {
     let bob_in = bob.poll(now + 11);
     let ev = process(&bob_in, &mut bob, &[&alice]);
     assert!(
-        ev.iter().any(|e| matches!(e, GroupEvent::Message { body, .. } if body == b"after eviction")),
+        ev.iter().any(|e| matches!(e, GroupEvent::Message { body, .. } if body.as_slice() == b"after eviction")),
         "bob reads post-eviction message: {ev:?}"
     );
     let carol_in = carol.poll(now + 11);
     let ev = process(&carol_in, &mut carol, &[&alice]);
     assert!(
-        !ev.iter().any(|e| matches!(e, GroupEvent::Message { body, .. } if body == b"after eviction")),
+        !ev.iter().any(|e| matches!(e, GroupEvent::Message { body, .. } if body.as_slice() == b"after eviction")),
         "carol must NOT read post-eviction message: {ev:?}"
     );
 
@@ -376,7 +376,7 @@ fn three_person_group_over_tcp() {
     let a_in = alice.poll(now + 15);
     let ev = process(&a_in, &mut alice, &[&bob]);
     assert!(
-        ev.iter().any(|e| matches!(e, GroupEvent::Message { body, .. } if body == b"bob after eviction")),
+        ev.iter().any(|e| matches!(e, GroupEvent::Message { body, .. } if body.as_slice() == b"bob after eviction")),
         "alice must read bob's post-eviction message after reseeding: {ev:?}"
     );
 }

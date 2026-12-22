@@ -8,6 +8,7 @@
 // 実行時に入力する。公開鍵は tauri.conf.json に埋め込む必要があるので、このスクリプトが書き換える
 // (初回実行後にコミットすること)。
 import { spawnSync } from "node:child_process";
+import { createHash, createPublicKey, verify as verifySignature } from "node:crypto";
 import {
   chmodSync,
   copyFileSync,
@@ -161,6 +162,14 @@ function ssh(command, { tty = false } = {}) {
   return run("ssh", [...keyArgs, ...sshOpts, ...(tty ? ["-t"] : []), target, command]);
 }
 
+function sshCapture(command) {
+  const r = spawnSync("ssh", [...keyArgs, ...sshOpts, target, command], {
+    encoding: "utf8",
+    shell: false,
+  });
+  return r.error || r.status !== 0 ? null : r.stdout.trim();
+}
+
 function preflightSsh() {
   if (run("ssh", ["-V"], { stdio: "ignore" }) === null) {
     fail("ssh コマンドが見つかりません");
@@ -205,7 +214,7 @@ async function ensureSigningKey() {
   if (password === undefined && process.stdin.isTTY) {
     password = await question("署名鍵のパスワード(無ければ空 Enter): ", true);
   }
-  return { keyPath, password: password ?? "" };
+  return { keyPath, password: password ?? "", pubkey: encodedPublicKey };
 }
 
 function validateVersions() {
@@ -297,19 +306,113 @@ function encodeMinisignBox(raw, label) {
 
 // minisign の trusted comment はタブ区切りのフィールド。`version:` は前方一致でなく
 // フィールド値の完全一致で確かめる(1.2.3 と 1.2.30 を取り違えない)。
-function signatureBindsVersion(sigPath, version) {
-  if (!existsSync(sigPath)) return false;
-  const text = decodeMinisignBox(readFileSync(sigPath, "utf8"));
-  if (!text) return false;
+function decodeBase64Strict(text) {
+  const clean = text.replace(/\s+/g, "");
+  if (!clean || !/^[A-Za-z0-9+/]+={0,2}$/.test(clean) || clean.length % 4 === 1) return null;
+  const bytes = Buffer.from(clean, "base64");
+  // Buffer.from は不正なパディングを黙って読むことがあるため、再エンコードで確かめる。
+  if (bytes.toString("base64").replace(/=+$/, "") !== clean.replace(/=+$/, "")) return null;
+  return bytes;
+}
+
+function parseMinisignPubkey(raw) {
+  const text = decodeMinisignBox(raw);
+  if (!text) return null;
   const line = text
     .split(/\r?\n/)
-    .find((l) => l.startsWith("trusted comment:"));
-  if (!line) return false;
-  return line
-    .slice("trusted comment:".length)
-    .split("\t")
-    .map((field) => field.trim())
-    .some((field) => field === `version:${version}`);
+    .map((l) => l.trim())
+    .find((l) => l && !l.startsWith("untrusted comment:"));
+  if (!line) return null;
+  const bytes = decodeBase64Strict(line);
+  if (!bytes || bytes.length !== 42 || bytes.subarray(0, 2).toString("latin1") !== "Ed") {
+    return null;
+  }
+  const keyId = bytes.subarray(2, 10);
+  const rawPk = bytes.subarray(10, 42);
+  // Ed25519 SubjectPublicKeyInfo の DER 接頭辞 + 32 バイトの公開鍵。
+  const der = Buffer.concat([
+    Buffer.from("302a300506032b6570032100", "hex"),
+    rawPk,
+  ]);
+  try {
+    return { keyId, publicKey: createPublicKey({ key: der, format: "der", type: "spki" }) };
+  } catch {
+    return null;
+  }
+}
+
+/** minisign 署名を暗号学的に検証し、trusted comment を返す。 */
+function verifyMinisignSignature(filePath, sigPath, pubkeyRaw) {
+  const pub = parseMinisignPubkey(pubkeyRaw);
+  if (!pub) throw new Error("minisign 公開鍵を解釈できません");
+  const text = decodeMinisignBox(readFileSync(sigPath, "utf8"));
+  if (!text) throw new Error("署名ファイルを minisign 形式として読めません");
+  const lines = text.split(/\r?\n/).map((l) => l.replace(/\r$/, ""));
+  if (lines.length < 4 || !lines[0].startsWith("untrusted comment:")) {
+    throw new Error("minisign 署名のヘッダーが不正です");
+  }
+  const sigBox = decodeBase64Strict(lines[1]);
+  if (!sigBox || sigBox.length !== 74) throw new Error("minisign 署名の長さが不正です");
+  if (!sigBox.subarray(2, 10).equals(pub.keyId)) throw new Error("minisign の鍵 ID が一致しません");
+  const alg = sigBox.subarray(0, 2).toString("latin1");
+  const sigBytes = sigBox.subarray(10, 74);
+  const message = readFileSync(filePath);
+  let signedData;
+  if (alg === "Ed") {
+    signedData = message;
+  } else if (alg === "ED") {
+    signedData = createHash("blake2b512").update(message).digest();
+  } else {
+    throw new Error("未対応の minisign 署名アルゴリズムです");
+  }
+  if (!verifySignature(null, signedData, pub.publicKey, sigBytes)) {
+    throw new Error(`ファイルの署名が一致しません: ${basename(filePath)}`);
+  }
+  if (!lines[2].startsWith("trusted comment: ")) {
+    throw new Error("trusted comment がありません");
+  }
+  const trusted = lines[2].slice("trusted comment: ".length);
+  const globalSig = decodeBase64Strict(lines[3]);
+  if (!globalSig || globalSig.length !== 64) {
+    throw new Error("global signature の長さが不正です");
+  }
+  if (
+    !verifySignature(
+      null,
+      Buffer.concat([sigBytes, Buffer.from(trusted, "utf8")]),
+      pub.publicKey,
+      globalSig,
+    )
+  ) {
+    throw new Error("global signature が一致しません");
+  }
+  return trusted;
+}
+
+function signatureBindsVersion(filePath, sigPath, version, pubkeyRaw) {
+  if (!existsSync(sigPath)) return false;
+  try {
+    const trusted = verifyMinisignSignature(filePath, sigPath, pubkeyRaw);
+    return trusted
+      .split("\t")
+      .map((field) => field.trim())
+      .some((field) => field === `version:${version}`);
+  } catch {
+    return false;
+  }
+}
+
+function assertSignedArtifact(filePath, sigPath, version, pubkeyRaw) {
+  try {
+    const trusted = verifyMinisignSignature(filePath, sigPath, pubkeyRaw);
+    const bound = trusted
+      .split("\t")
+      .map((field) => field.trim())
+      .some((field) => field === `version:${version}`);
+    if (!bound) throw new Error(`trusted comment が版 ${version} に束縛されていません`);
+  } catch (e) {
+    fail(`署名を検証できません (${basename(filePath)}): ${e.message}`);
+  }
 }
 
 // APK が zip として読め、AndroidManifest.xml を中央ディレクトリに持つことだけ確かめる
@@ -419,7 +522,7 @@ async function buildAndPackage(version, key, notes) {
 
   const artifact = findWindowsArtifact(version);
   const sig = `${artifact}.sig`;
-  const signedVersionBound = signatureBindsVersion(sig, version);
+  const signedVersionBound = signatureBindsVersion(artifact, sig, version, key.pubkey);
   if (!signedVersionBound) {
     console.log("署名をこのバージョンに束縛して作ります");
     rmSync(sig, { force: true });
@@ -429,6 +532,7 @@ async function buildAndPackage(version, key, notes) {
       fail(`署名ファイルを作れません: ${sig}`);
     }
   }
+  assertSignedArtifact(artifact, sig, version, key.pubkey);
 
   const staging = join(releaseRoot, `kamelio-${version}`);
   rmSync(staging, { recursive: true, force: true });
@@ -477,8 +581,10 @@ async function buildAndPackage(version, key, notes) {
       if (!files.includes(sigName)) {
         fail(`release-input/linux に ${sigName} がありません(docker ビルドで署名が付いているか確認してください)`);
       }
-      if (!signatureBindsVersion(join(linuxInput, sigName), version)) {
-        fail(`${sigName} の署名が版 ${version} に束縛されていません`);
+      const artifactPath = join(linuxInput, file);
+      const sigPath = join(linuxInput, sigName);
+      if (!signatureBindsVersion(artifactPath, sigPath, version, key.pubkey)) {
+        fail(`${sigName} の署名が版 ${version} に束縛されていないか、暗号学的検証に失敗しました`);
       }
       return { name: file, sigName };
     };
@@ -544,17 +650,22 @@ async function buildAndPackage(version, key, notes) {
 function upload(staging, version) {
   step("サーバーへのアップロード");
   preflightSsh();
-  const tmp = `/tmp/kamelio-updates-${version}`;
-  if (ssh(`rm -rf ${tmp}`) !== 0) fail("サーバーの一時フォルダーを消せません");
-  if (run("scp", [...keyArgs, ...sshOpts, "-r", "-q", staging, `${target}:${tmp}`]) !== 0) {
+  const tmp = sshCapture("mktemp -d /tmp/kamelio-updates.XXXXXX");
+  if (!tmp || !/^\/tmp\/kamelio-updates\.[A-Za-z0-9]+$/.test(tmp)) {
+    fail("サーバーの一時フォルダーを作れません");
+  }
+  if (run("scp", [...keyArgs, ...sshOpts, "-r", "-q", staging, `${target}:${tmp}/`]) !== 0) {
+    ssh(`rm -rf -- '${tmp}'`);
     fail("アップロードに失敗しました");
   }
+  const staged = `${tmp}/${basename(staging)}`;
   const swap = [
     "set -e",
     "sudo mkdir -p /opt/kamelio",
     `sudo rm -rf ${serverUpdates}.prev`,
     `if [ -d ${serverUpdates} ]; then sudo mv ${serverUpdates} ${serverUpdates}.prev; fi`,
-    `sudo mv ${tmp} ${serverUpdates}`,
+    `sudo mv '${staged}' ${serverUpdates}`,
+    `rm -rf -- '${tmp}'`,
     `sudo chown -R root:root ${serverUpdates}`,
     `sudo chmod -R a+rX ${serverUpdates}`,
   ].join(" && ");

@@ -66,6 +66,14 @@ function ssh(command, { tty = false } = {}) {
   return run("ssh", args);
 }
 
+function sshCapture(command) {
+  const r = spawnSync("ssh", [...keyArgs, ...sshOpts, target, command], {
+    encoding: "utf8",
+    shell: false,
+  });
+  return r.error || r.status !== 0 ? null : r.stdout.trim();
+}
+
 function step(title) {
   console.log(`\n== ${title}`);
 }
@@ -195,9 +203,13 @@ function deployWeb() {
   if (!existsSync(join(dist, "index.html"))) fail(`${dist} に index.html がありません`);
 
   step("サーバーに送る");
-  const tmp = "/tmp/kamelio-web-new";
-  if (ssh(`rm -rf ${tmp}`) !== 0) fail("サーバーの一時フォルダーを消せません");
-  if (run("scp", [...keyArgs, ...sshOpts, "-r", "-q", dist, `${target}:${tmp}`]) !== 0) {
+  // 予測可能な固定パスを共有 /tmp に置かない(シンボリックリンク等の攻撃を避ける)。
+  const tmp = sshCapture("mktemp -d /tmp/kamelio-web-new.XXXXXX");
+  if (!tmp || !/^\/tmp\/kamelio-web-new\.[A-Za-z0-9]+$/.test(tmp)) {
+    fail("サーバーの一時フォルダーを作れませんでした");
+  }
+  if (run("scp", [...keyArgs, ...sshOpts, "-r", "-q", dist, `${target}:${tmp}/`]) !== 0) {
+    ssh(`rm -rf -- '${tmp}'`);
     fail("送れませんでした");
   }
 
@@ -207,7 +219,8 @@ function deployWeb() {
     "sudo mkdir -p /opt/kamelio",
     "sudo rm -rf /opt/kamelio/web.prev",
     "if [ -d /opt/kamelio/web ]; then sudo mv /opt/kamelio/web /opt/kamelio/web.prev; fi",
-    `sudo mv ${tmp} /opt/kamelio/web`,
+    `sudo mv '${tmp}/dist' /opt/kamelio/web`,
+    `rm -rf -- '${tmp}'`,
     "sudo chown -R root:root /opt/kamelio/web",
     "sudo chmod -R a+rX /opt/kamelio/web",
   ].join(" && ");

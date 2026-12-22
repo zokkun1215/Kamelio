@@ -17,7 +17,9 @@ export default defineConfig(({ mode }) => {
       port: 1420,
       strictPort: true,
     },
-    envPrefix: ["VITE_", "TAURI_"],
+    // TAURI_ 全般(TAURI_SIGNING_PRIVATE_KEY 等の署名秘密鍵を含む)を
+    // クライアントへ露出させないよう、Tauri が用意する公開用の TAURI_ENV_ 接頭辞だけにする。
+    envPrefix: ["VITE_", "TAURI_ENV_"],
     resolve: {
       alias: {
         "kamelio:web-engine": web ? here("./src/web/client.ts") : here("./src/web/stub.ts"),

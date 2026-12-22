@@ -512,6 +512,10 @@ pub struct NodeInfo {
 /// ノード個別情報の JSON ファイルを書く(管理 GUI 用)。
 #[cfg(not(target_arch = "wasm32"))]
 pub fn write_operator_info_file(path: &Path, info: &NodeOperatorInfo) -> Result<(), String> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    static TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -520,11 +524,22 @@ pub fn write_operator_info_file(path: &Path, info: &NodeOperatorInfo) -> Result<
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| "invalid node info path".to_string())?;
-    let tmp = dir.join(format!(".{name}.tmp-{}", std::process::id()));
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(
+        ".{name}.tmp-{}-{nanos}-{seq}",
+        std::process::id()
+    ));
     {
         use std::io::Write;
-        let mut f =
-            std::fs::File::create(&tmp).map_err(|e| format!("cannot write node info file: {e}"))?;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| format!("cannot write node info file: {e}"))?;
         f.write_all(info.to_json().as_bytes())
             .and_then(|_| f.write_all(b"\n"))
             .and_then(|_| f.sync_all())

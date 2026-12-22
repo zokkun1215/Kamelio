@@ -872,7 +872,7 @@ fn e2e_follow_notifies_the_followed_account() {
         Ok(())
     })
     .unwrap();
-    persist_vault(&c.state).unwrap();
+    crate::persist_vault(&c.state).unwrap();
     let route = NetRoute::capture(&c.state).unwrap();
     for (d, bl) in &blobs {
         deposit_to_dests(&c.state, d, bl, now() + 3600, route);

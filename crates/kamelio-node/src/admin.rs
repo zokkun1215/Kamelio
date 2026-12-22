@@ -43,6 +43,14 @@ const MAX_POSTS_RETURNED: usize = 200;
 /// 通常のモデレーション用途では遥かに届かない値で、無認証 put による大量の
 /// 通報オブジェクトで管理画面の応答が長時間止まらないようにする。
 const MAX_MOD_FLAGS_SCANNED: usize = 4096;
+/// 管理画面 1 回の読み込みで署名検証する投稿数の上限。
+/// 管理 API はローカル限定だが、無認証 put で大量の投稿を置かれたノードでも
+/// 一覧のたびに全件の署名検証(ML-DSA を含む)を走らせない。
+const MAX_ADMIN_POST_VERIFICATIONS: usize = 256;
+/// 一時ファイル名を一意にするための連番。
+static TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
+/// 拒否リストの読み込み→書き換え→反映を直列化する(管理 API は複数接続で並行に走る)。
+static DENY_FILE_LOCK: Mutex<()> = Mutex::new(());
 /// 投稿 1 件あたりに返す通報詳細の上限(件数は全件を返す)。
 const MAX_REPORT_DETAILS_PER_POST: usize = 40;
 const REPORT_TARGET_POST: u8 = 1;
@@ -425,10 +433,21 @@ fn write_deny_lines(path: &Path, lines: &[DenyLine]) -> Result<(), String> {
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| "拒否リストのパスが不正です".to_string())?;
-    let tmp = dir.join(format!(".{name}.tmp-{}", std::process::id()));
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(
+        ".{name}.tmp-{}-{nanos}-{seq}",
+        std::process::id()
+    ));
     {
-        let mut f =
-            std::fs::File::create(&tmp).map_err(|e| format!("拒否リストを書けません: {e}"))?;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| format!("拒否リストを書けません: {e}"))?;
         f.write_all(body.as_bytes())
             .and_then(|_| f.sync_all())
             .map_err(|e| format!("拒否リストを書けません: {e}"))?;
@@ -468,6 +487,7 @@ fn deny_add(req: &Request, node: &Arc<Mutex<MailboxNode>>, state: &AdminState) -
             "このノードは --deny-list なしで起動されているため、拒否リストを編集できません",
         );
     };
+    let _deny_guard = DENY_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Ok(body) = parse_json_body(req) else {
         return Response::error(400, "Bad Request", "invalid JSON body");
     };
@@ -530,6 +550,7 @@ fn deny_remove(req: &Request, node: &Arc<Mutex<MailboxNode>>, state: &AdminState
             "このノードは --deny-list なしで起動されているため、拒否リストを編集できません",
         );
     };
+    let _deny_guard = DENY_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Ok(body) = parse_json_body(req) else {
         return Response::error(400, "Bad Request", "invalid JSON body");
     };
@@ -791,11 +812,15 @@ fn verified_account(
 ) -> VerifiedAccount {
     let (root, devices_raw, profile_raw) = match node.lock() {
         Ok(mut n) => (
-            n.objects.get(objkind::ROOT_KEY, account, now).map(|(_, b)| b),
             n.objects
-                .get(objkind::DEVICE_LIST, account, now)
+                .get_including_quarantined(objkind::ROOT_KEY, account, now)
                 .map(|(_, b)| b),
-            n.objects.get(objkind::PROFILE, account, now).map(|(_, b)| b),
+            n.objects
+                .get_including_quarantined(objkind::DEVICE_LIST, account, now)
+                .map(|(_, b)| b),
+            n.objects
+                .get_including_quarantined(objkind::PROFILE, account, now)
+                .map(|(_, b)| b),
         ),
         Err(_) => (None, None, None),
     };
@@ -836,7 +861,10 @@ fn post_is_verified(
         return false;
     };
     let bytes = match node.lock() {
-        Ok(mut n) => n.objects.get(objkind::POST, key, now).map(|(_, b)| b),
+        Ok(mut n) => n
+            .objects
+            .get_including_quarantined(objkind::POST, key, now)
+            .map(|(_, b)| b),
         Err(_) => None,
     };
     let Some(bytes) = bytes else {
@@ -852,6 +880,30 @@ fn posts_payload(
     reported_only: bool,
 ) -> Value {
     posts_payload_at(node, query, limit, reported_only, super::now())
+}
+
+/// 通報詳細の検索用文字列に 1 件ぶんを追加する。
+fn append_report_hay(
+    out: &mut String,
+    tag: u8,
+    r: &ActiveReport,
+    reporter_names: &HashMap<[u8; 32], String>,
+) {
+    out.push_str(&hex_lower(&r.reporter));
+    out.push(' ');
+    if let Some(name) = reporter_names.get(&r.reporter) {
+        out.push_str(&name.to_lowercase());
+        out.push(' ');
+    }
+    out.push_str(mod_category_label(r.category));
+    out.push(' ');
+    out.push_str(&r.comment.to_lowercase());
+    out.push(' ');
+    if tag == REPORT_TARGET_ACCOUNT {
+        out.push_str("account ");
+    } else {
+        out.push_str("post ");
+    }
 }
 
 fn posts_payload_at(
@@ -1064,29 +1116,85 @@ fn posts_payload_at(
             }
         }
     }
-    let mut rows: Vec<(u64, String, Value)> = Vec::new();
+    let mut snaps = snaps;
+    snaps.sort_by(|a, b| {
+        b.post
+            .created_at
+            .cmp(&a.post.created_at)
+            .then_with(|| a.key.cmp(&b.key))
+    });
+    // アカウント通報の検索用文字列は対象アカウントごとに 1 回だけ作る。
+    let mut account_report_hay: HashMap<[u8; 32], String> = HashMap::new();
+    for ((tag, target), reports) in &active {
+        if *tag != REPORT_TARGET_ACCOUNT {
+            continue;
+        }
+        let entry = account_report_hay.entry(*target).or_default();
+        for r in reports {
+            append_report_hay(entry, REPORT_TARGET_ACCOUNT, r, &reporter_names);
+        }
+    }
+    let mut rows: Vec<Value> = Vec::new();
+    let mut total = 0usize;
     let mut reported_posts = 0usize;
+    let mut verified_count = 0usize;
+    let mut verification_truncated = false;
     for snap in snaps {
         let p = snap.post;
-        // 署名と端末リストを検証できた投稿だけを著者・アカウント通報の帰属に使う。
-        // 無認証 put の捏造投稿を表示する場合も、payload の author_id/表示名は
-        // 信用できないため author を空にして未検証として返す。
-        let verified = post_is_verified(node, &snap.key, &mut verified_accounts, now);
-        let (author_hex, author_name) = if verified {
-            let name = verified_accounts
-                .get(&p.author_id)
-                .and_then(|a| a.name.clone())
-                .unwrap_or_default();
-            (hex_lower(&p.author_id), name)
-        } else {
-            (String::new(), String::new())
-        };
         let post_hex = hex_lower(&p.post_id);
         let key_hex = hex_lower(&snap.key);
         let post_reports = active
             .get(&(REPORT_TARGET_POST, p.post_id))
             .map(Vec::as_slice)
             .unwrap_or(&[]);
+        let account_reports_possible =
+            active.contains_key(&(REPORT_TARGET_ACCOUNT, p.author_id));
+        if reported_only && post_reports.is_empty() && !account_reports_possible {
+            continue;
+        }
+        let mut unverified_report_hay = String::new();
+        for r in post_reports {
+            append_report_hay(
+                &mut unverified_report_hay,
+                REPORT_TARGET_POST,
+                r,
+                &reporter_names,
+            );
+        }
+        let unverified_match = q.is_empty()
+            || p.content.to_lowercase().contains(&q)
+            || post_hex.contains(&q)
+            || key_hex.contains(&q)
+            || unverified_report_hay.contains(&q);
+        // 未検証の内容で検索に当たらない投稿は、著者名・著者 ID・アカウント通報の
+        // 有無を確かめるために検証が必要。reported_only でアカウント通報の可能性
+        // だけがある投稿も同様に検証して判定する。
+        let must_verify_before_include =
+            !unverified_match || (reported_only && post_reports.is_empty());
+        if must_verify_before_include && verified_count >= MAX_ADMIN_POST_VERIFICATIONS {
+            verification_truncated = true;
+            continue;
+        }
+        let within_limit = rows.len() < limit;
+        let verify_now = must_verify_before_include || within_limit;
+        let mut verified = false;
+        let mut author_hex = String::new();
+        let mut author_name = String::new();
+        if verify_now {
+            if verified_count >= MAX_ADMIN_POST_VERIFICATIONS {
+                verification_truncated = true;
+            } else {
+                verified_count += 1;
+                if post_is_verified(node, &snap.key, &mut verified_accounts, now) {
+                    verified = true;
+                    author_hex = hex_lower(&p.author_id);
+                    author_name = verified_accounts
+                        .get(&p.author_id)
+                        .and_then(|a| a.name.clone())
+                        .unwrap_or_default();
+                }
+            }
+        }
         let account_reports: &[ActiveReport] = if verified {
             active
                 .get(&(REPORT_TARGET_ACCOUNT, p.author_id))
@@ -1099,11 +1207,11 @@ fn posts_payload_at(
         let account_report_count = account_reports.len();
         let report_count = post_report_count + account_report_count;
         let reported = report_count > 0;
-        if reported {
-            reported_posts += 1;
-        }
         if reported_only && !reported {
             continue;
+        }
+        if reported {
+            reported_posts += 1;
         }
         let mut all_reports: Vec<(u8, &ActiveReport)> = Vec::with_capacity(report_count);
         all_reports.extend(post_reports.iter().map(|r| (REPORT_TARGET_POST, r)));
@@ -1113,37 +1221,32 @@ fn posts_payload_at(
                 .cmp(&a.created_at)
                 .then_with(|| a.reporter.cmp(&b.reporter))
         });
-        let mut report_hay = String::new();
-        for (tag, r) in &all_reports {
-            report_hay.push_str(&hex_lower(&r.reporter));
-            report_hay.push(' ');
-            if let Some(name) = reporter_names.get(&r.reporter) {
-                report_hay.push_str(&name.to_lowercase());
-                report_hay.push(' ');
-            }
-            report_hay.push_str(mod_category_label(r.category));
-            report_hay.push(' ');
-            report_hay.push_str(&r.comment.to_lowercase());
-            report_hay.push(' ');
-            if *tag == REPORT_TARGET_ACCOUNT {
-                report_hay.push_str("account ");
-            } else {
-                report_hay.push_str("post ");
-            }
-        }
         if !q.is_empty() {
+            let mut report_hay = String::new();
+            for (tag, r) in &all_reports {
+                append_report_hay(&mut report_hay, *tag, r, &reporter_names);
+            }
+            let account_hay = account_report_hay
+                .get(&p.author_id)
+                .map(String::as_str)
+                .unwrap_or("");
             let hay = format!(
-                "{} {} {} {} {} {}",
+                "{} {} {} {} {} {}{}",
                 p.content.to_lowercase(),
                 author_hex,
                 post_hex,
                 key_hex,
                 author_name.to_lowercase(),
-                report_hay
+                report_hay,
+                if verified { account_hay } else { "" }
             );
             if !hay.contains(&q) {
                 continue;
             }
+        }
+        total += 1;
+        if rows.len() >= limit {
+            continue;
         }
         let reports: Vec<Value> = all_reports
             .iter()
@@ -1163,7 +1266,7 @@ fn posts_payload_at(
             })
             .collect();
         let reports_truncated = all_reports.len() > reports.len();
-        let row = json!({
+        rows.push(json!({
             "key": key_hex,
             "postId": post_hex,
             "verified": verified,
@@ -1184,15 +1287,11 @@ fn posts_payload_at(
             "accountReportCount": account_report_count,
             "reports": reports,
             "reportsTruncated": reports_truncated,
-        });
-        rows.push((p.created_at, key_hex, row));
+        }));
     }
-    rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    let total = rows.len();
     let truncated = total > limit;
-    let posts: Vec<Value> = rows.into_iter().take(limit).map(|(_, _, v)| v).collect();
     json!({
-        "posts": posts,
+        "posts": rows,
         "total": total,
         "truncated": truncated,
         "postsStored": total_posts,
@@ -1200,8 +1299,10 @@ fn posts_payload_at(
         "reportedPosts": reported_posts,
         "reportTotal": report_total,
         "flagScanTruncated": flag_scan_truncated,
+        "verificationTruncated": verification_truncated,
     })
 }
+
 
 #[cfg(test)]
 mod tests {

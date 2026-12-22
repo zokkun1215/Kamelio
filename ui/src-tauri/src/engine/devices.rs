@@ -267,28 +267,36 @@ pub fn revoke_device(device: String, state: tauri::State<AppState>) -> Result<()
 
 pub(crate) fn revoke_device_core(state: &AppState, device: String) -> Result<(), String> {
     let hex = device.trim().to_ascii_lowercase();
-    let (self_account, own) = with_client(state, |c| {
-        Ok((
-            c.account().account_id(),
-            hex_encode(&c.account().device().device_id()),
-        ))
-    })?;
-    let self_hex = hex_encode(&self_account);
-    if hex == own {
-        return Err("この端末自身は解除できません".into());
-    }
-    // 解除前に、対象端末がノード上に残している最新の検証済み投稿連番をベストエフォートで確認する
-    // (この端末がオフラインだった間に別端末から投稿された分も過去投稿として残せるように)。
-    let (target_vk_bytes, nodes, route) = {
-        let own_addrs = own_node_addrs(state);
+    let own_addrs = own_node_addrs(state);
+    let (gen, self_account, target_vk_bytes, nodes, route) = {
+        let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
+        let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
+        let (self_account, own) = with_same_client(state, gen, |c| {
+            Ok((
+                c.account().account_id(),
+                hex_encode(&c.account().device().device_id()),
+            ))
+        })?;
+        if hex == own {
+            return Err("この端末自身は解除できません".into());
+        }
         let d = state.app_data.lock().map_err(|_| "lock poisoned")?;
         let vk = d
             .own_devices
             .iter()
             .find(|o| o.device_hex == hex)
             .and_then(|o| hex_decode(&o.vk_hex));
-        (vk, effective_nodes(&d, &own_addrs), NetRoute::from_data(&d))
+        (
+            gen,
+            self_account,
+            vk,
+            effective_nodes(&d, &own_addrs),
+            NetRoute::from_data(&d),
+        )
     };
+    let self_hex = hex_encode(&self_account);
+    // 解除前に、対象端末がノード上に残している最新の検証済み投稿連番をベストエフォートで確認する
+    // (この端末がオフラインだった間に別端末から投稿された分も過去投稿として残せるように)。
     let remote_max_seq_ex = if let (Some(vk_bytes), Some(dev_id)) = (
         target_vk_bytes.as_deref(),
         hex_decode(&hex).and_then(|b| <[u8; 16]>::try_from(b.as_slice()).ok()),
@@ -323,6 +331,7 @@ pub(crate) fn revoke_device_core(state: &AppState, device: String) -> Result<(),
     };
     {
         let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
+        ensure_generation_locked(state, gen)?;
         let t_now = now();
         with_app_data(state, |d| {
             let removed_vk = d
@@ -384,7 +393,7 @@ pub(crate) fn revoke_device_core(state: &AppState, device: String) -> Result<(),
         })?;
         crate::persist_vault_locked(state)?;
     }
-    publish_identity_core(state, None)
+    publish_identity_with_expected(state, None, None, Some(gen))
 }
 
 // ---------------------------------------------------------------------------
@@ -562,6 +571,8 @@ fn code_groups(code: &str) -> Vec<String> {
 pub struct JoinState {
     node: String,
     k: Zeroizing<[u8; 16]>,
+    /// 開始時のアカウント世代。途中で切り替わったら結果を使わない。
+    gen: u64,
     device: Option<DeviceKeys>,
     joiner: Option<LinkJoiner>,
     qr_bytes: Vec<u8>,
@@ -636,12 +647,19 @@ pub(crate) fn link_join_start_core_with_label(
 ) -> Result<String, String> {
     crate::ensure_single_instance(state)?;
     let route = NetRoute::capture(state)?;
+    let gen = {
+        let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
+        state.session_gen.load(std::sync::atomic::Ordering::SeqCst)
+    };
     let k: Zeroizing<[u8; 16]> = Zeroizing::new(kamelio_crypto::rng::random_bytes());
     let mj = rdv_master(&k, "j")?;
     let ma = rdv_master(&k, "a")?;
     let mut chosen = None;
     let mut last_err = String::from("no nodes configured");
     for node in link_nodes(state) {
+        if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
+            return Err(super::social::ACCOUNT_SWITCHED.into());
+        }
         match rdv_register(state, &node, &mj, route).and_then(|_| rdv_register(state, &node, &ma, route)) {
             Ok(()) => {
                 chosen = Some(node);
@@ -658,24 +676,32 @@ pub(crate) fn link_join_start_core_with_label(
         .encode()
         .map_err(|_| "encode failed".to_string())?;
     let code = format!("{LINK_PREFIX}n={node}&k={}", hex_encode(&k[..]));
-    *state.link_join.lock().map_err(|_| "lock poisoned")? = Some(JoinState {
-        node,
-        k,
-        device: Some(device),
-        joiner: Some(joiner),
-        qr_bytes,
-        label: sanitize_device_label(label.as_deref().unwrap_or("")),
-        info_blob: None,
-        info_sent_at: 0,
-        channel: None,
-        account: None,
-        acceptor_vk: None,
-        code: None,
-        transfer: None,
-        expected_chunks: 1,
-        extra_chunks: std::collections::BTreeMap::new(),
-        started: now(),
-    });
+    // ネットワーク待ちの間にロック・アカウント切り替えが起きていたら状態を書かない。
+    {
+        let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
+        if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
+            return Err(super::social::ACCOUNT_SWITCHED.into());
+        }
+        *state.link_join.lock().map_err(|_| "lock poisoned")? = Some(JoinState {
+            node,
+            k,
+            gen,
+            device: Some(device),
+            joiner: Some(joiner),
+            qr_bytes,
+            label: sanitize_device_label(label.as_deref().unwrap_or("")),
+            info_blob: None,
+            info_sent_at: 0,
+            channel: None,
+            account: None,
+            acceptor_vk: None,
+            code: None,
+            transfer: None,
+            expected_chunks: 1,
+            extra_chunks: std::collections::BTreeMap::new(),
+            started: now(),
+        });
+    }
     Ok(code)
 }
 
@@ -687,9 +713,13 @@ pub fn link_join_poll(state: tauri::State<AppState>) -> Result<LinkStatus, Strin
 
 pub(crate) fn link_join_poll_core(state: &AppState) -> Result<LinkStatus, String> {
     let route = NetRoute::capture(state)?;
+    let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
     let (node, k) = {
         let g = state.link_join.lock().map_err(|_| "lock poisoned")?;
         let j = g.as_ref().ok_or("no link in progress")?;
+        if j.gen != gen {
+            return Err(super::social::ACCOUNT_SWITCHED.into());
+        }
         if now().saturating_sub(j.started) > LINK_TTL_SECS {
             return Ok(LinkStatus {
                 phase: "expired".into(),
@@ -703,8 +733,14 @@ pub(crate) fn link_join_poll_core(state: &AppState) -> Result<LinkStatus, String
     let mj = rdv_master(&k, "j")?;
     let ma = rdv_master(&k, "a")?;
     let blobs = rdv_take(state, &node, &mj, route)?;
+    if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
+        return Err(super::social::ACCOUNT_SWITCHED.into());
+    }
     let mut g = state.link_join.lock().map_err(|_| "lock poisoned")?;
     let j = g.as_mut().ok_or("no link in progress")?;
+    if j.gen != gen {
+        return Err(super::social::ACCOUNT_SWITCHED.into());
+    }
     for blob in blobs {
         let Some((counter, pt)) = rdv_open(&k, "a2j", &blob) else {
             continue;
@@ -786,6 +822,9 @@ pub(crate) fn link_join_poll_core(state: &AppState) -> Result<LinkStatus, String
         if let Some(blob) = j.info_blob.clone() {
             j.info_sent_at = now();
             drop(g);
+            if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
+                return Err(super::social::ACCOUNT_SWITCHED.into());
+            }
             let _ = rdv_deposit(state, &node, &ma, &blob, route);
             g = state.link_join.lock().map_err(|_| "lock poisoned")?;
         }
@@ -844,6 +883,10 @@ pub(crate) fn link_join_finish_core(state: &AppState, password: String) -> Resul
         .map_err(|_| "lock poisoned")?
         .take()
         .ok_or("no link in progress")?;
+    let gen = js.gen;
+    if gen != state.session_gen.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err(super::social::ACCOUNT_SWITCHED.into());
+    }
     let result = (|| -> Result<(kamelio_client::Client, Zeroizing<[u8; 32]>, AppData), String> {
         let transfer = js.transfer.as_ref().ok_or("link not ready")?;
         let account_id = js.account.ok_or("link not ready")?;
@@ -946,6 +989,9 @@ pub(crate) fn link_join_finish_core(state: &AppState, password: String) -> Resul
         Ok((client, entropy, app))
     })();
     let (client, entropy, app_data) = result?;
+    if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
+        return Err(super::social::ACCOUNT_SWITCHED.into());
+    }
     crate::install_linked_account(state, client, entropy, password, app_data)
 }
 
@@ -1000,62 +1046,84 @@ pub(crate) fn link_accept_start_core(state: &AppState, code: String) -> Result<(
     if !kamelio_delivery::routable_discovered_addr(&node) && !link_nodes(state).contains(&node) {
         return Err("bad link code".into());
     }
-    let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
-    if state
-        .app_data
-        .lock()
-        .map(|d| d.device_revoked)
-        .unwrap_or(false)
-    {
-        return Err("device revoked".into());
-    }
-    let count = state
-        .app_data
-        .lock()
-        .map(|d| d.own_devices.len())
-        .unwrap_or(0);
-    if count + 1 >= kamelio_client::social::MAX_LINKED_DEVICES {
-        return Err("リンクできる端末の上限(5 台)に達しています".into());
-    }
-    let acceptor = LinkAcceptor::new();
-    let hello = with_client(state, |c| {
-        kamelio_cbor::encode(&kamelio_cbor::Value::map(vec![
-            ("v", kamelio_cbor::Value::Uint(1)),
-            (
-                "account",
-                kamelio_cbor::Value::bytes(c.account().account_id().to_vec()),
-            ),
-            (
-                "eph",
-                kamelio_cbor::Value::bytes(acceptor.ephemeral_public().to_vec()),
-            ),
-            (
-                "vk",
-                kamelio_cbor::Value::bytes(c.account().device().verifying_key().to_bytes()),
-            ),
-        ]))
-        .map_err(|_| "encode failed".to_string())
-    })?;
-    let hello_blob = rdv_seal(&k, "a2j", 0, &hello)?;
-    let mj = rdv_master(&k, "j")?;
+    // 世代・失効・端末数・挨拶の材料は persist_lock の下でまとめて確定する。
+    let (gen, acceptor, hello_blob, mj) = {
+        let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
+        let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
+        if state
+            .client
+            .lock()
+            .map_err(|_| "lock poisoned")?
+            .is_none()
+        {
+            return Err("locked".into());
+        }
+        let d = state.app_data.lock().map_err(|_| "lock poisoned")?;
+        if d.device_revoked {
+            return Err("device revoked".into());
+        }
+        let count = d.own_devices.len();
+        drop(d);
+        if count + 1 >= kamelio_client::social::MAX_LINKED_DEVICES {
+            return Err("リンクできる端末の上限(5 台)に達しています".into());
+        }
+        let acceptor = LinkAcceptor::new();
+        let hello = with_same_client(state, gen, |c| {
+            kamelio_cbor::encode(&kamelio_cbor::Value::map(vec![
+                ("v", kamelio_cbor::Value::Uint(1)),
+                (
+                    "account",
+                    kamelio_cbor::Value::bytes(c.account().account_id().to_vec()),
+                ),
+                (
+                    "eph",
+                    kamelio_cbor::Value::bytes(acceptor.ephemeral_public().to_vec()),
+                ),
+                (
+                    "vk",
+                    kamelio_cbor::Value::bytes(c.account().device().verifying_key().to_bytes()),
+                ),
+            ]))
+            .map_err(|_| "encode failed".to_string())
+        })?;
+        let hello_blob = rdv_seal(&k, "a2j", 0, &hello)?;
+        let mj = rdv_master(&k, "j")?;
+        (gen, acceptor, hello_blob, mj)
+    };
     rdv_deposit(state, &node, &mj, &hello_blob, route)?;
-    *state.link_accept.lock().map_err(|_| "lock poisoned")? = Some(AcceptState {
-        node,
-        k,
-        acceptor: Some(acceptor),
-        hello_blob,
-        hello_sent_at: now(),
-        channel: None,
-        code: None,
-        transfer_blobs: None,
-        qr: None,
-        peer_label: String::new(),
-        ikx: [0u8; 32],
-        pq: Vec::new(),
-        gen,
-        done: false,
-        started: now(),
-    });
+    // ネットワーク待ちの間にロック・切り替えが起きていたら古いアカウントの
+    // リンク状態を残さない。
+    {
+        let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
+        if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
+            return Err(super::social::ACCOUNT_SWITCHED.into());
+        }
+        if state
+            .client
+            .lock()
+            .map_err(|_| "lock poisoned")?
+            .is_none()
+        {
+            return Err("locked".into());
+        }
+        *state.link_accept.lock().map_err(|_| "lock poisoned")? = Some(AcceptState {
+            node,
+            k,
+            acceptor: Some(acceptor),
+            hello_blob,
+            hello_sent_at: now(),
+            channel: None,
+            code: None,
+            transfer_blobs: None,
+            qr: None,
+            peer_label: String::new(),
+            ikx: [0u8; 32],
+            pq: Vec::new(),
+            gen,
+            done: false,
+            started: now(),
+        });
+    }
     Ok(())
 }
 
@@ -1067,9 +1135,13 @@ pub fn link_accept_poll(state: tauri::State<AppState>) -> Result<LinkStatus, Str
 
 pub(crate) fn link_accept_poll_core(state: &AppState) -> Result<LinkStatus, String> {
     let route = NetRoute::capture(state)?;
+    let current_gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
     let (node, k, waiting) = {
         let g = state.link_accept.lock().map_err(|_| "lock poisoned")?;
         let a = g.as_ref().ok_or("no link in progress")?;
+        if a.gen != current_gen {
+            return Err(super::social::ACCOUNT_SWITCHED.into());
+        }
         if a.done {
             return Ok(LinkStatus {
                 phase: "done".into(),
@@ -1091,8 +1163,14 @@ pub(crate) fn link_accept_poll_core(state: &AppState) -> Result<LinkStatus, Stri
     if waiting {
         let ma = rdv_master(&k, "a")?;
         let blobs = rdv_take(state, &node, &ma, route)?;
+        if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != current_gen {
+            return Err(super::social::ACCOUNT_SWITCHED.into());
+        }
         let mut g = state.link_accept.lock().map_err(|_| "lock poisoned")?;
         let a = g.as_mut().ok_or("no link in progress")?;
+        if a.gen != current_gen {
+            return Err(super::social::ACCOUNT_SWITCHED.into());
+        }
         for blob in blobs {
             let Some((0, pt)) = rdv_open(&k, "j2a", &blob) else {
                 continue;
@@ -1117,7 +1195,7 @@ pub(crate) fn link_accept_poll_core(state: &AppState) -> Result<LinkStatus, Stri
             let Some(acceptor) = a.acceptor.take() else {
                 continue;
             };
-            let accepted = with_client(state, |c| {
+            let accepted = with_same_client(state, a.gen, |c| {
                 acceptor
                     .accept(&qr, c.account().device(), &c.account().account_id())
                     .map_err(|_| "link failed".to_string())
@@ -1137,13 +1215,20 @@ pub(crate) fn link_accept_poll_core(state: &AppState) -> Result<LinkStatus, Stri
             // 挨拶がまだ届いていないかもしれないので送り直す(同じバイト列)。
             a.hello_sent_at = now();
             let blob = a.hello_blob.clone();
+            let gen = a.gen;
             drop(g);
+            if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
+                return Err(super::social::ACCOUNT_SWITCHED.into());
+            }
             let mj = rdv_master(&k, "j")?;
             let _ = rdv_deposit(state, &node, &mj, &blob, route);
         }
     }
     let g = state.link_accept.lock().map_err(|_| "lock poisoned")?;
     let a = g.as_ref().ok_or("no link in progress")?;
+    if a.gen != current_gen {
+        return Err(super::social::ACCOUNT_SWITCHED.into());
+    }
     Ok(match &a.code {
         Some(c) => LinkStatus {
             phase: "verify".into(),
@@ -1349,8 +1434,9 @@ pub(crate) fn link_accept_confirm_core_with(
             (t.0.clone(), t.1.clone(), label)
         } else {
             let qr = a.qr.clone().ok_or("link not ready")?;
-            let (transfer, this_device, own_mod_list_bytes) = with_client(state, |c| {
-                let t = LinkTransfer::build(
+            let (transfer, this_device, own_mod_list_bytes) =
+                with_same_client(state, gen, |c| {
+                    let t = LinkTransfer::build(
                     c.account().device(),
                     &c.account().account_id(),
                     &c.account().root().verifying_key(),

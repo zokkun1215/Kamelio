@@ -31,11 +31,6 @@ pub trait SignedPayload: Sized {
     fn decode_body(v: &Value) -> CoreResult<Self>;
     /// 単調増加 version(§17)。
     fn version(&self) -> u64;
-    /// 過去のクライアントが別の本体エンコードで署名したオブジェクトを検証するための
-    /// 互換候補(通常は空)。候補も署名対象の本体全体なので、改ざんは検証できない。
-    fn verify_body_variants(&self) -> Vec<CoreResult<Value>> {
-        Vec::new()
-    }
 }
 
 /// 署名済みオブジェクトのエンベロープ。
@@ -72,18 +67,6 @@ impl<P: SignedPayload> SignedObject<P> {
         let body_bytes = signing_bytes(&self.payload)?;
         if vk.verify(P::LABEL, &body_bytes, &self.signature).is_ok() {
             return Ok(());
-        }
-        // 過去のクライアントが別形式で本体をエンコードして署名したものも確かめる。
-        for variant in self.payload.verify_body_variants() {
-            let Ok(body) = variant else {
-                continue;
-            };
-            let Ok(bytes) = kamelio_cbor::encode(&body) else {
-                continue;
-            };
-            if vk.verify(P::LABEL, &bytes, &self.signature).is_ok() {
-                return Ok(());
-            }
         }
         Err(CoreError::InvalidSignature)
     }
@@ -330,10 +313,22 @@ impl SignedPayload for DeviceList {
                 })
             })
             .collect::<CoreResult<Vec<_>>>()?;
+        // 同じ device_id の現役エントリが並ぶと、どちらの鍵で検証されるかが
+        // 探索順に依存するうえ、送信側の正規形とも一致しない。
+        for (i, d) in devices.iter().enumerate() {
+            if devices[..i].iter().any(|x| x.device_id == d.device_id) {
+                return Err(CoreError::MalformedObject("duplicate device_id"));
+            }
+        }
         let retired_devices = if has_retired {
             let arr = need("retired")?
                 .as_array()
                 .ok_or(CoreError::MalformedObject("device list retired"))?;
+            if arr.is_empty() {
+                // encode_body は空の retired を省略する。空配列を許すと同一内容の
+                // 別エンコードで署名検証が通ってしまう(署名の展性)。
+                return Err(CoreError::MalformedObject("device list retired empty"));
+            }
             if arr.len() > MAX_RETIRED_DEVICES {
                 return Err(CoreError::MalformedObject("device list retired limit"));
             }
@@ -1230,6 +1225,9 @@ pub struct ProfileExt {
     /// このアカウントが運営している公開ノードのアドレス一覧(`IP:port`、空 = 未設定)。
     /// ノード側の `/kamelio-node.json` の `operator` / `advertise` と相互一致したときだけ検証済みとして扱う。
     pub operator_nodes: Vec<String>,
+    /// 0.2.11 以前の `operator_node` 単一フィールド形式で受信した本体かどうか。
+    /// 署名検証のため受信した形式のまま再エンコードする。新規作成時は常に false。
+    pub legacy_operator_node: bool,
 }
 
 /// 拡張の文字列欄の上限(相手由来なので有界にする)。
@@ -1338,16 +1336,9 @@ impl SignedPayload for ProfileExt {
     const LABEL: &'static str = labels::LABEL_PROFILE_EXT;
 
     fn encode_body(&self) -> CoreResult<Value> {
-        self.encode_body_variant(true)
-    }
-
-    fn verify_body_variants(&self) -> Vec<CoreResult<Value>> {
-        // 0.2.11 以前は operator_node だけを本体に含めて署名していた。
-        if self.operator_nodes.len() == 1 {
-            vec![self.encode_body_variant(false)]
-        } else {
-            Vec::new()
-        }
+        // 受信した形式をそのまま再現する。ここで形式を変えると、同じ署名のまま
+        // 別の本体バイト列が検証を通り、同版競合による妨害に使われる。
+        self.encode_body_variant(!self.legacy_operator_node)
     }
 
     fn decode_body(v: &Value) -> CoreResult<Self> {
@@ -1394,7 +1385,7 @@ impl SignedPayload for ProfileExt {
                 }
             }
         };
-        let out = ProfileExt {
+        let mut out = ProfileExt {
             account,
             version: v.get_uint("version").ok_or_else(err)?,
             created_at: v.get_uint("created_at").ok_or_else(err)?,
@@ -1403,20 +1394,25 @@ impl SignedPayload for ProfileExt {
             following: decode_account_id_list(v, "following")?,
             followers: decode_account_id_list(v, "followers")?,
             operator_nodes,
+            legacy_operator_node: false,
         };
         // 署名検証はデコード結果を正規化再エンコードした本体で行うため、ここで
         // 入力本体が正規形(または 0.2.11 以前の operator_node 単一形式)と完全に
         // 一致することを確かめる。未知キーの追加や省略を許すと、署名済みオブジェクトの
         // バイト列を改変したものが検証を通ってしまう(恣意的な同版 put で本物を弾ける)。
         let canonical = out.encode_body_variant(true).map_err(|_| err())?;
+        if v == &canonical {
+            return Ok(out);
+        }
         let legacy = out.operator_nodes.len() == 1
             && out
                 .encode_body_variant(false)
                 .map(|b| &b == v)
                 .unwrap_or(false);
-        if v != &canonical && !legacy {
+        if !legacy {
             return Err(CoreError::MalformedObject("profile ext non-canonical"));
         }
+        out.legacy_operator_node = true;
         Ok(out)
     }
 
@@ -1625,7 +1621,7 @@ mod tests {
         assert!(decoded2.payload.device_valid(&old_pk.device_id(), 1500).is_err());
 
         // 現役端末と引退済み端末の重複はデコードで拒否する。
-        let mut dup = list;
+        let mut dup = list.clone();
         dup.retired_devices.push(RetiredDevice {
             device_id: dup.devices[0].device_id,
             verify_key: dup.devices[0].verify_key.clone(),
@@ -1634,6 +1630,21 @@ mod tests {
         });
         let signed_dup = SignedObject::sign(dup, &root).unwrap();
         assert!(SignedObject::<DeviceList>::decode_envelope(&signed_dup.encode_envelope().unwrap()).is_err());
+
+        // 空の retired 配列は encode_body の省略形と同義になってしまうため拒否する。
+        let body = <DeviceList as SignedPayload>::encode_body(&list).unwrap();
+        let Value::Map(mut fields) = body else {
+            panic!("device list body is map");
+        };
+        fields.push(("retired".to_string(), Value::Array(Vec::new())));
+        assert!(<DeviceList as SignedPayload>::decode_body(&Value::map(fields)).is_err());
+
+        // 現役端末の device_id 重複も拒否する。
+        let mut dup_active = sample_device_list();
+        let first = dup_active.devices[0].clone();
+        dup_active.devices.push(first);
+        let dup_body = <DeviceList as SignedPayload>::encode_body(&dup_active).unwrap();
+        assert!(<DeviceList as SignedPayload>::decode_body(&dup_body).is_err());
     }
 
     #[test]
@@ -2176,6 +2187,7 @@ mod tests {
                 "168.138.222.165:9393".to_string(),
                 "93.184.216.34:9393".to_string(),
             ],
+            legacy_operator_node: false,
         };
         let obj = SignedObject::sign(ext.clone(), &root).unwrap();
         let bytes = obj.encode_envelope().unwrap();
@@ -2214,6 +2226,7 @@ mod tests {
             following: Some(vec![[9u8; 32]; PROFILE_EXT_MAX_FOLLOW_ENTRIES + 1]),
             followers: None,
             operator_nodes: Vec::new(),
+            legacy_operator_node: false,
         };
         assert!(<ProfileExt as SignedPayload>::encode_body(&too_many).is_err());
 
@@ -2313,6 +2326,7 @@ mod tests {
             following: None,
             followers: None,
             operator_nodes: vec!["168.138.222.165:9393".to_string()],
+            legacy_operator_node: false,
         };
         let obj = SignedObject::sign(ext, &root).unwrap();
         let body = <ProfileExt as SignedPayload>::encode_body(&obj.payload).unwrap();
@@ -2357,7 +2371,7 @@ mod tests {
             ("suite", Value::Uint(SUITE_V1_ID as u64)),
             ("signer", Value::bytes(root.verifying_key().key_id().to_vec())),
             ("sig", Value::bytes(sig.to_bytes())),
-            ("body", legacy_body),
+            ("body", legacy_body.clone()),
         ]);
         let env_bytes = kamelio_cbor::encode(&envelope).unwrap();
         let decoded = SignedObject::<ProfileExt>::decode_envelope(&env_bytes).unwrap();
@@ -2385,6 +2399,49 @@ mod tests {
         ]);
         let tampered_bytes = kamelio_cbor::encode(&tampered_env).unwrap();
         let decoded = SignedObject::<ProfileExt>::decode_envelope(&tampered_bytes).unwrap();
+        assert!(decoded.verify(&root.verifying_key()).is_err());
+
+        // 旧形式で署名済みの本体を正規形(operator_nodes 配列つき)へ差し替えた
+        // エンベロープは、同じ署名のままでは検証してはならない(逆方向も同じ)。
+        let canonical_body = Value::map(vec![
+            ("account", Value::bytes(account.to_vec())),
+            ("version", Value::Uint(1797433008)),
+            ("created_at", Value::Uint(1797433008)),
+            ("header", Value::text(String::new())),
+            ("pinned", Value::text(String::new())),
+            ("operator_node", Value::text("168.138.222.165:9393".to_string())),
+            (
+                "operator_nodes",
+                Value::Array(vec![Value::text("168.138.222.165:9393".to_string())]),
+            ),
+        ]);
+        let rewritten = Value::map(vec![
+            ("v", Value::Uint(1)),
+            ("suite", Value::Uint(SUITE_V1_ID as u64)),
+            ("signer", Value::bytes(root.verifying_key().key_id().to_vec())),
+            ("sig", Value::bytes(sig.to_bytes())),
+            ("body", canonical_body.clone()),
+        ]);
+        let rewritten_bytes = kamelio_cbor::encode(&rewritten).unwrap();
+        let decoded = SignedObject::<ProfileExt>::decode_envelope(&rewritten_bytes).unwrap();
+        assert!(decoded.verify(&root.verifying_key()).is_err());
+
+        // 正規形で署名したものを旧形式へ書き換えても検証しない。
+        let canonical_sig = root
+            .sign(
+                labels::LABEL_PROFILE_EXT,
+                &kamelio_cbor::encode(&canonical_body).unwrap(),
+            )
+            .unwrap();
+        let canonical_env = Value::map(vec![
+            ("v", Value::Uint(1)),
+            ("suite", Value::Uint(SUITE_V1_ID as u64)),
+            ("signer", Value::bytes(root.verifying_key().key_id().to_vec())),
+            ("sig", Value::bytes(canonical_sig.to_bytes())),
+            ("body", legacy_body),
+        ]);
+        let canonical_env_bytes = kamelio_cbor::encode(&canonical_env).unwrap();
+        let decoded = SignedObject::<ProfileExt>::decode_envelope(&canonical_env_bytes).unwrap();
         assert!(decoded.verify(&root.verifying_key()).is_err());
     }
 }

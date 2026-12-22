@@ -340,6 +340,26 @@ impl ObjectStore {
             .map(|o| (o.version, o.object.clone()))
     }
 
+    /// 管理 GUI 用: 隔離中(配信拒否)でも期限内のオブジェクトを返す。
+    /// 通常の `get` は隔離中を配信しないため None になるが、管理画面では拒否済みの
+    /// 投稿・アカウントの検証と拒否解除の判断に必要になる。
+    pub fn get_including_quarantined(
+        &mut self,
+        kind: u64,
+        key: &[u8],
+        now: u64,
+    ) -> Option<(u64, Vec<u8>)> {
+        let k = (kind, key.to_vec());
+        let expired = matches!(self.objects.get(&k), Some(o) if o.expires_at <= now);
+        if expired {
+            self.remove_entry(&k);
+            return None;
+        }
+        self.objects
+            .get(&k)
+            .map(|o| (o.version, o.object.clone()))
+    }
+
     /// プレフィックスでキーを列挙する。(key, version) を昇順で返す。
     /// BTreeMap の範囲走査により O(log N + MAX_LIST_RESULTS) で動作し、
     /// グローバルロック下での全走査・全件ソートを避ける。

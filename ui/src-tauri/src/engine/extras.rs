@@ -2005,6 +2005,7 @@ pub(crate) fn publish_profile_ext_with(
             following: pub_following.clone(),
             followers: pub_followers.clone(),
             operator_nodes: op_nodes.clone(),
+            legacy_operator_node: false,
         };
         kamelio_core::objects::SignedObject::sign(ext, c.account().root().signing_key())
             .and_then(|s| s.encode_envelope())

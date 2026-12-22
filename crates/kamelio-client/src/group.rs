@@ -44,7 +44,7 @@ pub enum GroupEvent {
     Message {
         group_id: [u8; 32],
         sender: AccountId,
-        body: Vec<u8>,
+        body: zeroize::Zeroizing<Vec<u8>>,
     },
     /// 制御メッセージやペイロードの処理に失敗した(攻撃または不整合)。
     Error { group_id: Option<[u8; 32]>, reason: String },

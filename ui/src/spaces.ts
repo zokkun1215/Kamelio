@@ -304,7 +304,7 @@ export async function createSpaceShareLink(
 
 export async function joinSpaceWithLink(
   roomId: string,
-  body: { link: string; account: string; name: string; avatar?: string },
+  body: { link: string; account: string; name: string; avatar?: string; memberToken?: string },
 ): Promise<SpaceJoinResponse> {
   return spaceRequest(`/space/rooms/${encodeURIComponent(roomId)}/join-link`, body);
 }
@@ -550,6 +550,92 @@ export function spaceInviteLink(roomId: string, inviteToken: string): string {
  */
 export function spaceJoinLink(roomId: string, linkToken: string, linkSecret: string): string {
   return `${spaceBaseUrl()}#/spaces/${encodeURIComponent(roomId)}?link=${encodeURIComponent(linkToken)}&k=${encodeURIComponent(linkSecret)}`;
+}
+
+// --- 共有リンク参加者の memberToken(このタブ内のみ) -------------------------
+// 共有リンク参加は memberToken を提示したときだけ同じ席・権限を引き継げる。
+// リロードで再接続できるよう、このタブの sessionStorage にアカウント+ルーム単位で
+// 保持する(サーバーや他タブには渡さない。タブを閉じれば消える)。
+
+const LINK_MEMBER_KEY = "kamelio.spaces.linkMember.v1";
+const LINK_MEMBER_LIMIT = 32;
+
+interface LinkMemberRecord {
+  roomId: string;
+  account: string;
+  token: string;
+  at: number;
+}
+
+let linkMemberFallback: LinkMemberRecord[] = [];
+
+function linkMemberCutoff(): number {
+  return Math.floor(Date.now() / 1000) - 13 * 3600;
+}
+
+function normalizeLinkMembers(parsed: unknown): LinkMemberRecord[] {
+  if (!Array.isArray(parsed)) return [];
+  const cutoff = linkMemberCutoff();
+  const out: LinkMemberRecord[] = [];
+  for (const x of parsed) {
+    if (!x || typeof x !== "object") continue;
+    const r = x as Partial<LinkMemberRecord>;
+    if (
+      typeof r.roomId !== "string" ||
+      typeof r.account !== "string" ||
+      typeof r.at !== "number" ||
+      !Number.isFinite(r.at) ||
+      r.at < cutoff ||
+      typeof r.token !== "string" ||
+      !/^[0-9a-f]{48}$/.test(r.token) ||
+      !/^[0-9a-f]{64}$/.test(r.account)
+    ) {
+      continue;
+    }
+    if (out.some((o) => o.roomId === r.roomId && o.account === r.account)) continue;
+    out.push({ roomId: r.roomId, account: r.account, token: r.token, at: r.at });
+    if (out.length >= LINK_MEMBER_LIMIT) break;
+  }
+  return out;
+}
+
+function readLinkMembers(): LinkMemberRecord[] {
+  try {
+    const raw = sessionStorage.getItem(LINK_MEMBER_KEY);
+    if (raw !== null) {
+      linkMemberFallback = normalizeLinkMembers(JSON.parse(raw));
+    }
+  } catch {
+    // sessionStorage が使えない環境ではメモリ上のフォールバックを使う
+  }
+  linkMemberFallback = normalizeLinkMembers(linkMemberFallback);
+  return linkMemberFallback;
+}
+
+function writeLinkMembers(list: LinkMemberRecord[]): void {
+  linkMemberFallback = normalizeLinkMembers(list);
+  try {
+    sessionStorage.setItem(LINK_MEMBER_KEY, JSON.stringify(linkMemberFallback));
+  } catch {
+    // メモリ上のフォールバックで同じタブ内は継続できる
+  }
+}
+
+export function readSpaceLinkMemberToken(account: string, roomId: string): string {
+  const hit = readLinkMembers().find((r) => r.roomId === roomId && r.account === account);
+  return hit?.token ?? "";
+}
+
+export function rememberSpaceLinkMemberToken(account: string, roomId: string, token: string): void {
+  if (!/^[0-9a-f]{64}$/.test(account) || !/^[0-9a-f]{48}$/.test(token)) return;
+  const rest = readLinkMembers().filter((r) => !(r.roomId === roomId && r.account === account));
+  rest.unshift({ roomId, account, token, at: Math.floor(Date.now() / 1000) });
+  writeLinkMembers(rest);
+}
+
+export function forgetSpaceLinkMemberToken(account: string, roomId: string): void {
+  const next = readLinkMembers().filter((r) => !(r.roomId === roomId && r.account === account));
+  writeLinkMembers(next);
 }
 
 // --- ホスト権限(hostKey)のタブ内記憶 --------------------------------------

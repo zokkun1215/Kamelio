@@ -29,6 +29,10 @@ const MAX_PIECES = Math.floor(MAX_MEDIA_BYTES / (200 * 1024)) + 4;
 const OBJECT_CONCURRENCY = 6;
 /** 1 回の取得をあきらめるまでの時間。ゲートウェイの中継は接続に最大 10 秒かかりうる。 */
 const FETCH_TIMEOUT_MS = 15_000;
+/** 1 つのオブジェクト応答の上限。目録は最大 2 KiB、断片は 200 KiB 程度。 */
+const MAX_OBJECT_RESPONSE_BYTES = 256 * 1024;
+/** 1 回のまとめ取得で受け入れる全オブジェクトの合計バイト上限。 */
+const MAX_BATCH_FETCH_BYTES = 64 * 1024 * 1024;
 /** 1 つのオブジェクトを中継で探すノード数の上限(残りはエンジン経路に任せる)。 */
 const MAX_RELAY_TRIES = 6;
 
@@ -70,16 +74,72 @@ type FetchOutcome =
   /** 相手に届かなかった(タイムアウト・中継先への接続失敗・ネットワークエラー)。 */
   | { kind: "unreachable" };
 
-async function fetchOne(url: string, expectHex: string): Promise<FetchOutcome> {
+interface FetchBudget {
+  remaining: number;
+}
+
+/** Content-Length とストリーム読み取りの両方で応答サイズを制限する。 */
+async function readBounded(res: Response, maxBytes: number): Promise<Uint8Array<ArrayBuffer> | null> {
+  const contentLength = res.headers?.get?.("content-length");
+  if (contentLength != null && contentLength !== "") {
+    const n = Number(contentLength);
+    if (!Number.isFinite(n) || n < 0 || n > maxBytes) return null;
+  }
+  if (res.body && typeof res.body.getReader === "function") {
+    const reader = res.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        total += value.length;
+        if (total > maxBytes) {
+          try {
+            await reader.cancel();
+          } catch {
+            // cancel 失敗は無視して結果を捨てる
+          }
+          return null;
+        }
+        chunks.push(value);
+      }
+    } catch {
+      try {
+        await reader.cancel();
+      } catch {
+        // ignore
+      }
+      return null;
+    }
+    const out = new Uint8Array(total);
+    let off = 0;
+    for (const c of chunks) {
+      out.set(c, off);
+      off += c.length;
+    }
+    return out;
+  }
+  const bytes = new Uint8Array(await res.arrayBuffer());
+  return bytes.length > maxBytes ? null : bytes;
+}
+
+async function fetchOne(url: string, expectHex: string, budget: FetchBudget): Promise<FetchOutcome> {
+  if (budget.remaining <= 0) return { kind: "miss" };
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), FETCH_TIMEOUT_MS);
   try {
     const res = await fetch(url, { signal: ctl.signal });
     if (res.status === 502 || res.status === 504) return { kind: "unreachable" };
     if (!res.ok) return { kind: "miss" };
-    const bytes = new Uint8Array(await res.arrayBuffer());
+    const limit = Math.min(MAX_OBJECT_RESPONSE_BYTES, budget.remaining);
+    const bytes = await readBounded(res, limit);
+    if (!bytes) return { kind: "miss" };
     // 内容アドレスの照合: 合わないものは使わない(キャッシュ汚染・中継の改ざんを無効化)。
     if (bytes.length > 0 && (await sha256hex(bytes)) === expectHex) {
+      if (bytes.length > budget.remaining) return { kind: "miss" };
+      budget.remaining -= bytes.length;
       return { kind: "ok", bytes };
     }
     return { kind: "miss" };
@@ -98,8 +158,9 @@ async function fetchObject(
   hexKey: string,
   nodes: string[],
   deadNodes: Set<string>,
+  budget: FetchBudget,
 ): Promise<Uint8Array | null> {
-  const direct = await fetchOne(`${base}obj/${hexKey}`, hexKey);
+  const direct = await fetchOne(`${base}obj/${hexKey}`, hexKey, budget);
   if (direct.kind === "ok") return direct.bytes;
   // 配信元に届かなかったときは中継も同じ経路なので当たらない
   // (中継の要求も配信元が捌く。到達不能を断片ごとに繰り返すとバッチ全体が止まる)。
@@ -113,7 +174,7 @@ async function fetchObject(
     if (tried >= MAX_RELAY_TRIES) break;
     tried += 1;
     const url = `${base}obj/${hexKey}?to=${encodeURIComponent(node)}`;
-    const got = await fetchOne(url, hexKey);
+    const got = await fetchOne(url, hexKey, budget);
     if (got.kind === "ok") return got.bytes;
     if (got.kind === "unreachable") deadNodes.add(node);
   }
@@ -186,12 +247,13 @@ export async function fetchMediaParallel(
   if (parsed.size === 0) return out;
 
   const deadNodes = new Set<string>();
+  const budget: FetchBudget = { remaining: MAX_BATCH_FETCH_BYTES };
 
   // フェーズ 1: 目録を並列に取る(重複は除く)。
   const indexHashes = [...new Set([...parsed.values()].map((p) => p.indexHash))];
   const indices = new Map<string, Uint8Array>();
   await mapPool(indexHashes, OBJECT_CONCURRENCY, async (h) => {
-    const got = await fetchObject(base, h, nodes, deadNodes);
+    const got = await fetchObject(base, h, nodes, deadNodes, budget);
     if (got) indices.set(h, got);
   });
   if (indices.size === 0) return out;
@@ -211,7 +273,7 @@ export async function fetchMediaParallel(
   }
   const pieces = new Map<string, Uint8Array>();
   await mapPool([...pieceHashes], OBJECT_CONCURRENCY, async (h) => {
-    const got = await fetchObject(base, h, nodes, deadNodes);
+    const got = await fetchObject(base, h, nodes, deadNodes, budget);
     if (got) pieces.set(h, got);
   });
 

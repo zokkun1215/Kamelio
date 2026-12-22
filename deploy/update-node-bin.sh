@@ -50,7 +50,7 @@ esac
 
 if [[ -z "$TARGET_TAG" ]]; then
   API_URL="https://api.github.com/repos/${REPO}/releases/latest"
-  TARGET_TAG="$(curl -fsSL --connect-timeout 10 --max-time 30 "$API_URL" \
+  TARGET_TAG="$(curl --proto '=https' --tlsv1.2 -fsSL --connect-timeout 10 --max-time 30 "$API_URL" \
     | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)"
   if [[ -z "$TARGET_TAG" ]]; then
     echo "update-node-bin: could not determine latest release tag from $API_URL" >&2
@@ -150,9 +150,9 @@ SUMS="kamelio-node-SHA256SUMS.txt"
 SIG="${SUMS}.minisig"
 
 echo "== 1. ダウンロード (${TARGET_TAG}, ${ARCH})"
-curl -fsSL --connect-timeout 15 --max-time 120 -o "$TMP/$TARBALL" "${BASE_URL}/${TARBALL}"
-curl -fsSL --connect-timeout 15 --max-time 30  -o "$TMP/$SUMS"    "${BASE_URL}/${SUMS}"
-curl -fsSL --connect-timeout 15 --max-time 30  -o "$TMP/$SIG"     "${BASE_URL}/${SIG}"
+curl --proto '=https' --tlsv1.2 -fsSL --connect-timeout 15 --max-time 120 -o "$TMP/$TARBALL" "${BASE_URL}/${TARBALL}"
+curl --proto '=https' --tlsv1.2 -fsSL --connect-timeout 15 --max-time 30  -o "$TMP/$SUMS"    "${BASE_URL}/${SUMS}"
+curl --proto '=https' --tlsv1.2 -fsSL --connect-timeout 15 --max-time 30  -o "$TMP/$SIG"     "${BASE_URL}/${SIG}"
 
 echo "== 2. minisign 署名の検証"
 # 既存の kamelio-node に内蔵された検証器(公式公開鍵内蔵)を優先使用し、
