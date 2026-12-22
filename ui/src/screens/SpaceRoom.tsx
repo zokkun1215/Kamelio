@@ -6,7 +6,7 @@ import { Icon } from "../components/Icon";
 import { Avatar } from "../components/Avatar";
 import { useViewportWidth } from "../components/AppLayout";
 import { useUiStore } from "../store";
-import { getAccountId, getMyProfile, listContacts, type ContactInfo } from "../backend";
+import { getAccountId, getMyProfile, listContacts, notifySpaceActive, type ContactInfo } from "../backend";
 import { friendlyError, messageTime, reportQuiet } from "../format";
 import { countGraphemes } from "../graphemes";
 import {
@@ -1170,7 +1170,11 @@ export function SpaceRoomScreen() {
   React.useEffect(() => {
     if (phase !== "in-room") return;
     setSpaceActive(true);
-    return () => setSpaceActive(false);
+    void notifySpaceActive(true).catch((e) => reportQuiet("set_space_active", e, "debug"));
+    return () => {
+      setSpaceActive(false);
+      void notifySpaceActive(false).catch((e) => reportQuiet("set_space_active", e, "debug"));
+    };
   }, [phase, setSpaceActive]);
 
   React.useEffect(() => {

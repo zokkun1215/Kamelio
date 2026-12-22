@@ -3384,8 +3384,10 @@ fn e2e_moderation_cw_flags_modlist_and_generation_boundary() {
     let tl = fetch_timeline_core(&b.state).unwrap();
     assert!(tl.iter().any(|p| p.author == a_hex), "del 後は再表示される");
 
-    // 世代境界: 永続化のあと最初の put の前に世代が進むと、公開操作は拒否される。
+    // 世代境界: 永続化のあと最初の put の前に世代が進むと、公開操作は拒否され、
+    // ローカルのフラグ一覧も変わらない。
     let before = gen_of(&c.state);
+    let flags_before = c.state.app_data.lock().unwrap().own_mod_flags.clone();
     let err = moderation::publish_mod_flag_core_with_hook(&c.state, ModTarget::post(post_id), 1, "", || {
         c.state
             .session_gen
@@ -3393,6 +3395,11 @@ fn e2e_moderation_cw_flags_modlist_and_generation_boundary() {
     })
     .expect_err("世代をまたいだ公開は拒否される");
     assert_eq!(err, social::ACCOUNT_SWITCHED);
+    assert_eq!(
+        c.state.app_data.lock().unwrap().own_mod_flags,
+        flags_before,
+        "失敗した公開でローカルのフラグ一覧を変更しない"
+    );
 }
 
 /// リンク済みの端末の間でいいねの状態が収束する: 片方でつけたいいねは同期で

@@ -24,19 +24,34 @@ jobs:
       - name: Install minisign
         run: |
           curl -fsSL https://github.com/jedisct1/minisign/releases/download/0.11/minisign-0.11-linux.tar.gz -o /tmp/minisign.tar.gz
+          echo "f0a0954413df8531befed169e447a66da6868d79052ed7e892e50a4291af7ae0  /tmp/minisign.tar.gz" | sha256sum -c -
           tar -xzf /tmp/minisign.tar.gz -C /tmp
           sudo install -m755 /tmp/minisign-linux/x86_64/minisign /usr/local/bin/minisign
           minisign -v
 
       - name: Determine release version
         id: ver
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
         run: |
-          if [ -n "${{ inputs.tag }}" ]; then
-            TAG="${{ inputs.tag }}"
-          elif [[ "${{ github.ref }}" == refs/tags/v* ]]; then
-            TAG="${{ github.ref_name }}"
+          if [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          elif [[ "$REF" == refs/tags/v* ]]; then
+            TAG="$REF_NAME"
           else
-            TAG="dev-${GITHUB_SHA::7}"
+            TAG="dev-${SHA::7}"
+          fi
+          if [[ "$TAG" == dev-* ]]; then
+            if ! [[ "$TAG" =~ ^dev-[0-9a-f]{7,40}$ ]]; then
+              echo "invalid generated version: $TAG" >&2
+              exit 1
+            fi
+          elif ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+            echo "invalid release tag: $TAG" >&2
+            exit 1
           fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 

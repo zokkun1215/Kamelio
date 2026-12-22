@@ -868,12 +868,18 @@ impl Client {
             let Ok(Some(list)) = self.fetch_device_list_gated(client, &account, root_vk) else {
                 continue;
             };
-            // 端末ごとの検証鍵をマップ化。
-            let device_vks: std::collections::HashMap<[u8; 16], Vec<u8>> = list
+            // 端末ごとの検証鍵をマップ化(引退済み端末も過去投稿の検証に含める。
+            // 連番上限の検査は FeedVerifier::verify が post_verify_key で行う)。
+            let mut device_vks: std::collections::HashMap<[u8; 16], Vec<u8>> = list
                 .devices
                 .iter()
                 .map(|d| (d.device_id, d.verify_key.clone()))
                 .collect();
+            for r in &list.retired_devices {
+                device_vks
+                    .entry(r.device_id)
+                    .or_insert_with(|| r.verify_key.clone());
+            }
             let Ok(posts) = Self::fetch_post_objects(client, &account) else {
                 continue;
             };

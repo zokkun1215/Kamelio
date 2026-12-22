@@ -58,6 +58,11 @@ export async function lockApp(): Promise<void> {
   if (inTauri()) await invoke("lock_app");
 }
 
+/** 音声スペースの参加状態をネイティブ側へ伝える(トレイ自動ロックの抑止用)。 */
+export async function notifySpaceActive(active: boolean): Promise<void> {
+  if (inTauri()) await invoke("set_space_active", { active });
+}
+
 /// オンボーディングの中断。作成途中のアカウント(鍵・フレーズ)をホスト側で破棄する。
 export async function abandonOnboarding(): Promise<void> {
   if (inTauri()) await invoke("abandon_onboarding");

@@ -36,7 +36,13 @@ export function WebUpdateBanner() {
     () =>
       subscribeSwUpdate(() => {
         setAvailable(true);
-        // 別の更新が来たら閉じた案内を出し直す(セッション内で一度だけ閉じられる)
+        // 別の更新が来たら閉じた案内を出し直す(セッション内で一度だけ閉じられる)。
+        try {
+          sessionStorage.removeItem(DISMISS_KEY);
+        } catch {
+          // 記憶できない環境ではメモリ上の状態だけ戻す
+        }
+        setDismissed(false);
       }),
     [],
   );

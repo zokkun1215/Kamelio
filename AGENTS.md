@@ -1728,7 +1728,7 @@ advance_profile_version、端末リストは Vault 内で単調増加管理す�
 ### リリース手順(実行前に必ず確認を取ること)
 
 1. `ui/package.json`・`ui/package-lock.json`・`ui/src-tauri/tauri.conf.json`・
-   `ui/src-tauri/Cargo.toml` の version を同じ semver に上げる。release.mjs は揃っていないと止まる
+   `ui/src-tauri/Cargo.toml`・`crates/kamelio-node/Cargo.toml` の version を同じ semver に上げる。release.mjs は揃っていないと止まる
 2. 必要ならリリースノートを用意し、手元の `ui` で `npm run release -- --notes-file <path>`。
    ノートを省略すると `kamelio X.Y.Z を公開しました。` になる。`--skip-upload` でローカル生成だけにできる
 3. 初回は対話的に `tauri signer generate` を実行し、秘密鍵へパスワードを付ける。2 回目以降は

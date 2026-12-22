@@ -521,6 +521,8 @@
               await api("/api/deny/remove", { method: "POST", body: { target: target } });
               flash("拒否リストから解除しました。", "ok");
             }
+            // refresh() の再描画がボタンを有効なまま作るよう、先に busy を下ろす。
+            busy = false;
             await refresh();
           } catch (e) {
             flash("操作できませんでした: " + e.message, "error");

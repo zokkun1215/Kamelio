@@ -47,6 +47,8 @@ struct AppState {
     /// (識別情報の公開など)は開始時の値と照合し、途中で別アカウントに
     /// 切り替わっていたら中断する(別アカウントの鍵で署名・保存しない)。
     session_gen: std::sync::atomic::AtomicU64,
+    /// 音声スペースに参加中か(デスクトップのトレイ自動ロックを抑止する)。
+    space_active: std::sync::atomic::AtomicBool,
     /// 識別情報の公開を直列化する(手動と自動再公開の競合で古い内容が勝たないように)。
     publish_lock: Mutex<()>,
     /// アクティブなアカウントの Vault パス。切り替えで変わる。
@@ -124,6 +126,7 @@ impl AppState {
             app_data: Mutex::new(engine::AppData::new()),
             instance_lock: Mutex::new(instance_lock),
             session_gen: std::sync::atomic::AtomicU64::new(0),
+            space_active: std::sync::atomic::AtomicBool::new(false),
             publish_lock: Mutex::new(()),
             vault_path: Mutex::new(vault_path),
             vault_dir,
@@ -163,8 +166,11 @@ fn initial_app_state(dir: PathBuf, instance_lock: Option<platform::InstanceLock>
     AppState::new(dir, initial_vault, instance_lock)
 }
 
-/// アカウントの差し替え・ロックのときに、手元の一時データを捨てる。
+/// ロック・アカウント切り替えのたびにスペース参加状態を解除する。
 fn clear_session_caches(state: &AppState) {
+    state
+        .space_active
+        .store(false, std::sync::atomic::Ordering::SeqCst);
     if let Ok(mut c) = state.media_cache.lock() {
         c.clear();
     }
@@ -1148,6 +1154,15 @@ fn reset_device(vault_file: Option<String>, state: tauri::State<AppState>) -> Re
 #[tauri::command(async)]
 fn lock_app(state: tauri::State<AppState>) {
     lock_app_core(&state);
+}
+
+/// 音声スペースの参加状態をネイティブ側へ伝える(トレイに隠れている間の自動ロックを抑止する)。
+/// ブラウザ版・モックでは何もしない。
+#[tauri::command]
+fn set_space_active(active: bool, state: tauri::State<AppState>) {
+    state
+        .space_active
+        .store(active, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// ロックの本体(自動ロックのタイマからも呼ぶ)。

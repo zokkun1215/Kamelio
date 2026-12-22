@@ -517,7 +517,7 @@ fn main() {
             let list = Client::fetch_device_list(&mut conn, &account, &root_vk)
                 .unwrap_or_else(|e| die(&format!("device list fetch/verify failed: {e:?}")))
                 .unwrap_or_else(|| die("no device list published for account"));
-            let device_vks: std::collections::HashMap<[u8; 16], HybridVerifyingKey> = list
+            let mut device_vks: std::collections::HashMap<[u8; 16], HybridVerifyingKey> = list
                 .devices
                 .iter()
                 .filter_map(|d| {
@@ -526,6 +526,11 @@ fn main() {
                         .map(|vk| (d.device_id, vk))
                 })
                 .collect();
+            for r in &list.retired_devices {
+                if let Ok(vk) = HybridVerifyingKey::from_bytes(&r.verify_key) {
+                    device_vks.entry(r.device_id).or_insert(vk);
+                }
+            }
             let mut verifier = kamelio_client::feed::FeedVerifier::new();
             verifier.update_device_list(list);
             let posts = Client::fetch_post_objects(&mut conn, &account)

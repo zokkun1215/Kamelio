@@ -69,6 +69,8 @@ pub struct VerifiedDevices {
     author: [u8; 32],
     expires_at: u64,
     keys: Vec<([u8; 16], HybridVerifyingKey)>,
+    /// 解除済み端末の過去投稿検証用の鍵と連番上限(`max_sequence_exclusive`)。
+    retained_keys: Vec<([u8; 16], HybridVerifyingKey, u64)>,
 }
 
 /// 端末リスト(`devices`)をルート鍵(`root`)で確かめる。期限切れ・別アカウントのものは None。
@@ -91,10 +93,24 @@ pub fn verify_devices(root: &[u8], devices: &[u8], now: u64) -> Option<VerifiedD
             ))
         })
         .collect();
+    let retained_keys = list
+        .payload
+        .retired_devices
+        .iter()
+        .filter(|r| r.max_sequence_exclusive > 0)
+        .filter_map(|r| {
+            Some((
+                r.device_id,
+                HybridVerifyingKey::from_bytes(&r.verify_key).ok()?,
+                r.max_sequence_exclusive,
+            ))
+        })
+        .collect();
     Some(VerifiedDevices {
         author,
         expires_at: list.payload.expires_at,
         keys,
+        retained_keys,
     })
 }
 
@@ -125,7 +141,17 @@ pub fn verify_post_with(
     if p.created_at > now.saturating_add(MAX_FUTURE_SECS) {
         return None;
     }
-    let (_, vk) = devices.keys.iter().find(|(id, _)| *id == p.device_id)?;
+    let vk = if let Some((_, vk)) = devices.keys.iter().find(|(id, _)| *id == p.device_id) {
+        vk
+    } else if let Some((_, vk, _max_seq)) =
+        devices.retained_keys.iter().find(|(id, _, max_seq)| {
+            *id == p.device_id && p.device_sequence < *max_seq
+        })
+    {
+        vk
+    } else {
+        return None;
+    };
     obj.verify(vk).ok()?;
     Some(obj)
 }
@@ -864,6 +890,35 @@ mod tests {
         assert!(verify_listed(&bad, &p, &a.root, &a.devices, now).is_none());
         // 期限切れの端末リストでは通らない。
         assert!(verify_listed(&k, &p, &a.root, &a.devices, now + 31 * 86400).is_none());
+    }
+
+    #[test]
+    fn retired_device_posts_verify_only_below_retirement_sequence() {
+        let now = 1_800_000_000;
+        let a = author(now);
+        let mut list = a.acc.initial_device_list(now, 30 * 86400);
+        let entry = list.devices.remove(0);
+        list.retired_devices
+            .push(kamelio_core::objects::RetiredDevice {
+                device_id: entry.device_id,
+                verify_key: entry.verify_key,
+                max_sequence_exclusive: 2,
+                retired_at: now,
+            });
+        let devices = SignedObject::sign(list, a.acc.root().signing_key())
+            .unwrap()
+            .encode_envelope()
+            .unwrap();
+
+        let (k0, p0) = post(&a, 0, now - 10, LISTED_VISIBILITY);
+        let (k1, p1) = post(&a, 1, now - 5, LISTED_VISIBILITY);
+        let (k2, p2) = post(&a, 2, now - 1, LISTED_VISIBILITY);
+        assert!(verify_listed(&k0, &p0, &a.root, &devices, now).is_some());
+        assert!(verify_listed(&k1, &p1, &a.root, &devices, now).is_some());
+        assert!(verify_listed(&k2, &p2, &a.root, &devices, now).is_none());
+        let verified = verify_devices(&a.root, &devices, now).unwrap();
+        assert!(verify_post_with(&k0, &p0, &verified, now).is_some());
+        assert!(verify_post_with(&k2, &p2, &verified, now).is_none());
     }
 
     #[test]

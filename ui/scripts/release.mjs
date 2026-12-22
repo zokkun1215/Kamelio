@@ -125,11 +125,14 @@ function readVersions() {
   const tauri = JSON.parse(readFileSync(confPath, "utf8"));
   const cargo = readFileSync(join(ui, "src-tauri", "Cargo.toml"), "utf8");
   const cargoVersion = /^version\s*=\s*"([^"]+)"/m.exec(cargo)?.[1];
+  const nodeCargo = readFileSync(join(repo, "crates", "kamelio-node", "Cargo.toml"), "utf8");
+  const nodeCargoVersion = /^version\s*=\s*"([^"]+)"/m.exec(nodeCargo)?.[1];
   return {
     packageJson: pkg.version,
     packageLock: lock.packages?.[""]?.version || lock.version,
     tauriConf: tauri.version,
     cargoToml: cargoVersion,
+    nodeCargoToml: nodeCargoVersion,
     productName: tauri.productName,
     tauri,
   };
@@ -208,10 +211,10 @@ async function ensureSigningKey() {
 function validateVersions() {
   step("バージョン");
   const v = readVersions();
-  const all = [v.packageJson, v.packageLock, v.tauriConf, v.cargoToml];
-  console.log(`package.json=${v.packageJson} package-lock=${v.packageLock} tauri.conf=${v.tauriConf} Cargo.toml=${v.cargoToml}`);
+  const all = [v.packageJson, v.packageLock, v.tauriConf, v.cargoToml, v.nodeCargoToml];
+  console.log(`package.json=${v.packageJson} package-lock=${v.packageLock} tauri.conf=${v.tauriConf} src-tauri/Cargo.toml=${v.cargoToml} kamelio-node/Cargo.toml=${v.nodeCargoToml}`);
   if (!all.every((x) => x === v.tauriConf)) {
-    fail("バージョンが揃っていません。ui/package.json・package-lock.json・src-tauri/tauri.conf.json・src-tauri/Cargo.toml を同じ semver にしてください");
+    fail("バージョンが揃っていません。ui/package.json・package-lock.json・src-tauri/tauri.conf.json・src-tauri/Cargo.toml・crates/kamelio-node/Cargo.toml を同じ semver にしてください");
   }
   try {
     compareSemver(v.tauriConf, v.tauriConf);

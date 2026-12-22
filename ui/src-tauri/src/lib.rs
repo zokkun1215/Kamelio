@@ -40,24 +40,30 @@ fn schedule_autolock(app: &tauri::AppHandle) {
         return;
     }
     let gen = LOCK_GEN.fetch_add(1, SeqCst) + 1;
-    let deadline = std::time::SystemTime::now()
+    let mut deadline = std::time::SystemTime::now()
         .checked_add(std::time::Duration::from_secs(mins.saturating_mul(60)))
         .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
     let app = app.clone();
-    platform::spawn("kamelio-autolock", move || {
-        loop {
-            std::thread::sleep(std::time::Duration::from_secs(5));
-            if LOCK_GEN.load(SeqCst) != gen {
-                return; // 開き直した・隠し直したのでこのタイマは無効
-            }
-            if std::time::SystemTime::now() >= deadline {
-                break;
-            }
+    platform::spawn("kamelio-autolock", move || loop {
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        if LOCK_GEN.load(SeqCst) != gen {
+            return; // 開き直した・隠し直したのでこのタイマは無効
         }
         let state = app.state::<AppState>();
+        if state.space_active.load(SeqCst) {
+            // 音声スペース参加中はロックせず、退出後に計時をやり直す。
+            deadline = std::time::SystemTime::now()
+                .checked_add(std::time::Duration::from_secs(mins.saturating_mul(60)))
+                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            continue;
+        }
+        if std::time::SystemTime::now() < deadline {
+            continue;
+        }
         lock_app_core(&state);
         use tauri::Emitter;
         let _ = app.emit("session_locked", ());
+        return;
     });
 }
 
@@ -258,6 +264,7 @@ pub fn run() {
             restore_account,
             unlock,
             lock_app,
+            set_space_active,
             logout_account,
             abandon_onboarding,
             export_recovery_phrase,

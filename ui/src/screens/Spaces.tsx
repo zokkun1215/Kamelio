@@ -158,7 +158,7 @@ export function SpacesScreen() {
           <p style={{ margin: "8px 0 0", color: "var(--text-secondary)", fontSize: 14, lineHeight: 1.7 }}>
             音声とチャットは端末間で暗号化され、サーバーでは内容を読めません。
             挙手して話す、スペース内チャット、リアクションが使えます。
-            録音・文字起こし・バックグラウンド再生には対応していません。
+            録音・文字起こしには対応していません。
           </p>
           <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 12, fontSize: 12 }}>
             <Pill>話者 最大 {SPACE_MAX_SPEAKERS} 人(ホスト含む)</Pill>

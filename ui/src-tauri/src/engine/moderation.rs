@@ -598,7 +598,7 @@ fn publish_flag_impl_with_hook(
     }
     let own = own_node_addrs(state);
     let now = now();
-    let (gen, nodes, object, account, route) = {
+    let (gen, nodes, object, account, device_hex, route) = {
         let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
         let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
         let nodes = send_gate_locked(state, &own)?;
@@ -612,33 +612,8 @@ fn publish_flag_impl_with_hook(
                 hex_encode(&c.account().device().device_id()),
             ))
         })?;
-        let flag_key = hex_encode(&[&account[..], &kamelio_crypto::hash::sha256(&object)[..]].concat());
-        let target_kind_s = target.kind.as_str().to_string();
-        let target_hex_s = hex_encode(&target.id);
-        let author_hex_s = hex_encode(&account);
-        with_app_data(state, |d| {
-            d.own_mod_flags
-                .retain(|f| !(f.target_kind == target_kind_s && f.target_hex == target_hex_s));
-            if category != MOD_CATEGORY_RETRACT {
-                d.own_mod_flags.push(StoredModFlag {
-                    key: flag_key,
-                    author_hex: author_hex_s,
-                    device_hex,
-                    target_kind: target_kind_s,
-                    target_hex: target_hex_s,
-                    category,
-                    created_at: now,
-                });
-                if d.own_mod_flags.len() > 256 {
-                    let drop = d.own_mod_flags.len() - 256;
-                    d.own_mod_flags.drain(..drop);
-                }
-            }
-        })?;
-        // 不変オブジェクトで連鎖状態は進まないが、公開操作の順序は §15.7 に合わせる。
-        crate::persist_vault_locked(state)?;
         let route = NetRoute::capture(state)?;
-        (gen, nodes, object, account, route)
+        (gen, nodes, object, account, device_hex, route)
     };
     before_network();
     ensure_generation_current(state, gen)?;
@@ -660,6 +635,34 @@ fn publish_flag_impl_with_hook(
     if stored == 0 {
         return Err("mod flag publish failed".into());
     }
+    // ローカルのフラグ一覧は、少なくとも 1 ノードへの公開が成功してから更新する。
+    // 失敗時に先に消すと、取り消しを再試行できずノード上にフラグが残り続ける。
+    let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
+    ensure_generation_locked(state, gen)?;
+    let flag_key = hex_encode(&[&account[..], &kamelio_crypto::hash::sha256(&object)[..]].concat());
+    let target_kind_s = target.kind.as_str().to_string();
+    let target_hex_s = hex_encode(&target.id);
+    let author_hex_s = hex_encode(&account);
+    with_app_data(state, |d| {
+        d.own_mod_flags
+            .retain(|f| !(f.target_kind == target_kind_s && f.target_hex == target_hex_s));
+        if category != MOD_CATEGORY_RETRACT {
+            d.own_mod_flags.push(StoredModFlag {
+                key: flag_key,
+                author_hex: author_hex_s,
+                device_hex,
+                target_kind: target_kind_s,
+                target_hex: target_hex_s,
+                category,
+                created_at: now,
+            });
+            if d.own_mod_flags.len() > 256 {
+                let drop = d.own_mod_flags.len() - 256;
+                d.own_mod_flags.drain(..drop);
+            }
+        }
+    })?;
+    crate::persist_vault_locked(state)?;
     Ok(())
 }
 
