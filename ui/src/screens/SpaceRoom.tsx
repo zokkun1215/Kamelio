@@ -75,6 +75,7 @@ import {
 import {
   SpaceAudioSession,
   type SpaceAudioParticipant,
+  type SpaceCameraFacing,
   type SpaceConnectionUiState,
 } from "../spaceAudio";
 import {
@@ -245,6 +246,7 @@ export function SpaceRoomScreen() {
   const [keyNudge, setKeyNudge] = React.useState(0);
   const [micBusy, setMicBusy] = React.useState(false);
   const [cameraBusy, setCameraBusy] = React.useState(false);
+  const [cameraFacing, setCameraFacing] = React.useState<SpaceCameraFacing>("user");
   const [noiseMode, setNoiseMode] = React.useState<SpaceNoiseMode>(() => readSpaceNoiseMode());
   const [noiseBusy, setNoiseBusy] = React.useState(false);
   const [roster, setRoster] = React.useState<SpaceRosterResponse | null>(null);
@@ -377,6 +379,7 @@ export function SpaceRoomScreen() {
     setSpeakBusy(false);
     setMicBusy(false);
     setCameraBusy(false);
+    setCameraFacing("user");
     setPhase("loading");
     setErrorMsg("");
     setEndedReason("スペースは終了しました");
@@ -1644,6 +1647,34 @@ export function SpaceRoomScreen() {
     } catch (e) {
       if (roomGenRef.current === gen) {
         showToast(friendlyError(e, "カメラを使用できませんでした。ブラウザのカメラ許可を確認してください"));
+      }
+    } finally {
+      if (roomGenRef.current === gen) setCameraBusy(false);
+    }
+  };
+
+  const changeCameraFacing = async (next: SpaceCameraFacing) => {
+    const session = sessionRef.current;
+    if (!session || cameraBusy || micBusy || noiseBusy || next === cameraFacing) return;
+    const gen = roomGenRef.current;
+    if (local?.videoTrack) {
+      const ok = window.confirm(
+        `${next === "environment" ? "外カメラ" : "内カメラ"}に切り替えますか?\nカメラの映像は、接続中のスペース参加者に共有されます。`,
+      );
+      if (!ok || roomGenRef.current !== gen) return;
+    }
+    setCameraBusy(true);
+    try {
+      await session.setCameraFacing(next);
+      if (roomGenRef.current === gen) setCameraFacing(next);
+    } catch (e) {
+      if (roomGenRef.current === gen) {
+        showToast(
+          friendlyError(
+            e,
+            "カメラを切り替えられませんでした。外カメラに対応した端末か、ブラウザのカメラ許可を確認してください",
+          ),
+        );
       }
     } finally {
       if (roomGenRef.current === gen) setCameraBusy(false);
@@ -3096,6 +3127,34 @@ export function SpaceRoomScreen() {
                 {cameraBusy ? "カメラ準備中…" : localCameraOn ? "カメラをオフ" : "カメラをオン"}
               </Button>
               <label
+                title="内カメラは自分向き、外カメラは周囲向きです(外カメラ対応端末のみ)。カメラがオフのときは次にオンにしたときの向きになります。"
+                style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: 12, color: "var(--text-secondary)" }}
+              >
+                <span>カメラ</span>
+                <select
+                  aria-label="使用するカメラ"
+                  value={cameraFacing}
+                  disabled={cameraBusy || micBusy || noiseBusy || roleSwitching || connection !== "connected" || !e2eeEnabled || !!encryptionError}
+                  onChange={(e) => {
+                    const next = e.target.value;
+                    if (next === "user" || next === "environment") {
+                      void changeCameraFacing(next);
+                    }
+                  }}
+                  style={{
+                    fontSize: 12,
+                    padding: "4px 6px",
+                    background: "var(--black)",
+                    color: "var(--text-primary)",
+                    border: "1px solid var(--border)",
+                    borderRadius: "var(--radius-control)",
+                  }}
+                >
+                  <option value="user">内カメラ</option>
+                  <option value="environment">外カメラ</option>
+                </select>
+              </label>
+              <label
                 title="標準: ブラウザ標準の抑制 / 強め: 環境音をさらに抑える / オフ: ノイズ抑制なし(エコーキャンセルと自動音量調整は有効)"
                 style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: 12, color: "var(--text-secondary)" }}
               >
@@ -3205,7 +3264,11 @@ function SpeakerCard({ p, avatarRef }: { p: SpaceAudioParticipant; avatarRef?: s
             boxShadow: p.isSpeaking ? "0 0 0 3px rgba(0,186,124,0.35)" : "none",
           }}
         >
-          <SpaceVideoView track={p.videoTrack} label={`${p.name} のカメラ映像`} mirrored={p.isLocal} />
+          <SpaceVideoView
+            track={p.videoTrack}
+            label={`${p.name} のカメラ映像`}
+            mirrored={p.isLocal && (p.cameraFacing ?? "user") === "user"}
+          />
         </div>
       ) : (
         <div

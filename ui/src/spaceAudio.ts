@@ -16,6 +16,7 @@ import {
   Room,
   RoomEvent,
   Track,
+  facingModeFromLocalTrack,
   type Participant,
   type RemoteTrack,
 } from "livekit-client";
@@ -46,6 +47,9 @@ export type SpaceConnectionUiState =
   | "reconnecting"
   | "disconnected";
 
+/** カメラの向き。内カメラ(自分向き)=user、外カメラ(周囲向き)=environment。 */
+export type SpaceCameraFacing = "user" | "environment";
+
 export interface SpaceAudioParticipant {
   identity: string;
   name: string;
@@ -60,6 +64,19 @@ export interface SpaceAudioParticipant {
   hasAudio: boolean;
   /** カメラ映像が有効なときの映像トラック(端末内プレビュー/受信用)。 */
   videoTrack?: MediaStreamTrack;
+  /** ローカル端末のカメラの向き(実トラックから判定、不明なら選択中の向き)。 */
+  cameraFacing?: SpaceCameraFacing;
+}
+
+/** ローカル映像トラックの実際のカメラ向きを推定する(判定不能なら選択中の向き)。 */
+function cameraFacingOf(track: MediaStreamTrack | undefined, fallback: SpaceCameraFacing): SpaceCameraFacing {
+  if (!track) return fallback;
+  try {
+    const result = facingModeFromLocalTrack(track, { defaultFacingMode: fallback });
+    return result.facingMode === "environment" ? "environment" : "user";
+  } catch {
+    return fallback;
+  }
 }
 
 /** LiveKit participant metadata から役割・アカウント・アバター参照・共同ホストを読む。 */
@@ -231,11 +248,15 @@ export class SpaceAudioSession {
   private noiseMode: SpaceNoiseMode;
   /** 現在公開中のマイクトラックを作ったときのノイズ設定(未作成なら null)。 */
   private appliedMicMode: SpaceNoiseMode | null = null;
+  /** 現在選択中のカメラの向き(既定は内カメラ)。 */
+  private cameraFacing: SpaceCameraFacing = "user";
   /** カメラ映像の公開設定。スペースは音声中心なので低解像度・低ビットレートに絞る。 */
-  private readonly cameraCaptureOptions = {
-    resolution: { width: 640, height: 360, frameRate: 15 },
-    facingMode: "user" as const,
-  };
+  private cameraCaptureOptions() {
+    return {
+      resolution: { width: 640, height: 360, frameRate: 15 },
+      facingMode: this.cameraFacing,
+    };
+  }
   private readonly cameraPublishOptions = {
     videoCodec: "vp8" as const,
     videoEncoding: { maxBitrate: 300_000, maxFramerate: 15 },
@@ -387,6 +408,7 @@ export class SpaceAudioSession {
       role: this.localRole,
       account: this.localAccount,
       avatar: this.localAvatar,
+      cameraFacing: cameraFacingOf(local.videoTrack, this.cameraFacing),
     });
     for (const p of room.remoteParticipants.values()) {
       out.push(participantView(p, this.localRole, false, "", ""));
@@ -945,9 +967,74 @@ export class SpaceAudioSession {
     }
     await room.localParticipant.setCameraEnabled(
       true,
-      this.cameraCaptureOptions,
+      this.cameraCaptureOptions(),
       this.cameraPublishOptions,
     );
+    if (this.isActive(room)) this.emitParticipants();
+  }
+
+  /** 既存のカメラトラックを停止・非公開にする(カメラ向きの切り替えに使う)。 */
+  private async discardCameraTrack(room: Room): Promise<void> {
+    const pub = room.localParticipant.getTrackPublication(Track.Source.Camera);
+    const track = pub?.videoTrack;
+    if (!track) return;
+    try {
+      await room.localParticipant.unpublishTrack(track, true);
+    } catch {
+      try {
+        track.stop();
+      } catch {
+        // すでに停止済みなら無視する。
+      }
+    }
+  }
+
+  /**
+   * 話者・ホストのみ: カメラの向きを切り替える。
+   * カメラ公開中は既存トラックを止めて新しい向きで公開し直す。オフ中は
+   * 次回オン時に使う向きだけ変更する(ミュート中の旧トラックは破棄する)。
+   */
+  async setCameraFacing(facing: SpaceCameraFacing): Promise<void> {
+    if (facing !== "user" && facing !== "environment") {
+      throw new Error("カメラの向きが不正です");
+    }
+    const room = this.room;
+    if (!room) throw new Error("接続していません");
+    if (this.localRole === "listener") {
+      throw new Error("話者のみカメラを使用できます");
+    }
+    if (this.cameraFacing === facing) return;
+    const previous = this.cameraFacing;
+    const pub = room.localParticipant.getTrackPublication(Track.Source.Camera);
+    const active = !!pub?.videoTrack && !pub.isMuted;
+    this.cameraFacing = facing;
+    try {
+      if (active) {
+        await this.discardCameraTrack(room);
+        if (!this.isActive(room)) return;
+        await room.localParticipant.setCameraEnabled(
+          true,
+          this.cameraCaptureOptions(),
+          this.cameraPublishOptions,
+        );
+      } else if (pub?.videoTrack) {
+        await this.discardCameraTrack(room);
+      }
+    } catch (e) {
+      this.cameraFacing = previous;
+      if (active && this.isActive(room)) {
+        try {
+          await room.localParticipant.setCameraEnabled(
+            true,
+            this.cameraCaptureOptions(),
+            this.cameraPublishOptions,
+          );
+        } catch {
+          // 旧カメラへ戻せなくても選択状態だけ戻し、利用者が再度オンにできるようにする。
+        }
+      }
+      throw e;
+    }
     if (this.isActive(room)) this.emitParticipants();
   }
 
