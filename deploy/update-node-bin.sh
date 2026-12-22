@@ -188,12 +188,18 @@ install -m755 "$TMP/kamelio-node" "$BIN"
 
 if systemctl list-unit-files "${SERVICE}.service" >/dev/null 2>&1; then
   echo "== 5. サービス再起動と稼働確認(10 秒)"
-  systemctl restart "$SERVICE"
-  sleep 10
-  if systemctl is-active --quiet "$SERVICE"; then
+  # set -e 下でも、restart 自体が失敗したときにロールバックへ到達させる。
+  restart_ok=0
+  if systemctl restart "$SERVICE"; then
+    restart_ok=1
+  fi
+  if [[ "$restart_ok" -eq 1 ]]; then
+    sleep 10
+  fi
+  if [[ "$restart_ok" -eq 1 ]] && systemctl is-active --quiet "$SERVICE"; then
     echo "kamelio-node updated successfully: ${CURRENT_VER} -> ${TARGET_TAG}"
   else
-    echo "update-node-bin: $SERVICE failed to stay active; rolling back" >&2
+    echo "update-node-bin: $SERVICE failed to start; rolling back" >&2
     journalctl -u "$SERVICE" -n 30 --no-pager >&2 || true
     if [[ -f "${BIN}.prev" ]]; then
       install -m755 "${BIN}.prev" "$BIN"

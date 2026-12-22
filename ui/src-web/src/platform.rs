@@ -141,10 +141,18 @@ fn replay(data: &[u8], files: &mut BTreeMap<String, Vec<u8>>) -> Replay {
         return Replay::End(end);
     };
     let len = u32::from_le_bytes([len_bytes[0], len_bytes[1], len_bytes[2], len_bytes[3]]) as usize;
+    // 長さフィールドが不正なのに後ろへデータが続く場合も、途中の破損であって
+    // 末尾の書き込み途中ではない(正常な書き込みは先頭 4 バイトが正しい長さ)。
+    if !(3..=MAX_RECORD).contains(&len) {
+        return if end + 4 < data.len() {
+            Replay::Damaged
+        } else {
+            Replay::End(end)
+        };
+    }
     // wasm32 の usize は 32 ビットなので、足し算は桁あふれさせない。
     let record_end = end.saturating_add(4).saturating_add(len).saturating_add(CHECK_LEN);
-    let complete = (3..=MAX_RECORD).contains(&len) && record_end < data.len();
-    if complete {
+    if record_end < data.len() {
         Replay::Damaged
     } else {
         Replay::End(end)
@@ -549,6 +557,14 @@ mod tests {
         bad.extend_from_slice(&record(OP_PUT, "/z", b"newer"));
         let mut files = BTreeMap::new();
         assert_eq!(replay(&bad, &mut files), Replay::Damaged);
+        // 長さフィールド自体が不正でも、後ろにデータがあれば途中の破損。
+        let mut bad_len = header(1);
+        let mut zero_len = record(OP_PUT, "/x", b"y");
+        zero_len[..4].copy_from_slice(&0u32.to_le_bytes());
+        bad_len.extend_from_slice(&zero_len);
+        bad_len.extend_from_slice(&record(OP_PUT, "/z", b"newer"));
+        let mut files = BTreeMap::new();
+        assert_eq!(replay(&bad_len, &mut files), Replay::Damaged);
         // 見出しの検査。
         let mut h = header(9);
         h[9] ^= 1;

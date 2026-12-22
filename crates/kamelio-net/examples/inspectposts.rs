@@ -29,6 +29,10 @@ fn main() {
     }
     println!("== みんなの投稿の一覧");
     for (k, t) in c.list_recent(None).unwrap_or_default() {
+        if k.len() != 56 {
+            println!("  (不正な投稿キー長: {} バイト)", k.len());
+            continue;
+        }
         println!("  {} 著者 {}… 時刻 {}", hex(&k[32..48]), hex(&k[..8]), t);
     }
     if std::env::var("ONLY_CHECK").is_ok() {
@@ -75,6 +79,10 @@ fn main() {
     }
     println!("== 投稿 {} 件", keys.len());
     for (k, _) in keys {
+        if k.len() != 56 {
+            println!("  (不正な投稿キー長: {} バイト)", k.len());
+            continue;
+        }
         let Ok(Some((_, b))) = c.get_object(4, &k) else {
             println!("  {}: 取得できない", hex(&k[32..]));
             continue;

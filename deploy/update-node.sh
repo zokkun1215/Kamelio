@@ -49,11 +49,17 @@ if [[ -f "$BIN" ]]; then
   sudo cp -p "$BIN" "$BIN.prev"
 fi
 sudo install -m755 target/release/kamelio-node "$BIN"
-sudo systemctl restart "$SERVICE"
+# set -e 下でも、restart 自体が失敗したときにロールバックへ到達させる。
+restart_ok=0
+if sudo systemctl restart "$SERVICE"; then
+  restart_ok=1
+fi
 
 echo "== 5. 起動の確認(10 秒待つ)"
-sleep 10
-if systemctl is-active --quiet "$SERVICE"; then
+if [[ "$restart_ok" -eq 1 ]]; then
+  sleep 10
+fi
+if [[ "$restart_ok" -eq 1 ]] && systemctl is-active --quiet "$SERVICE"; then
   systemctl status "$SERVICE" --no-pager | head -5
   echo "更新しました($after)。手元から docs/update-node.md の「確かめる」を実行してください"
 else
@@ -62,7 +68,7 @@ else
   if [[ -f "$BIN.prev" ]]; then
     echo "古いバイナリに戻して再起動します" >&2
     sudo install -m755 "$BIN.prev" "$BIN"
-    sudo systemctl restart "$SERVICE"
+    sudo systemctl restart "$SERVICE" || true
   fi
   exit 1
 fi

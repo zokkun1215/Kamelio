@@ -73,9 +73,16 @@ pub fn list_dir_names(dir: &Path) -> Vec<String> {
 /// 利用者がダイアログで選んだ保存先に書き出す(既存ファイルは上書きしない)。
 pub fn write_user_file(path: &Path, data: &[u8]) -> Result<(), String> {
     use std::io::Write as _;
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    // リカバリーフレーズの書き出し(ルート鍵と等価な秘密)にも使う。Unix では
+    // 他ユーザーに読まれないよう 0600 で作成する。
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts
         .open(path)
         .map_err(|e| {
             if e.kind() == std::io::ErrorKind::AlreadyExists {
@@ -264,9 +271,15 @@ pub fn write_durable(target: &Path, data: &[u8]) -> Result<(), String> {
         let _ = std::fs::remove_file(&tmp);
         return Err("write failed".into());
     }
-    if rename_durable(&tmp, target).is_err() {
-        let _ = std::fs::remove_file(&tmp);
-        return Err("rename failed".into());
+    match rename_durable(&tmp, target) {
+        Ok(()) => {}
+        // rename は成功したが置き換え後のフラッシュに失敗した(耐久性だけが未確定)。
+        // 呼び出し側が区別できるよう、専用のエラーにする。
+        Err(RenameError::SyncFailed) => return Err(DIR_SYNC_FAILED.into()),
+        Err(RenameError::Failed) => {
+            let _ = std::fs::remove_file(&tmp);
+            return Err("rename failed".into());
+        }
     }
     #[cfg(unix)]
     {
@@ -283,6 +296,13 @@ pub fn write_durable(target: &Path, data: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+/// rename の失敗区分。`SyncFailed` は rename 自体は成功して置換済み(耐久性の
+/// 確定だけが失敗)であることを示す。
+enum RenameError {
+    Failed,
+    SyncFailed,
+}
+
 /// rename を永続化まで行う(電源断で古い Vault が復活し、ラチェットが巻き戻って
 /// メッセージ鍵・ノンスが再利用されるのを防ぐ)。
 ///
@@ -294,7 +314,7 @@ pub fn write_durable(target: &Path, data: &[u8]) -> Result<(), String> {
 /// 確定する。どちらかのフラッシュに失敗したらエラーを返す(呼び出し側は送信しない)。
 /// Unix では呼び出し側で親ディレクトリを fsync する。
 #[cfg(windows)]
-fn rename_durable(from: &Path, to: &Path) -> std::io::Result<()> {
+fn rename_durable(from: &Path, to: &Path) -> Result<(), RenameError> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{
         MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
@@ -312,18 +332,19 @@ fn rename_durable(from: &Path, to: &Path) -> std::io::Result<()> {
         )
     };
     if ok == 0 {
-        return Err(std::io::Error::last_os_error());
+        return Err(RenameError::Failed);
     }
     // 置き換え先(新しい内容)と、その名前を持つディレクトリをフラッシュする。
     std::fs::OpenOptions::new()
         .write(true)
-        .open(to)?
-        .sync_all()?;
+        .open(to)
+        .and_then(|f| f.sync_all())
+        .map_err(|_| RenameError::SyncFailed)?;
     let parent = match to.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
     };
-    flush_dir_windows(parent)
+    flush_dir_windows(parent).map_err(|_| RenameError::SyncFailed)
 }
 
 /// ディレクトリのハンドルを開いて FlushFileBuffers をかける(Windows)。
@@ -339,6 +360,6 @@ fn flush_dir_windows(dir: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(not(windows))]
-fn rename_durable(from: &Path, to: &Path) -> std::io::Result<()> {
-    std::fs::rename(from, to)
+fn rename_durable(from: &Path, to: &Path) -> Result<(), RenameError> {
+    std::fs::rename(from, to).map_err(|_| RenameError::Failed)
 }

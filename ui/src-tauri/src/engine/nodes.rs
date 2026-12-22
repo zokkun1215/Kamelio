@@ -74,7 +74,9 @@ pub(crate) fn health<'a>(d: &'a AppData, addr: &str) -> Option<&'a NodeHealth> {
 /// 毎回試すとブラウザ版の単一 Worker がその間止まるため。
 pub(crate) fn backed_off(d: &AppData, addr: &str, now: u64) -> bool {
     health(d, addr).is_some_and(|h| {
-        let misses = h.fails >= 2 || (h.fails >= 1 && h.hung);
+        // 応答なし(hung)は 1 回でも間隔を空ける。回線全体の不通と区別できない
+        // 場合も含めて、連続タイムアウトを繰り返さない。
+        let misses = h.fails >= 2 || h.hung;
         misses && now < h.last_fail.saturating_add(backoff_secs(h.fails.max(2)))
     })
 }
@@ -174,6 +176,9 @@ pub(crate) fn update(d: &mut AppData, addr: &str, ev: Event, now: u64, network_u
         Event::Answered => ok(h),
         Event::ConnectFailed => fail(h),
         Event::NoAnswer => {
+            // 接続後に応答が無い(ブラウザ版では接続自体が遅延評価なので、回線断との
+            // 区別がつかない)。少なくとも hung としてバックオフ期限は更新する。
+            h.last_fail = now;
             fail(h);
             h.hung = true;
         }
@@ -628,6 +633,19 @@ mod tests {
         // 記録の対象でないアドレス(候補)は記録しない。
         update(&mut d, "9.9.9.9:1", Event::ConnectFailed, 300, true);
         assert!(health(&d, "9.9.9.9:1").is_none());
+    }
+
+    #[test]
+    fn hung_node_backs_off_even_when_network_down() {
+        let mut d = data();
+        let b = "3.3.3.3:1";
+        update(&mut d, b, Event::NoAnswer, 1000, false);
+        assert_eq!(health(&d, b).map(|h| h.hung), Some(true));
+        assert!(backed_off(&d, b, 1001), "回線断扱いでも応答なしは間隔を空ける");
+        assert!(!backed_off(&d, b, 1060));
+        // 次に試してまた応答が無ければ、期限を更新してまた間隔を空ける。
+        update(&mut d, b, Event::NoAnswer, 1060, false);
+        assert!(backed_off(&d, b, 1061));
     }
 
     #[test]

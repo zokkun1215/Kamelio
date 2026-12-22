@@ -146,10 +146,19 @@ export async function objEndpointSupported(base: string): Promise<boolean> {
   }
   let ok = false;
   try {
-    const res = await fetch(`${base}kamelio-node.json`, { cache: "no-store" });
-    if (res.ok) {
-      const j = await res.json();
-      ok = j?.objget === true;
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), FETCH_TIMEOUT_MS);
+    try {
+      const res = await fetch(`${base}kamelio-node.json`, {
+        cache: "no-store",
+        signal: ctl.signal,
+      });
+      if (res.ok) {
+        const j = await res.json();
+        ok = j?.objget === true;
+      }
+    } finally {
+      clearTimeout(timer);
     }
   } catch {
     ok = false;

@@ -612,9 +612,11 @@ pub(crate) struct Agg {
 }
 
 pub(crate) fn aggregate(d: &AppData, self_hex: &str) -> Agg {
-    type Ord2 = (u64, u64);
-    let mut like: HashMap<(String, String), (Ord2, bool)> = HashMap::new();
-    let mut rep: HashMap<(String, String), (Ord2, bool, String)> = HashMap::new();
+    // リアクションの新旧は (作成時刻, 端末連番, 端末 ID) で比べる。同値のタイを
+    // キャッシュの並び順に依存させると端末間で集計が食い違う。
+    type Ord3 = (u64, u64, String);
+    let mut like: HashMap<(String, String), (Ord3, bool)> = HashMap::new();
+    let mut rep: HashMap<(String, String), (Ord3, bool, String)> = HashMap::new();
     let mut replies: HashMap<String, usize> = HashMap::new();
     let mut votes: HashMap<String, Vec<VoteCast>> = HashMap::new();
     // 削除・反応の対象はすべて同一性キー(キー連番を落としたもの)で持つ。
@@ -676,22 +678,22 @@ pub(crate) fn aggregate(d: &AppData, self_hex: &str) -> Agg {
         if deleted.contains(&cached_identity(p)) {
             continue;
         }
-        let ord = (p.created_at, p.device_sequence);
+        let ord: Ord3 = (p.created_at, p.device_sequence, p.device_hex.clone());
         let mut reply_targets: HashSet<String> = HashSet::new();
         for r in &p.refs {
             if let Some(t) = r.strip_prefix(REF_LIKE).map(identity_of_post_key) {
                 let e = like
                     .entry((p.author_hex.clone(), t))
-                    .or_insert((ord, true));
+                    .or_insert((ord.clone(), true));
                 if ord >= e.0 {
-                    *e = (ord, true);
+                    *e = (ord.clone(), true);
                 }
             } else if let Some(t) = r.strip_prefix(REF_UNLIKE).map(identity_of_post_key) {
                 let e = like
                     .entry((p.author_hex.clone(), t))
-                    .or_insert((ord, false));
+                    .or_insert((ord.clone(), false));
                 if ord >= e.0 {
-                    *e = (ord, false);
+                    *e = (ord.clone(), false);
                 }
             } else if let Some(t) = r.strip_prefix(REF_REPOST).map(identity_of_post_key) {
                 // 本文・添付のある rp: は引用リポスト — 元の投稿のリポスト数には入れない。
@@ -701,18 +703,18 @@ pub(crate) fn aggregate(d: &AppData, self_hex: &str) -> Agg {
                 if p.body.trim().is_empty() && atts_of(&p.refs).is_empty() {
                     let e = rep
                         .entry((p.author_hex.clone(), t))
-                        .or_insert_with(|| (ord, true, cached_identity(p)));
+                        .or_insert_with(|| (ord.clone(), true, cached_identity(p)));
                     if ord >= e.0 {
-                        *e = (ord, true, cached_identity(p));
+                        *e = (ord.clone(), true, cached_identity(p));
                     }
                 }
             } else if let Some(t) = r.strip_prefix(REF_UNREPOST).map(identity_of_post_key) {
                 if p.body.trim().is_empty() && atts_of(&p.refs).is_empty() {
                     let e = rep
                         .entry((p.author_hex.clone(), t))
-                        .or_insert((ord, false, String::new()));
+                        .or_insert((ord.clone(), false, String::new()));
                     if ord >= e.0 {
-                        *e = (ord, false, String::new());
+                        *e = (ord.clone(), false, String::new());
                     }
                 }
             } else if let Some(t) = r.strip_prefix(REF_REPLY).map(identity_of_post_key) {
@@ -1807,11 +1809,18 @@ fn publish_post_with_impl(
         )
     };
     let key = cached_key(&cached);
-    if let Err(e) = ensure_generation_current(state, gen) {
+    if ensure_generation_current(state, gen).is_err() {
         if flying {
             end_in_flight(&key);
         }
-        return Err(e);
+        // 投稿・ローカル更新は既に確定して pending_posts に載っている。Err は
+        // 「未確定」だけを表す契約なので、ここは Err にせず未配布として返し、
+        // 配布は pending の flush に任せる(呼び出し側の再試行で二重投稿しない)。
+        return Ok(Some(Published {
+            cached,
+            distributed: false,
+            bytes: post_bytes,
+        }));
     }
     if !flying {
         // 既に配り直しが扱っている(そちらが配布と通知を済ませて待ち行列から外す)。
@@ -5679,6 +5688,7 @@ pub fn update_profile(
     display_name: String,
     bio: String,
     avatar: Option<String>,
+    preserve_bio: Option<bool>,
     app: tauri::AppHandle,
     state: tauri::State<AppState>,
 ) -> Result<(), String> {
@@ -5692,7 +5702,11 @@ pub fn update_profile(
         &state,
         Some(ProfileInput {
             name: display_name,
-            bio,
+            bio: if preserve_bio.unwrap_or(false) {
+                None
+            } else {
+                Some(bio)
+            },
             avatar,
         }),
         Some(&app),

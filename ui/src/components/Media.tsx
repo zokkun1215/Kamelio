@@ -65,6 +65,16 @@ async function flushBatch() {
   // 残りは次のバッチへ(別コマンドになるので、ワーカーの占有が長引きすぎない)。
   if (pendingRefs.size > 0) scheduleFlush();
   const gen = cacheGen;
+  // このバッチの待ち手を先に確保しておく。await 中に clearMediaCache と新しい load が
+  // 走っても、古いバッチが新しい世代の待ち手を奪わないようにする。
+  const taken = new Map<string, Array<{ resolve: (url: string) => void; reject: (e: Error) => void }>>();
+  for (const r of refs) {
+    const ws = waiters.get(r);
+    if (ws) {
+      waiters.delete(r);
+      taken.set(r, ws);
+    }
+  }
   let results: Record<string, string | null>;
   try {
     results = await getMediaBatch(refs);
@@ -73,17 +83,19 @@ async function flushBatch() {
     results = {};
   }
   for (const r of refs) {
-    const ws = waiters.get(r) ?? [];
-    waiters.delete(r);
+    const ws = taken.get(r) ?? [];
     const url = results[r] ?? null;
-    if (url && gen === cacheGen) {
+    const stale = gen !== cacheGen;
+    if (url && !stale) {
       cache.set(r, url);
       evictOverflow();
       for (const w of ws) w.resolve(url);
     } else {
       // キャッシュが切り替わっていたら object URL は使わずに解放する。
       if (url) releaseUrl(url);
-      for (const w of ws) w.reject(new Error(url ? "media cache cleared" : "media not found"));
+      for (const w of ws) {
+        w.reject(new Error(stale ? "media cache cleared" : "media not found"));
+      }
     }
   }
 }

@@ -830,7 +830,7 @@ fn prefetch_device_lists(
         }
         state.root_vk_cache.lock().ok()?.get(&acc).cloned()
     };
-    let (lists, _inc2) = conns.fetch_objects_verified(
+    let (lists, _inc2) = conns.fetch_objects_verified_best(
         kamelio_net::protocol::objkind::DEVICE_LIST,
         &keys,
         &|key, bytes| {
@@ -843,6 +843,11 @@ fn prefetch_device_lists(
             }
             let hash = kamelio_crypto::hash::sha256(bytes);
             Some((signed.payload, hash))
+        },
+        // ノードごとに版がずれるので、最初に見つかったリストではなく全ノードを
+        // 当たって最も新しい版を採用する(古い版をゲートに記録して固定しない)。
+        |new: &(DeviceList, [u8; 32]), old: &(DeviceList, [u8; 32])| {
+            new.0.version > old.0.version
         },
     );
     for (author_hex, account) in &missing {

@@ -1554,7 +1554,7 @@ fn withdraw_vote_with(state: &AppState, target: &str, app: Option<&tauri::AppHan
     let scope = social::ViewerScope::capture(state)?;
     let gen = scope.gen;
     let self_hex = scope.viewer_hex.clone();
-    let (mut keys, ended, maybe_more) = {
+    let (mut keys, ended) = {
         // アカウント切り替えは persist_lock を持って行われるので、先にそれを
         // 取ってから世代とデータを読む — 読み取りの途中で切り替わって
         // 世代とデータの裂けた組合せを見ない。
@@ -1574,19 +1574,10 @@ fn withdraw_vote_with(state: &AppState, target: &str, app: Option<&tauri::AppHan
         {
             keys.push(o.post_key.clone());
         }
-        // 操作の記録が枠いっぱいなら、枠から溢れた古い票があるかもしれない。
-        // ノードの自分の過去投稿からも探す(タイムラインのキャッシュから
-        // 押し出された古い票を取りこぼすと、取り消し後も他の端末で古い票が
-        // 最新として復活する)。
-        let maybe_more = d
-            .my_vote_ops
-            .iter()
-            .filter(|o| social::identity_of_post_key(&o.target) == id)
-            .count()
-            >= social::MAX_VOTE_OPS_PER_TARGET;
-        // 操作の枠から溢れた分も、タイムライン・通知のキャッシュから拾う。
-        // 5 回以上投票し直したあとでも、古い票が残って取消しが効かない
-        // 状態にならないように。
+        // 操作の枠から溢れた古い票(グローバル上限による truncate や削除済み操作の
+        // 掃除で件数が 4 未満に減った場合も含む)を、タイムライン・通知のキャッシュから拾う。
+        // 5 回以上投票し直したあとでも、古い票が残って取消しが効かない状態にならないように
+        // する。ノード履歴の探索は下で常に行う。
         for p in d.timeline.iter().chain(d.inbound.iter()) {
             if p.author_hex != self_hex {
                 continue;
@@ -1608,42 +1599,42 @@ fn withdraw_vote_with(state: &AppState, target: &str, app: Option<&tauri::AppHan
         let ended = social::find_cached_full_pub(&d, &foreign, &target)
             .and_then(|(p, _)| p.poll)
             .is_some_and(|poll| crate::engine::now() > poll.end);
-        (keys, ended, maybe_more)
+        (keys, ended)
     };
     if ended {
         return Err("終了した投票は取り消せません".into());
     }
-    if maybe_more {
-        if let Some(history) = social::fetch_own_profile_history(state, &scope) {
-            let history = history.posts;
-            let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
-            if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
-                return Err(social::ACCOUNT_SWITCHED.into());
+    // 操作の記録が別要因で減っていても古い投票投稿がノードに残っている可能性が
+    // あるため、常に自分の過去投稿も確かめる。
+    if let Some(history) = social::fetch_own_profile_history(state, &scope) {
+        let history = history.posts;
+        let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
+        if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
+            return Err(social::ACCOUNT_SWITCHED.into());
+        }
+        let changed = with_app_data(state, |d| record_own_deletions(d, &self_hex, &history))?;
+        if changed {
+            crate::persist_vault_locked(state)?;
+        }
+        let d = state.app_data.lock().map_err(|_| "lock poisoned")?;
+        let id = social::identity_of_post_key(&target);
+        for p in &history {
+            if p.author_hex != self_hex {
+                continue;
             }
-            let changed = with_app_data(state, |d| record_own_deletions(d, &self_hex, &history))?;
-            if changed {
-                crate::persist_vault_locked(state)?;
+            let Some(t) = social::vote_target_of_pub(p) else {
+                continue;
+            };
+            if social::identity_of_post_key(&t) != id {
+                continue;
             }
-            let d = state.app_data.lock().map_err(|_| "lock poisoned")?;
-            let id = social::identity_of_post_key(&target);
-            for p in &history {
-                if p.author_hex != self_hex {
-                    continue;
-                }
-                let Some(t) = social::vote_target_of_pub(p) else {
-                    continue;
-                };
-                if social::identity_of_post_key(&t) != id {
-                    continue;
-                }
-                let key = social::cached_key(p);
-                if !social::vote_op_deleted(&d, &key)
-                    && !keys.iter().any(|k| {
-                        social::identity_of_post_key(k) == social::identity_of_post_key(&key)
-                    })
-                {
-                    keys.push(key);
-                }
+            let key = social::cached_key(p);
+            if !social::vote_op_deleted(&d, &key)
+                && !keys.iter().any(|k| {
+                    social::identity_of_post_key(k) == social::identity_of_post_key(&key)
+                })
+            {
+                keys.push(key);
             }
         }
     }

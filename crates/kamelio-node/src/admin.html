@@ -463,14 +463,16 @@
             var denied = !!(p.deniedAccount || p.deniedPost);
             var card = el("article", "post-card" + (denied ? " denied" : ""));
             var head = el("div", "post-head");
-            var authorLabel = p.authorName || ("@" + shortHex(p.author, 12, 4));
+            var verified = p.verified === true;
+            var authorLabel = verified ? (p.authorName || ("@" + shortHex(p.author, 12, 4))) : "未検証の投稿";
             var authorEl = el("span", "post-author", authorLabel);
-            authorEl.title = p.author;
+            authorEl.title = verified ? p.author : "署名と端末リストで著者を確認できない投稿です";
             head.appendChild(authorEl);
-            if (p.authorName) head.appendChild(el("span", "post-handle", "@" + shortHex(p.author, 12, 4)));
+            if (verified && p.authorName) head.appendChild(el("span", "post-handle", "@" + shortHex(p.author, 12, 4)));
             head.appendChild(el("span", "post-time", fmtTime(p.createdAt)));
             card.appendChild(head);
             var badges = el("div", "badges");
+            if (!verified) badges.appendChild(badge("未検証", "badge-quarantine"));
             if (p.reported) badges.appendChild(badge("通報 " + p.reportCount + " 件", "badge-report"));
             if (p.visibility === "listed") badges.appendChild(badge("みんなに掲載", "badge-listed"));
             else if (p.visibility === "public") badges.appendChild(badge("公開"));
@@ -499,7 +501,8 @@
             var acctBtn = el("button", "btn btn-small" + (p.deniedAccount ? "" : " btn-danger"),
               p.deniedAccount ? "アカウントの拒否を解除" : "アカウント全体を配信停止");
             acctBtn.type = "button";
-            acctBtn.disabled = busy || !denyConfigured;
+            acctBtn.disabled = busy || !denyConfigured || !verified;
+            if (!verified) acctBtn.title = "署名を確認できない投稿からはアカウントを特定できません";
             acctBtn.addEventListener("click", function () {
               denyAction(p.deniedAccount ? "remove" : "add", p.author, "GUI からアカウントを" + (p.deniedAccount ? "解除" : "拒否"));
             });

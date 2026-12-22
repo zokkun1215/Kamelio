@@ -727,28 +727,42 @@ pub(crate) fn refresh_own_media_impl(
     before_commit: impl Fn(),
 ) -> Result<(), String> {
     let own = own_node_addrs(state);
-    let (refs, nodes, route) = {
+    let (refs, nodes, route, revoked) = {
         let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
         if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
             return Err("account switched".into());
         }
         let d = state.app_data.lock().map_err(|_| "lock poisoned")?;
-        (d.own_attachments.clone(), effective_nodes(&d, &own), NetRoute::from_data(&d))
+        (
+            d.own_attachments.clone(),
+            effective_nodes(&d, &own),
+            NetRoute::from_data(&d),
+            d.device_revoked,
+        )
     };
+    if revoked {
+        return Err("device revoked".into());
+    }
     if nodes.is_empty() {
         return Err("no nodes configured".into());
     }
     let mut conns: Vec<(String, Option<BoxedNodeClient>)> =
         nodes.iter().map(|a| (a.clone(), None)).collect();
+    let mut failed = false;
     for r in &refs {
         if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
             return Err("account switched".into());
         }
-        let Some(m) = parse_ref(r) else { continue };
+        let Some(m) = parse_ref(r) else {
+            failed = true;
+            continue;
+        };
         let Some(index) = get_verified(&mut conns, state, &m.index, route) else {
+            failed = true;
             continue;
         };
         if index.is_empty() || index.len() % 32 != 0 || index.len() / 32 > MAX_PIECES {
+            failed = true;
             continue;
         }
         let hashes: Vec<[u8; 32]> = index
@@ -756,6 +770,7 @@ pub(crate) fn refresh_own_media_impl(
             .map(|h| <[u8; 32]>::try_from(h).unwrap_or([0u8; 32]))
             .collect();
         let Some(pieces) = get_pieces_verified(&mut conns, state, &hashes, route) else {
+            failed = true;
             continue;
         };
         let mut objects: Vec<([u8; 32], Vec<u8>)> = hashes.iter().copied().zip(pieces).collect();
@@ -766,7 +781,15 @@ pub(crate) fn refresh_own_media_impl(
         // 世代を確かめる(API 側でも最初の投入前に強制する)。
         before_commit();
         ensure_generation_current(state, gen)?;
-        let _ = put_objects(state, &nodes, &borrowed, gen, route)?;
+        let stored = put_objects(state, &nodes, &borrowed, gen, route)?;
+        if stored == 0 {
+            // どのノードにも置けなかった=延長できていない。成功として時刻を
+            // 進めると 7 日後まで再試行されず、期限切れにつながる。
+            failed = true;
+        }
+    }
+    if failed {
+        return Err("attachment refresh incomplete".into());
     }
     Ok(())
 }

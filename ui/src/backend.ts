@@ -334,13 +334,13 @@ export async function getMyProfile(): Promise<MyProfile> {
 }
 
 /// 表示名・自己紹介・アバターを公開する。`avatar` は添付参照(空文字で外す、undefined で据え置き)。
-export async function updateProfile(displayName: string, bio: string, avatar?: string): Promise<void> {
+export async function updateProfile(displayName: string, bio: string, avatar?: string, preserveBio = false): Promise<void> {
   if (inTauri()) {
-    await invoke("update_profile", { displayName, bio, avatar: avatar ?? null });
+    await invoke("update_profile", { displayName, bio, avatar: avatar ?? null, preserveBio });
     return;
   }
   mock.me.name = displayName;
-  mock.me.bio = bio;
+  if (!preserveBio) mock.me.bio = bio;
   if (avatar !== undefined) mock.me.avatar = avatar;
   mock.me.published = true;
 }

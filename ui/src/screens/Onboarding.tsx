@@ -394,7 +394,10 @@ export function OnboardingScreen() {
       // 自体はできているので進める(名前は保存済みとなり、通信が戻れば
       // エンジンの周期処理が出し直す)。
       if (name.trim() && mode !== "link") {
-        await updateProfile(name.trim(), "").catch(logFailure("updateProfile"));
+        // 復元時に自己紹介を空で上書きしない(名前だけを設定する)。
+        await updateProfile(name.trim(), "", undefined, mode === "restore").catch(
+          logFailure("updateProfile"),
+        );
       }
       setName("");
       // 秘密情報を state から除去してから遷移。

@@ -25,13 +25,19 @@ use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const ADMIN_HTML: &str = include_str!("admin.html");
 const MAX_HEAD: usize = 16 * 1024;
 const MAX_BODY: usize = 128 * 1024;
 const HEAD_TIMEOUT: Duration = Duration::from_secs(5);
+/// 1 接続のヘッダー読み取り全体の期限(読み取りごとのタイムアウトのリセットによる
+/// スロー読み取りで接続を占有し続けられないようにする)。
+const HEAD_TOTAL_TIMEOUT: Duration = Duration::from_secs(10);
+/// 管理サーバーの同時接続上限(ループバックからの接続でもスレッドを枯渇させない)。
+const MAX_ADMIN_CONNS: usize = 16;
 const MAX_POSTS_RETURNED: usize = 200;
 /// 管理画面 1 回の読み込みで署名検証する通報オブジェクトの上限。
 /// 通常のモデレーション用途では遥かに届かない値で、無認証 put による大量の
@@ -89,11 +95,26 @@ pub(crate) fn serve_listener(
     node: Arc<Mutex<MailboxNode>>,
     state: AdminState,
 ) {
+    struct Slot(Arc<AtomicUsize>);
+    impl Drop for Slot {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    let active = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming() {
         let Ok(s) = stream else { continue };
+        if active.load(Ordering::SeqCst) >= MAX_ADMIN_CONNS {
+            // 同時接続上限を超えたら受け付けない(スレッド・メモリの枯渇防止)。
+            drop(s);
+            continue;
+        }
+        active.fetch_add(1, Ordering::SeqCst);
+        let slot = Slot(Arc::clone(&active));
         let node = Arc::clone(&node);
         let state = state.clone();
         let _ = std::thread::Builder::new().spawn(move || {
+            let _slot = slot;
             let _ = handle_conn(s, &node, &state);
         });
     }
@@ -126,11 +147,15 @@ fn origin_allowed(origin: Option<&str>, host: &str) -> bool {
 }
 
 fn parse_request(stream: &mut TcpStream) -> Result<Option<Request>, String> {
+    let started = Instant::now();
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 1024];
     let head_end = loop {
         if buf.len() > MAX_HEAD {
             return Err("request header too large".into());
+        }
+        if started.elapsed() > HEAD_TOTAL_TIMEOUT {
+            return Err("request timeout".into());
         }
         let n = stream
             .read(&mut chunk)
@@ -176,6 +201,9 @@ fn parse_request(stream: &mut TcpStream) -> Result<Option<Request>, String> {
         body.truncate(content_length);
     }
     while body.len() < content_length {
+        if started.elapsed() > HEAD_TOTAL_TIMEOUT {
+            return Err("request timeout".into());
+        }
         let need = (content_length - body.len()).min(8192);
         let start = body.len();
         body.resize(start + need, 0);
@@ -308,8 +336,18 @@ fn percent_decode(s: &str) -> String {
     let mut i = 0;
     while i < b.len() {
         if b[i] == b'%' && i + 2 < b.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(v);
+            // UTF-8 文字境界に依存せず、バイト列から 16 進 2 桁を直接解釈する
+            // (多バイト文字の途中を &str でスライスして panic しない)。
+            let nib = |c: u8| -> Option<u8> {
+                match c {
+                    b'0'..=b'9' => Some(c - b'0'),
+                    b'a'..=b'f' => Some(c - b'a' + 10),
+                    b'A'..=b'F' => Some(c - b'A' + 10),
+                    _ => None,
+                }
+            };
+            if let (Some(h), Some(l)) = (nib(b[i + 1]), nib(b[i + 2])) {
+                out.push((h << 4) | l);
                 i += 3;
                 continue;
             }
@@ -738,6 +776,75 @@ fn verify_report_flag(
     obj.verify(&vk).is_ok()
 }
 
+struct VerifiedAccount {
+    devices: Option<kamelio_delivery::recent::VerifiedDevices>,
+    name: Option<String>,
+}
+
+/// ノードに保管されたルート鍵・端末リスト・プロフィールで、アカウントの身元を
+/// 検証する。ルート鍵の自己証明(key_id = アカウント ID)と、その鍵による署名検証が
+/// 通ったものだけを採用する。
+fn verified_account(
+    node: &Arc<Mutex<MailboxNode>>,
+    account: &[u8; 32],
+    now: u64,
+) -> VerifiedAccount {
+    let (root, devices_raw, profile_raw) = match node.lock() {
+        Ok(mut n) => (
+            n.objects.get(objkind::ROOT_KEY, account, now).map(|(_, b)| b),
+            n.objects
+                .get(objkind::DEVICE_LIST, account, now)
+                .map(|(_, b)| b),
+            n.objects.get(objkind::PROFILE, account, now).map(|(_, b)| b),
+        ),
+        Err(_) => (None, None, None),
+    };
+    let root_vk = root
+        .as_deref()
+        .and_then(|b| HybridVerifyingKey::from_bytes(b).ok())
+        .filter(|vk| vk.key_id() == *account);
+    let devices = match (root.as_deref(), devices_raw.as_deref()) {
+        (Some(r), Some(d)) => kamelio_delivery::recent::verify_devices(r, d, now),
+        _ => None,
+    };
+    let name = match (root_vk.as_ref(), profile_raw.as_deref()) {
+        (Some(vk), Some(bytes)) => SignedObject::<Profile>::decode_envelope(bytes)
+            .ok()
+            .filter(|p| p.payload.account == *account && p.verify(vk).is_ok())
+            .map(|p| p.payload.display_name),
+        _ => None,
+    };
+    VerifiedAccount { devices, name }
+}
+
+fn post_is_verified(
+    node: &Arc<Mutex<MailboxNode>>,
+    key: &[u8],
+    accounts: &mut HashMap<[u8; 32], VerifiedAccount>,
+    now: u64,
+) -> bool {
+    if key.len() != 56 {
+        return false;
+    }
+    let Ok(author) = <[u8; 32]>::try_from(&key[..32]) else {
+        return false;
+    };
+    let acct = accounts
+        .entry(author)
+        .or_insert_with(|| verified_account(node, &author, now));
+    let Some(devices) = acct.devices.as_ref() else {
+        return false;
+    };
+    let bytes = match node.lock() {
+        Ok(mut n) => n.objects.get(objkind::POST, key, now).map(|(_, b)| b),
+        Err(_) => None,
+    };
+    let Some(bytes) = bytes else {
+        return false;
+    };
+    kamelio_delivery::recent::verify_post_with(key, &bytes, devices, now).is_some()
+}
+
 fn posts_payload(
     node: &Arc<Mutex<MailboxNode>>,
     query: &str,
@@ -765,7 +872,6 @@ fn posts_payload_at(
     }
     let (
         snaps,
-        profiles,
         denied_post_ids,
         total_posts,
         total_bytes,
@@ -776,16 +882,6 @@ fn posts_payload_at(
         let Ok(mut n) = node.lock() else {
             return json!({ "posts": [], "total": 0, "postsStored": 0, "bytesStored": 0, "error": "node busy" });
         };
-        let mut profiles: HashMap<[u8; 32], String> = HashMap::new();
-        n.objects.for_each_kind(objkind::PROFILE, |key, o| {
-            if o.expires_at > now && key.len() == 32 {
-                if let Ok(obj) = SignedObject::<Profile>::decode_envelope(&o.object) {
-                    if obj.payload.account.as_slice() == key {
-                        profiles.insert(obj.payload.account, obj.payload.display_name.clone());
-                    }
-                }
-            }
-        });
         let denied: Vec<Vec<u8>> = n.denied_prefixes().to_vec();
         let denied_post_ids: HashSet<[u8; 32]> = n.denied_post_ids().copied().collect();
         let mut snaps = Vec::new();
@@ -850,7 +946,6 @@ fn posts_payload_at(
         }
         (
             snaps,
-            profiles,
             denied_post_ids,
             count,
             n.objects.total_bytes(),
@@ -953,22 +1048,53 @@ fn posts_payload_at(
                 .then_with(|| a.reporter.cmp(&b.reporter))
         });
     }
+    // 投稿者・通報者の表示名も、保存されたプロフィールが正しい鍵で署名されているときだけ使う。
+    let mut verified_accounts: HashMap<[u8; 32], VerifiedAccount> = HashMap::new();
+    let mut reporter_names: HashMap<[u8; 32], String> = HashMap::new();
+    for reports in active.values() {
+        for r in reports {
+            if reporter_names.contains_key(&r.reporter) {
+                continue;
+            }
+            let acct = verified_accounts
+                .entry(r.reporter)
+                .or_insert_with(|| verified_account(node, &r.reporter, now));
+            if let Some(name) = acct.name.as_ref().filter(|n| !n.is_empty()) {
+                reporter_names.insert(r.reporter, name.clone());
+            }
+        }
+    }
     let mut rows: Vec<(u64, String, Value)> = Vec::new();
     let mut reported_posts = 0usize;
     for snap in snaps {
         let p = snap.post;
-        let author_hex = hex_lower(&p.author_id);
+        // 署名と端末リストを検証できた投稿だけを著者・アカウント通報の帰属に使う。
+        // 無認証 put の捏造投稿を表示する場合も、payload の author_id/表示名は
+        // 信用できないため author を空にして未検証として返す。
+        let verified = post_is_verified(node, &snap.key, &mut verified_accounts, now);
+        let (author_hex, author_name) = if verified {
+            let name = verified_accounts
+                .get(&p.author_id)
+                .and_then(|a| a.name.clone())
+                .unwrap_or_default();
+            (hex_lower(&p.author_id), name)
+        } else {
+            (String::new(), String::new())
+        };
         let post_hex = hex_lower(&p.post_id);
         let key_hex = hex_lower(&snap.key);
-        let author_name = profiles.get(&p.author_id).cloned().unwrap_or_default();
         let post_reports = active
             .get(&(REPORT_TARGET_POST, p.post_id))
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        let account_reports = active
-            .get(&(REPORT_TARGET_ACCOUNT, p.author_id))
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
+        let account_reports: &[ActiveReport] = if verified {
+            active
+                .get(&(REPORT_TARGET_ACCOUNT, p.author_id))
+                .map(Vec::as_slice)
+                .unwrap_or(&[])
+        } else {
+            &[]
+        };
         let post_report_count = post_reports.len();
         let account_report_count = account_reports.len();
         let report_count = post_report_count + account_report_count;
@@ -991,7 +1117,7 @@ fn posts_payload_at(
         for (tag, r) in &all_reports {
             report_hay.push_str(&hex_lower(&r.reporter));
             report_hay.push(' ');
-            if let Some(name) = profiles.get(&r.reporter) {
+            if let Some(name) = reporter_names.get(&r.reporter) {
                 report_hay.push_str(&name.to_lowercase());
                 report_hay.push(' ');
             }
@@ -1024,7 +1150,7 @@ fn posts_payload_at(
             .take(MAX_REPORT_DETAILS_PER_POST)
             .map(|(tag, r)| {
                 let reporter_hex = hex_lower(&r.reporter);
-                let reporter_name = profiles.get(&r.reporter).cloned().unwrap_or_default();
+                let reporter_name = reporter_names.get(&r.reporter).cloned().unwrap_or_default();
                 json!({
                     "target": if *tag == REPORT_TARGET_POST { "post" } else { "account" },
                     "reporter": reporter_hex,
@@ -1040,6 +1166,7 @@ fn posts_payload_at(
         let row = json!({
             "key": key_hex,
             "postId": post_hex,
+            "verified": verified,
             "author": author_hex,
             "authorName": author_name,
             "createdAt": p.created_at,
@@ -1221,6 +1348,8 @@ mod tests {
         let p3_id = [0x33u8; 32];
 
         let mut node = MailboxNode::new();
+        put_identity(&mut node, &author, setup_now, expires);
+        put_identity(&mut node, &other, setup_now, expires);
         put_identity(&mut node, &reporter1, setup_now, expires);
         put_identity(&mut node, &reporter2, setup_now, expires);
         put_profile(&mut node, &author, "投稿者", setup_now, expires);
@@ -1494,5 +1623,82 @@ mod tests {
         assert_eq!(v["deny"]["entries"][0]["comment"], "メモ");
         assert_eq!(v["deny"]["invalidLines"], 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn forged_post_is_unverified_and_not_attributed() {
+        let setup_now = 1_800_000_000u64;
+        let now = setup_now + 100;
+        let expires = setup_now + 100_000;
+        let victim = make_account(setup_now);
+        let attacker = make_account(setup_now);
+        let reporter = make_account(setup_now);
+        let mut node = MailboxNode::new();
+        put_identity(&mut node, &victim, setup_now, expires);
+        put_identity(&mut node, &attacker, setup_now, expires);
+        put_identity(&mut node, &reporter, setup_now, expires);
+        put_profile(&mut node, &victim, "victim", setup_now, expires);
+        put_profile(&mut node, &reporter, "reporter", setup_now, expires);
+        // 被害者のキー位置に、別の端末鍵で署名した捏造投稿を置く。
+        let post = PublicPost {
+            post_id: [0x44; 32],
+            author_id: victim.account_id(),
+            device_id: attacker.device().device_id(),
+            device_sequence: 1,
+            previous_hash: [0u8; 32],
+            created_at: setup_now + 50,
+            visibility: "public".into(),
+            content: "forged".into(),
+            attachment_refs: Vec::new(),
+            revision: 1,
+            cw: None,
+            poll: None,
+            extra_fields: Vec::new(),
+        };
+        let bytes = SignedObject::sign(post, attacker.device().signing_key())
+            .unwrap()
+            .encode_envelope()
+            .unwrap();
+        let mut key = victim.account_id().to_vec();
+        key.extend_from_slice(&victim.device().device_id());
+        key.extend_from_slice(&1u64.to_be_bytes());
+        node.objects
+            .put(objkind::POST, &key, 1, bytes, expires, setup_now)
+            .unwrap();
+        // 被害者アカウントへの有効な通報があっても、未検証投稿には紐づけない。
+        put_flag(
+            &mut node,
+            &reporter,
+            &reporter.account_id(),
+            ModTargetKind::Account,
+            victim.account_id(),
+            MOD_CATEGORY_SPAM,
+            "spam",
+            setup_now + 10,
+            setup_now,
+            expires,
+        );
+        // 投稿を通報対象にする(未検証でも通報対象の post_id と一致すれば表示される)。
+        put_flag(
+            &mut node,
+            &reporter,
+            &reporter.account_id(),
+            ModTargetKind::Post,
+            [0x44; 32],
+            MOD_CATEGORY_SPAM,
+            "spam",
+            setup_now + 11,
+            setup_now,
+            expires,
+        );
+        let node = Arc::new(Mutex::new(node));
+        let data = posts_payload_at(&node, "", 100, true, now);
+        let posts = data["posts"].as_array().unwrap();
+        assert_eq!(posts.len(), 1);
+        assert_eq!(posts[0]["verified"], false);
+        assert_eq!(posts[0]["author"], "");
+        assert_eq!(posts[0]["authorName"], "");
+        assert_eq!(posts[0]["accountReportCount"], 0);
+        assert_eq!(posts[0]["postReportCount"], 1);
     }
 }

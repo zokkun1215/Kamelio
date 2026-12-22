@@ -1240,9 +1240,13 @@ pub(crate) fn dm_has_unread(d: &AppData, peer: &str) -> bool {
         return false;
     }
     let opened = opened_at(&d.dm_opened, peer);
-    d.messages
-        .iter()
-        .any(|m| m.peer_hex == peer && !m.from_me && m.at > opened)
+    let now_ts = now();
+    d.messages.iter().any(|m| {
+        m.peer_hex == peer
+            && !m.from_me
+            && m.at > opened
+            && !extras::is_dm_expired(d, peer, m.at, now_ts)
+    })
 }
 
 /// 会話一覧に出る DM のうち未読のある件数(list_conversations と同じ対象)。
@@ -1277,12 +1281,14 @@ pub(crate) fn unread_dm_count(d: &AppData) -> usize {
 /// メンバーの発言でも立たない。
 pub(crate) fn group_has_unread(d: &AppData, group_hex: &str, self_hex: &str) -> bool {
     let opened = opened_at(&d.group_opened, group_hex);
+    let now_ts = now();
     d.group_messages.iter().any(|m| {
         m.group_hex == group_hex
             && m.sender_hex != self_hex
             && m.at > opened
             && !d.blocked.contains(&m.sender_hex)
             && !d.muted_accounts.contains(&m.sender_hex)
+            && !extras::is_group_msg_expired(d, group_hex, m.at, now_ts)
     })
 }
 
@@ -2753,7 +2759,7 @@ pub fn app_data_from_cbor(bytes: &[u8]) -> AppData {
         .unwrap_or(31);
     extras::decode(&v, &mut out);
     if let Some(Value::Array(items)) = v.get("messages") {
-        for m in items {
+        for m in items.iter().take(MAX_MESSAGES) {
             let id = m.get("id").and_then(|x| x.as_text()).unwrap_or("");
             let peer = m.get("peer").and_then(|x| x.as_text()).unwrap_or("");
             let body = m.get("body").and_then(|x| x.as_text()).unwrap_or("");
@@ -4166,29 +4172,41 @@ pub fn set_nodes(nodes: Vec<String>, state: tauri::State<AppState>) -> Result<()
     reject_onion_nodes(&nodes)?;
     // メールボックス登録はクライアントの読み取りだけでできる。登録値はロック下で
     // 導き、ネットワーク処理はロックを手放してから行う(受信・送信を止めない)。
-    let route = NetRoute::capture(&state)?;
+    let (gen, route, regs) = {
+        let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
+        let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
+        let route = NetRoute::capture(&state)?;
+        // 利用者が明示的に設定したノードは、記録に関係なくすぐに試す。
+        with_app_data(&state, |d| {
+            for n in &nodes {
+                nodes::forgive(d, n);
+            }
+        })?;
+        let regs: Vec<MailboxRegistration> = with_client(&state, |c| {
+            nodes
+                .iter()
+                .map(|addr| mailbox_registration(c, addr))
+                .collect()
+        })?;
+        (gen, route, regs)
+    };
     let mut first_err: Option<String> = None;
-    // 利用者が明示的に設定したノードは、記録に関係なくすぐに試す。
-    with_app_data(&state, |d| {
-        for n in &nodes {
-            nodes::forgive(d, n);
-        }
-    })?;
-    let regs: Vec<MailboxRegistration> = with_client(&state, |c| {
-        nodes
-            .iter()
-            .map(|addr| mailbox_registration(c, addr))
-            .collect()
-    })?;
     for reg in &regs {
+        if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
+            return Err(social::ACCOUNT_SWITCHED.into());
+        }
         if let Err(e) = register_mailbox_at(&state, reg, route) {
             if first_err.is_none() {
                 first_err = Some(format!("{}: {e}", reg.addr));
             }
         }
     }
+    let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
+    if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
+        return Err(social::ACCOUNT_SWITCHED.into());
+    }
     with_app_data(&state, |d| d.nodes = nodes)?;
-    persist_vault(&state)?;
+    crate::persist_vault_locked(&state)?;
     match first_err {
         Some(e) => Err(format!("一部のノードに接続できません: {e}")),
         None => Ok(()),
@@ -4255,7 +4273,7 @@ pub fn publish_identity(
         &state,
         Some(ProfileInput {
             name: display_name,
-            bio,
+            bio: Some(bio),
             avatar: None,
         }),
         Some(&app),
@@ -4268,7 +4286,8 @@ pub fn publish_identity(
 /// (空文字ならアバターを外す)。
 pub(crate) struct ProfileInput {
     pub name: String,
-    pub bio: String,
+    /// None なら保存済み/ノード上の最新の自己紹介を引き継ぐ(復元時の表示名設定)。
+    pub bio: Option<String>,
     pub avatar: Option<String>,
 }
 
@@ -4368,7 +4387,11 @@ pub(crate) fn publish_identity_with(
         if p.name.trim().is_empty() {
             return Err("display name required".into());
         }
-        if p.name.chars().count() > MAX_PROFILE_CHARS || p.bio.chars().count() > MAX_PROFILE_CHARS {
+        if p.name.chars().count() > MAX_PROFILE_CHARS
+            || p.bio
+                .as_deref()
+                .is_some_and(|b| b.chars().count() > MAX_PROFILE_CHARS)
+        {
             return Err("profile too long".into());
         }
     }
@@ -4431,11 +4454,27 @@ pub(crate) fn publish_identity_with(
         let (display_name, bio, avatar) = {
             let d = state.app_data.lock().map_err(|_| "lock poisoned")?;
             match &profile {
-                Some(p) => (
-                    p.name.trim().to_owned(),
-                    p.bio.trim().to_owned(),
-                    p.avatar.clone().unwrap_or_else(|| d.profile_avatar.clone()),
-                ),
+                Some(p) => {
+                    let bio = match &p.bio {
+                        Some(b) => b.trim().to_owned(),
+                        None => {
+                            // 表示名だけを設定する経路(復元時)では、既存の自己紹介を
+                            // 空で上書きせず、ノード上のより新しい版か手元の値を残す。
+                            let newer = seen_profile.as_ref().filter(|sp| {
+                                sp.version > local_profile_version
+                                    && !sp.display_name.trim().is_empty()
+                            });
+                            newer
+                                .map(|sp| sp.bio.clone())
+                                .unwrap_or_else(|| d.profile_bio.clone())
+                        }
+                    };
+                    (
+                        p.name.trim().to_owned(),
+                        bio,
+                        p.avatar.clone().unwrap_or_else(|| d.profile_avatar.clone()),
+                    )
+                }
                 None => {
                     // 別の端末がより新しい版で編集していれば引き継ぐ。引き継がないと、
                     // 片方の端末での編集が、もう片方の端末の自動再公開(3 日ごと)で
@@ -4757,8 +4796,10 @@ fn republish_maybe(app: &tauri::AppHandle, state: &AppState) {
         // 一度も公開していない(表示名が無く、取り戻しの確認も済んだ)アカウントは対象外。
         let never_published = d.profile_name.is_empty() && d.profile_lookup_done;
         let id_due = !never_published
+            && !d.device_revoked
             && now.saturating_sub(d.last_identity_publish) >= IDENTITY_REFRESH_SECS;
-        let posts_due = now.saturating_sub(d.last_post_refresh) >= POST_REFRESH_SECS;
+        let posts_due =
+            !d.device_revoked && now.saturating_sub(d.last_post_refresh) >= POST_REFRESH_SECS;
         // フォロー・フォロワー一覧の変化などで保留になったプロフィール拡張の再公開。
         let ext_due = d.profile_ext_dirty
             && (d.publish_following || d.publish_followers)
@@ -4791,7 +4832,7 @@ fn republish_maybe(app: &tauri::AppHandle, state: &AppState) {
 fn run_republish(state: &AppState) {
     let now = now();
     // 世代とアプリデータは、差し替えと同じ persist_lock の下で一緒に読む。
-    let Ok((gen, (name_empty, lookup_done, last_id, last_posts))) = state
+    let Ok((gen, (name_empty, lookup_done, last_id, last_posts, revoked))) = state
         .persist_lock
         .lock()
         .map_err(|_| ())
@@ -4808,6 +4849,7 @@ fn run_republish(state: &AppState) {
                             d.profile_lookup_done,
                             d.last_identity_publish,
                             d.last_post_refresh,
+                            d.device_revoked,
                         ),
                     )
                 })
@@ -4872,7 +4914,8 @@ fn run_republish(state: &AppState) {
             let _ = extras::publish_profile_ext_core(state);
         }
     }
-    if now.saturating_sub(last_posts) >= POST_REFRESH_SECS
+    if !revoked
+        && now.saturating_sub(last_posts) >= POST_REFRESH_SECS
         && matches!(refresh_own_posts(state), Ok(true))
     {
         if let Ok(_persist) = state.persist_lock.lock() {
@@ -4889,7 +4932,8 @@ fn run_republish(state: &AppState) {
         .lock()
         .map(|d| d.last_attachment_refresh)
         .unwrap_or(0);
-    if now.saturating_sub(last_media) >= POST_REFRESH_SECS
+    if !revoked
+        && now.saturating_sub(last_media) >= POST_REFRESH_SECS
         && media::refresh_own_media(state, gen).is_ok()
     {
         if let Ok(_persist) = state.persist_lock.lock() {
@@ -4987,24 +5031,27 @@ fn refresh_own_posts_impl(
     // 世代と接続先は、アカウント差し替えと同じ persist_lock の下で一緒に読む
     // (別アカウントのノードへ投稿を置かないように)。
     let own = own_node_addrs(state);
-    let (gen, nodes, cursor, deleted, route) = {
+    let (gen, nodes, cursor, deleted, route, revoked) = {
         let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
         let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
-        let (nodes, cursor, deleted, route) =
-            state
-                .app_data
-                .lock()
-                .map_err(|_| "lock poisoned")
-                .map(|d| {
-                    (
-                        effective_nodes(&d, &own),
-                        d.post_refresh_cursor,
-                        extras::own_deleted_keys(&d),
-                        NetRoute::from_data(&d),
-                    )
-                })?;
-        (gen, nodes, cursor, deleted, route)
+        let (nodes, cursor, deleted, route, revoked) = state
+            .app_data
+            .lock()
+            .map_err(|_| "lock poisoned")
+            .map(|d| {
+                (
+                    effective_nodes(&d, &own),
+                    d.post_refresh_cursor,
+                    extras::own_deleted_keys(&d),
+                    NetRoute::from_data(&d),
+                    d.device_revoked,
+                )
+            })?;
+        (gen, nodes, cursor, deleted, route, revoked)
     };
+    if revoked {
+        return Err("device revoked".into());
+    }
     if nodes.is_empty() {
         return Err("no nodes configured".into());
     }
@@ -5691,10 +5738,14 @@ pub fn list_groups(state: tauri::State<AppState>) -> Vec<GroupInfo> {
         })
         .map(|(g, accts, is_creator)| {
             let id = hex_encode(&g);
+            let now_ts = now();
             let last = d
                 .group_messages
                 .iter()
-                .filter(|m| m.group_hex == id)
+                .filter(|m| {
+                    m.group_hex == id
+                        && !extras::is_group_msg_expired(&d, &id, m.at, now_ts)
+                })
                 .max_by_key(|m| m.at);
             GroupInfo {
                 members: accts.len(),
@@ -8420,6 +8471,9 @@ fn refresh_bundle_if_consumed(state: &AppState) -> Result<(), String> {
     let mut published = 0usize;
     for addr in &nodes {
         if let Ok(mut conn) = connect_node(state, addr, route) {
+            if published == 0 && ensure_generation_current(state, gen).is_err() {
+                break;
+            }
             if conn
                 .put_object(
                     kamelio_net::protocol::objkind::BUNDLE,
@@ -9154,6 +9208,8 @@ pub(crate) struct NodeConns<'a> {
 
 /// fetch_objects_verified の検証述語(キー・本文 → 検証に通ったら値)。
 type VerifyFn<'a, T> = &'a dyn Fn(&[u8], &[u8]) -> Option<T>;
+/// fetch_objects_verified_best で候補同士を比べる述語(新しい方が真)。
+type BetterFn<'a, T> = &'a dyn Fn(&T, &T) -> bool;
 
 impl<'a> NodeConns<'a> {
     fn new(state: &'a AppState, addrs: &'a [String], route: NetRoute) -> Self {
@@ -9328,6 +9384,29 @@ impl<'a> NodeConns<'a> {
         keys: &[Vec<u8>],
         verify: VerifyFn<'_, T>,
     ) -> (std::collections::HashMap<Vec<u8>, T>, bool) {
+        self.fetch_objects_verified_inner(kind, keys, verify, None)
+    }
+
+    /// 全ノードを当たり、同じキーで複数の検証済み候補があれば `better` が真を返す方
+    /// (より新しい版など)を採用する。端末リストのようにノード間で版がずれるもの用。
+    fn fetch_objects_verified_best<T, F: Fn(&T, &T) -> bool>(
+        &mut self,
+        kind: u64,
+        keys: &[Vec<u8>],
+        verify: VerifyFn<'_, T>,
+        better: F,
+    ) -> (std::collections::HashMap<Vec<u8>, T>, bool) {
+        self.fetch_objects_verified_inner(kind, keys, verify, Some(&better))
+    }
+
+    fn fetch_objects_verified_inner<T>(
+        &mut self,
+        kind: u64,
+        keys: &[Vec<u8>],
+        verify: VerifyFn<'_, T>,
+        better: Option<BetterFn<'_, T>>,
+    ) -> (std::collections::HashMap<Vec<u8>, T>, bool) {
+        let best_mode = better.is_some();
         // 重複を除きつつ順序を保つ(キーが数千件になりうるので集合で調べる)。
         let mut want: Vec<Vec<u8>> = Vec::with_capacity(keys.len());
         let mut seen: std::collections::HashSet<&[u8]> =
@@ -9353,7 +9432,7 @@ impl<'a> NodeConns<'a> {
         for i in 0..self.addrs.len() {
             let missing: Vec<Vec<u8>> = want
                 .iter()
-                .filter(|k| !out.contains_key(*k))
+                .filter(|k| best_mode || !out.contains_key(*k))
                 .cloned()
                 .collect();
             if missing.is_empty() {
@@ -9362,8 +9441,9 @@ impl<'a> NodeConns<'a> {
             if !self.legacy[i] {
                 let mut conn_failed = false;
                 'chunks: for chunk in missing.chunks(kamelio_net::protocol::MAX_BATCH_KEYS) {
-                    // このノードで「確かめたうえで無かった」と分かったキー(聞き直さない)。
-                    let mut absent_here: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
+                    // このノードで処理済みと分かったキー(検証に通った・確かめたうえで無い)。
+                    let mut handled_here: std::collections::HashSet<Vec<u8>> =
+                        std::collections::HashSet::new();
                     // 応答のバイト予算で切られた分は、進展がある限り同じノードに聞き直す。
                     // 1 応答に収まるのは大きいオブジェクトで数件だけ(200 KiB の断片なら
                     // 6〜7 個)なので、1 回きりでは単一ノード環境で永久に取れないキーが出る。
@@ -9372,7 +9452,9 @@ impl<'a> NodeConns<'a> {
                     for _round in 0..32 {
                         let keys_chunk: Vec<Vec<u8>> = chunk
                             .iter()
-                            .filter(|k| !out.contains_key(*k) && !absent_here.contains(*k))
+                            .filter(|k| {
+                                !handled_here.contains(*k) && (best_mode || !out.contains_key(*k))
+                            })
                             .cloned()
                             .collect();
                         if keys_chunk.is_empty() {
@@ -9389,17 +9471,26 @@ impl<'a> NodeConns<'a> {
                                 // 応答に載ったキーの、要求内での最後の位置。
                                 let mut last_pos: Option<usize> = None;
                                 let before = out.len();
-                                let absent_before = absent_here.len();
+                                let handled_before = handled_here.len();
                                 for (key, _ver, object) in items {
                                     if let Some(pos) = keys_chunk.iter().position(|k| k == &key) {
                                         last_pos = Some(last_pos.map_or(pos, |p: usize| p.max(pos)));
                                     }
-                                    if out.contains_key(&key) || !want_set.contains(key.as_slice()) {
+                                    if !want_set.contains(key.as_slice())
+                                        || (!best_mode && out.contains_key(&key))
+                                    {
                                         continue;
                                     }
                                     if let Some(v) = verify(&key, &object) {
                                         inconclusive.remove(&key);
-                                        out.insert(key, v);
+                                        let replace = match out.get(&key) {
+                                            None => true,
+                                            Some(old) => better.is_some_and(|b| b(&v, old)),
+                                        };
+                                        if replace {
+                                            out.insert(key.clone(), v);
+                                        }
+                                        handled_here.insert(key);
                                     }
                                 }
                                 // 最後に返ったキーより後ろで欠けているものは、バジェットで
@@ -9407,21 +9498,21 @@ impl<'a> NodeConns<'a> {
                                 // それ以前(・応答が空なら全部)は確かめたうえで無かったものなので、
                                 // 前のノードで残っていた未確定の印もここで外す。
                                 for (pos, k) in keys_chunk.iter().enumerate() {
-                                    if out.contains_key(k) {
+                                    if handled_here.contains(k) {
                                         continue;
                                     }
                                     if last_pos.is_some_and(|lp| pos > lp) {
                                         inconclusive.insert(k.clone());
                                     } else {
                                         inconclusive.remove(k);
-                                        absent_here.insert(k.clone());
+                                        handled_here.insert(k.clone());
                                     }
                                 }
                                 // 進展の判定: 取得できたキーが増えたか、「無い」と確定して
                                 // 聞き直し対象が減ったか。検証落ちだけの応答でも後者は進展で、
                                 // 止まると後ろのキーを確かめる次のラウンドに進めない
                                 // (単一ノード環境で取りこぼす)。
-                                if out.len() == before && absent_here.len() == absent_before {
+                                if out.len() == before && handled_here.len() == handled_before {
                                     break;
                                 }
                             }
@@ -9452,7 +9543,7 @@ impl<'a> NodeConns<'a> {
             }
             // 1 件ずつの取得(バッチ非対応ノード用)。
             for key in &missing {
-                if out.contains_key(key) {
+                if !best_mode && out.contains_key(key) {
                     continue;
                 }
                 let Some(c) = self.get(i) else { break };
@@ -9462,7 +9553,13 @@ impl<'a> NodeConns<'a> {
                         answered = true;
                         if let Some(v) = verify(key, &bytes) {
                             inconclusive.remove(key);
-                            out.insert(key.clone(), v);
+                            let replace = match out.get(key) {
+                                None => true,
+                                Some(old) => better.is_some_and(|b| b(&v, old)),
+                            };
+                            if replace {
+                                out.insert(key.clone(), v);
+                            }
                         }
                     }
                     Ok(None) => {

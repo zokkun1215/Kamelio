@@ -20,6 +20,10 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          # workflow_dispatch で入力タグを指定したときは、そのタグのソースをビルドする
+          # (デフォルトブランチの HEAD を指定版としてビルド・添付しないため)。
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag != '' && inputs.tag || github.ref }}
 
       - name: Install minisign
         run: |

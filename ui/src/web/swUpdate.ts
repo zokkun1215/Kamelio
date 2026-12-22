@@ -78,8 +78,8 @@ export function markAutoReloadNow(now: number): boolean {
 }
 
 function markAvailable() {
-  if (updateAvailable) return;
   updateAvailable = true;
+  // 2 回目以降の更新でもリスナーへ通知する(閉じた更新バナーを出し直すため)。
   for (const fn of listeners) {
     try {
       fn();
@@ -91,8 +91,10 @@ function markAvailable() {
 
 function watchWorker(w: ServiceWorker, isUpdate: boolean) {
   if (!isUpdate) return;
+  let notified = false;
   w.addEventListener("statechange", () => {
-    if (w.state === "installed" || w.state === "activated") {
+    if (!notified && (w.state === "installed" || w.state === "activated")) {
+      notified = true;
       markAvailable();
     }
   });

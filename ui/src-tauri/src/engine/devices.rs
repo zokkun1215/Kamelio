@@ -70,14 +70,22 @@ pub(crate) fn merge_devices(
             return Err(());
         }
     }
+    // 既知の最新版(公開済みの版、または取り込んでまだ公開できていない版)。
+    // これより古いリスト(ノード間の遅れ・巻き戻し)の端末を混ぜると、新しい版で
+    // 解除した端末が復活したり、逆に新しい端末が落ちたりする。
+    let known_version = d
+        .own_dl_published
+        .max(d.device_list_version.saturating_sub(1));
     let own_hex = hex_encode(own_id);
     let revoked = |h: &str| d.revoked_devices.iter().any(|r| r == h);
     let mut out: Vec<DeviceListEntry> = Vec::new();
     if let Some(l) = fetched {
-        for e in &l.devices {
-            let h = hex_encode(&e.device_id);
-            if h != own_hex && !revoked(&h) && !out.iter().any(|x| x.device_id == e.device_id) {
-                out.push(e.clone());
+        if l.version > known_version {
+            for e in &l.devices {
+                let h = hex_encode(&e.device_id);
+                if h != own_hex && !revoked(&h) && !out.iter().any(|x| x.device_id == e.device_id) {
+                    out.push(e.clone());
+                }
             }
         }
     }
@@ -92,7 +100,7 @@ pub(crate) fn merge_devices(
         // その端末が解除したものとして戻さない。ただし、そのリストより後にリンクした
         // 端末(まだ公開に載せられていないもの)は残す。
         if let Some(l) = fetched {
-            if l.version > d.own_dl_published && o.added <= l.created_at {
+            if l.version > known_version && o.added <= l.created_at {
                 continue;
             }
         }
@@ -1751,6 +1759,25 @@ mod tests {
         assert!(merge_devices(&mut d, &me.device_id, Some(&l7))
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn stale_fetched_list_does_not_resurrect_removed_devices() {
+        let me = entry(1);
+        let removed = entry(2);
+        let fresh = entry(3);
+        let mut d = AppData::new();
+        d.own_dl_published = 6;
+        d.own_devices = vec![own_of(&fresh, 500)];
+        // 別端末が v6 で外した端末を含む古い v3 がノードから返っても復活させない。
+        let stale = list(3, 100, vec![me.clone(), removed.clone()]);
+        let out = merge_devices(&mut d, &me.device_id, Some(&stale)).unwrap();
+        assert!(out.iter().all(|e| e.device_id != removed.device_id));
+        assert!(out.iter().any(|e| e.device_id == fresh.device_id));
+        assert!(d
+            .own_devices
+            .iter()
+            .all(|o| o.device_hex != hex_encode(&removed.device_id)));
     }
 
     #[test]

@@ -551,21 +551,17 @@ fn get_status(state: tauri::State<AppState>) -> Result<Status, String> {
 fn create_account(state: tauri::State<AppState>) -> Result<Zeroizing<String>, String> {
     ensure_single_instance(&state)?;
     // 複数アカウント対応: 既存 Vault があっても作成できる(別ファイルに書く)。
-    // 二重に作成途中にならないよう pending だけは拒否する。
-    if state
-        .pending
-        .lock()
-        .map_err(|_| "lock poisoned")?
-        .is_some()
-    {
+    // 二重に作成途中にならないよう pending の確認から格納まで同じロックで直列化する。
+    let mut pending = state.pending.lock().map_err(|_| "lock poisoned")?;
+    if pending.is_some() {
         return Err("creation in progress".into());
     }
     let new = Account::create(now()).map_err(|_| "account creation failed")?;
     // 表示用に UI へ渡す 1 回限りのコピー。直列化の後に破棄されるときゼロ化される。
-    // ホスト側の正本は NewAccount 内でゼロ化つきで保持される。IPC の直列化バッファと
+    // ホスト側の正本は NewAccount 内でゼロ化つつ保持される。IPC の直列化バッファと
     // WebView 側の文字列はゼロ化できない(表示のために避けられない露出として受容)。
     let phrase = Zeroizing::new(new.recovery_phrase.as_str().to_owned());
-    *state.pending.lock().map_err(|_| "lock poisoned")? = Some(new);
+    *pending = Some(new);
     Ok(phrase)
 }
 

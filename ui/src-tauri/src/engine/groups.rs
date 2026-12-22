@@ -334,6 +334,12 @@ fn leave_group_core_with(
     } else {
         Vec::new()
     };
+    // 作成者の解散は残る全メンバーへ名簿更新を届けて初めて成立する。誰の端末も
+    // 見つからないまま手元だけ破棄すると、他のメンバーに作成者が残ったグループが
+    // 取り残されるので、通信が戻ってからやり直せるよう中断する。
+    if notify_network && is_creator && !notify_targets.is_empty() && jobs.is_empty() {
+        return Err("メンバーの端末を発見できませんでした。通信が戻ってからやり直してください".into());
+    }
     {
         let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
         if notify_network {
@@ -343,29 +349,29 @@ fn leave_group_core_with(
         with_same_client(state, gen, |c| {
             if !jobs.is_empty() {
                 bind_job_session_vks(c, &jobs);
-                if is_creator {
-                    // 解散: 全員を名簿から外し、外れたことを伝える(名簿だけの配布)。
-                    for m in c.group_members(&gid) {
-                        if m.account != c.account().account_id() {
-                            let _ = c.group_remove_member(&gid, &m.account, &m.device);
-                        }
+            }
+            if is_creator {
+                // 解散: 全員を名簿から外し、外れたことを伝える(名簿だけの配布)。
+                for m in c.group_members(&gid) {
+                    if m.account != c.account().account_id() {
+                        let _ = c.group_remove_member(&gid, &m.account, &m.device);
                     }
-                    for job in &jobs {
-                        if let Ok(blob) = c.send_group_distribution(&job.peer, &gid, true, now) {
-                            prepared.push((job.dests.clone(), blob));
-                        }
+                }
+                for job in &jobs {
+                    if let Ok(blob) = c.send_group_distribution(&job.peer, &gid, true, now) {
+                        prepared.push((job.dests.clone(), blob));
                     }
-                } else {
-                    // 退出の通知(作成者だけへ送る)。
-                    let meta = social::AppMeta {
-                        group_leave: Some(ghex.clone()),
-                        ..Default::default()
-                    }
-                    .encode();
-                    for job in &jobs {
-                        if let Ok(blob) = c.send_text_with_app(&job.peer, "", meta.clone(), now) {
-                            prepared.push((job.dests.clone(), blob));
-                        }
+                }
+            } else if !jobs.is_empty() {
+                // 退出の通知(作成者だけへ送る)。
+                let meta = social::AppMeta {
+                    group_leave: Some(ghex.clone()),
+                    ..Default::default()
+                }
+                .encode();
+                for job in &jobs {
+                    if let Ok(blob) = c.send_text_with_app(&job.peer, "", meta.clone(), now) {
+                        prepared.push((job.dests.clone(), blob));
                     }
                 }
             }

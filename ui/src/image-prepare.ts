@@ -457,6 +457,11 @@ async function validatePassThroughVisible(file: File): Promise<void> {
 export async function prepareImage(file: File, maxDim = 2048): Promise<string> {
   if (file.size <= 0) throw new Error(DECODE_ERROR);
   const meta = await readMetadata(file);
+  // 巨大な論理画面の GIF は縮小 transcode でもフル解像度デコードでメモリを使うため、
+  // 添付だけでなくアバター・ヘッダー経路でも受け付けない。
+  if (meta?.format === "gif" && (meta.width > MAX_GIF_DIM || meta.height > MAX_GIF_DIM)) {
+    throw new Error(GIF_OVERSIZE_ERROR);
+  }
   const passTypes = ["image/png", "image/gif", "image/webp"];
   if (
     meta &&

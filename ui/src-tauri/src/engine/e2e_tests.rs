@@ -70,7 +70,7 @@ fn create_account(d: &Dev, node: &str, name: &str) -> String {
         &d.state,
         Some(ProfileInput {
             name: name.into(),
-            bio: format!("{name} の自己紹介"),
+            bio: Some(format!("{name} の自己紹介")),
             avatar: None,
         }),
     )
@@ -213,7 +213,7 @@ fn e2e_profile_edit_survives_other_devices_republish() {
         &a.state,
         Some(ProfileInput {
             name: "Alice 2".into(),
-            bio: "新しい自己紹介".into(),
+            bio: Some("新しい自己紹介".into()),
             avatar: None,
         }),
     )

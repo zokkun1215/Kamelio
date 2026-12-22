@@ -1394,7 +1394,7 @@ impl SignedPayload for ProfileExt {
                 }
             }
         };
-        Ok(ProfileExt {
+        let out = ProfileExt {
             account,
             version: v.get_uint("version").ok_or_else(err)?,
             created_at: v.get_uint("created_at").ok_or_else(err)?,
@@ -1403,7 +1403,21 @@ impl SignedPayload for ProfileExt {
             following: decode_account_id_list(v, "following")?,
             followers: decode_account_id_list(v, "followers")?,
             operator_nodes,
-        })
+        };
+        // 署名検証はデコード結果を正規化再エンコードした本体で行うため、ここで
+        // 入力本体が正規形(または 0.2.11 以前の operator_node 単一形式)と完全に
+        // 一致することを確かめる。未知キーの追加や省略を許すと、署名済みオブジェクトの
+        // バイト列を改変したものが検証を通ってしまう(恣意的な同版 put で本物を弾ける)。
+        let canonical = out.encode_body_variant(true).map_err(|_| err())?;
+        let legacy = out.operator_nodes.len() == 1
+            && out
+                .encode_body_variant(false)
+                .map(|b| &b == v)
+                .unwrap_or(false);
+        if v != &canonical && !legacy {
+            return Err(CoreError::MalformedObject("profile ext non-canonical"));
+        }
+        Ok(out)
     }
 
     fn version(&self) -> u64 {
@@ -2285,6 +2299,42 @@ mod tests {
             ),
         ]);
         assert!(<ProfileExt as SignedPayload>::decode_body(&too_many_decode).is_err());
+    }
+
+    #[test]
+    fn profile_ext_rejects_unknown_field_malleability() {
+        let root = HybridSigningKey::generate();
+        let ext = ProfileExt {
+            account: [1u8; 32],
+            version: 5,
+            created_at: 100,
+            header_ref: String::new(),
+            pinned: String::new(),
+            following: None,
+            followers: None,
+            operator_nodes: vec!["168.138.222.165:9393".to_string()],
+        };
+        let obj = SignedObject::sign(ext, &root).unwrap();
+        let body = <ProfileExt as SignedPayload>::encode_body(&obj.payload).unwrap();
+        let Value::Map(mut entries) = body else {
+            panic!("profile ext body is map");
+        };
+        entries.push(("extra".to_string(), Value::Uint(1)));
+        let bad_body = Value::map(entries);
+        let env = Value::map(vec![
+            ("v", Value::Uint(1)),
+            ("suite", Value::Uint(SUITE_V1_ID as u64)),
+            ("signer", Value::bytes(obj.signer.to_vec())),
+            ("sig", Value::bytes(obj.signature.to_bytes())),
+            ("body", bad_body),
+        ]);
+        let bad = kamelio_cbor::encode(&env).unwrap();
+        assert!(
+            SignedObject::<ProfileExt>::decode_envelope(&bad).is_err(),
+            "未知フィールドを足した本体は署名検証の正規化で通ってはいけない"
+        );
+        // 正規の署名済み本体は引き続き検証できる。
+        obj.verify(&root.verifying_key()).unwrap();
     }
 
     #[test]
