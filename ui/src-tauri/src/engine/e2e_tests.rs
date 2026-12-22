@@ -86,6 +86,16 @@ fn account_hex(d: &Dev) -> String {
     with_client(&d.state, |c| Ok(hex_encode(&c.account().account_id()))).unwrap()
 }
 
+/// テスト用の正しい端末鍵ペアから名簿エントリを作る(device_id は鍵由来)。
+fn synthetic_member(account: [u8; 32]) -> kamelio_client::MemberEntry {
+    let keys = kamelio_core::keys::DeviceKeys::generate(now());
+    kamelio_client::MemberEntry {
+        account,
+        device: keys.device_id(),
+        device_vk: keys.verifying_key().to_bytes(),
+    }
+}
+
 fn messages(d: &Dev) -> Vec<StoredMessage> {
     d.state.app_data.lock().unwrap().messages.clone()
 }
@@ -2858,11 +2868,7 @@ fn group_invite_at_capacity_leaves_roster_and_epoch_unchanged() {
             .next()
             .ok_or("missing creator".to_string())?;
         while c.group_members(&gid).len() < kamelio_client::MAX_GROUP_MEMBERS {
-            let mut e = base.clone();
-            let n = c.group_members(&gid).len() as u8;
-            e.device[14] = n;
-            e.device[15] = e.device[15].wrapping_add(n);
-            c.group_add_member(&gid, e)
+            c.group_add_member(&gid, synthetic_member(base.account))
                 .map_err(|_| "fill failed".to_string())?;
         }
         Ok(())
@@ -2905,13 +2911,8 @@ fn pending_seed_distribution_retries_when_roster_changes_during_discovery() {
         changed = true;
         // persist_lock → client の順で、発見済み名簿に 1 端末足す。
         with_client(&a.state, |c| {
-            let mut e = c
-                .group_members(&gid)
-                .into_iter()
-                .find(|m| m.account == hex_to_account(&b_hex).unwrap())
-                .ok_or("missing member".to_string())?;
-            e.device[15] = e.device[15].wrapping_add(0x71);
-            c.group_add_member(&gid, e)
+            let b_account = hex_to_account(&b_hex).unwrap();
+            c.group_add_member(&gid, synthetic_member(b_account))
                 .map_err(|_| "hook add failed".to_string())
         })
         .unwrap();
