@@ -1466,8 +1466,10 @@ fn remember_foreign_for_viewer(
     Ok(())
 }
 
-/// 「みんなの投稿」の取得結果(キャッシュ投入・通知・Vault 永続化)を、
+/// 「みんなの投稿」の最新ページ取得結果(キャッシュ投入・通知・Vault 永続化)を、
 /// 世代の再確認と同じ persist_lock critical section で確定する。
+/// 過去ページ(`before` あり)や検索結果では通知を作らない(古い投稿を見返しただけで
+/// 古い反応が新しい通知として出ないように)。`mark_public_sync` は最新ページのときだけ true。
 fn record_public_page_results(
     state: &AppState,
     scope: &ViewerScope,
@@ -1480,6 +1482,9 @@ fn record_public_page_results(
     }
     remember_foreign(state, posts);
     let added = with_app_data(state, |d| {
+        if !mark_public_sync {
+            return false;
+        }
         let before = d.notifications.len();
         let last = d.notifications.last().map(|n| n.id.clone());
         notify_from_posts(d, &scope.viewer_hex, posts);
@@ -6190,6 +6195,8 @@ fn recent_page_core(
     }
     // ネットワーク待ちの間に世代が変わっていたら結果を捨てる。書くときは世代確認・
     // キャッシュ投入・通知・Vault 永続化を同じ critical section で行う。
+    // 通知は最新ページ(`before` なし・検索でない)だけ。過去ページの閲覧で古い反応が
+    // 新しい通知として出ないようにする。
     record_public_page_results(state, &scope, &posts, before.is_none() && query.is_none())?;
     let d = state.app_data.lock().map_err(|_| "lock poisoned")?;
     let agg = aggregate(&d, self_hex);
@@ -7527,6 +7534,47 @@ mod tests {
         assert!(state.foreign_posts.lock().unwrap().is_empty());
         assert!(state.app_data.lock().unwrap().notifications.is_empty());
     }
+
+    #[test]
+    fn older_public_pages_do_not_create_notifications() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "kamelio-public-old-page-test-{}-{nanos}",
+            std::process::id()
+        ));
+        let state = AppState::new(dir.clone(), dir.join("kamelio-vault.bin"), None);
+        let viewer = "11".repeat(32);
+        let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
+        let scope = ViewerScope {
+            gen,
+            viewer_hex: viewer.clone(),
+            route: NetRoute::from_data(&AppData::new()),
+        };
+        let target = post_key_str(&viewer, &"dd".repeat(16), 1, &"ee".repeat(32));
+        let author = "22".repeat(32);
+        let old_reply = vec![post(
+            &"ab".repeat(32),
+            &author,
+            "古い返信",
+            10,
+            vec![format!("re:{target}")],
+        )];
+
+        // 過去ページ・検索結果相当(false)では通知を作らず、一時キャッシュだけに入れる。
+        // (最新ページ相当(true)で通知されることは e2e_public_timeline で確かめている)
+        record_public_page_results(&state, &scope, &old_reply, false).unwrap();
+        assert!(state.app_data.lock().unwrap().notifications.is_empty());
+        assert!(state
+            .foreign_posts
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p.body == "古い返信"));
+    }
+
     /// vt: と他の参照(ul:/dl:)を抱き合わせた投稿は投票ではない — 抱き合わせると
     /// 関わり判定や受付ゲートを潜って投票の受付枠を正当な票以外に消費させられる。
     #[test]
