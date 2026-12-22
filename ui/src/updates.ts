@@ -4,6 +4,7 @@ import { reportQuiet } from "./format";
 import { canAutoInstallBundle } from "./updateBundle";
 import { torBlocksUpdate } from "./updateGate";
 import { getTorEnabled, restartApp } from "./backend";
+import { onSessionReset } from "./store";
 
 export const UPDATE_PAGE_URL = "https://kamelio.top/updates/";
 export const UPDATE_MANIFEST_URL = `${UPDATE_PAGE_URL}latest.json`;
@@ -17,7 +18,7 @@ export type UpdatePhase =
   | "ready"
   | "installing";
 
-export type UpdateCheckResult = "update" | "latest" | "failed" | "unsupported";
+export type UpdateCheckResult = "update" | "latest" | "failed" | "unsupported" | "locked";
 
 interface UpdateMetadata {
   version: string;
@@ -136,9 +137,27 @@ function manifestUpdate(manifest: UpdateManifest): { version: string; notes: str
 
 let inflight: Promise<UpdateCheckResult> | null = null;
 let downloading = false;
+let sessionGeneration = 0;
 
-function finishCheck(result: UpdateCheckResult): UpdateCheckResult {
-  if (result !== "unsupported") {
+// ロック・アカウント切り替えでは Rust 側の保持中更新情報も破棄されるため、
+// 画面側の更新状態もセッションに合わせて破棄する(古い ready 表示を残さない)。
+onSessionReset(() => {
+  sessionGeneration += 1;
+  inflight = null;
+  downloading = false;
+  useUpdateStore.setState({ ...initialUpdateState });
+});
+
+function sessionChanged(gen: number): boolean {
+  return gen !== sessionGeneration;
+}
+
+function errorMessage(e: unknown): string {
+  return e instanceof Error ? e.message : String(e);
+}
+
+function finishCheck(result: UpdateCheckResult, gen: number): UpdateCheckResult {
+  if (!sessionChanged(gen) && result !== "unsupported" && result !== "locked") {
     useUpdateStore.setState({ lastResult: result, lastCheckedAt: Date.now() });
   }
   return result;
@@ -155,9 +174,10 @@ async function desktopTorEnabled(): Promise<boolean> {
   });
 }
 
-function skipUpdateForTor(): UpdateCheckResult {
+function skipUpdateForTor(gen = sessionGeneration): UpdateCheckResult {
   // 最後に確認できた時刻は進めない(Tor をオフにして戻ったとき、次に画面が
   // 表示された機会にすぐ確認できるようにする)。
+  if (sessionChanged(gen)) return "locked";
   useUpdateStore.setState((s) => ({
     lastResult: "unsupported",
     phase: s.phase === "checking" ? "idle" : s.phase,
@@ -165,26 +185,41 @@ function skipUpdateForTor(): UpdateCheckResult {
   return "unsupported";
 }
 
-async function startDesktopDownload(): Promise<void> {
-  if (downloading) return;
+function skipUpdateForLocked(gen = sessionGeneration): UpdateCheckResult {
+  // ロック中は最後に確認できた時刻も結果も進めない(解除後にすぐ再確認する)。
+  if (sessionChanged(gen)) return "locked";
+  useUpdateStore.setState((s) => ({
+    phase: s.phase === "checking" ? "idle" : s.phase,
+  }));
+  return "locked";
+}
+
+async function startDesktopDownload(expectedGen = sessionGeneration): Promise<void> {
+  if (downloading || sessionChanged(expectedGen)) return;
+  const gen = expectedGen;
   downloading = true;
   try {
     if (await desktopTorEnabled()) {
       // Tor 接続中は自動ダウンロード(https://kamelio.top への直接通信)を行わない。
-      useUpdateStore.setState({
-        phase: "available",
-        downloaded: 0,
-        total: null,
-        error: "tor blocked",
-      });
+      if (!sessionChanged(gen)) {
+        useUpdateStore.setState({
+          phase: "available",
+          downloaded: 0,
+          total: null,
+          error: "tor blocked",
+        });
+      }
       return;
     }
+    if (sessionChanged(gen)) return;
     useUpdateStore.setState({ phase: "downloading", downloaded: 0, total: null, error: "" });
     let unlisten: (() => void) | null = null;
     try {
       // Rust 側が Tor/ロック/対応形式を再確認してからダウンロードする。
-      // 進捗は専用イベントで受け取る。
+      // 進捗は専用イベントで受け取る。完了(ready)は invoke の成功後にだけ
+      // 反映する(Rust は Finished を出した後で署名検証と bytes 保存を行う)。
       unlisten = await listenEngineEvent<UpdateProgressEvent>("update-download-progress", (event) => {
+        if (sessionChanged(gen)) return;
         if (event.event === "Started") {
           useUpdateStore.setState({
             total: typeof event.data?.contentLength === "number" ? event.data.contentLength : null,
@@ -192,15 +227,16 @@ async function startDesktopDownload(): Promise<void> {
         } else if (event.event === "Progress") {
           const chunk = typeof event.data?.chunkLength === "number" ? event.data.chunkLength : 0;
           useUpdateStore.setState((s) => ({ downloaded: s.downloaded + chunk }));
-        } else {
-          useUpdateStore.setState({ phase: "ready" });
         }
       });
+      if (sessionChanged(gen)) return;
       await invoke("updater_download");
+      if (sessionChanged(gen)) return;
       useUpdateStore.setState({ phase: "ready" });
     } catch (e) {
+      if (sessionChanged(gen)) return;
       reportQuiet("update download", e, "debug");
-      const message = e instanceof Error ? e.message : String(e);
+      const message = errorMessage(e);
       useUpdateStore.setState({
         phase: "available",
         error: message.includes("tor blocked") ? "tor blocked" : "download failed",
@@ -209,23 +245,27 @@ async function startDesktopDownload(): Promise<void> {
       unlisten?.();
     }
   } finally {
-    downloading = false;
+    if (!sessionChanged(gen)) downloading = false;
   }
 }
 
-async function checkManifestFallback(includeAndroidUrl: boolean): Promise<UpdateCheckResult> {
-  if (runtime() === "desktop" && (await desktopTorEnabled())) return skipUpdateForTor();
+async function checkManifestFallback(includeAndroidUrl: boolean, gen: number): Promise<UpdateCheckResult> {
+  if (runtime() === "desktop" && (await desktopTorEnabled())) return skipUpdateForTor(gen);
+  if (sessionChanged(gen)) return "locked";
   const [{ getVersion }, response] = await Promise.all([
     import("@tauri-apps/api/app"),
     fetch(UPDATE_MANIFEST_URL, { cache: "no-store", signal: AbortSignal.timeout(15000) }),
   ]);
+  if (sessionChanged(gen)) return "locked";
   if (!response.ok) throw new Error(`HTTP ${response.status}`);
   const manifest = (await response.json()) as UpdateManifest;
   const remote = manifestUpdate(manifest);
   if (!remote) throw new Error("invalid update manifest");
   const current = await getVersion();
-  // 取得中に Tor 接続へ切り替わっていたら、結果を画面に出さない。
-  if (runtime() === "desktop" && (await desktopTorEnabled())) return skipUpdateForTor();
+  if (sessionChanged(gen)) return "locked";
+  // 取得中に Tor 接続やロック・アカウント切り替えが起きていたら、結果を画面に出さない。
+  if (runtime() === "desktop" && (await desktopTorEnabled())) return skipUpdateForTor(gen);
+  if (sessionChanged(gen)) return "locked";
   if (compareSemver(remote.version, current) <= 0) {
     useUpdateStore.setState({ ...initialUpdateState, lastResult: "latest", lastCheckedAt: Date.now() });
     return "latest";
@@ -252,23 +292,25 @@ async function canAutoInstallDesktop(): Promise<boolean> {
   }
 }
 
-async function checkDesktop(): Promise<UpdateCheckResult> {
+async function checkDesktop(gen: number): Promise<UpdateCheckResult> {
   // Flatpak など専用の updater エントリが無い形式では、プラグインが
   // latest.json の linux-x86_64(AppImage)を拾って失敗するため、自動更新が
   // 対応する形式のときだけプラグインを使う。
   if (!(await canAutoInstallDesktop())) {
-    return checkManifestFallback(false);
+    if (sessionChanged(gen)) return "locked";
+    return checkManifestFallback(false, gen);
   }
-  if (await desktopTorEnabled()) return skipUpdateForTor();
+  if (await desktopTorEnabled()) return skipUpdateForTor(gen);
+  if (sessionChanged(gen)) return "locked";
   try {
     // plugin:updater の JS 権限は与えず、Rust 側のコマンド経由でだけ確認する。
     // Rust 側でもロック・Tor・対応形式を確認し、拒否時はエラーを返す。
     const meta = await invoke<UpdateMetadata | null>("updater_check");
+    if (sessionChanged(gen)) return "locked";
     if (meta && meta.version) {
       // 確認中に Tor 接続へ切り替わっていたら、ダウンロードを始めない。
-      if (await desktopTorEnabled()) {
-        return skipUpdateForTor();
-      }
+      if (await desktopTorEnabled()) return skipUpdateForTor(gen);
+      if (sessionChanged(gen)) return "locked";
       useUpdateStore.setState({
         ...initialUpdateState,
         phase: "available",
@@ -278,27 +320,35 @@ async function checkDesktop(): Promise<UpdateCheckResult> {
         update: meta,
         manualOnly: false,
       });
-      void startDesktopDownload();
+      void startDesktopDownload(gen);
       return "update";
     }
   } catch (e) {
+    const message = errorMessage(e);
+    if (sessionChanged(gen)) return "locked";
+    // Rust 側のロック拒否はマニフェストへフォールバックせず、そのまま中断する。
+    if (message === "locked") return skipUpdateForLocked(gen);
+    if (message.includes("tor blocked")) return skipUpdateForTor(gen);
     // 自動更新非対応のインストール形式・macOS 未署名などはマニフェスト確認へフォールバック。
     reportQuiet("desktop updater check fallback", e, "debug");
   }
-  return checkManifestFallback(false);
+  if (sessionChanged(gen)) return "locked";
+  return checkManifestFallback(false, gen);
 }
 
-async function checkAndroid(): Promise<UpdateCheckResult> {
-  return checkManifestFallback(true);
+async function checkAndroid(gen: number): Promise<UpdateCheckResult> {
+  return checkManifestFallback(true, gen);
 }
 
 export async function checkForUpdates(): Promise<UpdateCheckResult> {
   const rt = runtime();
   if (rt !== "desktop" && rt !== "android") return "unsupported";
+  const gen = sessionGeneration;
   // Tor 接続中は更新確認(https://kamelio.top)を直接叩くと IP が漏れるため行わない。
   // 読み取りに失敗したときも Tor 有効として扱い、直接通信しない(フェイルクローズ)。
   // 解除後または直接接続へ切り替えた後に再開する。Android/Web には Tor 接続がない。
-  if (rt === "desktop" && (await desktopTorEnabled())) return skipUpdateForTor();
+  if (rt === "desktop" && (await desktopTorEnabled())) return skipUpdateForTor(gen);
+  if (sessionChanged(gen)) return "locked";
   const state = useUpdateStore.getState();
   if (state.phase === "downloading" || state.phase === "ready" || state.phase === "installing") {
     return "update";
@@ -307,14 +357,15 @@ export async function checkForUpdates(): Promise<UpdateCheckResult> {
   useUpdateStore.setState({ phase: "checking", error: "" });
   inflight = (async () => {
     try {
-      const result = rt === "desktop" ? await checkDesktop() : await checkAndroid();
-      return finishCheck(result);
+      const result = rt === "desktop" ? await checkDesktop(gen) : await checkAndroid(gen);
+      return finishCheck(result, gen);
     } catch (e) {
+      if (sessionChanged(gen)) return "locked";
       reportQuiet("update check", e, "debug");
       useUpdateStore.setState({ phase: "idle", error: "check failed" });
-      return finishCheck("failed");
+      return finishCheck("failed", gen);
     } finally {
-      inflight = null;
+      if (!sessionChanged(gen)) inflight = null;
     }
   })();
   return inflight;
@@ -327,9 +378,11 @@ export async function retryUpdateDownload(): Promise<void> {
 export async function installDownloadedUpdate(): Promise<void> {
   const { update, phase } = useUpdateStore.getState();
   if (!update || phase !== "ready") return;
+  const gen = sessionGeneration;
   useUpdateStore.setState({ phase: "installing", error: "" });
   try {
     await invoke("updater_install");
+    if (sessionChanged(gen)) return;
     // Windows はインストーラー起動後にプロセスが終了する。Linux の
     // AppImage / .deb / .rpm はインストール後にアプリを再起動しないと
     // 新しいバイナリが反映されないため、ここで再起動する。
@@ -338,12 +391,14 @@ export async function installDownloadedUpdate(): Promise<void> {
         await restartApp();
       } catch (e) {
         reportQuiet("restart after update install", e, "debug");
-        useUpdateStore.setState({ phase: "ready" });
+        if (!sessionChanged(gen)) useUpdateStore.setState({ phase: "ready" });
       }
     }
   } catch (e) {
     reportQuiet("update install", e);
-    useUpdateStore.setState({ phase: "ready", error: "install failed" });
+    if (!sessionChanged(gen)) {
+      useUpdateStore.setState({ phase: "ready", error: "install failed" });
+    }
     throw e;
   }
 }

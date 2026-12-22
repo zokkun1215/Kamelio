@@ -43,6 +43,14 @@ export function SpacesScreen() {
   const [publicSpaces, setPublicSpaces] = React.useState<PublicSpaceInfo[] | null>(null);
   const [publicError, setPublicError] = React.useState("");
   const [joiningRoom, setJoiningRoom] = React.useState<string | null>(null);
+  const mountedRef = React.useRef(true);
+
+  React.useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   React.useEffect(() => {
     if (!web) return;
@@ -104,10 +112,12 @@ export function SpacesScreen() {
     setJoiningRoom(space.id);
     try {
       const account = (await getAccountId()) || me?.account || "";
+      if (!mountedRef.current) return;
       if (!/^[0-9a-f]{64}$/.test(account)) {
         throw new Error("アカウント情報を読み込めませんでした。ログインし直してください");
       }
       const profile = await getMyProfile().catch(() => null);
+      if (!mountedRef.current) return;
       const name = (profile?.name || me?.name || "").trim() || `ゲスト ${shortAccount(account)}`;
       const avatar =
         profile?.avatar && profile.avatar.length <= 400 && profile.avatar.startsWith("km1|image/")
@@ -118,9 +128,11 @@ export function SpacesScreen() {
         name,
         ...(avatar ? { avatar } : {}),
       });
+      if (!mountedRef.current) return;
       const deadline = Math.max(Date.now() + 1500, req.expiresAt * 1000 + 3000);
       for (;;) {
         const st = await getSpaceJoinRequestStatus(space.id, req.requestId, req.token);
+        if (!mountedRef.current) return;
         if (st.status === "approved") {
           if (!st.inviteToken) throw new Error("招待リンクを取得できませんでした");
           navigate(`/spaces/${encodeURIComponent(space.id)}?invite=${encodeURIComponent(st.inviteToken)}`);
@@ -136,12 +148,17 @@ export function SpacesScreen() {
           throw new Error("参加リクエストの期限が切れました。もう一度お試しください");
         }
         await new Promise((resolve) => window.setTimeout(resolve, 1500));
+        if (!mountedRef.current) return;
       }
     } catch (e) {
       reportQuiet("space join request", e, "debug");
-      showToast(friendlyError(e, "参加リクエストを送れませんでした"));
+      if (mountedRef.current) {
+        showToast(friendlyError(e, "参加リクエストを送れませんでした"));
+      }
     } finally {
-      setJoiningRoom((cur) => (cur === space.id ? null : cur));
+      if (mountedRef.current) {
+        setJoiningRoom((cur) => (cur === space.id ? null : cur));
+      }
     }
   };
 
@@ -297,79 +314,83 @@ export function SpacesScreen() {
           )}
         </section>
 
-        <section>
-          <h2 style={{ fontSize: 16, margin: "0 0 8px" }}>公開スペース</h2>
-          {publicError && (
-            <div role="alert" style={{ ...noticeBox("var(--red)"), marginBottom: 8 }}>
-              {publicError}
-            </div>
-          )}
-          {publicSpaces === null ? (
-            <p style={{ color: "var(--text-secondary)", fontSize: 14, margin: 0 }}>
-              公開スペースを読み込んでいます…
-            </p>
-          ) : publicSpaces.length === 0 ? (
-            <p style={{ color: "var(--text-secondary)", fontSize: 14, margin: 0 }}>
-              公開中のスペースはありません。ホストがスペース内で「公開スペースとして掲載」をオンにすると、ここに表示されます。
-            </p>
-          ) : (
-            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-              {publicSpaces.map((space) => {
-                const mine = myHosted.some((r) => r.roomId === space.id);
-                const joining = joiningRoom === space.id;
-                return (
-                  <div
-                    key={space.id}
-                    className="card"
-                    style={{ padding: "12px 14px", display: "flex", alignItems: "center", gap: 12 }}
-                  >
+        {enabled && (
+          <section>
+            <h2 style={{ fontSize: 16, margin: "0 0 8px" }}>公開スペース</h2>
+            {publicError && (
+              <div role="alert" style={{ ...noticeBox("var(--red)"), marginBottom: 8 }}>
+                {publicError}
+              </div>
+            )}
+            {publicSpaces === null ? (
+              publicError ? null : (
+                <p style={{ color: "var(--text-secondary)", fontSize: 14, margin: 0 }}>
+                  公開スペースを読み込んでいます…
+                </p>
+              )
+            ) : publicSpaces.length === 0 ? (
+              <p style={{ color: "var(--text-secondary)", fontSize: 14, margin: 0 }}>
+                公開中のスペースはありません。ホストがスペース内で「公開スペースとして掲載」をオンにすると、ここに表示されます。
+              </p>
+            ) : (
+              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                {publicSpaces.map((space) => {
+                  const mine = myHosted.some((r) => r.roomId === space.id);
+                  const joining = joiningRoom === space.id;
+                  return (
                     <div
-                      aria-hidden
-                      style={{
-                        width: 40,
-                        height: 40,
-                        borderRadius: "var(--radius-pill)",
-                        background: "var(--blue-soft)",
-                        color: "var(--blue)",
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "center",
-                        flexShrink: 0,
-                      }}
+                      key={space.id}
+                      className="card"
+                      style={{ padding: "12px 14px", display: "flex", alignItems: "center", gap: 12 }}
                     >
-                      <Icon name="space" size={22} />
-                    </div>
-                    <div style={{ minWidth: 0, flex: 1 }}>
-                      <div className="truncate" style={{ fontWeight: 700 }}>
-                        {space.title}
-                      </div>
-                      <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
-                        ホスト: {space.hostName} ・ 話者 {space.speakerSeatsUsed}/{space.maxSpeakers} ・ リスナー{" "}
-                        {space.listenerSeatsUsed}/{space.maxListeners}
-                      </div>
-                    </div>
-                    {mine ? (
-                      <Button variant="secondary" size="sm" onClick={() => navigate(`/spaces/${space.id}`)}>
-                        管理・参加
-                      </Button>
-                    ) : (
-                      <Button
-                        size="sm"
-                        disabled={!enabled || !supported || (joiningRoom !== null && !joining)}
-                        onClick={() => void requestJoinPublic(space)}
+                      <div
+                        aria-hidden
+                        style={{
+                          width: 40,
+                          height: 40,
+                          borderRadius: "var(--radius-pill)",
+                          background: "var(--blue-soft)",
+                          color: "var(--blue)",
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "center",
+                          flexShrink: 0,
+                        }}
                       >
-                        {joining ? "承認待ち…" : "参加リクエスト"}
-                      </Button>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          )}
-          <p style={{ color: "var(--text-secondary)", fontSize: 12, lineHeight: 1.6, margin: "8px 0 0" }}>
-            公開スペースへの参加は、ホストが承認するとリスナーとして入室できます。音声とチャットは引き続き暗号化されます。
-          </p>
-        </section>
+                        <Icon name="space" size={22} />
+                      </div>
+                      <div style={{ minWidth: 0, flex: 1 }}>
+                        <div className="truncate" style={{ fontWeight: 700 }}>
+                          {space.title}
+                        </div>
+                        <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                          ホスト: {space.hostName} ・ 話者 {space.speakerSeatsUsed}/{space.maxSpeakers} ・ リスナー{" "}
+                          {space.listenerSeatsUsed}/{space.maxListeners}
+                        </div>
+                      </div>
+                      {mine ? (
+                        <Button variant="secondary" size="sm" onClick={() => navigate(`/spaces/${space.id}`)}>
+                          管理・参加
+                        </Button>
+                      ) : (
+                        <Button
+                          size="sm"
+                          disabled={!enabled || !supported || (joiningRoom !== null && !joining)}
+                          onClick={() => void requestJoinPublic(space)}
+                        >
+                          {joining ? "承認待ち…" : "参加リクエスト"}
+                        </Button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+            <p style={{ color: "var(--text-secondary)", fontSize: 12, lineHeight: 1.6, margin: "8px 0 0" }}>
+              公開スペースへの参加は、ホストが承認するとリスナーとして入室できます。音声とチャットは引き続き暗号化されます。
+            </p>
+          </section>
+        )}
 
         <section>
           <h2 style={{ fontSize: 16, margin: "0 0 8px" }}>このタブでホスト中のスペース</h2>
