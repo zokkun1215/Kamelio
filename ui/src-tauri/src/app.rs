@@ -243,6 +243,8 @@ fn clear_session_caches(state: &AppState) {
     }
     // ロック・アカウント切り替え・端末変更で Tor のバックグラウンド通信も止める。
     // 新しいアカウントで Tor が有効なら、アンロード後に改めて起動する。
+    #[cfg(not(any(kamelio_web, target_os = "android", target_os = "ios")))]
+    crate::updater::clear_pending();
     crate::platform::tor_stop();
     state
         .unlocked_at
@@ -410,6 +412,56 @@ fn ensure_single_instance(state: &AppState) -> Result<(), String> {
 struct Status {
     onboarded: bool,
     unlocked: bool,
+}
+
+/// 自動更新のメタデータ(JS へ返す)。スロットに保持した Update は Rust 側だけに置く。
+#[derive(Clone, serde::Serialize)]
+pub(crate) struct UpdateMetadata {
+    pub version: String,
+    pub body: Option<String>,
+    pub date: Option<String>,
+}
+
+#[cfg(not(any(kamelio_web, target_os = "android", target_os = "ios")))]
+#[tauri::command]
+async fn updater_check(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<Option<UpdateMetadata>, String> {
+    crate::updater::check(&app, &state).await
+}
+
+#[cfg(not(any(kamelio_web, target_os = "android", target_os = "ios")))]
+#[tauri::command]
+async fn updater_download(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<(), String> {
+    crate::updater::download(&app, &state).await
+}
+
+#[cfg(not(any(kamelio_web, target_os = "android", target_os = "ios")))]
+#[tauri::command(async)]
+fn updater_install(state: tauri::State<AppState>) -> Result<(), String> {
+    crate::updater::install(&state)
+}
+
+#[cfg(any(kamelio_web, target_os = "android", target_os = "ios"))]
+#[tauri::command]
+fn updater_check() -> Result<Option<UpdateMetadata>, String> {
+    Err("update not supported".into())
+}
+
+#[cfg(any(kamelio_web, target_os = "android", target_os = "ios"))]
+#[tauri::command]
+fn updater_download() -> Result<(), String> {
+    Err("update not supported".into())
+}
+
+#[cfg(any(kamelio_web, target_os = "android", target_os = "ios"))]
+#[tauri::command]
+fn updater_install() -> Result<(), String> {
+    Err("update not supported".into())
 }
 
 pub(crate) fn now() -> u64 {

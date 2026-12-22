@@ -12,6 +12,8 @@ mod engine;
 mod platform;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod tor;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+mod updater;
 
 use tauri::Manager;
 
@@ -275,6 +277,9 @@ pub fn run() {
             set_autostart,
             take_pending_deep_link,
             reset_device,
+            updater_check,
+            updater_download,
+            updater_install,
             engine::get_nodes,
             engine::notify_network_restored,
             engine::get_connection_diagnostics,

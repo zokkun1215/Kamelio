@@ -1,7 +1,6 @@
 import { create } from "zustand";
-import { runtime } from "./transport";
+import { invoke, listenEngineEvent, runtime } from "./transport";
 import { reportQuiet } from "./format";
-import type { Update } from "@tauri-apps/plugin-updater";
 import { canAutoInstallBundle } from "./updateBundle";
 import { torBlocksUpdate } from "./updateGate";
 import { getTorEnabled, restartApp } from "./backend";
@@ -20,6 +19,17 @@ export type UpdatePhase =
 
 export type UpdateCheckResult = "update" | "latest" | "failed" | "unsupported";
 
+interface UpdateMetadata {
+  version: string;
+  body: string | null;
+  date: string | null;
+}
+
+type UpdateProgressEvent =
+  | { event: "Started"; data?: { contentLength?: number } }
+  | { event: "Progress"; data?: { chunkLength?: number } }
+  | { event: "Finished" };
+
 interface UpdateState {
   phase: UpdatePhase;
   version: string;
@@ -29,7 +39,7 @@ interface UpdateState {
   total: number | null;
   error: string;
   androidUrl: string | null;
-  update: Update | null;
+  update: UpdateMetadata | null;
   /** 自動差し替え非対応(Flatpak / macOS 未署名 / Android 等)のため手動ダウンロード案内のみ。 */
   manualOnly: boolean;
   dismissed: boolean;
@@ -155,7 +165,7 @@ function skipUpdateForTor(): UpdateCheckResult {
   return "unsupported";
 }
 
-async function startDesktopDownload(update: Update): Promise<void> {
+async function startDesktopDownload(): Promise<void> {
   if (downloading) return;
   downloading = true;
   try {
@@ -170,22 +180,33 @@ async function startDesktopDownload(update: Update): Promise<void> {
       return;
     }
     useUpdateStore.setState({ phase: "downloading", downloaded: 0, total: null, error: "" });
+    let unlisten: (() => void) | null = null;
     try {
-      await update.download((event) => {
+      // Rust 側が Tor/ロック/対応形式を再確認してからダウンロードする。
+      // 進捗は専用イベントで受け取る。
+      unlisten = await listenEngineEvent<UpdateProgressEvent>("update-download-progress", (event) => {
         if (event.event === "Started") {
           useUpdateStore.setState({
-            total: typeof event.data.contentLength === "number" ? event.data.contentLength : null,
+            total: typeof event.data?.contentLength === "number" ? event.data.contentLength : null,
           });
         } else if (event.event === "Progress") {
-          useUpdateStore.setState((s) => ({ downloaded: s.downloaded + event.data.chunkLength }));
+          const chunk = typeof event.data?.chunkLength === "number" ? event.data.chunkLength : 0;
+          useUpdateStore.setState((s) => ({ downloaded: s.downloaded + chunk }));
         } else {
           useUpdateStore.setState({ phase: "ready" });
         }
       });
+      await invoke("updater_download");
       useUpdateStore.setState({ phase: "ready" });
     } catch (e) {
       reportQuiet("update download", e, "debug");
-      useUpdateStore.setState({ phase: "available", error: "download failed" });
+      const message = e instanceof Error ? e.message : String(e);
+      useUpdateStore.setState({
+        phase: "available",
+        error: message.includes("tor blocked") ? "tor blocked" : "download failed",
+      });
+    } finally {
+      unlisten?.();
     }
   } finally {
     downloading = false;
@@ -240,24 +261,24 @@ async function checkDesktop(): Promise<UpdateCheckResult> {
   }
   if (await desktopTorEnabled()) return skipUpdateForTor();
   try {
-    const mod = await import("@tauri-apps/plugin-updater");
-    const update = await mod.check({ timeout: 15000 });
-    if (update) {
+    // plugin:updater の JS 権限は与えず、Rust 側のコマンド経由でだけ確認する。
+    // Rust 側でもロック・Tor・対応形式を確認し、拒否時はエラーを返す。
+    const meta = await invoke<UpdateMetadata | null>("updater_check");
+    if (meta && meta.version) {
       // 確認中に Tor 接続へ切り替わっていたら、ダウンロードを始めない。
       if (await desktopTorEnabled()) {
-        void update.close().catch((e) => reportQuiet("close update resource", e, "debug"));
         return skipUpdateForTor();
       }
       useUpdateStore.setState({
         ...initialUpdateState,
         phase: "available",
-        version: update.version,
-        notes: update.body ?? "",
-        date: update.date ?? "",
-        update,
+        version: meta.version,
+        notes: meta.body ?? "",
+        date: meta.date ?? "",
+        update: meta,
         manualOnly: false,
       });
-      void startDesktopDownload(update);
+      void startDesktopDownload();
       return "update";
     }
   } catch (e) {
@@ -300,8 +321,7 @@ export async function checkForUpdates(): Promise<UpdateCheckResult> {
 }
 
 export async function retryUpdateDownload(): Promise<void> {
-  const update = useUpdateStore.getState().update;
-  if (update) await startDesktopDownload(update);
+  if (useUpdateStore.getState().update) await startDesktopDownload();
 }
 
 export async function installDownloadedUpdate(): Promise<void> {
@@ -309,7 +329,7 @@ export async function installDownloadedUpdate(): Promise<void> {
   if (!update || phase !== "ready") return;
   useUpdateStore.setState({ phase: "installing", error: "" });
   try {
-    await update.install({ restartAfterInstall: true });
+    await invoke("updater_install");
     // Windows はインストーラー起動後にプロセスが終了する。Linux の
     // AppImage / .deb / .rpm はインストール後にアプリを再起動しないと
     // 新しいバイナリが反映されないため、ここで再起動する。
