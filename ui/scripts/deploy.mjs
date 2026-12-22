@@ -219,7 +219,7 @@ function deployWeb() {
     "sudo mkdir -p /opt/kamelio",
     "sudo rm -rf /opt/kamelio/web.prev",
     "if [ -d /opt/kamelio/web ]; then sudo mv /opt/kamelio/web /opt/kamelio/web.prev; fi",
-    `sudo mv '${tmp}/dist' /opt/kamelio/web`,
+    `sudo mv '${tmp}/dist-web' /opt/kamelio/web`,
     `rm -rf -- '${tmp}'`,
     "sudo chown -R root:root /opt/kamelio/web",
     "sudo chmod -R a+rX /opt/kamelio/web",
