@@ -24,6 +24,7 @@ export interface SpaceRoomView {
   title: string;
   hostName: string;
   active: boolean;
+  public?: boolean;
   epoch: number;
   /** 直近のローテーション要求 ID(応答消失時の同一性確認に使う)。 */
   rotationId?: string | null;
@@ -240,8 +241,89 @@ export async function createSpace(title: string, hostAccount: string, hostName: 
   return spaceRequest<SpaceCreateResponse>("/space/rooms", { title, hostAccount, hostName });
 }
 
+export interface PublicSpaceInfo {
+  id: string;
+  title: string;
+  hostName: string;
+  hostAccount: string;
+  active: boolean;
+  public: boolean;
+  epoch: number;
+  createdAt: number;
+  expiresAt: number;
+  speakerSeatsUsed: number;
+  listenerSeatsUsed: number;
+  maxSpeakers: number;
+  maxListeners: number;
+}
+
+export interface SpaceJoinRequestInfo {
+  requestId: string;
+  account: string;
+  name: string;
+  avatar?: string;
+  createdAt: number;
+}
+
+export interface SpaceJoinRequestStatus {
+  status: "pending" | "approved" | "denied" | "expired";
+  inviteToken?: string;
+}
+
 export async function getSpaceRoom(roomId: string): Promise<{ room: SpaceRoomView; wsUrl: string }> {
   return spaceRequest(`/space/rooms/${encodeURIComponent(roomId)}`);
+}
+
+export async function listPublicSpaces(): Promise<{ rooms: PublicSpaceInfo[] }> {
+  return spaceRequest("/space/public");
+}
+
+export async function setSpacePublic(
+  roomId: string,
+  hostKey: string,
+  isPublic: boolean,
+): Promise<{ ok: boolean; public: boolean; room: SpaceRoomView }> {
+  return spaceRequest(`/space/rooms/${encodeURIComponent(roomId)}/public`, {
+    hostKey,
+    public: isPublic,
+  });
+}
+
+export async function requestSpaceJoin(
+  roomId: string,
+  body: { account: string; name: string; avatar?: string },
+): Promise<{ requestId: string; token: string; status: "pending"; expiresAt: number }> {
+  return spaceRequest(`/space/rooms/${encodeURIComponent(roomId)}/join-request`, body);
+}
+
+export async function getSpaceJoinRequestStatus(
+  roomId: string,
+  requestId: string,
+  token: string,
+): Promise<SpaceJoinRequestStatus> {
+  return spaceRequest(`/space/rooms/${encodeURIComponent(roomId)}/join-request-status`, {
+    requestId,
+    token,
+  });
+}
+
+export async function listSpaceJoinRequests(
+  roomId: string,
+  hostKey: string,
+): Promise<{ requests: SpaceJoinRequestInfo[] }> {
+  return spaceRequest(`/space/rooms/${encodeURIComponent(roomId)}/join-requests`, { hostKey });
+}
+
+export async function resolveSpaceJoinRequest(
+  roomId: string,
+  body: {
+    hostKey: string;
+    requestId: string;
+    action: "approve" | "deny";
+    inviteToken?: string;
+  },
+): Promise<{ ok: boolean; requestId: string; status: "approved" | "denied" }> {
+  return spaceRequest(`/space/rooms/${encodeURIComponent(roomId)}/join-request-resolve`, body);
 }
 
 export async function createSpaceInvite(

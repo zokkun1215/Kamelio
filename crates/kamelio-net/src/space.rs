@@ -35,6 +35,12 @@ const MAX_ROOMS_PER_ACCOUNT: usize = 8;
 /// ルーム作成のレート制限(期間と、その期間に作成できる数)。
 const ROOM_CREATE_WINDOW_SECS: u64 = 600;
 const ROOM_CREATE_MAX_PER_WINDOW: usize = 16;
+/// 公開スペースへの参加リクエストの TTL と 1 ルームあたりの保留上限。
+const JOIN_REQUEST_TTL_SECS: u64 = 300;
+const MAX_JOIN_REQUESTS_PER_ROOM: usize = 32;
+/// 参加リクエスト作成のノード全体のレート制限(期間と上限)。
+const JOIN_REQUEST_WINDOW_SECS: u64 = 60;
+const JOIN_REQUEST_MAX_PER_WINDOW: usize = 120;
 /// 1 リクエストの JSON 本文の上限。
 const MAX_BODY_BYTES: usize = 1_900_000;
 /// 1 アカウントあたりのラップ文の上限(端末数ぶん)。
@@ -84,6 +90,8 @@ pub struct SpaceService {
     /// 直近のルーム作成時刻(レート制限用)。無認証の作成 API で全体の
     /// ルーム枠を一瞬で埋められないようにする。
     room_creations: Mutex<VecDeque<u64>>,
+    /// 直近の公開スペース参加リクエスト作成時刻(ノード全体のレート制限用)。
+    join_request_times: Mutex<VecDeque<u64>>,
 }
 
 impl SpaceService {
@@ -103,6 +111,23 @@ impl SpaceService {
             times.pop_front();
         }
         if times.len() >= ROOM_CREATE_MAX_PER_WINDOW {
+            return false;
+        }
+        times.push_back(now);
+        true
+    }
+
+    fn allow_join_request(&self, now: u64) -> bool {
+        let Ok(mut times) = self.join_request_times.lock() else {
+            return false;
+        };
+        while times
+            .front()
+            .is_some_and(|t| now.saturating_sub(*t) >= JOIN_REQUEST_WINDOW_SECS)
+        {
+            times.pop_front();
+        }
+        if times.len() >= JOIN_REQUEST_MAX_PER_WINDOW {
             return false;
         }
         times.push_back(now);
@@ -156,6 +181,22 @@ struct LinkJoin {
     created_at: u64,
 }
 
+/// 公開スペース一覧から送られた参加リクエスト。ホストが承認して
+/// 通常のリスナー招待を作るまで保留する。
+#[derive(Clone)]
+struct JoinRequest {
+    id: String,
+    /// リクエスト送信者だけが結果を確認するための秘密トークン。
+    token: String,
+    account: String,
+    name: String,
+    avatar: String,
+    created_at: u64,
+    /// ホストが承認したときの招待トークン。
+    invite_token: Option<String>,
+    denied: bool,
+}
+
 struct Room {
     id: String,
     title: String,
@@ -181,10 +222,14 @@ struct Room {
     rotation_id: Option<String>,
     /// 退出させられたアカウント。共有 URL からの再参加も拒否する。
     banned_accounts: HashSet<String>,
-    /// 挙手しているリスナーの参加者 ID。
+    /// 上げ手しているリスナーの参加者 ID。
     speak_requests: HashSet<String>,
     /// ホストが昇格を依頼し、リスナーの同意待ちになっている参加者 ID。
     promote_requests: HashSet<String>,
+    /// 公開スペース一覧に載せるか(ホストが明示的に切り替える。既定は非公開)。
+    public: bool,
+    /// 公開スペース一覧から送られた参加リクエスト(リクエスト ID → 内容)。
+    join_requests: HashMap<String, JoinRequest>,
 }
 
 impl Room {
@@ -244,6 +289,7 @@ impl Room {
             "title": self.title,
             "hostName": self.host_name,
             "active": self.active,
+            "public": self.public,
             "epoch": self.epoch,
             "rotationId": self.rotation_id,
             "createdAt": self.created_at,
@@ -641,6 +687,7 @@ pub fn new_service(mut config: SpaceConfig) -> Result<SpaceService, String> {
         config,
         rooms: Mutex::new(HashMap::new()),
         room_creations: Mutex::new(VecDeque::new()),
+        join_request_times: Mutex::new(VecDeque::new()),
     })
 }
 
@@ -702,6 +749,12 @@ fn issue_livekit_token(
 
 fn cleanup(rooms: &mut HashMap<String, Room>, now: u64) {
     rooms.retain(|_, r| now < r.expires_at);
+    for room in rooms.values_mut() {
+        // 承認済みのリクエストは依頼者が結果を取りに来るまで残す(ルーム終了・
+        // 新しいリクエストによる追い出しで消える)。未承認は TTL で失効する。
+        room.join_requests
+            .retain(|_, q| q.invite_token.is_some() || now.saturating_sub(q.created_at) < JOIN_REQUEST_TTL_SECS);
+    }
 }
 
 fn verify_host(room: &Room, host_key: &Value) -> Result<(), SpaceReply> {
@@ -839,6 +892,7 @@ fn dispatch(service: &SpaceService, method: &str, path: &str, body: &[u8]) -> Sp
     let now = now_secs();
     match (method, path) {
         ("POST", "/space/rooms") => create_room(service, body, now),
+        ("GET", "/space/public") => list_public_rooms(service, now),
         ("GET", _) => {
             if let Some((id, "")) = room_from_path(path) {
                 return get_room(service, id, now);
@@ -853,6 +907,11 @@ fn dispatch(service: &SpaceService, method: &str, path: &str, body: &[u8]) -> Sp
                 "invites" => create_invite(service, id, body, now),
                 "join" => join_with_invite(service, id, body, now),
                 "join-host" => join_host(service, id, body, now),
+                "join-request" => create_join_request(service, id, body, now),
+                "join-request-status" => join_request_status(service, id, body, now),
+                "join-requests" => list_join_requests(service, id, body, now),
+                "join-request-resolve" => resolve_join_request(service, id, body, now),
+                "public" => set_room_public(service, id, body, now),
                 "join-link" => join_with_link(service, id, body, now),
                 "share-link" => create_share_link(service, id, body, now),
                 "state" => member_state(service, id, body, now),
@@ -943,6 +1002,8 @@ fn create_room(service: &SpaceService, body: &[u8], now: u64) -> SpaceReply {
         banned_accounts: HashSet::new(),
         speak_requests: HashSet::new(),
         promote_requests: HashSet::new(),
+        public: false,
+        join_requests: HashMap::new(),
     };
     let view = room.public_view();
     let mut rooms = match service.rooms.lock() {
@@ -1035,6 +1096,428 @@ fn get_room(service: &SpaceService, id: &str, now: u64) -> SpaceReply {
             "スペースが見つかりません",
         ),
     }
+}
+
+fn public_listing_view(room: &Room) -> Value {
+    json!({
+        "id": room.id,
+        "title": room.title,
+        "hostName": room.host_name,
+        "hostAccount": room.host_account,
+        "active": room.active,
+        "public": room.public,
+        "epoch": room.epoch,
+        "createdAt": room.created_at,
+        "expiresAt": room.expires_at,
+        "speakerSeatsUsed": room.speaker_accounts().len(),
+        "listenerSeatsUsed": room.listener_accounts().len(),
+        "maxSpeakers": MAX_SPEAKERS,
+        "maxListeners": MAX_LISTENERS,
+    })
+}
+
+/// 公開スペース一覧。公開設定されたアクティブなルームだけを新しい順に返す。
+fn list_public_rooms(service: &SpaceService, now: u64) -> SpaceReply {
+    let mut rooms = match service.rooms.lock() {
+        Ok(g) => g,
+        Err(_) => {
+            return SpaceReply::error(500, "Internal Server Error", "lock", "取得に失敗しました")
+        }
+    };
+    cleanup(&mut rooms, now);
+    let mut out: Vec<Value> = rooms
+        .values()
+        .filter(|r| r.public && r.active)
+        .map(public_listing_view)
+        .collect();
+    out.sort_by(|a, b| {
+        b["createdAt"]
+            .as_u64()
+            .cmp(&a["createdAt"].as_u64())
+            .then_with(|| a["id"].as_str().cmp(&b["id"].as_str()))
+    });
+    SpaceReply::json(200, "OK", json!({ "rooms": out }))
+}
+
+/// ホストがルームを公開スペース一覧に載せるか切り替える。
+fn set_room_public(service: &SpaceService, id: &str, body: &[u8], now: u64) -> SpaceReply {
+    let req = match parse_body(body) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let public = match req.get("public").and_then(Value::as_bool) {
+        Some(v) => v,
+        None => {
+            return SpaceReply::error(400, "Bad Request", "bad_public", "公開設定が不正です")
+        }
+    };
+    let mut rooms = match service.rooms.lock() {
+        Ok(g) => g,
+        Err(_) => {
+            return SpaceReply::error(500, "Internal Server Error", "lock", "更新に失敗しました")
+        }
+    };
+    cleanup(&mut rooms, now);
+    let Some(room) = rooms.get_mut(id) else {
+        return SpaceReply::error(
+            404,
+            "Not Found",
+            "room_not_found",
+            "スペースが見つかりません",
+        );
+    };
+    if let Err(r) = verify_host(room, req.get("hostKey").unwrap_or(&Value::Null)) {
+        return r;
+    }
+    if !room.active {
+        return SpaceReply::error(410, "Gone", "room_ended", "このスペースは終了しています");
+    }
+    room.public = public;
+    if !public {
+        room.join_requests.clear();
+    }
+    SpaceReply::json(
+        200,
+        "OK",
+        json!({ "ok": true, "public": room.public, "room": room.public_view() }),
+    )
+}
+
+/// 公開スペースへリスナー参加をリクエストする(ホストの承認待ち)。
+fn create_join_request(service: &SpaceService, id: &str, body: &[u8], now: u64) -> SpaceReply {
+    let req = match parse_body(body) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let avatar = match normalize_avatar(req.get("avatar")) {
+        Ok(v) => v.unwrap_or_default(),
+        Err(e) => return SpaceReply::error(400, "Bad Request", "bad_avatar", e),
+    };
+    let account = req
+        .get("account")
+        .and_then(Value::as_str)
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !valid_account(&account) {
+        return SpaceReply::error(
+            400,
+            "Bad Request",
+            "bad_account",
+            "アカウント ID が不正です",
+        );
+    }
+    let name = clean_text(req.get("name").and_then(Value::as_str).unwrap_or(""), 40);
+    if name.is_empty() {
+        return SpaceReply::error(
+            400,
+            "Bad Request",
+            "name_required",
+            "表示名を入力してください",
+        );
+    }
+    let mut rooms = match service.rooms.lock() {
+        Ok(g) => g,
+        Err(_) => {
+            return SpaceReply::error(500, "Internal Server Error", "lock", "作成に失敗しました")
+        }
+    };
+    cleanup(&mut rooms, now);
+    let Some(room) = rooms.get_mut(id) else {
+        return SpaceReply::error(
+            404,
+            "Not Found",
+            "room_not_found",
+            "スペースが見つかりません",
+        );
+    };
+    if !room.active {
+        return SpaceReply::error(410, "Gone", "room_ended", "このスペースは終了しています");
+    }
+    if !room.public {
+        return SpaceReply::error(
+            403,
+            "Forbidden",
+            "not_public",
+            "このスペースは公開されていません",
+        );
+    }
+    if account == room.host_account {
+        return SpaceReply::error(
+            400,
+            "Bad Request",
+            "join_self",
+            "ホストは参加リクエストできません",
+        );
+    }
+    if room.banned_accounts.contains(&account) {
+        return SpaceReply::error(
+            403,
+            "Forbidden",
+            "join_banned",
+            "このスペースには参加できません",
+        );
+    }
+    let listener_full = {
+        let listeners = room.listener_accounts();
+        !listeners.contains(account.as_str()) && listeners.len() >= MAX_LISTENERS
+    };
+    if listener_full {
+        return SpaceReply::error(
+            409,
+            "Conflict",
+            "listener_full",
+            "リスナーの上限(30人)に達しています",
+        );
+    }
+    if !service.allow_join_request(now) {
+        return SpaceReply::error(
+            429,
+            "Too Many Requests",
+            "join_request_rate_limited",
+            "参加リクエストが集中しています。しばらくしてから再試行してください",
+        );
+    }
+    // 同じアカウントの古い保留は消す(1 アカウント 1 リクエスト)。
+    room.join_requests.retain(|_, q| q.account != account);
+    if room.join_requests.len() >= MAX_JOIN_REQUESTS_PER_ROOM {
+        if let Some(oldest) = room
+            .join_requests
+            .values()
+            .min_by_key(|q| q.created_at)
+            .map(|q| q.id.clone())
+        {
+            room.join_requests.remove(&oldest);
+        }
+    }
+    let request_id = random_hex::<12>();
+    let token = random_hex::<24>();
+    room.join_requests.insert(
+        request_id.clone(),
+        JoinRequest {
+            id: request_id.clone(),
+            token: token.clone(),
+            account,
+            name,
+            avatar,
+            created_at: now,
+            invite_token: None,
+            denied: false,
+        },
+    );
+    SpaceReply::json(
+        200,
+        "OK",
+        json!({
+            "requestId": request_id,
+            "token": token,
+            "status": "pending",
+            "expiresAt": now.saturating_add(JOIN_REQUEST_TTL_SECS),
+        }),
+    )
+}
+
+fn join_request_status(service: &SpaceService, id: &str, body: &[u8], now: u64) -> SpaceReply {
+    let req = match parse_body(body) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let request_id = req
+        .get("requestId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let token = req.get("token").and_then(Value::as_str).unwrap_or("");
+    if request_id.is_empty() || token.is_empty() {
+        return SpaceReply::error(
+            400,
+            "Bad Request",
+            "bad_request",
+            "参加リクエストが不正です",
+        );
+    }
+    let mut rooms = match service.rooms.lock() {
+        Ok(g) => g,
+        Err(_) => {
+            return SpaceReply::error(500, "Internal Server Error", "lock", "取得に失敗しました")
+        }
+    };
+    cleanup(&mut rooms, now);
+    let Some(room) = rooms.get(id) else {
+        return SpaceReply::json(200, "OK", json!({ "status": "expired" }));
+    };
+    if !room.active || !room.public {
+        return SpaceReply::json(200, "OK", json!({ "status": "expired" }));
+    }
+    let Some(q) = room.join_requests.get(request_id) else {
+        return SpaceReply::json(200, "OK", json!({ "status": "expired" }));
+    };
+    if !ct_eq(q.token.as_bytes(), token.as_bytes()) {
+        return SpaceReply::error(
+            403,
+            "Forbidden",
+            "bad_request_token",
+            "参加リクエストを確認できません",
+        );
+    }
+    if q.denied {
+        SpaceReply::json(200, "OK", json!({ "status": "denied" }))
+    } else if let Some(inv) = q.invite_token.as_deref() {
+        SpaceReply::json(
+            200,
+            "OK",
+            json!({ "status": "approved", "inviteToken": inv }),
+        )
+    } else {
+        SpaceReply::json(200, "OK", json!({ "status": "pending" }))
+    }
+}
+
+fn list_join_requests(service: &SpaceService, id: &str, body: &[u8], now: u64) -> SpaceReply {
+    let req = match parse_body(body) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let mut rooms = match service.rooms.lock() {
+        Ok(g) => g,
+        Err(_) => {
+            return SpaceReply::error(500, "Internal Server Error", "lock", "取得に失敗しました")
+        }
+    };
+    cleanup(&mut rooms, now);
+    let Some(room) = rooms.get_mut(id) else {
+        return SpaceReply::error(
+            404,
+            "Not Found",
+            "room_not_found",
+            "スペースが見つかりません",
+        );
+    };
+    if let Err(r) = verify_host(room, req.get("hostKey").unwrap_or(&Value::Null)) {
+        return r;
+    }
+    let mut requests: Vec<Value> = if room.active && room.public {
+        room.join_requests
+            .values()
+            .filter(|q| q.invite_token.is_none() && !q.denied)
+            .map(|q| {
+                json!({
+                    "requestId": q.id,
+                    "account": q.account,
+                    "name": q.name,
+                    "avatar": q.avatar,
+                    "createdAt": q.created_at,
+                })
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    requests.sort_by(|a, b| {
+        a["createdAt"]
+            .as_u64()
+            .cmp(&b["createdAt"].as_u64())
+            .then_with(|| a["requestId"].as_str().cmp(&b["requestId"].as_str()))
+    });
+    SpaceReply::json(200, "OK", json!({ "requests": requests }))
+}
+
+fn resolve_join_request(service: &SpaceService, id: &str, body: &[u8], now: u64) -> SpaceReply {
+    let req = match parse_body(body) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let mut rooms = match service.rooms.lock() {
+        Ok(g) => g,
+        Err(_) => {
+            return SpaceReply::error(500, "Internal Server Error", "lock", "更新に失敗しました")
+        }
+    };
+    cleanup(&mut rooms, now);
+    let Some(room) = rooms.get_mut(id) else {
+        return SpaceReply::error(
+            404,
+            "Not Found",
+            "room_not_found",
+            "スペースが見つかりません",
+        );
+    };
+    if let Err(r) = verify_host(room, req.get("hostKey").unwrap_or(&Value::Null)) {
+        return r;
+    }
+    if !room.active {
+        return SpaceReply::error(410, "Gone", "room_ended", "このスペースは終了しています");
+    }
+    let request_id = req
+        .get("requestId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let action = req.get("action").and_then(Value::as_str).unwrap_or("");
+    let Some(pending) = room.join_requests.get(request_id).cloned() else {
+        return SpaceReply::error(
+            404,
+            "Not Found",
+            "request_not_found",
+            "参加リクエストが見つかりません(期限切れの可能性があります)",
+        );
+    };
+    if pending.invite_token.is_some() || pending.denied {
+        return SpaceReply::error(
+            409,
+            "Conflict",
+            "request_resolved",
+            "この参加リクエストは処理済みです",
+        );
+    }
+    let status = match action {
+        "deny" => {
+            if let Some(q) = room.join_requests.get_mut(request_id) {
+                q.denied = true;
+                q.invite_token = None;
+            }
+            "denied"
+        }
+        "approve" => {
+            let invite_token = req
+                .get("inviteToken")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let Some(invite) = room.invite_by_token(invite_token).cloned() else {
+                return SpaceReply::error(
+                    400,
+                    "Bad Request",
+                    "invite_invalid",
+                    "招待リンクが無効です",
+                );
+            };
+            if invite.account != pending.account {
+                return SpaceReply::error(
+                    400,
+                    "Bad Request",
+                    "invite_account_mismatch",
+                    "この招待は参加リクエストのアカウント宛てではありません",
+                );
+            }
+            if invite.role != "listener" {
+                return SpaceReply::error(
+                    400,
+                    "Bad Request",
+                    "invite_role_invalid",
+                    "公開スペースからの参加はリスナーとしてのみ承認できます",
+                );
+            }
+            if let Some(q) = room.join_requests.get_mut(request_id) {
+                q.invite_token = Some(invite.token);
+            }
+            "approved"
+        }
+        _ => {
+            return SpaceReply::error(400, "Bad Request", "bad_action", "操作が不正です")
+        }
+    };
+    SpaceReply::json(
+        200,
+        "OK",
+        json!({ "ok": true, "requestId": request_id, "status": status }),
+    )
 }
 
 fn create_invite(service: &SpaceService, id: &str, body: &[u8], now: u64) -> SpaceReply {
@@ -2659,6 +3142,7 @@ fn rotate_key(service: &SpaceService, id: &str, body: &[u8], now: u64) -> SpaceR
     if let Some(account) = kicked_account {
         room.members.retain(|_, m| m.account != account);
         room.invites.remove(&account);
+        room.join_requests.retain(|_, q| q.account != account);
         let live_ids: HashSet<String> = room.members.values().map(|m| m.id.clone()).collect();
         room.speak_requests.retain(|mid| live_ids.contains(mid));
         room.promote_requests.retain(|mid| live_ids.contains(mid));
@@ -2709,6 +3193,8 @@ fn end_room(service: &SpaceService, id: &str, body: &[u8], now: u64) -> SpaceRep
         return r;
     }
     room.active = false;
+    room.public = false;
+    room.join_requests.clear();
     room.invites.clear();
     room.key_envelopes.clear();
     room.link = None;
@@ -4479,5 +4965,197 @@ mod tests {
         );
         assert_eq!(st, 400);
         assert_eq!(bad["error"], "bad_link_commitment");
+    }
+
+    #[test]
+    fn public_spaces_listing_and_join_request_flow() {
+        let s = service();
+        let host = "a".repeat(64);
+        let guest = "b".repeat(64);
+        let guest2 = "c".repeat(64);
+        let (id, host_key) = create(&s, &host);
+
+        // 作成直後は非公開で一覧に出ない。
+        let (st, list) = call(&s, "GET", "/space/public", json!({}));
+        assert_eq!(st, 200);
+        assert!(list["rooms"].as_array().unwrap().is_empty());
+
+        // 公開設定はホスト権限が必要。
+        let (st, bad) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/public"),
+            json!({ "hostKey": "d".repeat(64), "public": true }),
+        );
+        assert_eq!(st, 403);
+        assert_eq!(bad["error"], "host_key_invalid");
+
+        let (st, updated) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/public"),
+            json!({ "hostKey": &host_key, "public": true }),
+        );
+        assert_eq!(st, 200, "{updated}");
+        assert_eq!(updated["public"], true);
+        assert_eq!(updated["room"]["public"], true);
+        let (st, list) = call(&s, "GET", "/space/public", json!({}));
+        assert_eq!(st, 200);
+        let rooms = list["rooms"].as_array().unwrap();
+        assert_eq!(rooms.len(), 1);
+        assert_eq!(rooms[0]["id"], id);
+        assert_eq!(rooms[0]["hostName"], "ホスト");
+        assert_eq!(rooms[0]["maxListeners"], MAX_LISTENERS);
+
+        // 非公開化すると一覧から消え、保留中のリクエストも失効する。
+        let (st, req) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/join-request"),
+            json!({ "account": &guest, "name": "ゲスト" }),
+        );
+        assert_eq!(st, 200, "{req}");
+        let request_id = req["requestId"].as_str().unwrap().to_string();
+        let token = req["token"].as_str().unwrap().to_string();
+        let (st, status) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/join-request-status"),
+            json!({ "requestId": &request_id, "token": "0".repeat(48) }),
+        );
+        assert_eq!(st, 403);
+        assert_eq!(status["error"], "bad_request_token");
+        let (st, status) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/join-request-status"),
+            json!({ "requestId": &request_id, "token": &token }),
+        );
+        assert_eq!(st, 200);
+        assert_eq!(status["status"], "pending");
+
+        // ホストはトークンを含まない保留一覧を取得できる。
+        let (st, requests) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/join-requests"),
+            json!({ "hostKey": &host_key }),
+        );
+        assert_eq!(st, 200, "{requests}");
+        let items = requests["requests"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["account"], guest);
+        assert!(items[0].get("token").is_none());
+
+        // 招待を作らずに承認はできない。
+        let (st, bad) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/join-request-resolve"),
+            json!({
+                "hostKey": &host_key,
+                "requestId": &request_id,
+                "action": "approve",
+                "inviteToken": "f".repeat(48),
+            }),
+        );
+        assert_eq!(st, 400);
+        assert_eq!(bad["error"], "invite_invalid");
+
+        // ホストがリスナー招待を作って承認すると、依頼者だけが結果と招待トークンを得る。
+        let (st, inv) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/invites"),
+            json!({
+                "hostKey": &host_key,
+                "account": &guest,
+                "role": "listener",
+                "name": "ゲスト",
+                "envelopes": [fake_envelope(&id, 1, &host, &guest, 7)],
+            }),
+        );
+        assert_eq!(st, 200, "{inv}");
+        let invite_token = inv["inviteToken"].as_str().unwrap().to_string();
+        let (st, resolved) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/join-request-resolve"),
+            json!({
+                "hostKey": &host_key,
+                "requestId": &request_id,
+                "action": "approve",
+                "inviteToken": &invite_token,
+            }),
+        );
+        assert_eq!(st, 200, "{resolved}");
+        assert_eq!(resolved["status"], "approved");
+        let (st, status) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/join-request-status"),
+            json!({ "requestId": &request_id, "token": &token }),
+        );
+        assert_eq!(st, 200);
+        assert_eq!(status["status"], "approved");
+        assert_eq!(status["inviteToken"], invite_token);
+        let (st, joined) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/join"),
+            json!({ "invite": &invite_token, "account": &guest }),
+        );
+        assert_eq!(st, 200, "{joined}");
+        assert_eq!(joined["role"], "listener");
+
+        // 拒否したリクエストは denied になる。
+        let (st, req2) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/join-request"),
+            json!({ "account": &guest2, "name": "ゲスト2" }),
+        );
+        assert_eq!(st, 200, "{req2}");
+        let request_id2 = req2["requestId"].as_str().unwrap().to_string();
+        let token2 = req2["token"].as_str().unwrap().to_string();
+        let (st, _) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/join-request-resolve"),
+            json!({
+                "hostKey": &host_key,
+                "requestId": &request_id2,
+                "action": "deny",
+            }),
+        );
+        assert_eq!(st, 200);
+        let (st, status) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/join-request-status"),
+            json!({ "requestId": &request_id2, "token": &token2 }),
+        );
+        assert_eq!(st, 200);
+        assert_eq!(status["status"], "denied");
+
+        // 非公開化で一覧から消え、未処理のリクエストは失効する。
+        let (st, _) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/public"),
+            json!({ "hostKey": &host_key, "public": false }),
+        );
+        assert_eq!(st, 200);
+        let (st, list) = call(&s, "GET", "/space/public", json!({}));
+        assert_eq!(st, 200);
+        assert!(list["rooms"].as_array().unwrap().is_empty());
+        let (st, req3) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/join-request"),
+            json!({ "account": &guest2, "name": "ゲスト2" }),
+        );
+        assert_eq!(st, 403);
+        assert_eq!(req3["error"], "not_public");
     }
 }

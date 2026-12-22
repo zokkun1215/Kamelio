@@ -41,16 +41,19 @@ import {
   joinSpaceWithInvite,
   joinSpaceWithLink,
   leaveSpace,
+  listSpaceJoinRequests,
   openRoomKey,
   openRoomKeyForLink,
   readHostedSpaces,
   readSpaceLinkMemberToken,
   rememberSpaceLinkMemberToken,
+  resolveSpaceJoinRequest,
   reuseOrGenerateLinkSecret,
   rotateSpaceKey,
   sealRoomKeyForAccount,
   sealRoomKeyForLink,
   setSpaceCohost,
+  setSpacePublic,
   setSpaceSpeakRequest,
   shortAccount,
   spaceInviteLink,
@@ -61,6 +64,7 @@ import {
   updateHostedSpaceLinkSecret,
   updateSpaceMemberRole,
   type HostedSpaceRecord,
+  type SpaceJoinRequestInfo,
   type SpaceJoinResponse,
   type SpaceKeyEnvelope,
   type SpaceLinkEnvelope,
@@ -244,6 +248,8 @@ export function SpaceRoomScreen() {
   const [noiseMode, setNoiseMode] = React.useState<SpaceNoiseMode>(() => readSpaceNoiseMode());
   const [noiseBusy, setNoiseBusy] = React.useState(false);
   const [roster, setRoster] = React.useState<SpaceRosterResponse | null>(null);
+  const [joinRequests, setJoinRequests] = React.useState<SpaceJoinRequestInfo[]>([]);
+  const [publicBusy, setPublicBusy] = React.useState(false);
   const [contacts, setContacts] = React.useState<ContactInfo[]>([]);
   const [inviteOpen, setInviteOpen] = React.useState(false);
   const [contactPick, setContactPick] = React.useState("");
@@ -299,6 +305,7 @@ export function SpaceRoomScreen() {
   const shareLinkChainRef = React.useRef<Promise<void>>(Promise.resolve());
   const shareLinkInflightRef = React.useRef(0);
   const shareLinkRepairAtRef = React.useRef(0);
+  const roomPublic = room?.public === true;
 
   const pushReaction = React.useCallback((reaction: SpaceReactionEvent) => {
     const key = `${reaction.from}:${reaction.id}:${reaction.at}`;
@@ -376,6 +383,8 @@ export function SpaceRoomScreen() {
     setEncryptionError("");
     setParticipants([]);
     setRoster(null);
+    setJoinRequests([]);
+    setPublicBusy(false);
     setLastInvite(null);
     setInviteError("");
     setConnection("disconnected");
@@ -746,6 +755,105 @@ export function SpaceRoomScreen() {
       reportQuiet("space roster", e, "debug");
     }
   }, [roomId, managerCredential]);
+
+  const toggleRoomPublic = async () => {
+    if (!hostKey || publicBusy) return;
+    const gen = roomGenRef.current;
+    const next = !roomPublic;
+    setPublicBusy(true);
+    try {
+      const res = await setSpacePublic(roomId, hostKey, next);
+      if (roomGenRef.current !== gen) return;
+      setRoom(res.room);
+      if (!next) setJoinRequests([]);
+      showToast(next ? "公開スペース一覧に掲載しました" : "公開スペース一覧から外しました");
+    } catch (e) {
+      if (roomGenRef.current === gen) {
+        showToast(friendlyError(e, "公開設定を変更できませんでした"));
+      }
+    } finally {
+      if (roomGenRef.current === gen) setPublicBusy(false);
+    }
+  };
+
+  const approveJoinRequest = async (req: SpaceJoinRequestInfo) => {
+    if (!hostKey || actionBusy) return;
+    const gen = roomGenRef.current;
+    const epochNow = epochRef.current;
+    const keyHex = keyRef.current;
+    if (!epochNow || !keyHex) {
+      showToast("ルーム鍵の準備ができるまでお待ちください");
+      return;
+    }
+    setActionBusy(`joinreq:${req.requestId}`);
+    try {
+      const envelopes = await sealRoomKeyForAccount(roomId, epochNow, keyHex, req.account);
+      if (roomGenRef.current !== gen) return;
+      const inv = await createSpaceInvite(roomId, {
+        hostKey,
+        account: req.account,
+        role: "listener",
+        name: req.name,
+        envelopes,
+      });
+      if (roomGenRef.current !== gen) return;
+      await resolveSpaceJoinRequest(roomId, {
+        hostKey,
+        requestId: req.requestId,
+        action: "approve",
+        inviteToken: inv.inviteToken,
+      });
+      if (roomGenRef.current !== gen) return;
+      setJoinRequests((cur) => cur.filter((x) => x.requestId !== req.requestId));
+      showToast(`${req.name} さんの参加を承認しました`);
+      await refreshRoster(gen);
+    } catch (e) {
+      if (roomGenRef.current !== gen) return;
+      if (
+        e instanceof SpaceApiError &&
+        [
+          "listener_full",
+          "bad_account",
+          "invite_self",
+          "member_role_locked",
+          "member_link_exists",
+        ].includes(e.code)
+      ) {
+        await resolveSpaceJoinRequest(roomId, {
+          hostKey,
+          requestId: req.requestId,
+          action: "deny",
+        }).catch(() => undefined);
+        if (roomGenRef.current !== gen) return;
+        setJoinRequests((cur) => cur.filter((x) => x.requestId !== req.requestId));
+      }
+      showToast(friendlyError(e, "参加リクエストを承認できませんでした"));
+    } finally {
+      if (roomGenRef.current === gen) setActionBusy(null);
+    }
+  };
+
+  const denyJoinRequest = async (req: SpaceJoinRequestInfo) => {
+    if (!hostKey || actionBusy) return;
+    const gen = roomGenRef.current;
+    setActionBusy(`joinreq:${req.requestId}`);
+    try {
+      await resolveSpaceJoinRequest(roomId, {
+        hostKey,
+        requestId: req.requestId,
+        action: "deny",
+      });
+      if (roomGenRef.current !== gen) return;
+      setJoinRequests((cur) => cur.filter((x) => x.requestId !== req.requestId));
+      showToast(`${req.name} さんの参加リクエストを断りました`);
+    } catch (e) {
+      if (roomGenRef.current === gen) {
+        showToast(friendlyError(e, "参加リクエストを処理できませんでした"));
+      }
+    } finally {
+      if (roomGenRef.current === gen) setActionBusy(null);
+    }
+  };
 
   const issueShareLink = React.useCallback(
     (reissue: boolean): Promise<string | null> => {
@@ -1128,6 +1236,31 @@ export function SpaceRoomScreen() {
       if (timer !== undefined) window.clearTimeout(timer);
     };
   }, [phase, role, cohost, roomId, memberToken]);
+
+  // 公開スペースの参加リクエストをホストが定期確認する。
+  React.useEffect(() => {
+    if (phase !== "in-room" || role !== "host" || !hostKey || !roomPublic) {
+      setJoinRequests([]);
+      return;
+    }
+    let alive = true;
+    let timer: number | undefined;
+    const tick = async () => {
+      try {
+        const r = await listSpaceJoinRequests(roomId, hostKey);
+        if (!alive) return;
+        setJoinRequests(r.requests);
+      } catch (e) {
+        if (alive) reportQuiet("space join requests", e, "debug");
+      }
+      if (alive) timer = window.setTimeout(() => void tick(), 2000);
+    };
+    timer = window.setTimeout(() => void tick(), 800);
+    return () => {
+      alive = false;
+      if (timer !== undefined) window.clearTimeout(timer);
+    };
+  }, [phase, role, hostKey, roomId, roomPublic]);
 
   // ホストの招待候補(連絡先)。
   React.useEffect(() => {
@@ -2165,6 +2298,79 @@ export function SpaceRoomScreen() {
                 )}
               </div>
             )}
+          </section>
+        )}
+
+        {/* 公開スペース設定(ホストのみ) */}
+        {isHost && (
+          <section className="card" style={{ padding: 12 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 700, fontSize: 14, flex: 1, minWidth: 160 }}>
+                <Icon name="space" size={16} />
+                <span>公開スペース</span>
+              </div>
+              <Button
+                variant={roomPublic ? "secondary" : "primary"}
+                size="sm"
+                disabled={publicBusy || actionBusy !== null || phase !== "in-room"}
+                onClick={() => void toggleRoomPublic()}
+              >
+                {publicBusy ? "変更中…" : roomPublic ? "公開をやめる" : "公開スペースとして掲載"}
+              </Button>
+            </div>
+            <div style={{ marginTop: 6, fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.6 }}>
+              {roomPublic
+                ? "公開スペース一覧に表示しています。リスナーからの参加リクエストは下の一覧から承認・拒否できます。"
+                : "オンにすると「公開スペース」一覧に表示され、だれでも参加リクエストを送れるようになります。参加はホストの承認後にリスナーとして入室します。"}
+            </div>
+          </section>
+        )}
+
+        {/* 公開スペースの参加リクエスト(ホストのみ) */}
+        {isHost && roomPublic && joinRequests.length > 0 && (
+          <section
+            className="card"
+            style={{ padding: 14, border: "1px solid rgba(29,155,240,0.55)" }}
+          >
+            <h2 style={{ margin: 0, fontSize: 16 }}>
+              公開スペースの参加リクエスト({joinRequests.length} 人)
+            </h2>
+            <p style={{ margin: "6px 0 0", fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.6 }}>
+              承認するとリスナーとして招待を発行します。音声とチャットは暗号化されたままです。
+            </p>
+            <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 10 }}>
+              {joinRequests.map((req) => {
+                const busy = actionBusy === `joinreq:${req.requestId}`;
+                return (
+                  <div key={req.requestId} style={rosterRow}>
+                    <Avatar name={req.name} seed={req.account} avatarRef={req.avatar} size={30} />
+                    <div style={{ minWidth: 0, flex: 1 }}>
+                      <div className="truncate" style={{ fontSize: 14, fontWeight: 600 }}>
+                        {req.name}
+                      </div>
+                      <div className="truncate" style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                        リスナー ・ @{shortAccount(req.account)}
+                      </div>
+                    </div>
+                    <Button
+                      size="sm"
+                      disabled={actionBusy !== null}
+                      onClick={() => void approveJoinRequest(req)}
+                    >
+                      {busy ? "承認中…" : "承認"}
+                    </Button>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={actionBusy !== null}
+                      onClick={() => void denyJoinRequest(req)}
+                    >
+                      拒否
+                    </Button>
+                  </div>
+                );
+              })}
+            </div>
           </section>
         )}
 

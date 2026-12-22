@@ -14,11 +14,16 @@ import {
   endSpace,
   generateRoomKeyHex,
   getSpaceConfig,
+  getSpaceJoinRequestStatus,
   isSpaceRuntime,
+  listPublicSpaces,
   readHostedSpaces,
   rememberHostedSpace,
+  requestSpaceJoin,
   sealRoomKeyForAccount,
+  shortAccount,
   type HostedSpaceRecord,
+  type PublicSpaceInfo,
   type SpaceConfigResponse,
 } from "../spaces";
 
@@ -35,6 +40,9 @@ export function SpacesScreen() {
   const [title, setTitle] = React.useState("");
   const [creating, setCreating] = React.useState(false);
   const [formError, setFormError] = React.useState("");
+  const [publicSpaces, setPublicSpaces] = React.useState<PublicSpaceInfo[] | null>(null);
+  const [publicError, setPublicError] = React.useState("");
+  const [joiningRoom, setJoiningRoom] = React.useState<string | null>(null);
 
   React.useEffect(() => {
     if (!web) return;
@@ -53,10 +61,89 @@ export function SpacesScreen() {
     };
   }, [web, refreshMe]);
 
+  const enabled = config?.enabled === true;
+
+  React.useEffect(() => {
+    if (!web || !enabled) return;
+    let alive = true;
+    const load = () => {
+      listPublicSpaces()
+        .then((r) => {
+          if (!alive) return;
+          setPublicSpaces(r.rooms);
+          setPublicError("");
+        })
+        .catch((e) => {
+          if (!alive) return;
+          setPublicError(friendlyError(e, "公開スペース一覧を取得できませんでした"));
+          reportQuiet("listPublicSpaces", e, "debug");
+        });
+    };
+    load();
+    const timer = window.setInterval(() => {
+      if (document.visibilityState !== "hidden") load();
+    }, 15000);
+    const onVisibility = () => {
+      if (document.visibilityState !== "hidden") load();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [web, enabled]);
+
   // アカウント切り替え後も sessionStorage には前のアカウントの記録が残るため、
   // 現在のアカウントがホストのルームだけを表示する(他会員の hostKey は使えない)。
   const myAccount = me?.account ?? "";
   const myHosted = myAccount ? hosted.filter((r) => r.hostAccount === myAccount) : [];
+
+  const requestJoinPublic = async (space: PublicSpaceInfo) => {
+    if (joiningRoom) return;
+    setJoiningRoom(space.id);
+    try {
+      const account = (await getAccountId()) || me?.account || "";
+      if (!/^[0-9a-f]{64}$/.test(account)) {
+        throw new Error("アカウント情報を読み込めませんでした。ログインし直してください");
+      }
+      const profile = await getMyProfile().catch(() => null);
+      const name = (profile?.name || me?.name || "").trim() || `ゲスト ${shortAccount(account)}`;
+      const avatar =
+        profile?.avatar && profile.avatar.length <= 400 && profile.avatar.startsWith("km1|image/")
+          ? profile.avatar
+          : undefined;
+      const req = await requestSpaceJoin(space.id, {
+        account,
+        name,
+        ...(avatar ? { avatar } : {}),
+      });
+      const deadline = Math.max(Date.now() + 1500, req.expiresAt * 1000 + 3000);
+      for (;;) {
+        const st = await getSpaceJoinRequestStatus(space.id, req.requestId, req.token);
+        if (st.status === "approved") {
+          if (!st.inviteToken) throw new Error("招待リンクを取得できませんでした");
+          navigate(`/spaces/${encodeURIComponent(space.id)}?invite=${encodeURIComponent(st.inviteToken)}`);
+          return;
+        }
+        if (st.status === "denied") {
+          throw new Error("ホストが参加を承認しませんでした");
+        }
+        if (st.status === "expired") {
+          throw new Error("参加リクエストの期限が切れました。もう一度お試しください");
+        }
+        if (Date.now() > deadline) {
+          throw new Error("参加リクエストの期限が切れました。もう一度お試しください");
+        }
+        await new Promise((resolve) => window.setTimeout(resolve, 1500));
+      }
+    } catch (e) {
+      reportQuiet("space join request", e, "debug");
+      showToast(friendlyError(e, "参加リクエストを送れませんでした"));
+    } finally {
+      setJoiningRoom((cur) => (cur === space.id ? null : cur));
+    }
+  };
 
   const create = async () => {
     const t = title.trim();
@@ -136,7 +223,6 @@ export function SpacesScreen() {
     );
   }
 
-  const enabled = config?.enabled === true;
   const canCreate = enabled && supported && !creating && !configError;
 
   return (
@@ -209,6 +295,80 @@ export function SpacesScreen() {
               {formError}
             </div>
           )}
+        </section>
+
+        <section>
+          <h2 style={{ fontSize: 16, margin: "0 0 8px" }}>公開スペース</h2>
+          {publicError && (
+            <div role="alert" style={{ ...noticeBox("var(--red)"), marginBottom: 8 }}>
+              {publicError}
+            </div>
+          )}
+          {publicSpaces === null ? (
+            <p style={{ color: "var(--text-secondary)", fontSize: 14, margin: 0 }}>
+              公開スペースを読み込んでいます…
+            </p>
+          ) : publicSpaces.length === 0 ? (
+            <p style={{ color: "var(--text-secondary)", fontSize: 14, margin: 0 }}>
+              公開中のスペースはありません。ホストがスペース内で「公開スペースとして掲載」をオンにすると、ここに表示されます。
+            </p>
+          ) : (
+            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+              {publicSpaces.map((space) => {
+                const mine = myHosted.some((r) => r.roomId === space.id);
+                const joining = joiningRoom === space.id;
+                return (
+                  <div
+                    key={space.id}
+                    className="card"
+                    style={{ padding: "12px 14px", display: "flex", alignItems: "center", gap: 12 }}
+                  >
+                    <div
+                      aria-hidden
+                      style={{
+                        width: 40,
+                        height: 40,
+                        borderRadius: "var(--radius-pill)",
+                        background: "var(--blue-soft)",
+                        color: "var(--blue)",
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "center",
+                        flexShrink: 0,
+                      }}
+                    >
+                      <Icon name="space" size={22} />
+                    </div>
+                    <div style={{ minWidth: 0, flex: 1 }}>
+                      <div className="truncate" style={{ fontWeight: 700 }}>
+                        {space.title}
+                      </div>
+                      <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                        ホスト: {space.hostName} ・ 話者 {space.speakerSeatsUsed}/{space.maxSpeakers} ・ リスナー{" "}
+                        {space.listenerSeatsUsed}/{space.maxListeners}
+                      </div>
+                    </div>
+                    {mine ? (
+                      <Button variant="secondary" size="sm" onClick={() => navigate(`/spaces/${space.id}`)}>
+                        管理・参加
+                      </Button>
+                    ) : (
+                      <Button
+                        size="sm"
+                        disabled={!enabled || !supported || (joiningRoom !== null && !joining)}
+                        onClick={() => void requestJoinPublic(space)}
+                      >
+                        {joining ? "承認待ち…" : "参加リクエスト"}
+                      </Button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+          <p style={{ color: "var(--text-secondary)", fontSize: 12, lineHeight: 1.6, margin: "8px 0 0" }}>
+            公開スペースへの参加は、ホストが承認するとリスナーとして入室できます。音声とチャットは引き続き暗号化されます。
+          </p>
         </section>
 
         <section>
