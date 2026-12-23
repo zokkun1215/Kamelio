@@ -22,6 +22,7 @@ import {
 } from "livekit-client";
 import E2EEWorker from "livekit-client/e2ee-worker?worker";
 import { roomKeyBytes, type SpaceRole } from "./spaces";
+import { backgroundKeepAliveAudioUrl } from "./spaceBackground";
 import {
   SpaceNoiseSuppressor,
   readSpaceNoiseMode,
@@ -174,6 +175,8 @@ export interface SpaceAudioCallbacks {
   onHostMuted: () => void;
   /** 強めの追加ノイズ抑制を開始できず、ブラウザ標準の抑制で継続する。 */
   onNoiseFallback?: () => void;
+  /** バックグラウンド復帰後、OS に止められていたマイク/カメラを再取得できなかった。 */
+  onLocalMediaError?: (kind: "mic" | "camera", error: unknown) => void;
 }
 
 function connectionUiState(state: ConnectionState): SpaceConnectionUiState {
@@ -248,6 +251,11 @@ export class SpaceAudioSession {
   private noiseMode: SpaceNoiseMode;
   /** 現在公開中のマイクトラックを作ったときのノイズ設定(未作成なら null)。 */
   private appliedMicMode: SpaceNoiseMode | null = null;
+  /** 利用者がマイク/カメラをオンにしている意図(バックグラウンド復帰時の再取得判定)。 */
+  private wantMicrophone = false;
+  private wantCamera = false;
+  /** 受信音声が無い間もバックグラウンド再生を維持する極小振幅ループ音声。 */
+  private keepAliveAudio: HTMLAudioElement | null = null;
   /** 現在選択中のカメラの向き(既定は内カメラ)。 */
   private cameraFacing: SpaceCameraFacing = "user";
   /** カメラ映像の公開設定。スペースは音声中心なので低解像度・低ビットレートに絞る。 */
@@ -508,14 +516,21 @@ export class SpaceAudioSession {
     op: number,
   ): Promise<void> {
     if (this.disposed || this.opSeq !== op) throw new Error("切断されました");
+    this.wantMicrophone = false;
+    this.wantCamera = false;
     const keyProvider = new ExternalE2EEKeyProvider();
     const worker = new E2EEWorker();
     this.keyProvider = keyProvider;
     this.audioRoot = document.createElement("div");
     this.audioRoot.setAttribute("data-kamelio-space-audio", "");
-    this.audioRoot.style.display = "none";
+    this.audioRoot.setAttribute("aria-hidden", "true");
+    // display:none ではなく画面外に置き、モバイルのバックグラウンド再生で
+    // メディア要素が休止・破棄されにくくする。
+    this.audioRoot.style.cssText =
+      "position:fixed;left:-9999px;top:-9999px;width:1px;height:1px;overflow:hidden;opacity:0;pointer-events:none;";
     document.body.appendChild(this.audioRoot);
     const audioRoot = this.audioRoot;
+    this.keepAliveAudio = this.createKeepAliveAudio(audioRoot);
 
     const room = new Room({
       encryption: { keyProvider, worker },
@@ -544,7 +559,9 @@ export class SpaceAudioSession {
       void room
         .startAudio()
         .then(() => {
-          if (this.isActive(room)) this.callbacks.onAudioBlocked(!room.canPlaybackAudio);
+          if (!this.isActive(room)) return;
+          this.playKeepAlive();
+          this.callbacks.onAudioBlocked(!room.canPlaybackAudio);
         })
         .catch(() => {
           if (this.isActive(room)) this.callbacks.onAudioBlocked(true);
@@ -566,9 +583,12 @@ export class SpaceAudioSession {
       if (!this.isActive(room)) return;
       this.callbacks.onConnection("connected");
       this.emitParticipants();
+      this.playKeepAlive();
+      void this.ensureAudioPlayback().catch(() => undefined);
     });
     room.on(RoomEvent.Disconnected, () => {
       if (!this.isActive(room)) return;
+      this.stopKeepAlive();
       this.callbacks.onConnection("disconnected");
       this.emitParticipants();
     });
@@ -619,6 +639,19 @@ export class SpaceAudioSession {
             } catch {
               // 再生開始前の pause 失敗は無視(要素は DOM に残して後で再開する)。
             }
+          } else {
+            try {
+              // バックグラウンドで購読したトラックも明示的に再生を試みる。
+              void el.play().catch(() => {
+                if (this.isActive(room) && !this.outputPaused) {
+                  this.callbacks.onAudioBlocked(true);
+                }
+              });
+            } catch {
+              if (this.isActive(room) && !this.outputPaused) {
+                this.callbacks.onAudioBlocked(true);
+              }
+            }
           }
         } catch {
           this.callbacks.onEncryptionError("音声トラックを再生できませんでした");
@@ -661,6 +694,7 @@ export class SpaceAudioSession {
         return;
       }
       this.callbacks.onE2ee(room.isE2EEEnabled);
+      this.playKeepAlive();
       this.emitParticipants();
     } catch (e) {
       if (this.room === room) {
@@ -669,6 +703,7 @@ export class SpaceAudioSession {
         if (this.audioRoot === audioRoot) {
           audioRoot.remove();
           this.audioRoot = null;
+          this.keepAliveAudio = null;
         }
         this.callbacks.onE2ee(false);
       }
@@ -734,6 +769,7 @@ export class SpaceAudioSession {
       }
       // 古い切断の待機中に画面離脱・切断されたら再接続を復活させない。
       if (this.disposed || this.opSeq !== op) throw new Error("切断されました");
+      this.keepAliveAudio = null;
       this.audioRoot?.remove();
       this.audioRoot = null;
       this.localRole = role;
@@ -935,19 +971,27 @@ export class SpaceAudioSession {
       throw new Error("E2EE が有効になるまでマイクを使用できません");
     }
     if (!enabled) {
+      this.wantMicrophone = false;
       await room.localParticipant.setMicrophoneEnabled(false);
       if (this.isActive(room)) this.emitParticipants();
       return;
     }
-    const existing = room.localParticipant.getTrackPublication(Track.Source.Microphone)?.audioTrack;
-    if (existing && this.appliedMicMode === this.noiseMode) {
+    const existingPub = room.localParticipant.getTrackPublication(Track.Source.Microphone);
+    const existing = existingPub?.audioTrack;
+    const interrupted =
+      !!existing &&
+      (existing.mediaStreamTrack?.readyState === "ended" ||
+        existing.mediaStreamTrack?.muted === true);
+    if (existing && !interrupted && this.appliedMicMode === this.noiseMode) {
       // 同じ設定のトラックを再開する(プロセッサと制約はそのまま)。
       await room.localParticipant.setMicrophoneEnabled(true, this.captureOptions());
+      this.wantMicrophone = true;
       if (this.isActive(room)) this.emitParticipants();
       return;
     }
-    if (existing) await this.discardMicrophone(room);
+    if (existingPub) await this.discardMicrophone(room);
     await this.createAndEnableMicrophone(room);
+    this.wantMicrophone = true;
   }
 
   /**
@@ -965,21 +1009,38 @@ export class SpaceAudioSession {
       throw new Error("話者のみカメラを使用できます");
     }
     if (!enabled) {
+      this.wantCamera = false;
       await room.localParticipant.setCameraEnabled(false);
       if (this.isActive(room)) this.emitParticipants();
       return this.cameraFacing;
     }
+    const existingPub = room.localParticipant.getTrackPublication(Track.Source.Camera);
+    const existingTrack = existingPub?.videoTrack?.mediaStreamTrack;
+    if (
+      existingPub &&
+      (!existingTrack ||
+        existingTrack.readyState === "ended" ||
+        existingTrack.muted === true ||
+        existingPub.isMuted)
+    ) {
+      await this.discardCameraTrack(room);
+    }
+    await this.publishCamera(room);
+    return this.cameraFacing;
+  }
+
+  /** 現在のカメラ向き・画質設定でカメラを公開し直す。 */
+  private async publishCamera(room: Room): Promise<void> {
     await room.localParticipant.setCameraEnabled(
       true,
       this.cameraCaptureOptions(),
       this.cameraPublishOptions,
     );
     const track =
-      room.localParticipant.getTrackPublication(Track.Source.Camera)?.videoTrack
-        ?.mediaStreamTrack;
+      room.localParticipant.getTrackPublication(Track.Source.Camera)?.videoTrack?.mediaStreamTrack;
     this.cameraFacing = cameraFacingOf(track, this.cameraFacing);
+    this.wantCamera = true;
     if (this.isActive(room)) this.emitParticipants();
-    return this.cameraFacing;
   }
 
   /** 既存のカメラトラックを停止・非公開にする(カメラ向きの切り替えに使う)。 */
@@ -1094,6 +1155,43 @@ export class SpaceAudioSession {
     }
   }
 
+  private createKeepAliveAudio(root: HTMLDivElement): HTMLAudioElement | null {
+    try {
+      const el = document.createElement("audio");
+      el.setAttribute("data-kamelio-space-keepalive", "1");
+      el.setAttribute("aria-hidden", "true");
+      el.setAttribute("playsinline", "true");
+      el.loop = true;
+      el.preload = "auto";
+      el.autoplay = true;
+      el.src = backgroundKeepAliveAudioUrl();
+      root.appendChild(el);
+      return el;
+    } catch {
+      return null;
+    }
+  }
+
+  private playKeepAlive(): void {
+    const el = this.keepAliveAudio;
+    if (!el) return;
+    try {
+      void el.play().catch(() => undefined);
+    } catch {
+      // 自動再生制限などで再生できなくても、ユーザー操作後の startAudio で再試行する。
+    }
+  }
+
+  private stopKeepAlive(): void {
+    const el = this.keepAliveAudio;
+    if (!el) return;
+    try {
+      el.pause();
+    } catch {
+      // すでに停止している場合は無視。
+    }
+  }
+
   private audioElements(): HTMLAudioElement[] {
     const root = this.audioRoot;
     if (!root) return [];
@@ -1102,6 +1200,8 @@ export class SpaceAudioSession {
 
   private pauseAudioElements(): void {
     for (const el of this.audioElements()) {
+      // バックグラウンド維持用の無音ループは出力一時停止中も継続する。
+      if (el.hasAttribute("data-kamelio-space-keepalive")) continue;
       try {
         el.pause();
       } catch {
@@ -1112,12 +1212,14 @@ export class SpaceAudioSession {
 
   private playAudioElements(): void {
     for (const el of this.audioElements()) {
+      if (el.hasAttribute("data-kamelio-space-keepalive")) continue;
       try {
         void el.play().catch(() => undefined);
       } catch {
         // 自動再生制限で失敗した場合は onAudioBlocked で「音声を有効にする」を出す。
       }
     }
+    this.playKeepAlive();
   }
 
   /**
@@ -1128,6 +1230,8 @@ export class SpaceAudioSession {
     this.outputPaused = paused;
     if (paused) {
       this.pauseAudioElements();
+      // 一時停止中も接続維持のためバックグラウンドの無音ループは続ける。
+      this.playKeepAlive();
       return;
     }
     await this.ensureAudioPlayback();
@@ -1137,6 +1241,7 @@ export class SpaceAudioSession {
   async ensureAudioPlayback(): Promise<void> {
     const room = this.room;
     if (!room || this.outputPaused) return;
+    this.playKeepAlive();
     try {
       await room.startAudio();
     } catch {
@@ -1159,6 +1264,61 @@ export class SpaceAudioSession {
     this.callbacks.onAudioBlocked(!room.canPlaybackAudio);
   }
 
+  /**
+   * バックグラウンドから復帰したとき: 音声出力を再開し、OS に停止されたマイク/カメラを
+   * 利用者がオンにしていた場合だけ作り直す。
+   */
+  async resumeAfterBackground(): Promise<void> {
+    const room = this.room;
+    if (!room || this.disposed) return;
+    this.playKeepAlive();
+    if (!this.outputPaused) {
+      await this.ensureAudioPlayback();
+    }
+    if (!this.isActive(room) || room.state !== ConnectionState.Connected) return;
+    await this.recoverInterruptedLocalMedia(room);
+  }
+
+  private async recoverInterruptedLocalMedia(room: Room): Promise<void> {
+    if (this.wantMicrophone) {
+      const pub = room.localParticipant.getTrackPublication(Track.Source.Microphone);
+      const track = pub?.audioTrack?.mediaStreamTrack;
+      const interrupted =
+        !pub ||
+        !track ||
+        track.readyState === "ended" ||
+        track.muted === true ||
+        pub.isMuted;
+      if (interrupted) {
+        try {
+          await this.setMicrophoneEnabled(true);
+        } catch (e) {
+          if (this.isActive(room)) this.callbacks.onLocalMediaError?.("mic", e);
+        }
+      }
+    }
+    if (!this.isActive(room)) return;
+    if (this.wantCamera && this.localRole !== "listener") {
+      const pub = room.localParticipant.getTrackPublication(Track.Source.Camera);
+      const track = pub?.videoTrack?.mediaStreamTrack;
+      const interrupted =
+        !pub ||
+        !track ||
+        track.readyState === "ended" ||
+        track.muted === true ||
+        pub.isMuted;
+      if (interrupted) {
+        try {
+          await this.discardCameraTrack(room);
+          if (!this.isActive(room)) return;
+          await this.publishCamera(room);
+        } catch (e) {
+          if (this.isActive(room)) this.callbacks.onLocalMediaError?.("camera", e);
+        }
+      }
+    }
+  }
+
   async disconnect(): Promise<void> {
     if (this.disposed && !this.room) return;
     this.opSeq += 1;
@@ -1169,6 +1329,8 @@ export class SpaceAudioSession {
     this.currentKeyHex = "";
     this.keyGraceUntil = 0;
     this.outputPaused = false;
+    this.wantMicrophone = false;
+    this.wantCamera = false;
     this.seenStreams.clear();
     this.dataKeys = null;
     if (room) {
@@ -1181,6 +1343,7 @@ export class SpaceAudioSession {
     }
     this.audioRoot?.remove();
     this.audioRoot = null;
+    this.keepAliveAudio = null;
     this.callbacks.onParticipants([]);
     this.callbacks.onAudioBlocked(false);
   }

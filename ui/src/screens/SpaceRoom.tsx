@@ -72,6 +72,7 @@ import {
   type SpaceRoomView,
   type SpaceRosterResponse,
 } from "../spaces";
+import { screenWakeLockApi, type ScreenWakeLockSentinelLike } from "../spaceBackground";
 import {
   SpaceAudioSession,
   type SpaceAudioParticipant,
@@ -698,6 +699,17 @@ export function SpaceRoomScreen() {
           },
           onNoiseFallback: () => {
             if (alive) showToast("強めのノイズキャンセルを開始できませんでした。標準の抑制で続けます");
+          },
+          onLocalMediaError: (kind, err) => {
+            if (!alive) return;
+            showToast(
+              friendlyError(
+                err,
+                kind === "mic"
+                  ? "バックグラウンド復帰後にマイクを再接続できませんでした"
+                  : "バックグラウンド復帰後にカメラを再接続できませんでした",
+              ),
+            );
           },
         },
       });
@@ -1363,7 +1375,7 @@ export function SpaceRoomScreen() {
       alive = false;
       if (timer !== undefined) window.clearTimeout(timer);
     };
-  }, [phase, role, hostKey, roomId, roomPublic, approveJoinRequestCore]);
+  }, [phase, role, hostKey, roomId, roomPublic, keyNudge, approveJoinRequestCore]);
 
   // ホストの招待候補(連絡先)。
   React.useEffect(() => {
@@ -1464,18 +1476,66 @@ export function SpaceRoomScreen() {
 
   React.useEffect(() => {
     if (phase !== "in-room") return;
-    const onForeground = () => {
-      if (document.visibilityState === "hidden") return;
-      const s = sessionRef.current;
-      if (s) {
-        void s.ensureAudioPlayback().catch((e) => reportQuiet("space resume audio", e, "debug"));
+    let alive = true;
+    let lastForegroundAt = 0;
+    let wakeLock: ScreenWakeLockSentinelLike | null = null;
+    const releaseWakeLock = () => {
+      const current = wakeLock;
+      wakeLock = null;
+      if (current && !current.released) {
+        void current.release().catch(() => undefined);
       }
     };
-    document.addEventListener("visibilitychange", onForeground);
+    const acquireWakeLock = async () => {
+      if (!alive || document.visibilityState !== "visible") return;
+      if (wakeLock && !wakeLock.released) return;
+      wakeLock = null;
+      const api = screenWakeLockApi();
+      if (!api) return;
+      try {
+        const sentinel = await api.request("screen");
+        if (!alive || document.visibilityState !== "visible") {
+          if (!sentinel.released) void sentinel.release().catch(() => undefined);
+          return;
+        }
+        wakeLock = sentinel;
+        sentinel.addEventListener?.("release", () => {
+          if (wakeLock === sentinel) wakeLock = null;
+        });
+      } catch (e) {
+        reportQuiet("space wake lock", e, "debug");
+      }
+    };
+    const onForeground = () => {
+      if (document.visibilityState === "hidden") return;
+      void acquireWakeLock();
+      const now = Date.now();
+      if (now - lastForegroundAt < 500) return;
+      lastForegroundAt = now;
+      const s = sessionRef.current;
+      if (s) {
+        void s
+          .resumeAfterBackground()
+          .catch((e) => reportQuiet("space resume background", e, "debug"));
+      }
+      // 復帰直後に状態ポーリングを即時実行し、退出・役割変更・鍵更新を反映する。
+      setKeyNudge((n) => n + 1);
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") {
+        releaseWakeLock();
+        return;
+      }
+      onForeground();
+    };
+    if (document.visibilityState === "visible") void acquireWakeLock();
+    document.addEventListener("visibilitychange", onVisibility);
     window.addEventListener("pageshow", onForeground);
     window.addEventListener("focus", onForeground);
     return () => {
-      document.removeEventListener("visibilitychange", onForeground);
+      alive = false;
+      releaseWakeLock();
+      document.removeEventListener("visibilitychange", onVisibility);
       window.removeEventListener("pageshow", onForeground);
       window.removeEventListener("focus", onForeground);
     };

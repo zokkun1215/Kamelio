@@ -82,7 +82,8 @@ const FORWARD_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// HTML に付けるコンテンツセキュリティポリシー。ノードへの通信は任意の http(s) 先、
 /// スクリプトは同一オリジンと WebAssembly だけ。
 const CSP: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; \
-connect-src 'self' http: https: ws: wss:; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; \
+connect-src 'self' http: https: ws: wss:; img-src 'self' data: blob:; media-src 'self' data: blob:; \
+style-src 'self' 'unsafe-inline'; \
 font-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
 
 struct HttpRequest {
