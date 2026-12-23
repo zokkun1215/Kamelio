@@ -441,13 +441,22 @@ fn cache_insert(state: &AppState, r: String, mime: String, bytes: Vec<u8>) {
     }
 }
 
-/// キャッシュから平文を取り出す(複製。ブラウザ版はバイトを直接フロントへ渡す)。
+/// キャッシュから平文を取り出す(複製。テスト用。本番は取り出しと同時に保持を外す)。
+#[cfg(test)]
 pub(crate) fn take_media_blob_core(state: &AppState, r: &str) -> Option<(String, Vec<u8>)> {
     let cache = state.media_cache.lock().ok()?;
     cache
         .iter()
         .find(|(k, _)| k == r)
         .map(|(_, b)| (b.mime.clone(), b.bytes.clone()))
+}
+
+/// キャッシュから平文を取り出してエンジン側の保持を外す。フロントの Media キャッシュへ
+/// Blob/data URL として渡した後は同じ平文を二重に持たない(必要なら再取得する)。
+pub(crate) fn take_media_blob_remove_core(state: &AppState, r: &str) -> Option<(String, Vec<u8>)> {
+    let mut cache = state.media_cache.lock().ok()?;
+    let pos = cache.iter().position(|(k, _)| k == r)?;
+    cache.remove(pos).map(|(_, b)| (b.mime, b.bytes))
 }
 
 /// バッチ取得の下準備(参照ごとの解析結果)。
@@ -655,15 +664,13 @@ pub fn get_media(r: String, state: tauri::State<AppState>) -> Result<String, Str
 }
 
 pub(crate) fn get_media_core(state: &AppState, r: String) -> Result<String, String> {
-    if take_media_blob_core(state, &r).is_none() {
-        let metas = fetch_media_into_cache(state, std::slice::from_ref(&r));
-        if let Some(m) = metas.first() {
-            if !m.ok {
-                return Err(m.error.clone());
-            }
+    let metas = fetch_media_into_cache(state, std::slice::from_ref(&r));
+    if let Some(m) = metas.first() {
+        if !m.ok {
+            return Err(m.error.clone());
         }
     }
-    let Some((mime, bytes)) = take_media_blob_core(state, &r) else {
+    let Some((mime, bytes)) = take_media_blob_remove_core(state, &r) else {
         return Err("media not found".into());
     };
     Ok(format!("data:{};base64,{}", mime, b64_encode(&bytes)))
@@ -703,7 +710,7 @@ pub fn get_media_batch(refs: Vec<String>, state: tauri::State<AppState>) -> Resu
             if !m.ok {
                 return BatchMediaUrl { r: m.r, url: None, error: m.error };
             }
-            match take_media_blob_core(&state, &m.r) {
+            match take_media_blob_remove_core(&state, &m.r) {
                 Some((mime, bytes)) => BatchMediaUrl {
                     r: m.r,
                     url: Some(format!("data:{};base64,{}", mime, b64_encode(&bytes))),

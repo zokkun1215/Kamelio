@@ -1,9 +1,10 @@
 import React from "react";
 import { getMediaBatch } from "../backend";
 import { reportQuiet } from "../format";
-import { forgetMediaBlobUrl } from "../mediaObjectUrls";
+import { forgetMediaBlobUrl, mediaBlobForUrl } from "../mediaObjectUrls";
 import {
   invalidateAutoModerationCache,
+  releaseImageSafetySession,
   screenPublicImage,
   subscribeAutoModerationInvalidation,
   verdictSummaryText,
@@ -18,8 +19,19 @@ import { Icon } from "./Icon";
 // コマンドでまとめて取る。エンジン側で目録・断片の往復が画像をまたいで束ねられるため、
 // 画像ごとの逐次往復よりはるかに少ない往復で済む(ブラウザ版は特に顕著)。
 
-const cache = new Map<string, string>();
+interface CachedMedia {
+  url: string;
+  bytes: number;
+}
+
+const cache = new Map<string, CachedMedia>();
 const inflight = new Map<string, Promise<string>>();
+/** 表示中の Media が参照している参照のピン数(退避で使用中 URL を消さない)。 */
+const pinnedRefs = new Map<string, number>();
+/** バイト上限と件数上限の両方で LRU 退避する(以前は 200 件だけでバイト上限なし)。 */
+const MAX_CACHE_BYTES = 48 * 1024 * 1024;
+const MAX_CACHE_ENTRIES = 200;
+let cacheBytes = 0;
 let cacheGen = 0;
 
 /** object URL は参照カウントされないので、キャッシュから外すときに解放する。 */
@@ -30,13 +42,51 @@ function releaseUrl(url: string) {
   }
 }
 
+function urlBytes(url: string): number {
+  const blob = mediaBlobForUrl(url);
+  if (blob) return blob.size;
+  // data URL は文字列長を近似サイズとして扱う。
+  return url.length;
+}
+
+function cacheOverLimit(): boolean {
+  return cache.size > MAX_CACHE_ENTRIES || cacheBytes > MAX_CACHE_BYTES;
+}
+
+function deleteCacheEntry(ref: string) {
+  const entry = cache.get(ref);
+  if (!entry) return;
+  cache.delete(ref);
+  cacheBytes = Math.max(0, cacheBytes - entry.bytes);
+  releaseUrl(entry.url);
+}
+
+/** 使用されたエントリを LRU の末尾へ移動する。 */
+function touchCacheEntry(ref: string) {
+  const entry = cache.get(ref);
+  if (!entry) return;
+  cache.delete(ref);
+  cache.set(ref, entry);
+}
+
+function pinMediaRef(ref: string) {
+  pinnedRefs.set(ref, (pinnedRefs.get(ref) ?? 0) + 1);
+}
+
+function unpinMediaRef(ref: string) {
+  const next = (pinnedRefs.get(ref) ?? 0) - 1;
+  if (next > 0) pinnedRefs.set(ref, next);
+  else pinnedRefs.delete(ref);
+  evictOverflow();
+}
+
 function evictOverflow() {
-  // 上限を超えたら古いものから捨てる(Map は挿入順)。
-  while (cache.size > 200) {
-    const first = cache.keys().next().value;
-    if (first === undefined) break;
-    releaseUrl(cache.get(first)!);
-    cache.delete(first);
+  if (!cacheOverLimit()) return;
+  // 挿入順(LRU)に走査し、表示中でないものから捨てる。
+  for (const ref of [...cache.keys()]) {
+    if (!cacheOverLimit()) break;
+    if ((pinnedRefs.get(ref) ?? 0) > 0) continue;
+    deleteCacheEntry(ref);
   }
 }
 
@@ -87,7 +137,10 @@ async function flushBatch() {
     const url = results[r] ?? null;
     const stale = gen !== cacheGen;
     if (url && !stale) {
-      cache.set(r, url);
+      deleteCacheEntry(r);
+      const bytes = urlBytes(url);
+      cache.set(r, { url, bytes });
+      cacheBytes += bytes;
       evictOverflow();
       for (const w of ws) w.resolve(url);
     } else {
@@ -102,7 +155,10 @@ async function flushBatch() {
 
 function load(ref: string): Promise<string> {
   const hit = cache.get(ref);
-  if (hit) return Promise.resolve(hit);
+  if (hit) {
+    touchCacheEntry(ref);
+    return Promise.resolve(hit.url);
+  }
   let p = inflight.get(ref);
   if (!p) {
     p = new Promise<string>((resolve, reject) => {
@@ -161,8 +217,10 @@ export function loadMediaUrl(ref: string): Promise<string> {
 /** ロック時に復号済みの画像と進行中の取得を捨てる。 */
 export function clearMediaCache() {
   cacheGen += 1;
-  for (const url of cache.values()) releaseUrl(url);
+  for (const entry of cache.values()) releaseUrl(entry.url);
   cache.clear();
+  cacheBytes = 0;
+  pinnedRefs.clear();
   inflight.clear();
   // 未送出の参照を捨て、待っている側を失敗にする(世代が変わるので送出済みの分は
   // 解決時に捨てられる)。
@@ -176,6 +234,7 @@ export function clearMediaCache() {
   }
   waiters.clear();
   invalidateAutoModerationCache();
+  releaseImageSafetySession();
 }
 
 /** 公開画像のローカル自動モデレーション(PDQ + ONNX)結果を返すフック。 */
@@ -235,9 +294,15 @@ export function useScreenedImage(
 
 export function useMedia(ref?: string | null): { url: string | null; failed: boolean } {
   const [state, setState] = React.useState<{ url: string | null; failed: boolean }>(() => ({
-    url: ref ? (cache.get(ref) ?? null) : null,
+    url: ref ? (cache.get(ref)?.url ?? null) : null,
     failed: false,
   }));
+  // 表示中の参照をピンして、LRU 退避で使用中の object URL を revoke しないようにする。
+  React.useEffect(() => {
+    if (!ref) return;
+    pinMediaRef(ref);
+    return () => unpinMediaRef(ref);
+  }, [ref]);
   React.useEffect(() => {
     if (!ref) {
       setState({ url: null, failed: false });
@@ -246,7 +311,8 @@ export function useMedia(ref?: string | null): { url: string | null; failed: boo
     let alive = true;
     const hit = cache.get(ref);
     if (hit) {
-      setState({ url: hit, failed: false });
+      touchCacheEntry(ref);
+      setState({ url: hit.url, failed: false });
       return;
     }
     setState({ url: null, failed: false });

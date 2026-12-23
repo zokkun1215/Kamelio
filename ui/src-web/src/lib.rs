@@ -236,7 +236,7 @@ pub fn kamelio_run_deferred() {
 pub fn kamelio_take_media(r: &str) -> Vec<u8> {
     use tauri::Manager;
     let state = tauri::AppHandle.state::<AppState>();
-    engine::media::take_media_blob_core(&state, r)
+    engine::media::take_media_blob_remove_core(&state, r)
         .map(|(_, bytes)| bytes)
         .unwrap_or_default()
 }

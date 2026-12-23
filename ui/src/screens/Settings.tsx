@@ -1,7 +1,7 @@
 import React from "react";
 import { ScreenHeader } from "../components/ScreenHeader";
 import { Icon } from "../components/Icon";
-import { invalidateAutoModerationCache } from "../moderation/imageSafety";
+import { invalidateAutoModerationCache, releaseImageSafetySession } from "../moderation/imageSafety";
 import { Button } from "../components/Button";
 import { Toggle } from "../components/Toggle";
 import { QrCameraScanner, decodeQrFromImageFile, supportsQrScan } from "../components/QrCode";
@@ -295,6 +295,14 @@ function ModerationSettings() {
         next.image_nsfl_enabled,
       );
       invalidateAutoModerationCache();
+      if (
+        !next.image_safety_enabled ||
+        next.sensitive_mode === "show" ||
+        (!next.image_nsfw_enabled && !next.image_nsfl_enabled)
+      ) {
+        // AI 判定を使わない設定へ変えたら ONNX のメモリを即時解放する。
+        releaseImageSafetySession();
+      }
       bumpFeed();
       showToast("表示ポリシーを保存しました");
     } catch (e) {

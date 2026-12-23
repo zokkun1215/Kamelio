@@ -3,7 +3,9 @@
 // ため、クリップボードへの画像コピーなどはこの対応表から直接 Blob を取る。
 
 const mediaBlobs = new Map<string, Blob>();
-const MAX_TRACKED_OBJECT_URLS = 1024;
+// Media 側の LRU キャッシュ(最大 200 件)より少し多い程度に抑え、退避し損ねた
+// Blob が無制限に残らないようにする。
+const MAX_TRACKED_OBJECT_URLS = 256;
 
 /** object URL を作ったら Blob を登録し、同じ URL を返す。 */
 export function rememberMediaBlobUrl(url: string, blob: Blob): string {

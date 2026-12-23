@@ -257,6 +257,69 @@ let safetyWorker: Worker | null = null;
 let safetyWorkerBroken = false;
 let workerSeq = 0;
 const workerPending = new Map<number, { resolve: (v: unknown) => void; reject: (e: unknown) => void }>();
+/** 最後の判定・暖機からこの時間使われなければ ONNX セッションと Worker を解放する。 */
+const MODEL_IDLE_UNLOAD_MS = 2 * 60_000;
+let modelIdleTimer: ReturnType<typeof setTimeout> | undefined;
+let activeModelOperations = 0;
+
+function clearModelIdleTimer() {
+  if (modelIdleTimer !== undefined) {
+    clearTimeout(modelIdleTimer);
+    modelIdleTimer = undefined;
+  }
+}
+
+function disposeSafetyWorker() {
+  const w = safetyWorker;
+  safetyWorker = null;
+  if (w) {
+    try {
+      w.terminate();
+    } catch {
+      // 終了済みなら無視。
+    }
+  }
+  if (workerPending.size > 0) {
+    const pending = [...workerPending.values()];
+    workerPending.clear();
+    for (const p of pending) p.reject(new Error("safety worker released"));
+  }
+}
+
+function releaseDirectModelSession() {
+  const p = ortRuntimePromise;
+  ortRuntimePromise = null;
+  if (!p) return;
+  void p
+    .then(({ session }) => Promise.resolve(session.release()).catch(() => undefined))
+    .catch(() => undefined);
+}
+
+function beginModelOperation() {
+  activeModelOperations += 1;
+  clearModelIdleTimer();
+}
+
+function endModelOperation() {
+  activeModelOperations = Math.max(0, activeModelOperations - 1);
+  if (activeModelOperations > 0) return;
+  clearModelIdleTimer();
+  modelIdleTimer = setTimeout(() => {
+    modelIdleTimer = undefined;
+    if (activeModelOperations > 0) return;
+    // 推論がしばらく走らないときは Worker ごと終了し、ONNX Runtime の WASM メモリと
+    // モデルを OS へ返す。次に必要になったら getSafetyWorker/getSession で再作成する。
+    disposeSafetyWorker();
+    releaseDirectModelSession();
+  }, MODEL_IDLE_UNLOAD_MS);
+}
+
+/** ロック・画面破棄時に ONNX のセッション・Worker を直ちに解放する。 */
+export function releaseImageSafetySession(): void {
+  clearModelIdleTimer();
+  disposeSafetyWorker();
+  releaseDirectModelSession();
+}
 
 function getSafetyWorker(): Worker | null {
   if (safetyWorkerBroken || typeof Worker === "undefined") return null;
@@ -289,6 +352,7 @@ function getSafetyWorker(): Worker | null {
 function callSafetyWorker<T>(msg: Record<string, unknown>, transfer: Transferable[]): Promise<T> {
   const w = getSafetyWorker();
   if (!w) return Promise.reject(new Error("worker unavailable"));
+  beginModelOperation();
   const id = ++workerSeq;
   return new Promise<T>((resolve, reject) => {
     workerPending.set(id, {
@@ -296,7 +360,7 @@ function callSafetyWorker<T>(msg: Record<string, unknown>, transfer: Transferabl
       reject,
     });
     w.postMessage({ ...msg, id }, transfer);
-  });
+  }).finally(() => endModelOperation());
 }
 
 function yieldToMain(): Promise<void> {
@@ -320,36 +384,41 @@ async function classifyImageElement(img: HTMLImageElement): Promise<SafetyScores
     await run;
     return result;
   }
-  let result: SafetyScores = { nsfl: 0, nsfw: 0, sfw: 1 };
-  const run = inferQueue.then(async () => {
-    const { ort, session } = await getSession();
-    const inputName = session.inputNames[0] ?? "image";
-    const tensor = new ort.Tensor("float32", inputData, [1, 3, MODEL_INPUT_SIZE, MODEL_INPUT_SIZE]);
-    let outputs: OrtModule.InferenceSession.OnnxValueMapType | null = null;
-    try {
-      outputs = await session.run({ [inputName]: tensor });
-      const outputName = session.outputNames[0];
-      const outTensor = outputs[outputName];
-      const probs = outTensor?.data;
-      if (probs && probs.length >= 3) {
-        result = {
-          nsfl: Number(probs[0]) || 0,
-          nsfw: Number(probs[1]) || 0,
-          sfw: Number(probs[2]) || 0,
-        };
-      }
-    } finally {
-      tensor.dispose();
-      if (outputs) {
-        for (const t of Object.values(outputs)) {
-          t?.dispose();
+  beginModelOperation();
+  try {
+    let result: SafetyScores = { nsfl: 0, nsfw: 0, sfw: 1 };
+    const run = inferQueue.then(async () => {
+      const { ort, session } = await getSession();
+      const inputName = session.inputNames[0] ?? "image";
+      const tensor = new ort.Tensor("float32", inputData, [1, 3, MODEL_INPUT_SIZE, MODEL_INPUT_SIZE]);
+      let outputs: OrtModule.InferenceSession.OnnxValueMapType | null = null;
+      try {
+        outputs = await session.run({ [inputName]: tensor });
+        const outputName = session.outputNames[0];
+        const outTensor = outputs[outputName];
+        const probs = outTensor?.data;
+        if (probs && probs.length >= 3) {
+          result = {
+            nsfl: Number(probs[0]) || 0,
+            nsfw: Number(probs[1]) || 0,
+            sfw: Number(probs[2]) || 0,
+          };
+        }
+      } finally {
+        tensor.dispose();
+        if (outputs) {
+          for (const t of Object.values(outputs)) {
+            t?.dispose();
+          }
         }
       }
-    }
-  });
-  inferQueue = run.catch(() => {});
-  await run;
-  return result;
+    });
+    inferQueue = run.catch(() => {});
+    await run;
+    return result;
+  } finally {
+    endModelOperation();
+  }
 }
 
 /** 復号済み data: / blob: URL から 256-bit PDQ ハッシュを計算する(ModList 登録用)。 */
