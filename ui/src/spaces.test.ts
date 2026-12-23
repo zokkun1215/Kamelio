@@ -215,6 +215,48 @@ describe("spaces storage and key helpers", () => {
     expect(cleaned.linkCommit).toBeUndefined();
   });
 
+  it("sends leave and forward-compatible public approval invite fields", async () => {
+    const fetchMock = vi.fn(() =>
+      Promise.resolve({
+        ok: true,
+        status: 200,
+        json: async () => ({ ok: true }),
+      }),
+    );
+    try {
+      vi.stubGlobal("fetch", fetchMock);
+      const spaces = await import("./spaces");
+      await spaces.leaveSpace("room-a", "a".repeat(48));
+      await spaces.createSpaceInvite("room-a", {
+        hostKey: "h".repeat(64),
+        account: "b".repeat(64),
+        role: "listener",
+        name: "ゲスト",
+        envelopes: [],
+        keepJoinedRole: true,
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      const [leavePath, leaveInit] = fetchMock.mock.calls[0] as unknown as [
+        string,
+        RequestInit,
+      ];
+      expect(leavePath).toBe("/space/rooms/room-a/leave");
+      expect(leaveInit.method).toBe("POST");
+      expect(JSON.parse(String(leaveInit.body))).toEqual({ memberToken: "a".repeat(48) });
+      const [invitePath, inviteInit] = fetchMock.mock.calls[1] as unknown as [
+        string,
+        RequestInit,
+      ];
+      expect(invitePath).toBe("/space/rooms/room-a/invites");
+      expect(JSON.parse(String(inviteInit.body))).toMatchObject({
+        keepJoinedRole: true,
+        role: "listener",
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("keeps the request timeout active while reading the response body", async () => {
     vi.useFakeTimers();
     let signal: AbortSignal | undefined;

@@ -151,6 +151,8 @@ struct Invite {
     role: String,
     name: String,
     created_at: u64,
+    /// 公開スペースの参加リクエスト承認で発行された招待。退出時に席と招待を解放する。
+    via_public: bool,
 }
 
 #[derive(Clone)]
@@ -278,6 +280,26 @@ impl Room {
                 set.insert(i.account.as_str());
             }
         }
+        for m in self.members.values() {
+            if m.role == "listener" {
+                set.insert(m.account.as_str());
+            }
+        }
+        set
+    }
+    /// 実際に参加中の話者アカウント(ホストを含む)。公開スペース一覧の表示に使う。
+    fn speaker_member_accounts(&self) -> HashSet<&str> {
+        let mut set: HashSet<&str> = HashSet::new();
+        for m in self.members.values() {
+            if m.role == "host" || m.role == "speaker" {
+                set.insert(m.account.as_str());
+            }
+        }
+        set
+    }
+    /// 実際に参加中のリスナーアカウント。公開スペース一覧の表示に使う。
+    fn listener_member_accounts(&self) -> HashSet<&str> {
+        let mut set: HashSet<&str> = HashSet::new();
         for m in self.members.values() {
             if m.role == "listener" {
                 set.insert(m.account.as_str());
@@ -1110,8 +1132,8 @@ fn public_listing_view(room: &Room) -> Value {
         "epoch": room.epoch,
         "createdAt": room.created_at,
         "expiresAt": room.expires_at,
-        "speakerSeatsUsed": room.speaker_accounts().len(),
-        "listenerSeatsUsed": room.listener_accounts().len(),
+        "speakerSeatsUsed": room.speaker_member_accounts().len(),
+        "listenerSeatsUsed": room.listener_member_accounts().len(),
         "maxSpeakers": MAX_SPEAKERS,
         "maxListeners": MAX_LISTENERS,
     })
@@ -1541,13 +1563,26 @@ fn resolve_join_request(service: &SpaceService, id: &str, body: &[u8], now: u64)
                     "この招待は参加リクエストのアカウント宛てではありません",
                 );
             }
-            if invite.role != "listener" {
+            // 公開スペースからの新規参加はリスナー招待のみ。既存メンバー(タブ終了などで
+            // 登録が残った話者など)の再接続は、その役割の招待を再利用して役割を保つ。
+            let role_matches_member = room
+                .members
+                .values()
+                .any(|m| m.account == pending.account && m.role == invite.role);
+            if invite.role != "listener" && !role_matches_member {
                 return SpaceReply::error(
                     400,
                     "Bad Request",
                     "invite_role_invalid",
                     "公開スペースからの参加はリスナーとしてのみ承認できます",
                 );
+            }
+            if let Some(inv) = room
+                .invites
+                .values_mut()
+                .find(|i| i.token == invite.token)
+            {
+                inv.via_public = true;
             }
             let account = pending.account.clone();
             for q in room.join_requests.values_mut() {
@@ -1660,9 +1695,20 @@ fn create_invite(service: &SpaceService, id: &str, body: &[u8], now: u64) -> Spa
 
     // 既存招待(同じアカウント)は席を二重に数えない。
     let existing = room.invites.get(&account).cloned();
-    if let Some(inv) = &existing {
-        if let Some(m) = room.member_by_invite(&inv.token) {
-            if m.role != role {
+    // 公開スペースの参加承認で、タブ終了などにより登録が残った既存メンバーへ
+    // 再招待するときは、現在の役割を維持したまま同じ招待を使い回す(既存メンバーの
+    // 役割を招待発行で変えない。昇格は通常の同意フローを通す)。
+    let keep_joined_role = req
+        .get("keepJoinedRole")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut effective_role = role.to_string();
+    if let Some(m) = existing
+        .as_ref()
+        .and_then(|inv| room.member_by_invite(&inv.token))
+    {
+        if m.role != role {
+            if !keep_joined_role {
                 return SpaceReply::error(
                     409,
                     "Conflict",
@@ -1670,11 +1716,14 @@ fn create_invite(service: &SpaceService, id: &str, body: &[u8], now: u64) -> Spa
                     "参加済みのメンバーの役割は変更できません(退出させてから再招待してください)",
                 );
             }
+            effective_role = m.role.clone();
         }
     }
-    let same_role = existing.as_ref().is_some_and(|i| i.role == role);
+    let same_role = existing
+        .as_ref()
+        .is_some_and(|i| i.role == effective_role);
     if !same_role {
-        if role == "speaker" {
+        if effective_role == "speaker" {
             let speakers = room.speaker_accounts();
             if !speakers.contains(account.as_str()) && speakers.len() >= MAX_SPEAKERS {
                 // ホスト + 既存の話者招待/メンバーで MAX_SPEAKERS を超える。
@@ -1686,7 +1735,7 @@ fn create_invite(service: &SpaceService, id: &str, body: &[u8], now: u64) -> Spa
                 );
             }
         }
-        if role == "listener" {
+        if effective_role == "listener" {
             let listeners = room.listener_accounts();
             if !listeners.contains(account.as_str()) && listeners.len() >= MAX_LISTENERS {
                 return SpaceReply::error(
@@ -1731,9 +1780,10 @@ fn create_invite(service: &SpaceService, id: &str, body: &[u8], now: u64) -> Spa
         Invite {
             token: token.clone(),
             account: account.clone(),
-            role: role.to_string(),
+            role: effective_role.clone(),
             name: name.clone(),
             created_at: now,
+            via_public: false,
         },
     );
     SpaceReply::json(
@@ -1742,7 +1792,7 @@ fn create_invite(service: &SpaceService, id: &str, body: &[u8], now: u64) -> Spa
         json!({
             "inviteToken": token,
             "account": account,
-            "role": role,
+            "role": effective_role,
             "name": name,
             "epoch": room.epoch,
             "expiresAt": room.expires_at,
@@ -1862,10 +1912,12 @@ fn join_with_invite(service: &SpaceService, id: &str, body: &[u8], now: u64) -> 
     let member = if let Some(mut m) = existing {
         if let Some(avatar) = avatar {
             m.avatar = avatar;
-            if let Some(stored) = room.members.get_mut(&m.token) {
-                stored.avatar = m.avatar.clone();
-            }
         }
+        // 再接続は同じ memberId/identity のままメンバートークンだけローテーションする
+        // (旧タブの後片付け `/leave` が新しい接続の席を消さないため)。
+        room.members.remove(&m.token);
+        m.token = random_hex::<24>();
+        room.members.insert(m.token.clone(), m.clone());
         m
     } else {
         let member = Member {
@@ -1933,10 +1985,12 @@ fn join_host(service: &SpaceService, id: &str, body: &[u8], now: u64) -> SpaceRe
     let member = if let Some(mut m) = existing {
         if let Some(avatar) = avatar {
             m.avatar = avatar;
-            if let Some(stored) = room.members.get_mut(&m.token) {
-                stored.avatar = m.avatar.clone();
-            }
         }
+        // 再接続は同じ memberId/identity のままメンバートークンだけローテーションする
+        // (旧タブの後片付け `/leave` が新しい接続の席を消さないため)。
+        room.members.remove(&m.token);
+        m.token = random_hex::<24>();
+        room.members.insert(m.token.clone(), m.clone());
         m
     } else {
         let member = Member {
@@ -2755,12 +2809,34 @@ fn leave_member(service: &SpaceService, id: &str, body: &[u8], now: u64) -> Spac
     let Some(member) = room.member_by_token(token).cloned() else {
         return SpaceReply::json(200, "OK", json!({ "ok": true }));
     };
-    // 共有 URL から参加したメンバーだけを削除して席を空ける。
-    // アカウント招待のメンバーは招待の再有効化・再入室のため残す。
-    if member.via_link {
-        room.members.remove(token);
-        room.speak_requests.remove(&member.id);
-        room.promote_requests.remove(&member.id);
+    // 退出・画面離脱したメンバーは招待方式にかかわらずメンバー登録を外し、
+    // 外から見える参加人数と席を実態に合わせる(同じ招待リンクからの再入室は可能)。
+    room.members.remove(token);
+    room.speak_requests.remove(&member.id);
+    room.promote_requests.remove(&member.id);
+    if room.host_member_id.as_deref() == Some(member.id.as_str()) {
+        room.host_member_id = None;
+    }
+    // 公開スペースの参加リクエスト承認で作られた招待は、退出したら招待ごと
+    // 解放する(ゴースト招待で席が埋まらず、再参加は再リクエスト)。
+    if !member.via_link {
+        if let Some(inv_token) = member.invite_token.as_deref() {
+            let public_account = room
+                .invites
+                .values()
+                .find(|inv| {
+                    inv.token == inv_token
+                        && inv.account == member.account
+                        && inv.via_public
+                })
+                .map(|inv| inv.account.clone());
+            if let Some(account) = public_account {
+                room.invites.remove(&account);
+                room.key_envelopes.remove(&account);
+                room.join_requests
+                    .retain(|_, q| q.invite_token.as_deref() != Some(inv_token));
+            }
+        }
     }
     SpaceReply::json(200, "OK", json!({ "ok": true }))
 }
@@ -5511,5 +5587,552 @@ mod tests {
             assert_eq!(status["status"], "approved");
             assert_eq!(status["inviteToken"], invite_token);
         }
+    }
+
+    #[test]
+    fn public_leave_releases_invite_and_allows_fresh_rejoin() {
+        let s = service();
+        let host = "a".repeat(64);
+        let guest = "b".repeat(64);
+        let (id, host_key) = create(&s, &host);
+        let (st, host_join) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/join-host"),
+            json!({ "hostKey": host_key }),
+        );
+        assert_eq!(st, 200, "{host_join}");
+        let (st, _) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/public"),
+            json!({ "hostKey": host_key, "public": true }),
+        );
+        assert_eq!(st, 200);
+
+        let (st, req) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/join-request"),
+            json!({ "account": guest, "name": "ゲスト" }),
+        );
+        assert_eq!(st, 200, "{req}");
+        let request_id = req["requestId"].as_str().unwrap().to_string();
+        let request_token = req["token"].as_str().unwrap().to_string();
+        let (st, inv) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/invites"),
+            json!({
+                "hostKey": host_key,
+                "account": guest,
+                "role": "listener",
+                "name": "ゲスト",
+                "envelopes": [fake_envelope(&id, 1, &host, &guest, 7)],
+            }),
+        );
+        assert_eq!(st, 200, "{inv}");
+        let invite_token = inv["inviteToken"].as_str().unwrap().to_string();
+        let (st, resolved) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/join-request-resolve"),
+            json!({
+                "hostKey": host_key,
+                "requestId": &request_id,
+                "action": "approve",
+                "inviteToken": &invite_token,
+            }),
+        );
+        assert_eq!(st, 200, "{resolved}");
+        let (st, joined) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/join"),
+            json!({ "invite": &invite_token, "account": guest }),
+        );
+        assert_eq!(st, 200, "{joined}");
+        let first_member_id = joined["memberId"].as_str().unwrap().to_string();
+        let first_member_token = joined["memberToken"].as_str().unwrap().to_string();
+
+        let (st, list) = call(&s, "GET", "/space/public", json!({}));
+        assert_eq!(st, 200, "{list}");
+        assert_eq!(list["rooms"][0]["speakerSeatsUsed"], 1);
+        assert_eq!(list["rooms"][0]["listenerSeatsUsed"], 1);
+
+        // 退出ボタン以外の画面移動でクライアントが送る /leave を想定。
+        let (st, left) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/leave"),
+            json!({ "memberToken": &first_member_token }),
+        );
+        assert_eq!(st, 200, "{left}");
+        let (st, _) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/state"),
+            json!({ "memberToken": &first_member_token }),
+        );
+        assert_eq!(st, 403);
+        // 公開参加の招待は退出で解放され、古い招待リンクは使えない。
+        let (st, old_invite) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/join"),
+            json!({ "invite": &invite_token, "account": guest }),
+        );
+        assert_eq!(st, 403, "{old_invite}");
+        assert_eq!(old_invite["error"], "invite_invalid");
+        let (st, roster) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/roster"),
+            json!({ "hostKey": host_key }),
+        );
+        assert_eq!(st, 200, "{roster}");
+        assert_eq!(roster["listenerSeatsUsed"], 0);
+        assert!(roster["invites"].as_array().unwrap().is_empty());
+        assert!(roster["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| m["account"] != guest));
+        let (st, list) = call(&s, "GET", "/space/public", json!({}));
+        assert_eq!(st, 200, "{list}");
+        assert_eq!(list["rooms"][0]["speakerSeatsUsed"], 1);
+        assert_eq!(list["rooms"][0]["listenerSeatsUsed"], 0);
+        let (st, status) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/join-request-status"),
+            json!({ "requestId": &request_id, "token": &request_token }),
+        );
+        assert_eq!(st, 200, "{status}");
+        assert_eq!(status["status"], "expired");
+
+        // 再参加は新しいリクエストと承認でやり直せる。
+        let (st, req2) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/join-request"),
+            json!({ "account": guest, "name": "ゲスト" }),
+        );
+        assert_eq!(st, 200, "{req2}");
+        let request2_id = req2["requestId"].as_str().unwrap().to_string();
+        let request2_token = req2["token"].as_str().unwrap().to_string();
+        let (st, inv2) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/invites"),
+            json!({
+                "hostKey": host_key,
+                "account": guest,
+                "role": "listener",
+                "name": "ゲスト",
+                "envelopes": [fake_envelope(&id, 1, &host, &guest, 8)],
+                "keepJoinedRole": true,
+            }),
+        );
+        assert_eq!(st, 200, "{inv2}");
+        let invite2 = inv2["inviteToken"].as_str().unwrap().to_string();
+        assert_ne!(invite2, invite_token);
+        let (st, resolved2) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/join-request-resolve"),
+            json!({
+                "hostKey": host_key,
+                "requestId": &request2_id,
+                "action": "approve",
+                "inviteToken": &invite2,
+            }),
+        );
+        assert_eq!(st, 200, "{resolved2}");
+        let (st, status2) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/join-request-status"),
+            json!({ "requestId": &request2_id, "token": &request2_token }),
+        );
+        assert_eq!(st, 200, "{status2}");
+        assert_eq!(status2["status"], "approved");
+        assert_eq!(status2["inviteToken"], invite2);
+        let (st, rejoined) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/join"),
+            json!({ "invite": &invite2, "account": guest }),
+        );
+        assert_eq!(st, 200, "{rejoined}");
+        assert_ne!(rejoined["memberId"], first_member_id);
+        let (st, list) = call(&s, "GET", "/space/public", json!({}));
+        assert_eq!(st, 200, "{list}");
+        assert_eq!(list["rooms"][0]["speakerSeatsUsed"], 1);
+        assert_eq!(list["rooms"][0]["listenerSeatsUsed"], 1);
+    }
+
+    #[test]
+    fn public_ghost_speaker_rejoin_keeps_role_and_rotates_token() {
+        let s = service();
+        let host = "a".repeat(64);
+        let guest = "b".repeat(64);
+        let (id, host_key) = create(&s, &host);
+        let (st, _) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/join-host"),
+            json!({ "hostKey": host_key }),
+        );
+        assert_eq!(st, 200);
+        let (st, _) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/public"),
+            json!({ "hostKey": host_key, "public": true }),
+        );
+        assert_eq!(st, 200);
+
+        let (st, req) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/join-request"),
+            json!({ "account": guest, "name": "ゲスト" }),
+        );
+        assert_eq!(st, 200, "{req}");
+        let request_id = req["requestId"].as_str().unwrap().to_string();
+        let (st, inv) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/invites"),
+            json!({
+                "hostKey": host_key,
+                "account": guest,
+                "role": "listener",
+                "name": "ゲスト",
+                "envelopes": [fake_envelope(&id, 1, &host, &guest, 7)],
+            }),
+        );
+        assert_eq!(st, 200, "{inv}");
+        let invite_token = inv["inviteToken"].as_str().unwrap().to_string();
+        let (st, _) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/join-request-resolve"),
+            json!({
+                "hostKey": host_key,
+                "requestId": &request_id,
+                "action": "approve",
+                "inviteToken": &invite_token,
+            }),
+        );
+        assert_eq!(st, 200);
+        let (st, joined) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/join"),
+            json!({ "invite": &invite_token, "account": guest }),
+        );
+        assert_eq!(st, 200, "{joined}");
+        let guest_id = joined["memberId"].as_str().unwrap().to_string();
+        let old_token = joined["memberToken"].as_str().unwrap().to_string();
+
+        let (st, _) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/speak-request"),
+            json!({ "memberToken": &old_token, "requested": true }),
+        );
+        assert_eq!(st, 200);
+        let (st, promoted) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/role"),
+            json!({ "hostKey": host_key, "memberId": &guest_id, "role": "speaker" }),
+        );
+        assert_eq!(st, 200, "{promoted}");
+        assert_eq!(promoted["role"], "speaker");
+        let (st, list) = call(&s, "GET", "/space/public", json!({}));
+        assert_eq!(st, 200, "{list}");
+        assert_eq!(list["rooms"][0]["speakerSeatsUsed"], 2);
+        assert_eq!(list["rooms"][0]["listenerSeatsUsed"], 0);
+
+        // タブ終了などで /leave が届かず話者メンバーが残ったまま再リクエストする。
+        let (st, req2) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/join-request"),
+            json!({ "account": guest, "name": "ゲスト" }),
+        );
+        assert_eq!(st, 200, "{req2}");
+        let request2_id = req2["requestId"].as_str().unwrap().to_string();
+        let (st, locked) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/invites"),
+            json!({
+                "hostKey": host_key,
+                "account": guest,
+                "role": "listener",
+                "name": "ゲスト",
+                "envelopes": [fake_envelope(&id, 1, &host, &guest, 9)],
+            }),
+        );
+        assert_eq!(st, 409, "{locked}");
+        assert_eq!(locked["error"], "member_role_locked");
+        let (st, inv2) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/invites"),
+            json!({
+                "hostKey": host_key,
+                "account": guest,
+                "role": "listener",
+                "name": "ゲスト",
+                "envelopes": [fake_envelope(&id, 1, &host, &guest, 9)],
+                "keepJoinedRole": true,
+            }),
+        );
+        assert_eq!(st, 200, "{inv2}");
+        assert_eq!(inv2["role"], "speaker");
+        let invite2 = inv2["inviteToken"].as_str().unwrap().to_string();
+        assert_eq!(invite2, invite_token);
+        let (st, resolved2) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/join-request-resolve"),
+            json!({
+                "hostKey": host_key,
+                "requestId": &request2_id,
+                "action": "approve",
+                "inviteToken": &invite2,
+            }),
+        );
+        assert_eq!(st, 200, "{resolved2}");
+        let (st, rejoined) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/join"),
+            json!({ "invite": &invite2, "account": guest }),
+        );
+        assert_eq!(st, 200, "{rejoined}");
+        assert_eq!(rejoined["role"], "speaker");
+        assert_eq!(rejoined["memberId"], guest_id);
+        let new_token = rejoined["memberToken"].as_str().unwrap().to_string();
+        assert_ne!(new_token, old_token);
+        // 再接続前のトークンは無効(旧タブの後片付けが新しい席を消さない)。
+        let (st, _) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/state"),
+            json!({ "memberToken": &old_token }),
+        );
+        assert_eq!(st, 403);
+        let (st, state) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/state"),
+            json!({ "memberToken": &new_token }),
+        );
+        assert_eq!(st, 200, "{state}");
+        assert_eq!(state["role"], "speaker");
+
+        // 新しいアカウントへの話者招待では公開参加の承認を迂回できない。
+        let other = "c".repeat(64);
+        let (st, req3) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/join-request"),
+            json!({ "account": other, "name": "別ゲスト" }),
+        );
+        assert_eq!(st, 200, "{req3}");
+        let request3_id = req3["requestId"].as_str().unwrap().to_string();
+        let (st, speaker_inv) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/invites"),
+            json!({
+                "hostKey": host_key,
+                "account": other,
+                "role": "speaker",
+                "name": "別ゲスト",
+                "envelopes": [fake_envelope(&id, 1, &host, &other, 10)],
+            }),
+        );
+        assert_eq!(st, 200, "{speaker_inv}");
+        let speaker_token = speaker_inv["inviteToken"].as_str().unwrap().to_string();
+        let (st, bad) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/join-request-resolve"),
+            json!({
+                "hostKey": host_key,
+                "requestId": &request3_id,
+                "action": "approve",
+                "inviteToken": &speaker_token,
+            }),
+        );
+        assert_eq!(st, 400, "{bad}");
+        assert_eq!(bad["error"], "invite_role_invalid");
+
+        // 話者として公開参加したメンバーの退出でもメンバーと招待を解放する。
+        let (st, left) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/leave"),
+            json!({ "memberToken": &new_token }),
+        );
+        assert_eq!(st, 200, "{left}");
+        let (st, roster) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/roster"),
+            json!({ "hostKey": host_key }),
+        );
+        assert_eq!(st, 200, "{roster}");
+        assert!(roster["invites"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|i| i["account"] != guest));
+        let (st, list) = call(&s, "GET", "/space/public", json!({}));
+        assert_eq!(st, 200, "{list}");
+        assert_eq!(list["rooms"][0]["speakerSeatsUsed"], 1);
+        let (st, _) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/join"),
+            json!({ "invite": &invite2, "account": guest }),
+        );
+        assert_eq!(st, 403);
+    }
+
+    #[test]
+    fn leave_removes_host_and_manual_invite_member_and_rotates_tokens() {
+        let s = service();
+        let host = "a".repeat(64);
+        let guest = "b".repeat(64);
+        let (id, host_key) = create(&s, &host);
+        let (st, _) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/public"),
+            json!({ "hostKey": host_key, "public": true }),
+        );
+        assert_eq!(st, 200);
+        let (st, h1) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/join-host"),
+            json!({ "hostKey": host_key }),
+        );
+        assert_eq!(st, 200, "{h1}");
+        let h1_token = h1["memberToken"].as_str().unwrap().to_string();
+        // ホスト再入室でもメンバートークンをローテーションする。
+        let (st, h2) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/join-host"),
+            json!({ "hostKey": host_key }),
+        );
+        assert_eq!(st, 200, "{h2}");
+        assert_eq!(h2["memberId"], h1["memberId"]);
+        let h2_token = h2["memberToken"].as_str().unwrap().to_string();
+        assert_ne!(h2_token, h1_token);
+        let (st, _) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/state"),
+            json!({ "memberToken": &h1_token }),
+        );
+        assert_eq!(st, 403);
+
+        // ホストが退出するとホスト席も実際に空く。
+        let (st, _) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/leave"),
+            json!({ "memberToken": &h2_token }),
+        );
+        assert_eq!(st, 200);
+        let (st, list) = call(&s, "GET", "/space/public", json!({}));
+        assert_eq!(st, 200, "{list}");
+        assert_eq!(list["rooms"][0]["speakerSeatsUsed"], 0);
+        let (st, h3) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/join-host"),
+            json!({ "hostKey": host_key }),
+        );
+        assert_eq!(st, 200, "{h3}");
+        let (st, list) = call(&s, "GET", "/space/public", json!({}));
+        assert_eq!(st, 200, "{list}");
+        assert_eq!(list["rooms"][0]["speakerSeatsUsed"], 1);
+
+        // アカウント指定の招待は退出後も残り、同じ招待で再入室できる。
+        let (st, inv) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/invites"),
+            json!({
+                "hostKey": host_key,
+                "account": guest,
+                "role": "speaker",
+                "name": "ゲスト",
+                "envelopes": [fake_envelope(&id, 1, &host, &guest, 11)],
+            }),
+        );
+        assert_eq!(st, 200, "{inv}");
+        let invite_token = inv["inviteToken"].as_str().unwrap().to_string();
+        let (st, joined) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/join"),
+            json!({ "invite": &invite_token, "account": guest }),
+        );
+        assert_eq!(st, 200, "{joined}");
+        let joined_id = joined["memberId"].as_str().unwrap().to_string();
+        let joined_token = joined["memberToken"].as_str().unwrap().to_string();
+        let (st, list) = call(&s, "GET", "/space/public", json!({}));
+        assert_eq!(st, 200, "{list}");
+        assert_eq!(list["rooms"][0]["speakerSeatsUsed"], 2);
+        let (st, _) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/leave"),
+            json!({ "memberToken": &joined_token }),
+        );
+        assert_eq!(st, 200);
+        let (st, list) = call(&s, "GET", "/space/public", json!({}));
+        assert_eq!(st, 200, "{list}");
+        assert_eq!(list["rooms"][0]["speakerSeatsUsed"], 1);
+        let (st, roster) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/roster"),
+            json!({ "hostKey": host_key }),
+        );
+        assert_eq!(st, 200, "{roster}");
+        let invite_row = roster["invites"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["account"] == guest)
+            .cloned()
+            .expect("manual invite should remain");
+        assert_eq!(invite_row["joined"], false);
+        assert_eq!(invite_row["inviteToken"], invite_token);
+        let (st, again) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/join"),
+            json!({ "invite": &invite_token, "account": guest }),
+        );
+        assert_eq!(st, 200, "{again}");
+        assert_ne!(again["memberId"], joined_id);
+        assert_eq!(again["role"], "speaker");
+        let (st, list) = call(&s, "GET", "/space/public", json!({}));
+        assert_eq!(st, 200, "{list}");
+        assert_eq!(list["rooms"][0]["speakerSeatsUsed"], 2);
     }
 }

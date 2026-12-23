@@ -334,6 +334,8 @@ export async function createSpaceInvite(
     role: "speaker" | "listener";
     name: string;
     envelopes: SpaceKeyEnvelope[];
+    /** 公開参加の承認時、既存メンバーの役割を招待発行で変えずに再接続させる。 */
+    keepJoinedRole?: boolean;
   },
 ): Promise<{ inviteToken: string; account: string; role: SpaceRole; name: string; epoch: number; expiresAt: number }> {
   return spaceRequest(`/space/rooms/${encodeURIComponent(roomId)}/invites`, body);
@@ -457,7 +459,7 @@ export async function stepDownFromSpeaker(
   return spaceRequest(`/space/rooms/${encodeURIComponent(roomId)}/step-down`, { memberToken });
 }
 
-/** 共有 URL から参加したリスナー/スピーカーが退出して席を空ける(アカウント招待は対象外)。 */
+/** 共有 URL / 招待から参加したメンバーが退出して席を空ける。 */
 export async function leaveSpace(
   roomId: string,
   memberToken: string,

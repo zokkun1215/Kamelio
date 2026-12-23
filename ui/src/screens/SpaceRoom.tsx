@@ -367,8 +367,24 @@ export function SpaceRoomScreen() {
   React.useEffect(() => {
     let alive = true;
     let session: SpaceAudioSession | null = null;
-    // この入室処理が発行・獲得した viaLink のトークン(旧効果が新ルームの共有 ref を触らない).
+    // この入室処理が発行・獲得したメンバートークン。後片付けをこの効果の分だけに
+    // 限定する(旧効果が新しい入室の席を消さない)。
+    let joinedToken: string | null = null;
+    let leaveSent = false;
+    // この入室処理が viaLink で獲得したトークン(リンク参加の保存トークン削除用)。
     let viaLinkToken: string | null = null;
+    const sendLeave = () => {
+      if (leaveSent || !joinedToken) return;
+      leaveSent = true;
+      const token = joinedToken;
+      void leaveSpace(roomId, token).catch((e) =>
+        reportQuiet("space leave", e, "debug"),
+      );
+    };
+    const forgetLinkToken = () => {
+      const account = myAccountRef.current;
+      if (account) forgetSpaceLinkMemberToken(account, roomId);
+    };
 
     roomGenRef.current += 1;
     shareLinkChainRef.current = Promise.resolve();
@@ -465,7 +481,15 @@ export function SpaceRoomScreen() {
 
       if (inviteToken) {
         join = await joinSpaceWithInvite(roomId, inviteToken, account, myAvatar);
-        if (!alive) return;
+        joinedToken = join.memberToken;
+        if (!alive) {
+          // 応答到着前に画面を離れた場合も、発行された席を残さない。
+          sendLeave();
+          return;
+        }
+        // 参加 API が成功した時点で席は発行済み。鍵の復号や接続に失敗しても
+        // 後片付けできるよう先に記録する。
+        memberTokenRef.current = join.memberToken;
         if (!join.envelopes || join.envelopes.length === 0) {
           throw new Error("まだ参加の準備ができていません。ホストに確認してください");
         }
@@ -477,7 +501,12 @@ export function SpaceRoomScreen() {
         );
         if (hosted) {
           join = await joinSpaceAsHost(roomId, hosted.hostKey, myAvatar);
-          if (!alive) return;
+          joinedToken = join.memberToken;
+          if (!alive) {
+            sendLeave();
+            return;
+          }
+          memberTokenRef.current = join.memberToken;
           joinedAsHost = true;
           let opened: string | null = null;
           // 応答消失時に保存した候補が別ローテーションに負けたものなら使わない。
@@ -546,12 +575,12 @@ export function SpaceRoomScreen() {
               throw e;
             }
           }
+          joinedToken = join.memberToken;
           rememberSpaceLinkMemberToken(account, roomId, join.memberToken);
           if (!alive) {
             // 応答到着前に画面を離れた場合も、発行された viaLink 席を残さない。
-            void leaveSpace(roomId, join.memberToken).catch((err) =>
-              reportQuiet("space leave after cancelled join", err, "debug"),
-            );
+            sendLeave();
+            forgetLinkToken();
             return;
           }
           // 参加 API が成功した時点で席とメンバートークンは発行/ローテーション済み。
@@ -692,18 +721,18 @@ export function SpaceRoomScreen() {
       }
       setPhase("in-room");
     })().catch((e) => {
-      if (viaLinkToken) {
-        const token = viaLinkToken;
-        viaLinkToken = null;
-        void leaveSpace(roomId, token).catch((err) =>
-          reportQuiet("space leave after join failure", err, "debug"),
-        );
-        const account = myAccountRef.current;
-        if (account) forgetSpaceLinkMemberToken(account, roomId);
-        // 新しいルームの ref は消さず、この入室処理が書いた値のときだけ片付ける。
-        if (memberTokenRef.current === token) {
+      // 参加 API が成功した後に鍵の復号・接続などで失敗した場合も席を残さない。
+      if (joinedToken) {
+        const token = joinedToken;
+        const ownsRef = memberTokenRef.current === token;
+        sendLeave();
+        if (ownsRef) {
           memberTokenRef.current = "";
           viaLinkRef.current = false;
+        }
+        if (viaLinkToken) {
+          viaLinkToken = null;
+          forgetLinkToken();
         }
       }
       if (!alive) return;
@@ -724,18 +753,16 @@ export function SpaceRoomScreen() {
       keyRef.current = "";
       epochRef.current = 0;
       linkSecretRef.current = "";
+      // 退出ボタン以外の画面移動・アンマウントでも、この入室で獲得した席を解放する
+      // (退出ボタンで先に退出済みなら memberTokenRef が空なので二重送信しない)。
+      if (joinedToken && memberTokenRef.current === joinedToken) {
+        sendLeave();
+        memberTokenRef.current = "";
+        viaLinkRef.current = false;
+      }
       if (viaLinkToken) {
-        const token = viaLinkToken;
         viaLinkToken = null;
-        void leaveSpace(roomId, token).catch((e) =>
-          reportQuiet("space leave on unmount", e, "debug"),
-        );
-        const account = myAccountRef.current;
-        if (account) forgetSpaceLinkMemberToken(account, roomId);
-        if (memberTokenRef.current === token) {
-          memberTokenRef.current = "";
-          viaLinkRef.current = false;
-        }
+        forgetLinkToken();
       }
       memberTokenRef.current = "";
       const s = sessionRef.current;
@@ -798,6 +825,9 @@ export function SpaceRoomScreen() {
         role: "listener",
         name: req.name,
         envelopes,
+        // 以前の画面離脱などでメンバー登録が残っている場合も、その役割を
+        // 変えずに再接続できるよう既存招待を使い回す。
+        keepJoinedRole: true,
       });
       if (roomGenRef.current !== gen) return;
       await resolveSpaceJoinRequest(roomId, {
@@ -921,11 +951,18 @@ export function SpaceRoomScreen() {
 
     const finish = (reason: string) => {
       if (!alive) return;
+      const tokenToLeave = memberTokenRef.current;
       roomGenRef.current += 1;
       keyRef.current = "";
       epochRef.current = 0;
       linkSecretRef.current = "";
       memberTokenRef.current = "";
+      if (tokenToLeave) {
+        // 終了・キック・権限無効で画面を閉じる場合も、残っていれば席を解放する。
+        void leaveSpace(roomId, tokenToLeave).catch((e) =>
+          reportQuiet("space leave on finish", e, "debug"),
+        );
+      }
       roleSwitchingRef.current = false;
       setSpeakRequested(false);
       clearChatHistory();
@@ -1584,7 +1621,7 @@ export function SpaceRoomScreen() {
   };
 
   const finishLeaving = (tokenToLeave: string) => {
-    if (viaLinkRef.current && tokenToLeave) {
+    if (tokenToLeave) {
       void leaveSpace(roomId, tokenToLeave).catch((e) =>
         reportQuiet("space leave", e, "debug"),
       );
@@ -1592,6 +1629,7 @@ export function SpaceRoomScreen() {
     const account = myAccountRef.current;
     if (account) forgetSpaceLinkMemberToken(account, roomId);
     memberTokenRef.current = "";
+    viaLinkRef.current = false;
     keyRef.current = "";
     epochRef.current = 0;
     linkSecretRef.current = "";
