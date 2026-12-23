@@ -803,6 +803,9 @@ export class SpaceAudioSession {
           this.currentKeyHex = keyHex;
           this.localRole = previousRole;
           this.localCohost = previousCohost;
+          // openRoom が先頭でリセットしたオン状態を戻し、次の再試行で復元できるようにする。
+          this.wantMicrophone = wasMicOn;
+          this.wantCamera = wasCameraOn;
         }
         throw e;
       }
@@ -1060,6 +1063,7 @@ export class SpaceAudioSession {
       this.appliedMicMode = null;
       throw e;
     }
+    if (!this.isActive(room)) return;
     if (mode === "strong" && this.isActive(room)) {
       const track = room.localParticipant.getTrackPublication(Track.Source.Microphone)?.audioTrack;
       if (track) {
@@ -1088,10 +1092,26 @@ export class SpaceAudioSession {
       throw new Error("E2EE が有効になるまでマイクを使用できません");
     }
     if (!enabled) {
+      const previousWant = this.wantMicrophone;
       this.wantMicrophone = false;
       this.clearLocalTrackWatch("mic");
-      await room.localParticipant.setMicrophoneEnabled(false);
-      if (this.isActive(room)) this.emitParticipants();
+      try {
+        await room.localParticipant.setMicrophoneEnabled(false);
+      } catch (e) {
+        if (this.isActive(room)) {
+          this.wantMicrophone = previousWant;
+          if (previousWant) {
+            this.watchLocalTrack(
+              "mic",
+              room.localParticipant.getTrackPublication(Track.Source.Microphone)?.audioTrack
+                ?.mediaStreamTrack,
+            );
+          }
+        }
+        throw e;
+      }
+      if (!this.isActive(room)) return;
+      this.emitParticipants();
       return;
     }
     const existingPub = room.localParticipant.getTrackPublication(Track.Source.Microphone);
@@ -1103,13 +1123,20 @@ export class SpaceAudioSession {
     if (existing && !interrupted && this.appliedMicMode === this.noiseMode) {
       // 同じ設定のトラックを再開する(プロセッサと制約はそのまま)。
       await room.localParticipant.setMicrophoneEnabled(true, this.captureOptions());
+      if (!this.isActive(room)) return;
       this.wantMicrophone = true;
-      this.watchLocalTrack("mic", existing.mediaStreamTrack);
-      if (this.isActive(room)) this.emitParticipants();
+      this.watchLocalTrack(
+        "mic",
+        room.localParticipant.getTrackPublication(Track.Source.Microphone)?.audioTrack
+          ?.mediaStreamTrack,
+      );
+      this.emitParticipants();
       return;
     }
     if (existingPub) await this.discardMicrophone(room);
+    if (!this.isActive(room)) return;
     await this.createAndEnableMicrophone(room);
+    if (!this.isActive(room)) return;
     this.wantMicrophone = true;
   }
 
@@ -1128,10 +1155,26 @@ export class SpaceAudioSession {
       throw new Error("話者のみカメラを使用できます");
     }
     if (!enabled) {
+      const previousWant = this.wantCamera;
       this.wantCamera = false;
       this.clearLocalTrackWatch("camera");
-      await room.localParticipant.setCameraEnabled(false);
-      if (this.isActive(room)) this.emitParticipants();
+      try {
+        await room.localParticipant.setCameraEnabled(false);
+      } catch (e) {
+        if (this.isActive(room)) {
+          this.wantCamera = previousWant;
+          if (previousWant) {
+            this.watchLocalTrack(
+              "camera",
+              room.localParticipant.getTrackPublication(Track.Source.Camera)?.videoTrack
+                ?.mediaStreamTrack,
+            );
+          }
+        }
+        throw e;
+      }
+      if (!this.isActive(room)) return this.cameraFacing;
+      this.emitParticipants();
       return this.cameraFacing;
     }
     const existingPub = room.localParticipant.getTrackPublication(Track.Source.Camera);
@@ -1144,6 +1187,7 @@ export class SpaceAudioSession {
         existingPub.isMuted)
     ) {
       await this.discardCameraTrack(room);
+      if (!this.isActive(room)) return this.cameraFacing;
     }
     await this.publishCamera(room);
     return this.cameraFacing;
@@ -1156,12 +1200,13 @@ export class SpaceAudioSession {
       this.cameraCaptureOptions(),
       this.cameraPublishOptions,
     );
+    if (!this.isActive(room)) return;
     const track =
       room.localParticipant.getTrackPublication(Track.Source.Camera)?.videoTrack?.mediaStreamTrack;
     this.cameraFacing = cameraFacingOf(track, this.cameraFacing);
     this.wantCamera = true;
     this.watchLocalTrack("camera", track);
-    if (this.isActive(room)) this.emitParticipants();
+    this.emitParticipants();
   }
 
   /** 既存のカメラトラックを停止・非公開にする(カメラ向きの切り替えに使う)。 */
