@@ -134,26 +134,26 @@ export function SpacesScreen() {
         const st = await getSpaceJoinRequestStatus(space.id, req.requestId, req.token);
         if (!mountedRef.current) return;
         if (st.status === "approved") {
-          if (!st.inviteToken) throw new Error("招待リンクを取得できませんでした");
+          if (!st.inviteToken) throw new Error("参加情報を取得できませんでした");
           navigate(`/spaces/${encodeURIComponent(space.id)}?invite=${encodeURIComponent(st.inviteToken)}`);
           return;
         }
         if (st.status === "denied") {
-          throw new Error("ホストが参加を承認しませんでした");
+          throw new Error("参加できませんでした(満員、またはホストが参加を拒否しました)");
         }
         if (st.status === "expired") {
-          throw new Error("参加リクエストの期限が切れました。もう一度お試しください");
+          throw new Error("参加の受付がタイムアウトしました。もう一度お試しください");
         }
         if (Date.now() > deadline) {
-          throw new Error("参加リクエストの期限が切れました。もう一度お試しください");
+          throw new Error("参加の受付がタイムアウトしました。もう一度お試しください");
         }
-        await new Promise((resolve) => window.setTimeout(resolve, 1500));
+        await new Promise((resolve) => window.setTimeout(resolve, 500));
         if (!mountedRef.current) return;
       }
     } catch (e) {
       reportQuiet("space join request", e, "debug");
       if (mountedRef.current) {
-        showToast(friendlyError(e, "参加リクエストを送れませんでした"));
+        showToast(friendlyError(e, "参加できませんでした"));
       }
     } finally {
       if (mountedRef.current) {
@@ -378,7 +378,7 @@ export function SpacesScreen() {
                           disabled={!enabled || !supported || (joiningRoom !== null && !joining)}
                           onClick={() => void requestJoinPublic(space)}
                         >
-                          {joining ? "承認待ち…" : "参加リクエスト"}
+                          {joining ? "参加中…" : "参加"}
                         </Button>
                       )}
                     </div>
@@ -387,7 +387,7 @@ export function SpacesScreen() {
               </div>
             )}
             <p style={{ color: "var(--text-secondary)", fontSize: 12, lineHeight: 1.6, margin: "8px 0 0" }}>
-              公開スペースへの参加は、ホストが承認するとリスナーとして入室できます。音声とチャットは引き続き暗号化されます。
+              公開スペースには「参加」からすぐにリスナーとして入室できます。音声とチャットは引き続き暗号化されます。
             </p>
           </section>
         )}
