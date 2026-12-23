@@ -950,8 +950,12 @@ export class SpaceAudioSession {
     await this.createAndEnableMicrophone(room);
   }
 
-  /** 話者・ホストのみ: カメラ映像のオン/オフ。E2EE が有効でなければ公開しない。 */
-  async setCameraEnabled(enabled: boolean): Promise<void> {
+  /**
+   * 話者・ホストのみ: カメラ映像のオン/オフ。E2EE が有効でなければ公開しない。
+   * 実際に開いたカメラの向き(端末が外カメラを提供しない場合は内カメラへ
+   * フォールバックした結果)を返す。
+   */
+  async setCameraEnabled(enabled: boolean): Promise<SpaceCameraFacing> {
     const room = this.room;
     if (!room) throw new Error("接続していません");
     if (enabled && !room.isE2EEEnabled) {
@@ -963,14 +967,19 @@ export class SpaceAudioSession {
     if (!enabled) {
       await room.localParticipant.setCameraEnabled(false);
       if (this.isActive(room)) this.emitParticipants();
-      return;
+      return this.cameraFacing;
     }
     await room.localParticipant.setCameraEnabled(
       true,
       this.cameraCaptureOptions(),
       this.cameraPublishOptions,
     );
+    const track =
+      room.localParticipant.getTrackPublication(Track.Source.Camera)?.videoTrack
+        ?.mediaStreamTrack;
+    this.cameraFacing = cameraFacingOf(track, this.cameraFacing);
     if (this.isActive(room)) this.emitParticipants();
+    return this.cameraFacing;
   }
 
   /** 既存のカメラトラックを停止・非公開にする(カメラ向きの切り替えに使う)。 */
@@ -993,8 +1002,9 @@ export class SpaceAudioSession {
    * 話者・ホストのみ: カメラの向きを切り替える。
    * カメラ公開中は既存トラックを止めて新しい向きで公開し直す。オフ中は
    * 次回オン時に使う向きだけ変更する(ミュート中の旧トラックは破棄する)。
+   * 実際に開いたカメラの向き(フォールバック適用後)を返す。
    */
-  async setCameraFacing(facing: SpaceCameraFacing): Promise<void> {
+  async setCameraFacing(facing: SpaceCameraFacing): Promise<SpaceCameraFacing> {
     if (facing !== "user" && facing !== "environment") {
       throw new Error("カメラの向きが不正です");
     }
@@ -1003,7 +1013,13 @@ export class SpaceAudioSession {
     if (this.localRole === "listener") {
       throw new Error("話者のみカメラを使用できます");
     }
-    if (this.cameraFacing === facing) return;
+    if (this.cameraFacing === facing) {
+      const track =
+        this.room?.localParticipant.getTrackPublication(Track.Source.Camera)
+          ?.videoTrack?.mediaStreamTrack;
+      this.cameraFacing = cameraFacingOf(track, this.cameraFacing);
+      return this.cameraFacing;
+    }
     const previous = this.cameraFacing;
     const pub = room.localParticipant.getTrackPublication(Track.Source.Camera);
     const active = !!pub?.videoTrack && !pub.isMuted;
@@ -1011,7 +1027,7 @@ export class SpaceAudioSession {
     try {
       if (active) {
         await this.discardCameraTrack(room);
-        if (!this.isActive(room)) return;
+        if (!this.isActive(room)) return facing;
         await room.localParticipant.setCameraEnabled(
           true,
           this.cameraCaptureOptions(),
@@ -1035,7 +1051,16 @@ export class SpaceAudioSession {
       }
       throw e;
     }
+    let actual = facing;
+    if (active) {
+      const track =
+        room.localParticipant.getTrackPublication(Track.Source.Camera)?.videoTrack
+          ?.mediaStreamTrack;
+      actual = cameraFacingOf(track, facing);
+      this.cameraFacing = actual;
+    }
     if (this.isActive(room)) this.emitParticipants();
+    return actual;
   }
 
   /** ルーム切断・再接続時にカメラ端末を確実に解放する。 */

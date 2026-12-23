@@ -1643,7 +1643,13 @@ export function SpaceRoomScreen() {
     }
     setCameraBusy(true);
     try {
-      await session.setCameraEnabled(turningOn);
+      const actual = await session.setCameraEnabled(turningOn);
+      if (roomGenRef.current === gen) {
+        setCameraFacing(actual);
+        if (turningOn && cameraFacing === "environment" && actual !== "environment") {
+          showToast("この端末では外カメラを利用できないため、内カメラで開始しました");
+        }
+      }
     } catch (e) {
       if (roomGenRef.current === gen) {
         showToast(friendlyError(e, "カメラを使用できませんでした。ブラウザのカメラ許可を確認してください"));
@@ -1665,8 +1671,13 @@ export function SpaceRoomScreen() {
     }
     setCameraBusy(true);
     try {
-      await session.setCameraFacing(next);
-      if (roomGenRef.current === gen) setCameraFacing(next);
+      const actual = await session.setCameraFacing(next);
+      if (roomGenRef.current === gen) {
+        setCameraFacing(actual);
+        if (next === "environment" && actual !== "environment") {
+          showToast("この端末では外カメラを利用できないため、内カメラのままにしました");
+        }
+      }
     } catch (e) {
       if (roomGenRef.current === gen) {
         showToast(

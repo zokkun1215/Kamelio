@@ -331,6 +331,8 @@ export default function App() {
     // ロック中は Tor 設定を読めないため、更新確認はロック解除後に始める
     // (Tor 接続中のアカウントで起動直後に直接通信して IP が漏れるのを防ぐ)。
     if (!unlocked) return;
+    // アカウント切り替え(sessionEpoch 更新)でも更新状態がリセットされるため、
+    // effect を張り直して即座に確認する。
     const last = useUpdateStore.getState().lastCheckedAt ?? 0;
     if (last === 0 || Date.now() - last >= UPDATE_CHECK_INTERVAL_MS) {
       void checkForUpdates();
@@ -350,7 +352,7 @@ export default function App() {
       document.removeEventListener("visibilitychange", onWake);
       window.removeEventListener("online", onWake);
     };
-  }, [unlocked]);
+  }, [unlocked, sessionEpoch]);
 
   // ウィンドウタイトル(ブラウザタブ・OS タスクバー)に未読件数を反映する。
   React.useEffect(() => {

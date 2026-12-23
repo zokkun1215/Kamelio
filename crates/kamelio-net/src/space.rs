@@ -1450,6 +1450,14 @@ fn list_join_requests(service: &SpaceService, id: &str, body: &[u8], now: u64) -
             .cmp(&b["createdAt"].as_u64())
             .then_with(|| a["requestId"].as_str().cmp(&b["requestId"].as_str()))
     });
+    // 同じアカウントの再送で重複が残っても、ホスト一覧は最初の1件だけ表示する
+    // (承認・拒否は同じアカウントの未処理全体へ適用される)。
+    let mut seen_accounts: std::collections::HashSet<String> =
+        std::collections::HashSet::with_capacity(requests.len());
+    requests.retain(|r| {
+        let account = r["account"].as_str().unwrap_or("").to_string();
+        seen_accounts.insert(account)
+    });
     SpaceReply::json(200, "OK", json!({ "requests": requests }))
 }
 
@@ -1502,10 +1510,13 @@ fn resolve_join_request(service: &SpaceService, id: &str, body: &[u8], now: u64)
     }
     let status = match action {
         "deny" => {
-            if let Some(q) = room.join_requests.get_mut(request_id) {
-                q.denied = true;
-                q.invite_token = None;
-                q.expires_at = now.saturating_add(JOIN_REQUEST_TTL_SECS);
+            let account = pending.account.clone();
+            for q in room.join_requests.values_mut() {
+                if q.account == account && q.invite_token.is_none() && !q.denied {
+                    q.denied = true;
+                    q.invite_token = None;
+                    q.expires_at = now.saturating_add(JOIN_REQUEST_TTL_SECS);
+                }
             }
             "denied"
         }
@@ -1538,9 +1549,12 @@ fn resolve_join_request(service: &SpaceService, id: &str, body: &[u8], now: u64)
                     "公開スペースからの参加はリスナーとしてのみ承認できます",
                 );
             }
-            if let Some(q) = room.join_requests.get_mut(request_id) {
-                q.invite_token = Some(invite.token);
-                q.expires_at = now.saturating_add(JOIN_REQUEST_TTL_SECS);
+            let account = pending.account.clone();
+            for q in room.join_requests.values_mut() {
+                if q.account == account && q.invite_token.is_none() && !q.denied {
+                    q.invite_token = Some(invite.token.clone());
+                    q.expires_at = now.saturating_add(JOIN_REQUEST_TTL_SECS);
+                }
             }
             "approved"
         }
@@ -5434,7 +5448,9 @@ mod tests {
             json!({ "account": &guest, "name": "再送" }),
         );
         assert_eq!(st, 200, "{second}");
-        assert_ne!(first_id, second["requestId"].as_str().unwrap());
+        let second_id = second["requestId"].as_str().unwrap().to_string();
+        let second_token = second["token"].as_str().unwrap().to_string();
+        assert_ne!(first_id, second_id);
         let (st, status) = call(
             &s,
             "POST",
@@ -5443,5 +5459,57 @@ mod tests {
         );
         assert_eq!(st, 200);
         assert_eq!(status["status"], "pending");
+
+        // ホスト一覧は重複を1件にまとめる。
+        let (st, listed) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/join-requests"),
+            json!({ "hostKey": &host_key }),
+        );
+        assert_eq!(st, 200, "{listed}");
+        let rows = listed["requests"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        let shown_id = rows[0]["requestId"].as_str().unwrap();
+        assert!(shown_id == first_id || shown_id == second_id);
+
+        // 最初の1件を承認すると、再送で増えた未処理も同じ結果になる。
+        let (st, inv) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/invites"),
+            json!({
+                "hostKey": &host_key,
+                "account": &guest,
+                "role": "listener",
+                "name": "先客",
+                "envelopes": [fake_envelope(&id, 1, &host, &guest, 7)],
+            }),
+        );
+        assert_eq!(st, 200, "{inv}");
+        let invite_token = inv["inviteToken"].as_str().unwrap().to_string();
+        let (st, resolved) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/join-request-resolve"),
+            json!({
+                "hostKey": &host_key,
+                "requestId": &first_id,
+                "action": "approve",
+                "inviteToken": &invite_token,
+            }),
+        );
+        assert_eq!(st, 200, "{resolved}");
+        for (request_id, token) in [(&first_id, &first_token), (&second_id, &second_token)] {
+            let (st, status) = call(
+                &s,
+                "POST",
+                &format!("/space/rooms/{id}/join-request-status"),
+                json!({ "requestId": request_id, "token": token }),
+            );
+            assert_eq!(st, 200);
+            assert_eq!(status["status"], "approved");
+            assert_eq!(status["inviteToken"], invite_token);
+        }
     }
 }

@@ -5,7 +5,7 @@
 //! 対応しないバンドルでは拒否し、Tor 接続中の直接通信(IP 漏れ)やロック中の
 //! 更新を防ぐ。チェック・ダウンロード・インストールの各段階で毎回確かめる。
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use tauri::Emitter;
@@ -20,7 +20,10 @@ struct PendingUpdate {
 
 struct Slot {
     pending: Mutex<PendingUpdate>,
-    downloading: AtomicBool,
+    /// 保留中の更新情報が破棄・置き換えされるたびに進む世代。
+    generation: AtomicU64,
+    /// ダウンロード中の世代。0 はダウンロードなし。
+    downloading: AtomicU64,
     installing: AtomicBool,
 }
 
@@ -32,21 +35,30 @@ fn slot() -> &'static Slot {
             update: None,
             bytes: None,
         }),
-        downloading: AtomicBool::new(false),
+        generation: AtomicU64::new(1),
+        downloading: AtomicU64::new(0),
         installing: AtomicBool::new(false),
     })
+}
+
+/// 保持中の更新情報とダウンロード済みのインストーラーを破棄し、
+/// 進行中のダウンロード結果も無効化する。
+fn clear_pending_in(slot: &Slot) {
+    if let Ok(mut p) = slot.pending.lock() {
+        slot.generation.fetch_add(1, Ordering::SeqCst);
+        slot.downloading.store(0, Ordering::SeqCst);
+        *p = PendingUpdate {
+            update: None,
+            bytes: None,
+        };
+    }
 }
 
 /// ロック・アカウント切り替え時に、保持中の更新情報とダウンロード済みの
 /// インストーラーを破棄する。
 pub(crate) fn clear_pending() {
     if let Some(slot) = SLOT.get() {
-        if let Ok(mut p) = slot.pending.lock() {
-            *p = PendingUpdate {
-                update: None,
-                bytes: None,
-            };
-        }
+        clear_pending_in(slot);
     }
 }
 
@@ -148,20 +160,37 @@ pub(crate) async fn download(app: &tauri::AppHandle, state: &AppState) -> Result
     if !auto_install_bundle_supported() {
         return Err("update unsupported on this bundle".into());
     }
-    if slot().downloading.swap(true, Ordering::SeqCst) {
-        return Err("update download already in progress".into());
+    struct Reset<'a> {
+        slot: &'a Slot,
+        token: u64,
     }
-    struct Reset<'a>(&'a AtomicBool);
     impl Drop for Reset<'_> {
         fn drop(&mut self) {
-            self.0.store(false, Ordering::SeqCst);
+            let _ = self.slot.downloading.compare_exchange(
+                self.token,
+                0,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
         }
     }
-    let _reset = Reset(&slot().downloading);
-    let update = {
+    let (gen, update) = {
         let mut p = slot().pending.lock().map_err(|_| "lock poisoned")?;
+        let update = p.update.clone().ok_or("no update available")?;
+        let gen = slot().generation.load(Ordering::SeqCst);
+        if slot()
+            .downloading
+            .compare_exchange(0, gen, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Err("update download already in progress".into());
+        }
         p.bytes = None;
-        p.update.clone().ok_or("no update available")?
+        (gen, update)
+    };
+    let _reset = Reset {
+        slot: slot(),
+        token: gen,
     };
     let app_chunk = app.clone();
     let app_finish = app.clone();
@@ -192,11 +221,18 @@ pub(crate) async fn download(app: &tauri::AppHandle, state: &AppState) -> Result
     // (ロック時は clear_session_caches が全体を破棄する)。
     if let Err(e) = ensure_allowed(state) {
         if let Ok(mut p) = slot().pending.lock() {
-            p.bytes = None;
+            if slot().generation.load(Ordering::SeqCst) == gen {
+                p.bytes = None;
+            }
         }
         return Err(e);
     }
     let mut p = slot().pending.lock().map_err(|_| "lock poisoned")?;
+    if slot().generation.load(Ordering::SeqCst) != gen {
+        // ダウンロード中にロック・アカウント切り替え・再チェックがあった。
+        // 古い結果を新しい保留情報へ書き込まない。
+        return Err("update session changed".into());
+    }
     p.bytes = Some(bytes);
     Ok(())
 }
@@ -245,6 +281,27 @@ mod tests {
         assert_eq!(gate_decision(true, true, true), Err("tor blocked"));
         assert_eq!(gate_decision(true, true, false), Ok(()));
         assert_eq!(gate_decision(true, false, true), Ok(()));
+    }
+
+    #[test]
+    fn clear_pending_invalidates_download_generation() {
+        let slot = Slot {
+            pending: Mutex::new(PendingUpdate {
+                update: None,
+                bytes: None,
+            }),
+            generation: AtomicU64::new(1),
+            downloading: AtomicU64::new(0),
+            installing: AtomicBool::new(false),
+        };
+        let gen = slot.generation.load(Ordering::SeqCst);
+        assert!(slot
+            .downloading
+            .compare_exchange(0, gen, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok());
+        clear_pending_in(&slot);
+        assert_eq!(slot.downloading.load(Ordering::SeqCst), 0);
+        assert_ne!(slot.generation.load(Ordering::SeqCst), gen);
     }
 
     #[test]
