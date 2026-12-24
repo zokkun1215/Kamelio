@@ -1833,12 +1833,21 @@ kamelio.top {
         header /latest.json Cache-Control "no-store"
     }
 
-    reverse_proxy 127.0.0.1:9393
+    reverse_proxy 127.0.0.1:9393 {
+        # ノードは HTTP の待機接続を 30 秒で閉じる。Caddy の既定 (2 分) のまま
+        # 接続をプールすると、待機後の POST /rpc が古い接続への書き込みで 502 に
+        # なることがある。ノードより短く切って古い接続を使わない。
+        transport http {
+            keepalive 20s
+        }
+    }
 }
 ```
 
 反映は `sudo systemctl reload caddy`。CORS は Android WebView からの `fetch` のために必要
-(Windows の updater は Rust 側なので CORS を見ない)。
+(Windows の updater は Rust 側なので CORS を見ない)。上の `keepalive 20s` が無いと、
+しばらく待った後の最初の通信で 502 が返り、ブラウザ版がそのノードを 60 秒ほど
+「応答なし」としてバックオフすることがある(2026-12-24 に対処)。
 
 nginx で配る場合の相当設定(Caddy と 443 を同時に使わない):
 

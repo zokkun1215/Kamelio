@@ -141,7 +141,14 @@ Caddy は証明書の取得と更新を自動で行います。
 sudo apt install -y caddy
 sudo tee /etc/caddy/Caddyfile >/dev/null <<'EOF'
 kamelio.example.com {
-    reverse_proxy 127.0.0.1:9393
+    reverse_proxy 127.0.0.1:9393 {
+        # ノードは HTTP の待機接続を 30 秒で閉じる。Caddy の既定 (2 分) のまま
+        # 接続をプールすると、待機後の POST /rpc が古い接続への書き込みで 502 に
+        # なることがある。ノードより短く切って古い接続を使わない。
+        transport http {
+            keepalive 20s
+        }
+    }
 }
 EOF
 sudo systemctl reload caddy
