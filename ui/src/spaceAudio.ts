@@ -48,6 +48,13 @@ export type SpaceConnectionUiState =
   | "reconnecting"
   | "disconnected";
 
+/**
+ * 画面復帰直後などに OS が一時的に止めただけのローカルトラックを、すぐ
+ * discard/再取得しないための猶予。再取得(release+recapture)は Android Chrome で
+ * 再生音量のストリーム(通話/メディア)がずれる既知の不具合を起こすことがある。
+ */
+const TRACK_UNMUTE_GRACE_MS = 1500;
+
 /** カメラの向き。内カメラ(自分向き)=user、外カメラ(周囲向き)=environment。 */
 export type SpaceCameraFacing = "user" | "environment";
 
@@ -1455,17 +1462,65 @@ export class SpaceAudioSession {
     await this.runLocalMediaRecovery();
   }
 
+  /** ソース側トラックの一時的な mute が解除されるのを猶予付きで待つ(解除で true)。 */
+  private waitForTrackUnmute(track: MediaStreamTrack, timeoutMs: number): Promise<boolean> {
+    if (track.readyState !== "live") return Promise.resolve(false);
+    if (!track.muted) return Promise.resolve(true);
+    return new Promise((resolve) => {
+      let settled = false;
+      function onUnmute() {
+        finish(track.readyState === "live" && !track.muted);
+      }
+      function onEnded() {
+        finish(false);
+      }
+      const timer = setTimeout(
+        () => finish(track.readyState === "live" && !track.muted),
+        timeoutMs,
+      );
+      function finish(resumed: boolean) {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        track.removeEventListener("unmute", onUnmute);
+        track.removeEventListener("ended", onEnded);
+        resolve(resumed);
+      }
+      track.addEventListener("unmute", onUnmute);
+      track.addEventListener("ended", onEnded);
+    });
+  }
+
   private async recoverInterruptedLocalMedia(room: Room): Promise<void> {
     let failed = false;
     if (this.wantMicrophone) {
       const pub = room.localParticipant.getTrackPublication(Track.Source.Microphone);
       const track = pub?.audioTrack?.mediaStreamTrack;
-      const interrupted =
+      let interrupted =
         !pub ||
         !track ||
         track.readyState === "ended" ||
-        track.muted === true ||
         pub.isMuted;
+      if (!interrupted && track?.muted === true) {
+        // 画面復帰・再接続直後は、OS が一時的に止めただけで自動で unmute される
+        // トラックをすぐ破棄して再取得しない。再取得は Android Chrome で再生音量が
+        // 最小側の音量ストリームに固定される既知の不具合を誘発するため待つ。
+        const resumed = await this.waitForTrackUnmute(track, TRACK_UNMUTE_GRACE_MS);
+        if (!this.isActive(room) || !this.wantMicrophone) {
+          interrupted = false;
+        } else if (!resumed) {
+          interrupted = true;
+        } else {
+          const pubNow = room.localParticipant.getTrackPublication(Track.Source.Microphone);
+          const trackNow = pubNow?.audioTrack?.mediaStreamTrack;
+          interrupted =
+            !pubNow ||
+            pubNow.isMuted ||
+            !trackNow ||
+            trackNow.readyState === "ended" ||
+            trackNow.muted === true;
+        }
+      }
       if (interrupted) {
         this.clearLocalTrackWatch("mic");
         try {
