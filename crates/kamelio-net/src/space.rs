@@ -928,6 +928,7 @@ fn dispatch(service: &SpaceService, method: &str, path: &str, body: &[u8]) -> Sp
             };
             match action {
                 "invites" => create_invite(service, id, body, now),
+                "invite-cancel" => cancel_invite(service, id, body, now),
                 "join" => join_with_invite(service, id, body, now),
                 "join-host" => join_host(service, id, body, now),
                 "join-request" => create_join_request(service, id, body, now),
@@ -1038,7 +1039,7 @@ fn create_room(service: &SpaceService, body: &[u8], now: u64) -> SpaceReply {
     cleanup(&mut rooms, now);
     if rooms
         .values()
-        .filter(|r| r.host_account == host_account)
+        .filter(|r| r.active && r.host_account == host_account)
         .count()
         >= MAX_ROOMS_PER_ACCOUNT
     {
@@ -1798,6 +1799,68 @@ fn create_invite(service: &SpaceService, id: &str, body: &[u8], now: u64) -> Spa
             "expiresAt": room.expires_at,
         }),
     )
+}
+
+/// 未使用の招待と鍵封筒だけを取り消す(ローテーションやアカウントの拒否は伴わない)。
+/// 参加リクエストの承認に失敗した自動承認の後片付けに使う。承認済みリクエストや
+/// 参加済みメンバーが参照している招待は消さず `removed: false` を返す。
+fn cancel_invite(service: &SpaceService, id: &str, body: &[u8], now: u64) -> SpaceReply {
+    let req = match parse_body(body) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let mut rooms = match service.rooms.lock() {
+        Ok(g) => g,
+        Err(_) => {
+            return SpaceReply::error(
+                500,
+                "Internal Server Error",
+                "lock",
+                "招待の取り消しに失敗しました",
+            )
+        }
+    };
+    cleanup(&mut rooms, now);
+    let Some(room) = rooms.get_mut(id) else {
+        return SpaceReply::error(
+            404,
+            "Not Found",
+            "room_not_found",
+            "スペースが見つかりません",
+        );
+    };
+    if let Err(r) = verify_host(room, req.get("hostKey").unwrap_or(&Value::Null)) {
+        return r;
+    }
+    if !room.active {
+        return SpaceReply::error(410, "Gone", "room_ended", "このスペースは終了しています");
+    }
+    let account = req
+        .get("account")
+        .and_then(Value::as_str)
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let invite_token = req
+        .get("inviteToken")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let Some(invite) = room.invites.get(&account).cloned() else {
+        return SpaceReply::json(200, "OK", json!({ "ok": true, "removed": false }));
+    };
+    if invite.token != invite_token {
+        return SpaceReply::json(200, "OK", json!({ "ok": true, "removed": false }));
+    }
+    let referenced = room.member_by_invite(invite_token).is_some()
+        || room
+            .join_requests
+            .values()
+            .any(|q| q.invite_token.as_deref() == Some(invite_token));
+    if referenced {
+        return SpaceReply::json(200, "OK", json!({ "ok": true, "removed": false }));
+    }
+    room.invites.remove(&account);
+    room.key_envelopes.remove(&account);
+    SpaceReply::json(200, "OK", json!({ "ok": true, "removed": true }))
 }
 
 fn issue_member_token(
@@ -6134,5 +6197,149 @@ mod tests {
         let (st, list) = call(&s, "GET", "/space/public", json!({}));
         assert_eq!(st, 200, "{list}");
         assert_eq!(list["rooms"][0]["speakerSeatsUsed"], 2);
+    }
+
+    #[test]
+    fn ended_rooms_do_not_count_toward_account_limit() {
+        let s = service();
+        let host = "a".repeat(64);
+        let mut rooms = Vec::new();
+        for _ in 0..MAX_ROOMS_PER_ACCOUNT {
+            rooms.push(create(&s, &host));
+        }
+        let (st, blocked) = call(
+            &s,
+            "POST",
+            "/space/rooms",
+            json!({ "title": "上限", "hostAccount": &host, "hostName": "ホスト" }),
+        );
+        assert_eq!(st, 429);
+        assert_eq!(blocked["error"], "room_account_limit");
+        for (id, host_key) in &rooms {
+            let (st, ended) = call(
+                &s,
+                "POST",
+                &format!("/space/rooms/{id}/end"),
+                json!({ "hostKey": host_key }),
+            );
+            assert_eq!(st, 200, "{ended}");
+        }
+        let (st, created) = call(
+            &s,
+            "POST",
+            "/space/rooms",
+            json!({ "title": "次", "hostAccount": &host, "hostName": "ホスト" }),
+        );
+        assert_eq!(st, 200, "{created}");
+    }
+
+    #[test]
+    fn cancel_invite_removes_only_unreferenced_invite() {
+        let s = service();
+        let host = "a".repeat(64);
+        let peer = "b".repeat(64);
+        let (id, host_key) = create(&s, &host);
+        let (st, inv) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/invites"),
+            json!({
+                "hostKey": &host_key,
+                "account": &peer,
+                "role": "listener",
+                "name": "ゲスト",
+                "envelopes": [fake_envelope(&id, 1, &host, &peer, 12)],
+            }),
+        );
+        assert_eq!(st, 200, "{inv}");
+        let token = inv["inviteToken"].as_str().unwrap().to_string();
+
+        // ホスト権限の無い取り消しとトークン不一致では何も消さない。
+        let (st, _) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/invite-cancel"),
+            json!({ "hostKey": "c".repeat(64), "account": &peer, "inviteToken": &token }),
+        );
+        assert_eq!(st, 403);
+        let (st, wrong) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/invite-cancel"),
+            json!({ "hostKey": &host_key, "account": &peer, "inviteToken": "0".repeat(48) }),
+        );
+        assert_eq!(st, 200);
+        assert_eq!(wrong["removed"], false);
+
+        let (st, removed) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/invite-cancel"),
+            json!({ "hostKey": &host_key, "account": &peer, "inviteToken": &token }),
+        );
+        assert_eq!(st, 200, "{removed}");
+        assert_eq!(removed["removed"], true);
+        {
+            let rooms = s.rooms.lock().unwrap();
+            let room = rooms.get(&id).unwrap();
+            assert!(!room.invites.contains_key(&peer));
+            assert!(!room.key_envelopes.contains_key(&peer));
+        }
+        let (st, joined) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/join"),
+            json!({ "invite": &token, "account": &peer }),
+        );
+        assert_eq!(st, 403);
+        assert_eq!(joined["error"], "invite_invalid");
+
+        // 承認済みの参加リクエストが参照している招待は消さない。
+        let (st, inv2) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/invites"),
+            json!({
+                "hostKey": &host_key,
+                "account": &peer,
+                "role": "listener",
+                "name": "ゲスト",
+                "envelopes": [fake_envelope(&id, 1, &host, &peer, 13)],
+            }),
+        );
+        assert_eq!(st, 200, "{inv2}");
+        let token2 = inv2["inviteToken"].as_str().unwrap().to_string();
+        {
+            let mut rooms = s.rooms.lock().unwrap();
+            let room = rooms.get_mut(&id).unwrap();
+            room.join_requests.insert(
+                "req1".into(),
+                JoinRequest {
+                    id: "req1".into(),
+                    token: "d".repeat(48),
+                    account: peer.clone(),
+                    name: "ゲスト".into(),
+                    avatar: String::new(),
+                    created_at: 0,
+                    expires_at: u64::MAX,
+                    invite_token: Some(token2.clone()),
+                    denied: false,
+                },
+            );
+        }
+        let (st, kept) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/invite-cancel"),
+            json!({ "hostKey": &host_key, "account": &peer, "inviteToken": &token2 }),
+        );
+        assert_eq!(st, 200, "{kept}");
+        assert_eq!(kept["removed"], false);
+        {
+            let rooms = s.rooms.lock().unwrap();
+            let room = rooms.get(&id).unwrap();
+            assert!(room.invites.contains_key(&peer));
+            assert!(room.key_envelopes.contains_key(&peer));
+        }
     }
 }

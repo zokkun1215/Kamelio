@@ -341,6 +341,17 @@ export async function createSpaceInvite(
   return spaceRequest(`/space/rooms/${encodeURIComponent(roomId)}/invites`, body);
 }
 
+/**
+ * 参加リクエストの承認に失敗したときに、未使用の招待と鍵封筒だけを取り消す。
+ * 承認済みのリクエストが参照している招待はサーバー側で残されるため、安全に呼べる。
+ */
+export async function cancelSpaceInvite(
+  roomId: string,
+  body: { hostKey: string; account: string; inviteToken: string },
+): Promise<{ ok: boolean; removed?: boolean }> {
+  return spaceRequest(`/space/rooms/${encodeURIComponent(roomId)}/invite-cancel`, body);
+}
+
 export async function joinSpaceWithInvite(
   roomId: string,
   invite: string,
@@ -722,11 +733,32 @@ export function forgetSpaceLinkMemberToken(account: string, roomId: string): voi
   writeLinkMembers(next);
 }
 
+/**
+ * 退出要求に使ったトークンが今も保存中のものと一致するときだけ忘れる。
+ * 退出応答待ちの間に再入室してトークンが更新されていた場合、新しい方を消さない。
+ */
+export function forgetSpaceLinkMemberTokenIfMatches(
+  account: string,
+  roomId: string,
+  token: string,
+): void {
+  const list = readLinkMembers();
+  const hit = list.find((r) => r.roomId === roomId && r.account === account);
+  if (!hit || hit.token !== token) return;
+  writeLinkMembers(list.filter((r) => !(r.roomId === roomId && r.account === account)));
+}
+
 // --- ホスト権限(hostKey)のタブ内記憶 --------------------------------------
 // hostKey はルームの管理権限そのもの。Vault や localStorage には置かず、
 // タブを閉じると消える sessionStorage にだけ置く(再読み込みでは復元できる)。
 
 const HOSTED_KEY = "kamelio.spaces.hosted.v1";
+
+export interface HostedSpacePendingRotation {
+  epoch: number;
+  rotationId: string;
+  selfEnvelopes: SpaceKeyEnvelope[];
+}
 
 export interface HostedSpaceRecord {
   roomId: string;
@@ -742,8 +774,10 @@ export interface HostedSpaceRecord {
   /** 共有 URL の参加トークンと、ノードへ送らないリンク秘密(タブ内のホスト操作にだけ使う)。 */
   linkToken?: string;
   linkSecret?: string;
-  /** 候補として保存したローテーションの自分用ラップに対応する要求 ID。 */
+  /** 確定済みの現在世代に対応するローテーション要求 ID。 */
   rotationId?: string;
+  /** サーバー確認待ちのローテーション候補。確定済みの鍵と世代は上書きしない。 */
+  pendingRotation?: HostedSpacePendingRotation;
   /** linkSecret で包んだルーム鍵の世代。現在の世代と違えば包み直す。 */
   linkEpoch?: number;
   /** リンク秘密の SHA-256 コミットメント(別タブの秘密食い違い検出用)。 */
@@ -791,6 +825,23 @@ function normalizeHostedSpaces(parsed: unknown, cutoff: number): HostedSpaceReco
     if (typeof r.rotationId === "string" && /^[0-9a-f]{16,64}$/.test(r.rotationId)) {
       normalized.rotationId = r.rotationId;
     }
+    const pending: unknown = r.pendingRotation;
+    if (
+      pending &&
+      typeof pending === "object" &&
+      typeof (pending as HostedSpacePendingRotation).epoch === "number" &&
+      Number.isInteger((pending as HostedSpacePendingRotation).epoch) &&
+      (pending as HostedSpacePendingRotation).epoch > 0 &&
+      typeof (pending as HostedSpacePendingRotation).rotationId === "string" &&
+      /^[0-9a-f]{16,64}$/.test((pending as HostedSpacePendingRotation).rotationId) &&
+      Array.isArray((pending as HostedSpacePendingRotation).selfEnvelopes)
+    ) {
+      normalized.pendingRotation = {
+        epoch: (pending as HostedSpacePendingRotation).epoch,
+        rotationId: (pending as HostedSpacePendingRotation).rotationId,
+        selfEnvelopes: (pending as HostedSpacePendingRotation).selfEnvelopes,
+      };
+    }
     if (typeof r.linkSecret === "string" && /^[0-9a-f]{64}$/.test(r.linkSecret)) {
       // リンクの発行リクエスト前に秘密だけ先に保存することがあるため、
       // トークンがまだ無くても(または不正でも)正しい形式の秘密は残す。
@@ -812,7 +863,18 @@ function normalizeHostedSpaces(parsed: unknown, cutoff: number): HostedSpaceReco
 }
 
 function cloneHosted(list: HostedSpaceRecord[]): HostedSpaceRecord[] {
-  return list.map((r) => ({ ...r, selfEnvelopes: [...r.selfEnvelopes] }));
+  return list.map((r) => ({
+    ...r,
+    selfEnvelopes: [...r.selfEnvelopes],
+    ...(r.pendingRotation
+      ? {
+          pendingRotation: {
+            ...r.pendingRotation,
+            selfEnvelopes: [...r.pendingRotation.selfEnvelopes],
+          },
+        }
+      : {}),
+  }));
 }
 
 export function readHostedSpaces(): HostedSpaceRecord[] {
@@ -853,6 +915,30 @@ export function rememberHostedSpace(record: HostedSpaceRecord): void {
   writeHostedSpaces(list);
 }
 
+/** サーバー確認前のローテーション候補を保存する(確定済みの epoch / selfEnvelopes は変えない)。 */
+export function stageHostedSpaceRotation(
+  roomId: string,
+  epoch: number,
+  selfEnvelopes: SpaceKeyEnvelope[],
+  rotationId: string,
+): void {
+  if (!/^[0-9a-f]{16,64}$/.test(rotationId)) return;
+  const list = readHostedSpaces();
+  const hit = list.find((r) => r.roomId === roomId);
+  if (!hit) return;
+  hit.pendingRotation = { epoch, rotationId, selfEnvelopes };
+  writeHostedSpaces(list);
+}
+
+/** 指定の候補だけを破棄する(別のローテーション候補が入っていれば残す)。 */
+export function clearHostedSpacePendingRotation(roomId: string, rotationId: string): void {
+  const list = readHostedSpaces();
+  const hit = list.find((r) => r.roomId === roomId);
+  if (!hit || hit.pendingRotation?.rotationId !== rotationId) return;
+  delete hit.pendingRotation;
+  writeHostedSpaces(list);
+}
+
 export function updateHostedSpaceKey(
   roomId: string,
   epoch: number,
@@ -868,6 +954,9 @@ export function updateHostedSpaceKey(
     hit.rotationId = rotationId;
   } else if (rotationId === undefined) {
     delete hit.rotationId;
+  }
+  if (hit.pendingRotation && hit.pendingRotation.epoch <= epoch) {
+    delete hit.pendingRotation;
   }
   writeHostedSpaces(list);
 }

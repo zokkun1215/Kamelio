@@ -19,6 +19,8 @@ import {
 import {
   SpaceApiError,
   acceptSpacePromotion,
+  cancelSpaceInvite,
+  clearHostedSpacePendingRotation,
   createSpaceInvite,
   createSpaceShareLink,
   declineSpacePromotion,
@@ -27,6 +29,7 @@ import {
   endSpace,
   forgetHostedSpace,
   forgetSpaceLinkMemberToken,
+  forgetSpaceLinkMemberTokenIfMatches,
   generateRoomKeyHex,
   generateRotationId,
   linkSecretCommitment,
@@ -58,6 +61,7 @@ import {
   shortAccount,
   spaceInviteLink,
   spaceJoinLink,
+  stageHostedSpaceRotation,
   stepDownFromSpeaker,
   updateHostedSpaceKey,
   updateHostedSpaceLink,
@@ -155,8 +159,8 @@ async function rotateRoomKeyHostSide(opts: {
     ? await sealRoomKeyForLink(roomId, newEpoch, keyHex, sharedLinkSecret)
     : undefined;
   // 応答だけ失われた場合でも自分のローテーションの鍵を復元できるよう、候補の
-  // 自分用ラップと要求 ID を送信前に保存しておく。
-  updateHostedSpaceKey(roomId, newEpoch, selfEnvelopes, rotationId);
+  // 自分用ラップと要求 ID は別枠で保存する(確定済みの現在鍵は上書きしない)。
+  stageHostedSpaceRotation(roomId, newEpoch, selfEnvelopes, rotationId);
   try {
     await rotateSpaceKey(roomId, {
       hostKey,
@@ -179,7 +183,8 @@ async function rotateRoomKeyHostSide(opts: {
       serverRoster?.room.epoch === newEpoch &&
       serverRoster.room.rotationId === rotationId;
     if (serverRoster && sameRotation) {
-      // サーバーでは自分のキック・世代更新が確定していた。保存済みの鍵で成功として扱う。
+      // サーバーでは自分のキック・世代更新が確定していた。保存済みの候補を現在の鍵にする。
+      updateHostedSpaceKey(roomId, newEpoch, selfEnvelopes, rotationId);
       if (hosted?.linkToken && sharedLinkSecret) {
         updateHostedSpaceLink(
           roomId,
@@ -196,13 +201,16 @@ async function rotateRoomKeyHostSide(opts: {
       (serverRoster.room.epoch > newEpoch ||
         (serverRoster.room.epoch === newEpoch && serverRoster.room.rotationId !== rotationId))
     ) {
-      // 別のローテーションが確定済み。こちらが生成した鍵は配られていないので採用しない。
+      // 別のローテーションが確定済み。こちらが生成した鍵は配られていないので候補を破棄する。
+      clearHostedSpacePendingRotation(roomId, rotationId);
       throw new Error("別の端末やタブで鍵が更新されました。最新の状態を確認して、入り直してください");
     }
     // サーバーがまだ旧世代、または確認できない。リクエストが遅れてコミットする
     // 可能性があるため候補(rotationId 付き)は保持し、状態ポーリングの回復に任せる。
     throw e;
   }
+  // 送信成功(応答到着)で候補を現在の鍵へ確定する。
+  updateHostedSpaceKey(roomId, newEpoch, selfEnvelopes, rotationId);
   if (hosted?.linkToken && sharedLinkSecret) {
     updateHostedSpaceLink(
       roomId,
@@ -380,19 +388,23 @@ export function SpaceRoomScreen() {
     // 限定する(旧効果が新しい入室の席を消さない)。
     let joinedToken: string | null = null;
     let leaveSent = false;
-    // この入室処理が viaLink で獲得したトークン(リンク参加の保存トークン削除用)。
+    // この入室処理が viaLink で獲得したトークン(退出成功後に保存トークンを削除する)。
     let viaLinkToken: string | null = null;
     const sendLeave = () => {
       if (leaveSent || !joinedToken) return;
       leaveSent = true;
       const token = joinedToken;
-      void leaveSpace(roomId, token).catch((e) =>
-        reportQuiet("space leave", e, "debug"),
-      );
-    };
-    const forgetLinkToken = () => {
       const account = myAccountRef.current;
-      if (account) forgetSpaceLinkMemberToken(account, roomId);
+      const linkMember = viaLinkToken === token;
+      void leaveSpace(roomId, token)
+        .then(() => {
+          // 退出がサーバーに届いたときだけ保存トークンを忘れる。失敗時に消すと
+          // メンバー登録が残ったまま member_token_required で再入室できなくなる。
+          if (linkMember && account) {
+            forgetSpaceLinkMemberTokenIfMatches(account, roomId, token);
+          }
+        })
+        .catch((e) => reportQuiet("space leave", e, "debug"));
     };
 
     roomGenRef.current += 1;
@@ -518,8 +530,7 @@ export function SpaceRoomScreen() {
           memberTokenRef.current = join.memberToken;
           joinedAsHost = true;
           let opened: string | null = null;
-          // 応答消失時に保存した候補が別ローテーションに負けたものなら使わない。
-          // 要求 ID が一致する(またはどちらも旧形式で無い)ときだけ自分の鍵として開く。
+          // 確定済みの現在鍵: 世代と要求 ID が一致する(またはどちらも旧形式で無い)ときだけ使う。
           const keyMatchesServer =
             (!!hosted.rotationId &&
               !!join.room.rotationId &&
@@ -530,6 +541,35 @@ export function SpaceRoomScreen() {
               opened = await openRoomKey(roomId, join.epoch, account, hosted.selfEnvelopes);
             } catch (e) {
               reportQuiet("space open own key", e, "debug");
+            }
+          }
+          // 応答だけ失われたローテーション: サーバーの世代と要求 ID が一致する候補だけを確定する。
+          const pendingRotation = hosted.pendingRotation;
+          if (
+            !opened &&
+            pendingRotation &&
+            join.room.rotationId &&
+            pendingRotation.epoch === join.epoch &&
+            pendingRotation.rotationId === join.room.rotationId &&
+            pendingRotation.selfEnvelopes.length > 0
+          ) {
+            try {
+              const nextKey = await openRoomKey(
+                roomId,
+                pendingRotation.epoch,
+                account,
+                pendingRotation.selfEnvelopes,
+              );
+              if (!alive) return;
+              updateHostedSpaceKey(
+                roomId,
+                pendingRotation.epoch,
+                pendingRotation.selfEnvelopes,
+                pendingRotation.rotationId,
+              );
+              opened = nextKey;
+            } catch (e) {
+              reportQuiet("space open staged own key", e, "debug");
             }
           }
           if (opened) {
@@ -585,16 +625,15 @@ export function SpaceRoomScreen() {
             }
           }
           joinedToken = join.memberToken;
+          viaLinkToken = join.memberToken;
           rememberSpaceLinkMemberToken(account, roomId, join.memberToken);
           if (!alive) {
             // 応答到着前に画面を離れた場合も、発行された viaLink 席を残さない。
             sendLeave();
-            forgetLinkToken();
             return;
           }
           // 参加 API が成功した時点で席とメンバートークンは発行/ローテーション済み。
           // 鍵オープン失敗など以降の中断でも /leave できるよう先に記録する。
-          viaLinkToken = join.memberToken;
           viaLinkRef.current = true;
           memberTokenRef.current = join.memberToken;
           if (!join.linkEnvelope) {
@@ -751,8 +790,8 @@ export function SpaceRoomScreen() {
           viaLinkRef.current = false;
         }
         if (viaLinkToken) {
+          // sendLeave が成功時に保存トークンを消すため、ここでは先に破棄しない。
           viaLinkToken = null;
-          forgetLinkToken();
         }
       }
       if (!alive) return;
@@ -781,8 +820,8 @@ export function SpaceRoomScreen() {
         viaLinkRef.current = false;
       }
       if (viaLinkToken) {
+        // 退出成功時は sendLeave 側で保存トークンを消す(失敗時は再入室用に残す)。
         viaLinkToken = null;
-        forgetLinkToken();
       }
       memberTokenRef.current = "";
       const s = sessionRef.current;
@@ -845,6 +884,7 @@ export function SpaceRoomScreen() {
         actionBusyRef.current = `joinreq:${req.requestId}`;
         setActionBusy(`joinreq:${req.requestId}`);
       }
+      let createdInviteToken: string | null = null;
       try {
         const envelopes = await sealRoomKeyForAccount(roomId, epochNow, keyHex, req.account);
         if (roomGenRef.current !== gen) return "skipped";
@@ -858,13 +898,24 @@ export function SpaceRoomScreen() {
           // 変えずに再接続できるよう既存招待を使い回す。
           keepJoinedRole: true,
         });
-        if (roomGenRef.current !== gen) return "skipped";
+        createdInviteToken = inv.inviteToken;
+        if (roomGenRef.current !== gen) {
+          const unusedInvite = createdInviteToken;
+          createdInviteToken = null;
+          void cancelSpaceInvite(roomId, {
+            hostKey,
+            account: req.account,
+            inviteToken: unusedInvite,
+          }).catch((err) => reportQuiet("space cancel unused invite", err, "debug"));
+          return "skipped";
+        }
         await resolveSpaceJoinRequest(roomId, {
           hostKey,
           requestId: req.requestId,
           action: "approve",
           inviteToken: inv.inviteToken,
         });
+        createdInviteToken = null;
         if (roomGenRef.current !== gen) return "skipped";
         setJoinRequests((cur) =>
           cur.filter((x) => x.requestId !== req.requestId && x.account !== req.account),
@@ -873,6 +924,18 @@ export function SpaceRoomScreen() {
         await refreshRoster(gen);
         return "approved";
       } catch (e) {
+        const failedInviteToken = createdInviteToken;
+        createdInviteToken = null;
+        if (failedInviteToken) {
+          // リクエスト失効・別タブ処理済みなどで承認できなかった場合、作成済みの
+          // 招待が未使用のまま席と封筒容量を占め続けないよう取り消す(承認済みの
+          // リクエストが参照している招待はサーバー側が残す)。
+          void cancelSpaceInvite(roomId, {
+            hostKey,
+            account: req.account,
+            inviteToken: failedInviteToken,
+          }).catch((err) => reportQuiet("space cancel failed invite", err, "debug"));
+        }
         if (roomGenRef.current !== gen) return "skipped";
         if (
           e instanceof SpaceApiError &&
@@ -1093,32 +1156,70 @@ export function SpaceRoomScreen() {
             }
             if (r.room.epoch > epochRef.current) {
               let recovered = false;
-              // 応答だけ失われた自分のローテーション: 同一の rotationId を
-              // 確かめたときだけ、送信前に保存した自分用ラップで新世代の鍵を開く。
+              // 確定済みの現在鍵、または応答だけ失われた自分のローテーション候補から、
+              // サーバーの世代と要求 ID が一致するものだけを開く。
+              const pendingRotation = hosted?.pendingRotation;
+              const candidates: Array<{
+                epoch: number;
+                envelopes: SpaceKeyEnvelope[];
+                rotationId?: string;
+                pending: boolean;
+              }> = [];
               if (
                 hosted &&
                 hosted.epoch === r.room.epoch &&
-                hosted.rotationId &&
-                r.room.rotationId === hosted.rotationId &&
-                hosted.selfEnvelopes.length > 0
+                hosted.selfEnvelopes.length > 0 &&
+                ((!!hosted.rotationId && r.room.rotationId === hosted.rotationId) ||
+                  (!hosted.rotationId && !r.room.rotationId))
               ) {
+                candidates.push({
+                  epoch: hosted.epoch,
+                  envelopes: hosted.selfEnvelopes,
+                  rotationId: hosted.rotationId,
+                  pending: false,
+                });
+              }
+              if (
+                pendingRotation &&
+                r.room.rotationId &&
+                pendingRotation.epoch === r.room.epoch &&
+                pendingRotation.rotationId === r.room.rotationId &&
+                pendingRotation.selfEnvelopes.length > 0
+              ) {
+                candidates.push({
+                  epoch: pendingRotation.epoch,
+                  envelopes: pendingRotation.selfEnvelopes,
+                  rotationId: pendingRotation.rotationId,
+                  pending: true,
+                });
+              }
+              for (const candidate of candidates) {
                 try {
                   const nextKey = await openRoomKey(
                     roomId,
-                    r.room.epoch,
+                    candidate.epoch,
                     hostAccountRef.current,
-                    hosted.selfEnvelopes,
+                    candidate.envelopes,
                   );
                   if (!alive) return;
                   const s = sessionRef.current;
                   if (s) await s.updateKey(nextKey);
                   if (!alive) return;
+                  if (candidate.pending) {
+                    updateHostedSpaceKey(
+                      roomId,
+                      candidate.epoch,
+                      candidate.envelopes,
+                      candidate.rotationId,
+                    );
+                  }
                   keyRef.current = nextKey;
                   epochRef.current = r.room.epoch;
                   setEpoch(r.room.epoch);
                   setEncryptionError("");
                   setKeyNudge(0);
                   recovered = true;
+                  break;
                 } catch (e) {
                   reportQuiet("space host key recovery", e, "warn");
                 }
@@ -1745,12 +1846,16 @@ export function SpaceRoomScreen() {
 
   const finishLeaving = (tokenToLeave: string) => {
     if (tokenToLeave) {
-      void leaveSpace(roomId, tokenToLeave).catch((e) =>
-        reportQuiet("space leave", e, "debug"),
-      );
+      const account = myAccountRef.current;
+      const linkMember = viaLinkRef.current;
+      void leaveSpace(roomId, tokenToLeave)
+        .then(() => {
+          if (linkMember && account) {
+            forgetSpaceLinkMemberTokenIfMatches(account, roomId, tokenToLeave);
+          }
+        })
+        .catch((e) => reportQuiet("space leave", e, "debug"));
     }
-    const account = myAccountRef.current;
-    if (account) forgetSpaceLinkMemberToken(account, roomId);
     memberTokenRef.current = "";
     viaLinkRef.current = false;
     keyRef.current = "";

@@ -69,14 +69,16 @@ export interface SpaceAudioParticipant {
   cameraFacing?: SpaceCameraFacing;
 }
 
-/** ローカル映像トラックの実際のカメラ向きを推定する(判定不能なら選択中の向き)。 */
+/** ローカル映像トラックの実際のカメラ向きを推定する(判定不能なら内カメラとして扱う)。 */
 function cameraFacingOf(track: MediaStreamTrack | undefined, fallback: SpaceCameraFacing): SpaceCameraFacing {
   if (!track) return fallback;
   try {
-    const result = facingModeFromLocalTrack(track, { defaultFacingMode: fallback });
+    // 判定不能時に要求した向きをそのまま採用すると、外カメラ非対応の端末で
+    // 内カメラへフォールバックしても外カメラとして扱ってしまう。既定の内カメラに倒す。
+    const result = facingModeFromLocalTrack(track);
     return result.facingMode === "environment" ? "environment" : "user";
   } catch {
-    return fallback;
+    return "user";
   }
 }
 
@@ -547,6 +549,9 @@ export class SpaceAudioSession {
       adaptiveStream: false,
       dynacast: false,
       stopLocalTrackOnUnpublish: true,
+      // ミュート中もマイク端末のキャプチャを続けると、ブラウザ/OS の録音インジケータが
+      // 点いたままになり他アプリもマイクを使えない。ミュート時は端末を解放し、解除時に再取得する。
+      publishDefaults: { stopMicTrackOnMute: true },
       dataStream: {
         maxPayloadByteLength: DATA_STREAM_MAX_PAYLOAD_BYTES,
         maxOpenStreamsPerParticipant: DATA_STREAM_MAX_OPEN_STREAMS,
@@ -1304,6 +1309,21 @@ export class SpaceAudioSession {
       await this.createAndEnableMicrophone(room);
     } catch (e) {
       this.noiseMode = previous;
+      if (this.isActive(room)) {
+        try {
+          // 新設定での作り直しに失敗しても、旧設定のマイクへ戻せるなら戻す。
+          await this.createAndEnableMicrophone(room);
+        } catch {
+          if (this.isActive(room)) {
+            // 戻せない場合は録音中ではないことを記録し、後の復帰処理で勝手に
+            // マイクが再取得されないようにする(UI は公開トラックからオフ表示になる)。
+            this.wantMicrophone = false;
+            this.emitParticipants();
+          }
+        }
+      } else {
+        this.wantMicrophone = false;
+      }
       throw e;
     }
   }

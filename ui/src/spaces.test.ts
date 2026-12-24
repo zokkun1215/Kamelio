@@ -215,6 +215,78 @@ describe("spaces storage and key helpers", () => {
     expect(cleaned.linkCommit).toBeUndefined();
   });
 
+  it("forgets a link member token only when the saved token still matches the leave", async () => {
+    const storage = new MemoryStorage();
+    installStorage(storage);
+    const spaces = await import("./spaces");
+    const account = "b".repeat(64);
+    const oldToken = "1".repeat(48);
+    const newToken = "2".repeat(48);
+    spaces.rememberSpaceLinkMemberToken(account, "room-link", oldToken);
+    // 退出応答待ちの間に再入室して更新されたトークンは消さない。
+    spaces.rememberSpaceLinkMemberToken(account, "room-link", newToken);
+    spaces.forgetSpaceLinkMemberTokenIfMatches(account, "room-link", oldToken);
+    expect(spaces.readSpaceLinkMemberToken(account, "room-link")).toBe(newToken);
+    spaces.forgetSpaceLinkMemberTokenIfMatches(account, "room-link", newToken);
+    expect(spaces.readSpaceLinkMemberToken(account, "room-link")).toBe("");
+  });
+
+  it("keeps the committed key while a rotation is staged and clears it when rejected or committed", async () => {
+    const storage = new MemoryStorage();
+    installStorage(storage);
+    const now = Math.floor(Date.now() / 1000);
+    const spaces = await import("./spaces");
+    const envelope = (device: string) => ({
+      v: 1,
+      alg: "kamelio-room-key-wrap-v1",
+      room: "room-p",
+      epoch: 1,
+      sender: "a".repeat(64),
+      account: "b".repeat(64),
+      device,
+      signer: "c".repeat(64),
+      epk: "AA",
+      kem: "AA",
+      nonce: "AA",
+      ct: "AA",
+      sig: "AA",
+    });
+    const committed = envelope("1".repeat(32));
+    const staged = envelope("2".repeat(32));
+    spaces.rememberHostedSpace({
+      ...record("room-p", now),
+      selfEnvelopes: [committed],
+      rotationId: "a".repeat(32),
+    });
+    spaces.stageHostedSpaceRotation("room-p", 2, [staged], "b".repeat(32));
+    let loaded = spaces.readHostedSpaces()[0];
+    expect(loaded.epoch).toBe(1);
+    expect(loaded.rotationId).toBe("a".repeat(32));
+    expect(loaded.selfEnvelopes).toEqual([committed]);
+    expect(loaded.pendingRotation).toMatchObject({ epoch: 2, rotationId: "b".repeat(32) });
+
+    // 読み直しでも確定済みの鍵と未確定の候補が分離したまま残る。
+    vi.resetModules();
+    const fresh = await import("./spaces");
+    loaded = fresh.readHostedSpaces()[0];
+    expect(loaded.epoch).toBe(1);
+    expect(loaded.selfEnvelopes).toEqual([committed]);
+    expect(loaded.pendingRotation?.selfEnvelopes).toEqual([staged]);
+
+    fresh.clearHostedSpacePendingRotation("room-p", "c".repeat(32));
+    expect(fresh.readHostedSpaces()[0].pendingRotation).toBeDefined();
+    fresh.clearHostedSpacePendingRotation("room-p", "b".repeat(32));
+    expect(fresh.readHostedSpaces()[0].pendingRotation).toBeUndefined();
+
+    fresh.stageHostedSpaceRotation("room-p", 2, [staged], "b".repeat(32));
+    fresh.updateHostedSpaceKey("room-p", 2, [staged], "b".repeat(32));
+    loaded = fresh.readHostedSpaces()[0];
+    expect(loaded.epoch).toBe(2);
+    expect(loaded.rotationId).toBe("b".repeat(32));
+    expect(loaded.selfEnvelopes).toEqual([staged]);
+    expect(loaded.pendingRotation).toBeUndefined();
+  });
+
   it("sends leave and forward-compatible public approval invite fields", async () => {
     const fetchMock = vi.fn(() =>
       Promise.resolve({
@@ -235,7 +307,12 @@ describe("spaces storage and key helpers", () => {
         envelopes: [],
         keepJoinedRole: true,
       });
-      expect(fetchMock).toHaveBeenCalledTimes(2);
+      await spaces.cancelSpaceInvite("room-a", {
+        hostKey: "h".repeat(64),
+        account: "b".repeat(64),
+        inviteToken: "c".repeat(48),
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(3);
       const [leavePath, leaveInit] = fetchMock.mock.calls[0] as unknown as [
         string,
         RequestInit,
@@ -251,6 +328,16 @@ describe("spaces storage and key helpers", () => {
       expect(JSON.parse(String(inviteInit.body))).toMatchObject({
         keepJoinedRole: true,
         role: "listener",
+      });
+      const [cancelPath, cancelInit] = fetchMock.mock.calls[2] as unknown as [
+        string,
+        RequestInit,
+      ];
+      expect(cancelPath).toBe("/space/rooms/room-a/invite-cancel");
+      expect(JSON.parse(String(cancelInit.body))).toEqual({
+        hostKey: "h".repeat(64),
+        account: "b".repeat(64),
+        inviteToken: "c".repeat(48),
       });
     } finally {
       vi.unstubAllGlobals();
