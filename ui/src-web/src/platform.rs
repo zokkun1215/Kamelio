@@ -30,6 +30,8 @@ extern "C" {
     fn host_rpc(addr: &str, body: &[u8]) -> Option<Vec<u8>>;
     #[wasm_bindgen(js_namespace = __kamelioHost, js_name = nodeInfo)]
     fn host_node_info(addr: &str) -> Option<Vec<u8>>;
+    #[wasm_bindgen(js_namespace = __kamelioHost, js_name = isInvocationHidden)]
+    fn host_invocation_hidden() -> bool;
     #[wasm_bindgen(js_namespace = console, js_name = error)]
     pub(crate) fn console_error(s: &str);
 }
@@ -52,6 +54,11 @@ pub fn configure(isolated: bool, seed: Option<String>) {
 
 pub fn isolated_mode() -> bool {
     ISOLATED.with(|c| c.get())
+}
+
+/// 実行中の呼び出しがバックグラウンド(非表示)のタブで始まったか。
+pub fn invocation_hidden() -> bool {
+    host_invocation_hidden()
 }
 
 pub fn extra_seeds() -> Vec<String> {

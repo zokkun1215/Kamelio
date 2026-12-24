@@ -26,6 +26,10 @@ let selfAddr: string | null = null;
 let latestIsolated = false;
 let started = false;
 let dead: string | null = null;
+/** メインスレッドの document が非表示か(可視性メッセージで更新)。 */
+let latestHidden = false;
+/** 現在実行中の WASM 呼び出しが非表示のタブで始まったか。 */
+let hiddenDuringInvocation = false;
 
 const post = (m: unknown) => (self as unknown as Worker).postMessage(m);
 
@@ -84,6 +88,10 @@ function rpcUrl(addr: string): string | null {
     } catch {
       // 通知イベントの失敗でエンジン本体を止めない。
     }
+  },
+  /** 実行中の WASM 呼び出しがバックグラウンドのタブで始まったか。 */
+  isInvocationHidden(): boolean {
+    return hiddenDuringInvocation;
   },
   rpc(addr: string, body: Uint8Array): Uint8Array | null {
     const url = rpcUrl(addr);
@@ -201,16 +209,23 @@ function scheduleDeferred() {
   deferredTimer = setTimeout(() => {
     deferredTimer = undefined;
     if (dead || resetting) return;
+    hiddenDuringInvocation = latestHidden;
     try {
       kamelio_run_deferred();
     } catch (err) {
       crashed(err);
+    } finally {
+      hiddenDuringInvocation = false;
     }
   }, 800);
 }
 
 self.onmessage = async (e: MessageEvent) => {
   const m = e.data;
+  if (m?.type === "visibility") {
+    latestHidden = m.hidden === true;
+    return;
+  }
   if (m?.type === "init") {
     if (resetting) return;
     const runInit = async () => {
@@ -323,7 +338,13 @@ self.onmessage = async (e: MessageEvent) => {
     return;
   }
   try {
-    const out = kamelio_invoke(m.cmd, m.args);
+    hiddenDuringInvocation = typeof m.hidden === "boolean" ? m.hidden : latestHidden;
+    let out = "";
+    try {
+      out = kamelio_invoke(m.cmd, m.args);
+    } finally {
+      hiddenDuringInvocation = false;
+    }
     const value = JSON.parse(out);
     // メディアのバッチ取得: 復号済みの平文は JSON ではなく Blob のまま添える。
     // base64 の data URL にするとエンコード・巨大文字列の JSON 解析・structured clone で

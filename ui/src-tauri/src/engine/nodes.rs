@@ -187,6 +187,14 @@ pub(crate) fn update(d: &mut AppData, addr: &str, ev: Event, now: u64, network_u
 
 /// 出来事を手元のデータに記録する(永続化は次の保存に任せる)。
 pub(crate) fn record(state: &AppState, addr: &str, ev: Event) {
+    // バックグラウンドのタブでは回線やタイマーが止まりやすく、その通信失敗を
+    // ノードの障害として記録すると、復帰直後にバックオフで「接続できない」状態になる。
+    // 非表示中に始まった呼び出しの失敗は記録せず、可視に戻ってから改めて判定する。
+    if crate::platform::invocation_hidden()
+        && !matches!(ev, Event::Connected(_) | Event::Answered)
+    {
+        return;
+    }
     let now = now();
     let reached = matches!(ev, Event::Connected(_) | Event::Answered);
     if reached {

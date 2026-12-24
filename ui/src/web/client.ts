@@ -192,6 +192,11 @@ function fail(reason: string) {
   markReady();
 }
 
+/** メインスレッドの文書が非表示(バックグラウンド)か。 */
+function isDocumentHidden(): boolean {
+  return typeof document !== "undefined" && document.visibilityState === "hidden";
+}
+
 /** 前景の処理が入ったとき、待機中の背景コマンド開始タイマーを引き直す。 */
 function noteForegroundActivity() {
   foregroundAt = Date.now();
@@ -210,7 +215,13 @@ function dispatch(next: QueuedCall) {
       [next.bytes],
     );
   } else {
-    worker.postMessage({ type: "call", id: next.id, cmd: next.cmd, args: next.args });
+    worker.postMessage({
+      type: "call",
+      id: next.id,
+      cmd: next.cmd,
+      args: next.args,
+      hidden: isDocumentHidden(),
+    });
   }
 }
 
@@ -292,6 +303,12 @@ export function decryptMediaBinary(ref: string, ciphertext: Uint8Array): Promise
 function start() {
   if (worker) return;
   worker = new Worker(new URL("./engine.worker.ts", import.meta.url), { type: "module" });
+  if (typeof document !== "undefined") {
+    worker.postMessage({ type: "visibility", hidden: isDocumentHidden() });
+    document.addEventListener("visibilitychange", () => {
+      worker?.postMessage({ type: "visibility", hidden: isDocumentHidden() });
+    });
+  }
   worker.onmessage = (e: MessageEvent) => {
     const m = e.data;
     if (m?.type === "ready") {

@@ -769,44 +769,67 @@ function ConnectionDiagnosticsSection() {
     const current = () => isAlive() && seq === seqRef.current;
     setLoading(true);
     try {
-      const nodeFetch: Promise<WebNodeMeta | null> =
-        runtime() === "web"
-          ? fetch(new URL("kamelio-node.json", window.location.href), { cache: "no-store" })
-              .then((r) => (r.ok ? r.json() : null))
-              .then((j) => {
-                if (!j || typeof j !== "object" || (j as { kamelio?: unknown }).kamelio !== 1) return null;
-                const o = j as Record<string, unknown>;
-                let operatorInfo: NodeOperatorInfo | undefined;
-                const rawInfo = o.operatorInfo;
-                if (rawInfo && typeof rawInfo === "object") {
-                  const r = rawInfo as Record<string, unknown>;
-                  const pick = (k: string) => (typeof r[k] === "string" ? (r[k] as string) : "");
-                  const info: NodeOperatorInfo = {
-                    name: pick("name"),
-                    operator: pick("operator"),
-                    contact: pick("contact"),
-                    jurisdiction: pick("jurisdiction"),
-                    logging: pick("logging"),
-                    extraPolicy: pick("extraPolicy"),
-                    policyUrl: pick("policyUrl"),
-                    transparencyUrl: pick("transparencyUrl"),
-                    updatedAt: pick("updatedAt"),
-                  };
-                  if (Object.values(info).some((v) => v.trim() !== "")) operatorInfo = info;
-                }
-                return {
-                  gateway: o.gateway === true,
-                  isolated: o.isolated === true,
-                  objget: o.objget === true,
-                  advertise: typeof o.advertise === "string" ? o.advertise : undefined,
-                  operator: typeof o.operator === "string" ? o.operator : undefined,
-                  registerPow: typeof o.registerPow === "number" ? o.registerPow : undefined,
-                  operatorInfo,
-                };
-              })
-              .catch(() => null)
-          : Promise.resolve(null);
-      const [d, ni] = await Promise.all([getConnectionDiagnostics(), nodeFetch]);
+      let nodeFetch: Promise<WebNodeMeta | null> = Promise.resolve(null);
+      if (runtime() === "web") {
+        const ctl = new AbortController();
+        const timer = window.setTimeout(() => ctl.abort(), 8000);
+        nodeFetch = fetch(new URL("kamelio-node.json", window.location.href), {
+          cache: "no-store",
+          signal: ctl.signal,
+        })
+          .then((r) => (r.ok ? r.json() : null))
+          .then((j) => {
+            if (!j || typeof j !== "object" || (j as { kamelio?: unknown }).kamelio !== 1) return null;
+            const o = j as Record<string, unknown>;
+            let operatorInfo: NodeOperatorInfo | undefined;
+            const rawInfo = o.operatorInfo;
+            if (rawInfo && typeof rawInfo === "object") {
+              const r = rawInfo as Record<string, unknown>;
+              const pick = (k: string) => (typeof r[k] === "string" ? (r[k] as string) : "");
+              const info: NodeOperatorInfo = {
+                name: pick("name"),
+                operator: pick("operator"),
+                contact: pick("contact"),
+                jurisdiction: pick("jurisdiction"),
+                logging: pick("logging"),
+                extraPolicy: pick("extraPolicy"),
+                policyUrl: pick("policyUrl"),
+                transparencyUrl: pick("transparencyUrl"),
+                updatedAt: pick("updatedAt"),
+              };
+              if (Object.values(info).some((v) => v.trim() !== "")) operatorInfo = info;
+            }
+            return {
+              gateway: o.gateway === true,
+              isolated: o.isolated === true,
+              objget: o.objget === true,
+              advertise: typeof o.advertise === "string" ? o.advertise : undefined,
+              operator: typeof o.operator === "string" ? o.operator : undefined,
+              registerPow: typeof o.registerPow === "number" ? o.registerPow : undefined,
+              operatorInfo,
+            };
+          })
+          .catch(() => null)
+          .finally(() => window.clearTimeout(timer));
+      }
+      // エンジン呼び出しが詰まっても画面が「確認中…」のまま固まらないよう上限を設ける。
+      const diagnostics = new Promise<ConnectionDiagnostics>((resolve, reject) => {
+        const timer = window.setTimeout(
+          () => reject(new Error("connection diagnostics timed out")),
+          12_000,
+        );
+        getConnectionDiagnostics().then(
+          (d) => {
+            window.clearTimeout(timer);
+            resolve(d);
+          },
+          (e) => {
+            window.clearTimeout(timer);
+            reject(e);
+          },
+        );
+      });
+      const [d, ni] = await Promise.all([diagnostics, nodeFetch]);
       if (!current()) return;
       setDiag(d);
       setNodeInfo(ni);
@@ -915,7 +938,7 @@ function ConnectionDiagnosticsSection() {
             </>
           ) : (
             <div style={{ color: "var(--text-secondary)" }}>
-              配信元ノードの情報を取得できません（静的ホスティングの可能性があります）。
+              配信元ノードの情報を取得できません（一時的な通信失敗、または静的ホスティングの可能性があります）。
             </div>
           )}
         </div>

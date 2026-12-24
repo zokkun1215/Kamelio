@@ -18,6 +18,11 @@ pub fn isolated_mode() -> bool {
     std::env::var_os("KAMELIO_DATA_DIR").is_some_and(|v| !v.is_empty())
 }
 
+/// バックグラウンド(非表示)のタブで始まった呼び出しか。ブラウザ版だけが true になり得る。
+pub fn invocation_hidden() -> bool {
+    false
+}
+
 /// seeds.txt 以外のシード(デスクトップには無い。ブラウザ版は配信元のノード)。
 pub fn extra_seeds() -> Vec<String> {
     Vec::new()
