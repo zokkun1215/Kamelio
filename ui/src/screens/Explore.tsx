@@ -24,6 +24,7 @@ export function ExploreScreen() {
   const query = params.get("q") ?? "";
   const [result, setResult] = React.useState<SearchResult>({ users: [], posts: [], account: null });
   const [searching, setSearching] = React.useState(false);
+  const [localError, setLocalError] = React.useState<string | null>(null);
   // ノードの「みんなの投稿」からの結果(null は検索中、supported=false は対応していないノード、
   // error は問い合わせの失敗 — 「見つからない」とは区別して表示する)。
   const [pub, setPub] = React.useState<{ posts: PostInfo[]; supported: boolean; error?: string; modOmitted?: boolean } | null>(null);
@@ -42,9 +43,13 @@ export function ExploreScreen() {
     if (!q) {
       setResult({ users: [], posts: [], account: null });
       setSearching(false);
+      setLocalError(null);
       setPub({ posts: [], supported: true, modOmitted: false });
       return;
     }
+    // 前のクエリの結果を新しいクエリの結果として見せない(失敗時も空から始める)。
+    setResult({ users: [], posts: [], account: null });
+    setLocalError(null);
     setSearching(true);
     const t = setTimeout(() => {
       search(query)
@@ -58,7 +63,10 @@ export function ExploreScreen() {
         })
         .catch((e) => {
           logFailure("search")(e);
-          if (alive) setSearching(false);
+          if (alive) {
+            setSearching(false);
+            setLocalError(friendlyError(e, "検索できませんでした"));
+          }
         });
     }, 200);
     // ノードへの問い合わせは入力が落ち着いてから。アカウント ID・招待リンクでは聞かない
@@ -127,6 +135,12 @@ export function ExploreScreen() {
         </button>
       )}
 
+      {localError && (
+        <p role="alert" style={{ color: "var(--red)", fontSize: 13, padding: "8px 16px" }}>
+          {localError}
+        </p>
+      )}
+
       {result.users.length > 0 && (
         <section style={{ borderBottom: "1px solid var(--border)" }}>
           <h2 style={{ fontSize: 15, fontWeight: 700, margin: 0, padding: "12px 16px 4px", color: "var(--text-secondary)" }}>連絡先</h2>
@@ -154,7 +168,7 @@ export function ExploreScreen() {
         </section>
       )}
 
-      {query.trim() && !searching && !target && result.users.length === 0 && result.posts.length === 0 && pub !== null && !pub.error && publicOnly.length === 0 ? (
+      {query.trim() && !searching && !localError && !target && result.users.length === 0 && result.posts.length === 0 && pub !== null && !pub.error && publicOnly.length === 0 ? (
         <div className="empty-state">
           <strong>「{query}」に一致するものはありません</strong>
           別のキーワードか、相手のアカウント ID・招待リンクで探してみてください。

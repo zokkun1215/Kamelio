@@ -31,6 +31,7 @@ import { getMutes, muteAccount, muteThread, setMutedWords,
   getDiscoveredNodes,
   getNodes,
   getConnectionDiagnostics,
+  retryNodeConnections,
   getPublishStatus,
   exportVaultBackup,
   importVaultBackup,
@@ -113,6 +114,7 @@ import {
   getCurrentAppVersion,
   installDownloadedUpdate,
   openUpdateDownload,
+  resetUpdatesAfterTorChange,
   showUpdateNotice,
   useUpdateStore,
 } from "../updates";
@@ -663,8 +665,13 @@ function TorConnectionSection() {
     setBusy(true);
     try {
       await setTorEnabled(next);
+      // Rust 側は Tor 切り替えで保留中の更新情報・ダウンロードを破棄するため、
+      // 画面の更新状態も破棄して同期させる(古い ready 表示や壊れた再試行を残さない)。
+      resetUpdatesAfterTorChange();
       refresh();
       showToast(next ? "Tor 経由の接続を開始しています" : "直接接続に戻しました");
+      // 直接接続に戻したら更新確認をすぐ再開する(1 時間待たせない)。
+      if (!next) void checkForUpdates().catch(logFailure("check updates after tor change"));
     } catch (e) {
       showToast(friendlyError(e));
     } finally {
@@ -764,7 +771,7 @@ function ConnectionDiagnosticsSection() {
       mountedRef.current = false;
     };
   }, []);
-  const fetchDiagnostics = React.useCallback(async (isAlive: () => boolean = () => mountedRef.current) => {
+  const fetchDiagnostics = React.useCallback(async (isAlive: () => boolean = () => mountedRef.current, probe = false) => {
     const seq = ++seqRef.current;
     const current = () => isAlive() && seq === seqRef.current;
     setLoading(true);
@@ -813,12 +820,13 @@ function ConnectionDiagnosticsSection() {
           .finally(() => window.clearTimeout(timer));
       }
       // エンジン呼び出しが詰まっても画面が「確認中…」のまま固まらないよう上限を設ける。
+      // Web 版の「再確認」は上位 3 ノードの逐次プローブ(1 ノード最大 14 秒)なので 60 秒以上余裕を持たせる。
       const diagnostics = new Promise<ConnectionDiagnostics>((resolve, reject) => {
         const timer = window.setTimeout(
           () => reject(new Error("connection diagnostics timed out")),
-          12_000,
+          probe ? 75_000 : 12_000,
         );
-        getConnectionDiagnostics().then(
+        (probe ? retryNodeConnections() : getConnectionDiagnostics()).then(
           (d) => {
             window.clearTimeout(timer);
             resolve(d);
@@ -878,7 +886,7 @@ function ConnectionDiagnosticsSection() {
         <Button
           variant="secondary"
           disabled={loading}
-          onClick={() => void fetchDiagnostics()}
+          onClick={() => void fetchDiagnostics(() => mountedRef.current, true)}
           style={{ height: 30, fontSize: 12 }}
         >
           {loading ? "確認中…" : "再確認"}
@@ -1011,6 +1019,7 @@ function ConnectionDiagnosticsSection() {
                     {n.rtt_ms != null ? `応答 ${n.rtt_ms}ms` : "応答時間 未計測"}
                     {n.last_ok > 0 ? `・最終成功 ${ago(n.last_ok)}` : ""}
                     {n.fails > 0 ? `・失敗 ${n.fails} 回${n.hung ? "（応答なし）" : ""}` : ""}
+                    {n.backoff_remaining_secs > 0 ? `・再接続まで約 ${Math.ceil(n.backoff_remaining_secs / 60) || 1} 分の間隔待ち` : ""}
                     {n.last_ok > 0 && n.last_fail > n.last_ok ? `・最終失敗 ${ago(n.last_fail)}` : ""}
                   </div>
                 </div>
@@ -1954,15 +1963,17 @@ export function SettingsScreen() {
             <p style={{ ...muted, color: "var(--text-primary)" }}>
               新しいバージョン {updateState.version} があります。
               {runtime() === "desktop" && !updateState.manualOnly && updateState.update !== null
-                ? updateState.phase === "ready"
-                  ? "ダウンロードと署名の検証が終わっています。再起動すると適用されます。"
-                  : updateState.phase === "downloading"
-                    ? "バックグラウンドでダウンロードしています。"
-                    : updateState.error === "tor blocked"
-                      ? "Tor 接続中のため自動ダウンロードを停止しています。Tor 接続をオフして再度確認するか、ダウンロードページから入手してください。"
-                      : updateState.error === "download failed"
-                        ? "ダウンロードに失敗しました。再試行するか、ダウンロードページから入手してください。"
-                        : "バックグラウンドで準備しています。"
+                ? updateState.error === "install failed"
+                  ? "自動インストールに失敗しました。ダウンロードページから新しいバージョンを入手してください。"
+                  : updateState.phase === "ready"
+                    ? "ダウンロードと署名の検証が終わっています。再起動すると適用されます。"
+                    : updateState.phase === "downloading"
+                      ? "バックグラウンドでダウンロードしています。"
+                      : updateState.error === "tor blocked"
+                        ? "Tor 接続中のため自動ダウンロードを停止しています。Tor 接続をオフして再度確認するか、ダウンロードページから入手してください。"
+                        : updateState.error === "download failed"
+                          ? "ダウンロードに失敗しました。再試行するか、ダウンロードページから入手してください。"
+                          : "バックグラウンドで準備しています。"
                 : "ダウンロードページから新しいバージョンを入手してください。"}
             </p>
           ) : (
@@ -1982,7 +1993,7 @@ export function SettingsScreen() {
               <Button variant="secondary" onClick={showUpdateNotice}>案内を表示</Button>
             )}
             {runtime() === "desktop" && !updateState.manualOnly && updateState.phase === "ready" && (
-              <Button onClick={() => void installDownloadedUpdate().catch(() => {})}>再起動して適用</Button>
+              <Button onClick={() => void installDownloadedUpdate().catch(logFailure("install update"))}>再起動して適用</Button>
             )}
             {updateState.version &&
               (runtime() === "android" ||
@@ -3337,7 +3348,8 @@ function RecoverySection({ active }: { active: boolean }) {
     setBusy(true);
     try {
       const next = await revealRecoveryPhrase(password);
-      setPassword("");
+      // 表示後も保存操作で同じパスワードを使えるよう、ここでは消さない
+      // (「隠す」や自動消去でまとめて破棄する)。
       setPhrase(next);
     } catch (e) {
       showToast(friendlyError(e));
@@ -3363,7 +3375,8 @@ function RecoverySection({ active }: { active: boolean }) {
         const p = phrase ?? (await revealRecoveryPhrase(password));
         downloadText("kamelio-recovery-phrase.txt", recoveryPhraseFileBody(p));
       }
-      if (!phrase) setPassword("");
+      // 保存まで終わったらパスワードは保持しない(再保存は再入力から)。
+      setPassword("");
       showToast("保存しました。安全な場所に移してください");
     } catch (e) {
       showToast(friendlyError(e));
@@ -3389,7 +3402,7 @@ function RecoverySection({ active }: { active: boolean }) {
           </ol>
           <div style={{ display: "flex", gap: 8 }}>
             {canSavePhraseFile() && (
-              <Button variant="secondary" disabled={busy} onClick={() => void save()}>
+              <Button variant="secondary" disabled={busy || !password} onClick={() => void save()}>
                 テキストファイルに保存
               </Button>
             )}

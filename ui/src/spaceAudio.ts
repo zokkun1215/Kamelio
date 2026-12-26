@@ -263,6 +263,13 @@ export class SpaceAudioSession {
   /** 利用者がマイク/カメラをオンにしている意図(バックグラウンド復帰時の再取得判定)。 */
   private wantMicrophone = false;
   private wantCamera = false;
+  /** マイク/カメラ操作の世代。ホストミュート・OFF・切断で進め、進行中の古い処理を無効化する。 */
+  private micOpSeq = 0;
+  private cameraOpSeq = 0;
+  /** 進行中(待機中含む)のマイク有効化の数。ホストミュート通知の判定に使う。 */
+  private micEnabling = 0;
+  private micQueue: Promise<void> = Promise.resolve();
+  private cameraQueue: Promise<void> = Promise.resolve();
   /** 受信音声が無い間もバックグラウンド再生を維持する極小振幅ループ音声。 */
   private keepAliveAudio: HTMLAudioElement | null = null;
   /** OS に停止されたローカルトラックの復帰待ち状態。 */
@@ -398,6 +405,49 @@ export class SpaceAudioSession {
     return !this.disposed && this.room === room;
   }
 
+  /** 同じ種別の操作を直列化する(途中の世代交代で古い処理が新しい状態を上書きしない)。 */
+  private withMicLock<T>(task: () => Promise<T>): Promise<T> {
+    const run = this.micQueue.then(task, task);
+    this.micQueue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  private withCameraLock<T>(task: () => Promise<T>): Promise<T> {
+    const run = this.cameraQueue.then(task, task);
+    this.cameraQueue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  private micOperationCurrent(room: Room, op: number): boolean {
+    return this.isActive(room) && this.micOpSeq === op;
+  }
+
+  private cameraOperationCurrent(room: Room, op: number): boolean {
+    return this.isActive(room) && this.cameraOpSeq === op;
+  }
+
+  private async abortStaleMicrophone(room: Room): Promise<void> {
+    try {
+      await room.localParticipant.setMicrophoneEnabled(false);
+    } catch {
+      // 切断・停止済みなら無視。
+    }
+  }
+
+  private async abortStaleCamera(room: Room): Promise<void> {
+    try {
+      await room.localParticipant.setCameraEnabled(false);
+    } catch {
+      // 切断・停止済みなら無視。
+    }
+  }
+
   private markStreamSeen(from: string, id: string): boolean {
     const key = `${from}:${id}`;
     if (this.seenStreams.has(key)) return false;
@@ -514,10 +564,23 @@ export class SpaceAudioSession {
           const senderMeta = parseMetadata(sender?.metadata);
           if (senderMeta.role !== "host" && !senderMeta.cohost) return;
           if (control.t === "mute" && this.localRole !== "host") {
-            if (room.localParticipant.isMicrophoneEnabled) {
-              void this.setMicrophoneEnabled(false).catch(() => undefined);
-            }
-            this.callbacks.onHostMuted();
+            // 進行中のマイク有効化も世代で無効化してから必ずミュートする
+            // (公開がまだ終わっていない window で isMicrophoneEnabled を見て
+            // 無視すると、enable 完了後に live なマイクが残る)。
+            // 有効化の途中でも「操作した」とみなし、ホストミュートを必ず伝える
+            // (オフのままのリスナーには出さない)。
+            const micEngaged =
+              room.localParticipant.isMicrophoneEnabled || this.wantMicrophone || this.micEnabling > 0;
+            void this.setMicrophoneEnabled(false).then(
+              () => {
+                if (micEngaged && this.isActive(room)) this.callbacks.onHostMuted();
+              },
+              () => {
+                // 停止に失敗してもホストによるミュートは事実として伝える
+                // (「マイクをもう一度オンにする」案内を誤って出さない)。
+                if (micEngaged && this.isActive(room)) this.callbacks.onHostMuted();
+              },
+            );
           }
         })
         .catch(() => undefined);
@@ -535,8 +598,16 @@ export class SpaceAudioSession {
     this.clearLocalTrackWatch("camera");
     this.cancelLocalMediaRecovery();
     this.localMediaRecoveryInFlight = false;
+    this.micOpSeq += 1;
+    this.cameraOpSeq += 1;
     this.wantMicrophone = false;
     this.wantCamera = false;
+    // 前のルームで待機中の操作(許可ダイアログ待ちなど)が新しいルームの操作を
+    // ブロックしないよう、直列化キューを新しい世代へ切り替える。古いタスクは
+    // room 世代の検査で無効化される。
+    this.micQueue = Promise.resolve();
+    this.cameraQueue = Promise.resolve();
+    this.micEnabling = 0;
     const keyProvider = new ExternalE2EEKeyProvider();
     const worker = new E2EEWorker();
     this.keyProvider = keyProvider;
@@ -700,11 +771,15 @@ export class SpaceAudioSession {
         this.callbacks.onKeyMismatch();
         return;
       }
-      // 暗号化処理そのものの異常。平文で送り続ける事故を防ぐためマイクを止める。
-      this.callbacks.onEncryptionError("音声の暗号化処理でエラーが発生しました");
-      if (room.localParticipant.isMicrophoneEnabled) {
-        void this.setMicrophoneEnabled(false).catch(() => undefined);
-      }
+      // 暗号化処理そのものの異常。平文で送り続ける事故を防ぐためマイク・カメラを
+      // 無条件に止める(取得中・公開中の状態に関わらず止め、希望状態もクリアする)。
+      this.callbacks.onEncryptionError("音声・映像の暗号化処理でエラーが発生しました");
+      this.wantMicrophone = false;
+      this.wantCamera = false;
+      this.micOpSeq += 1;
+      this.cameraOpSeq += 1;
+      void this.setMicrophoneEnabled(false).catch(() => undefined);
+      void this.setCameraEnabled(false).catch(() => undefined);
     });
 
     this.callbacks.onConnection("connecting");
@@ -1066,34 +1141,38 @@ export class SpaceAudioSession {
   }
 
   /** マイクを取得・公開する。強めでは公開直後に端末内の追加抑制を接続する。 */
-  private async createAndEnableMicrophone(room: Room): Promise<void> {
+  private async createAndEnableMicrophone(room: Room, op?: number): Promise<boolean> {
+    const current = () => op === undefined || this.micOperationCurrent(room, op);
     const mode = this.noiseMode;
     try {
       await room.localParticipant.setMicrophoneEnabled(true, this.captureOptions());
+      if (!current()) return false;
       this.appliedMicMode = mode;
     } catch (e) {
       this.appliedMicMode = null;
       throw e;
     }
-    if (!this.isActive(room)) return;
-    if (mode === "strong" && this.isActive(room)) {
+    if (!this.isActive(room) || !current()) return false;
+    if (mode === "strong" && current()) {
       const track = room.localParticipant.getTrackPublication(Track.Source.Microphone)?.audioTrack;
       if (track) {
         try {
           await track.setProcessor(new SpaceNoiseSuppressor());
+          if (!current()) return false;
         } catch {
           // AudioWorklet が使えない等。ブラウザ標準の抑制で継続する。
-          this.callbacks.onNoiseFallback?.();
+          if (current()) this.callbacks.onNoiseFallback?.();
         }
       }
     }
-    if (this.isActive(room)) {
+    if (current()) {
       const mediaTrack =
         room.localParticipant.getTrackPublication(Track.Source.Microphone)?.audioTrack
           ?.mediaStreamTrack;
       this.watchLocalTrack("mic", mediaTrack);
       this.emitParticipants();
     }
+    return current();
   }
 
   /** 話者・ホストのみ: マイクのオン/オフ。E2EE が有効でなければマイクを公開しない。 */
@@ -1103,53 +1182,77 @@ export class SpaceAudioSession {
     if (enabled && !room.isE2EEEnabled) {
       throw new Error("E2EE が有効になるまでマイクを使用できません");
     }
-    if (!enabled) {
-      const previousWant = this.wantMicrophone;
-      this.wantMicrophone = false;
-      this.clearLocalTrackWatch("mic");
+    const op = ++this.micOpSeq;
+    if (enabled) this.micEnabling += 1;
+    return this.withMicLock(async () => {
       try {
-        await room.localParticipant.setMicrophoneEnabled(false);
-      } catch (e) {
-        if (this.isActive(room)) {
-          this.wantMicrophone = previousWant;
-          if (previousWant) {
-            this.watchLocalTrack(
-              "mic",
-              room.localParticipant.getTrackPublication(Track.Source.Microphone)?.audioTrack
-                ?.mediaStreamTrack,
-            );
+      if (!this.micOperationCurrent(room, op)) return;
+      if (!enabled) {
+        const previousWant = this.wantMicrophone;
+        this.wantMicrophone = false;
+        this.clearLocalTrackWatch("mic");
+        try {
+          await room.localParticipant.setMicrophoneEnabled(false);
+        } catch (e) {
+          if (this.micOperationCurrent(room, op)) {
+            this.wantMicrophone = previousWant;
+            if (previousWant) {
+              this.watchLocalTrack(
+                "mic",
+                room.localParticipant.getTrackPublication(Track.Source.Microphone)?.audioTrack
+                  ?.mediaStreamTrack,
+              );
+            }
           }
+          throw e;
         }
-        throw e;
+        if (!this.micOperationCurrent(room, op)) return;
+        this.emitParticipants();
+        return;
       }
-      if (!this.isActive(room)) return;
-      this.emitParticipants();
-      return;
-    }
-    const existingPub = room.localParticipant.getTrackPublication(Track.Source.Microphone);
-    const existing = existingPub?.audioTrack;
-    const interrupted =
-      !!existing &&
-      (existing.mediaStreamTrack?.readyState === "ended" ||
-        existing.mediaStreamTrack?.muted === true);
-    if (existing && !interrupted && this.appliedMicMode === this.noiseMode) {
-      // 同じ設定のトラックを再開する(プロセッサと制約はそのまま)。
-      await room.localParticipant.setMicrophoneEnabled(true, this.captureOptions());
-      if (!this.isActive(room)) return;
+      const existingPub = room.localParticipant.getTrackPublication(Track.Source.Microphone);
+      const existing = existingPub?.audioTrack;
+      const interrupted =
+        !!existing &&
+        (existing.mediaStreamTrack?.readyState === "ended" ||
+          existing.mediaStreamTrack?.muted === true);
+      if (existing && !interrupted && this.appliedMicMode === this.noiseMode) {
+        // 同じ設定のトラックを再開する(プロセッサと制約はそのまま)。
+        await room.localParticipant.setMicrophoneEnabled(true, this.captureOptions());
+        if (!this.micOperationCurrent(room, op)) {
+          if (this.isActive(room)) await this.abortStaleMicrophone(room);
+          return;
+        }
+        this.wantMicrophone = true;
+        this.watchLocalTrack(
+          "mic",
+          room.localParticipant.getTrackPublication(Track.Source.Microphone)?.audioTrack
+            ?.mediaStreamTrack,
+        );
+        this.emitParticipants();
+        return;
+      }
+      if (existingPub) await this.discardMicrophone(room);
+      if (!this.micOperationCurrent(room, op)) {
+        if (this.isActive(room) && this.micOpSeq !== op) await this.abortStaleMicrophone(room);
+        return;
+      }
+      const ready = await this.createAndEnableMicrophone(room, op);
+      if (!ready || !this.micOperationCurrent(room, op)) {
+        // 待っている間にホストミュート・OFF・切断された。公開したトラックが
+        // 残っていれば止め、want も立てない。
+        if (this.isActive(room) && this.micOpSeq !== op) {
+          await this.abortStaleMicrophone(room);
+        }
+        return;
+      }
       this.wantMicrophone = true;
-      this.watchLocalTrack(
-        "mic",
-        room.localParticipant.getTrackPublication(Track.Source.Microphone)?.audioTrack
-          ?.mediaStreamTrack,
-      );
-      this.emitParticipants();
-      return;
-    }
-    if (existingPub) await this.discardMicrophone(room);
-    if (!this.isActive(room)) return;
-    await this.createAndEnableMicrophone(room);
-    if (!this.isActive(room)) return;
-    this.wantMicrophone = true;
+      } finally {
+        if (enabled && this.room === room) {
+          this.micEnabling = Math.max(0, this.micEnabling - 1);
+        }
+      }
+    });
   }
 
   /**
@@ -1166,59 +1269,72 @@ export class SpaceAudioSession {
     if (enabled && this.localRole === "listener") {
       throw new Error("話者のみカメラを使用できます");
     }
-    if (!enabled) {
-      const previousWant = this.wantCamera;
-      this.wantCamera = false;
-      this.clearLocalTrackWatch("camera");
-      try {
-        await room.localParticipant.setCameraEnabled(false);
-      } catch (e) {
-        if (this.isActive(room)) {
-          this.wantCamera = previousWant;
-          if (previousWant) {
-            this.watchLocalTrack(
-              "camera",
-              room.localParticipant.getTrackPublication(Track.Source.Camera)?.videoTrack
-                ?.mediaStreamTrack,
-            );
+    const op = ++this.cameraOpSeq;
+    return this.withCameraLock(async () => {
+      if (!this.cameraOperationCurrent(room, op)) return this.cameraFacing;
+      if (!enabled) {
+        const previousWant = this.wantCamera;
+        this.wantCamera = false;
+        this.clearLocalTrackWatch("camera");
+        try {
+          await room.localParticipant.setCameraEnabled(false);
+        } catch (e) {
+          if (this.cameraOperationCurrent(room, op)) {
+            this.wantCamera = previousWant;
+            if (previousWant) {
+              this.watchLocalTrack(
+                "camera",
+                room.localParticipant.getTrackPublication(Track.Source.Camera)?.videoTrack
+                  ?.mediaStreamTrack,
+              );
+            }
           }
+          throw e;
         }
-        throw e;
+        if (!this.cameraOperationCurrent(room, op)) return this.cameraFacing;
+        this.emitParticipants();
+        return this.cameraFacing;
       }
-      if (!this.isActive(room)) return this.cameraFacing;
-      this.emitParticipants();
+      const existingPub = room.localParticipant.getTrackPublication(Track.Source.Camera);
+      const existingTrack = existingPub?.videoTrack?.mediaStreamTrack;
+      if (
+        existingPub &&
+        (!existingTrack ||
+          existingTrack.readyState === "ended" ||
+          existingTrack.muted === true ||
+          existingPub.isMuted)
+      ) {
+        await this.discardCameraTrack(room);
+        if (!this.cameraOperationCurrent(room, op)) {
+          if (this.isActive(room) && this.cameraOpSeq !== op) await this.abortStaleCamera(room);
+          return this.cameraFacing;
+        }
+      }
+      await this.publishCamera(room, op);
       return this.cameraFacing;
-    }
-    const existingPub = room.localParticipant.getTrackPublication(Track.Source.Camera);
-    const existingTrack = existingPub?.videoTrack?.mediaStreamTrack;
-    if (
-      existingPub &&
-      (!existingTrack ||
-        existingTrack.readyState === "ended" ||
-        existingTrack.muted === true ||
-        existingPub.isMuted)
-    ) {
-      await this.discardCameraTrack(room);
-      if (!this.isActive(room)) return this.cameraFacing;
-    }
-    await this.publishCamera(room);
-    return this.cameraFacing;
+    });
   }
 
   /** 現在のカメラ向き・画質設定でカメラを公開し直す。 */
-  private async publishCamera(room: Room): Promise<void> {
+  private async publishCamera(room: Room, op: number): Promise<boolean> {
     await room.localParticipant.setCameraEnabled(
       true,
       this.cameraCaptureOptions(),
       this.cameraPublishOptions,
     );
-    if (!this.isActive(room)) return;
+    if (!this.isActive(room)) return false;
+    if (this.cameraOpSeq !== op) {
+      // 待っている間にカメラ OFF・別操作へ切り替わった。
+      await this.abortStaleCamera(room);
+      return false;
+    }
     const track =
       room.localParticipant.getTrackPublication(Track.Source.Camera)?.videoTrack?.mediaStreamTrack;
     this.cameraFacing = cameraFacingOf(track, this.cameraFacing);
     this.wantCamera = true;
     this.watchLocalTrack("camera", track);
     this.emitParticipants();
+    return true;
   }
 
   /** 既存のカメラトラックを停止・非公開にする(カメラ向きの切り替えに使う)。 */
@@ -1261,31 +1377,42 @@ export class SpaceAudioSession {
       return this.cameraFacing;
     }
     const previous = this.cameraFacing;
-    const pub = room.localParticipant.getTrackPublication(Track.Source.Camera);
-    const active = !!pub?.videoTrack && !pub.isMuted;
-    this.cameraFacing = facing;
-    try {
-      if (active) {
-        await this.discardCameraTrack(room);
-        if (!this.isActive(room)) return facing;
-        await this.publishCamera(room);
-      } else if (pub?.videoTrack) {
-        await this.discardCameraTrack(room);
-      }
-    } catch (e) {
-      this.cameraFacing = previous;
-      if (active && this.isActive(room)) {
-        try {
-          await this.publishCamera(room);
-        } catch {
-          // 旧カメラへ戻せなくても選択状態だけ戻し、利用者が再度オンにできるようにする。
+    // 向きの切り替えはカメラをオフにしない設定変更なので世代を進めない
+    // (進めると進行中のカメラ有効化を無効化して中止させてしまう)。並びは
+    // withCameraLock が直列化し、自処理が古くなったかは現在の世代との比較で判定する。
+    const op = this.cameraOpSeq;
+    return this.withCameraLock(async () => {
+      if (!this.cameraOperationCurrent(room, op)) return this.cameraFacing;
+      const pub = room.localParticipant.getTrackPublication(Track.Source.Camera);
+      const active = !!pub?.videoTrack && !pub.isMuted;
+      this.cameraFacing = facing;
+      try {
+        if (active) {
+          await this.discardCameraTrack(room);
+          if (!this.cameraOperationCurrent(room, op)) {
+            if (this.isActive(room) && this.cameraOpSeq !== op) await this.abortStaleCamera(room);
+            return this.cameraFacing;
+          }
+          await this.publishCamera(room, op);
+        } else if (pub?.videoTrack) {
+          await this.discardCameraTrack(room);
         }
+      } catch (e) {
+        if (this.cameraOpSeq === op) {
+          this.cameraFacing = previous;
+          if (active && this.cameraOperationCurrent(room, op)) {
+            try {
+              await this.publishCamera(room, op);
+            } catch {
+              // 旧カメラへ戻せなくても選択状態だけ戻し、利用者が再度オンにできるようにする。
+            }
+          }
+        }
+        throw e;
       }
-      throw e;
-    }
-    const actual = active && this.isActive(room) ? this.cameraFacing : facing;
-    if (this.isActive(room)) this.emitParticipants();
-    return actual;
+      if (this.cameraOperationCurrent(room, op)) this.emitParticipants();
+      return active && this.cameraOperationCurrent(room, op) ? this.cameraFacing : facing;
+    });
   }
 
   /** ルーム切断・再接続時にカメラ端末を確実に解放する。 */
@@ -1308,31 +1435,53 @@ export class SpaceAudioSession {
     this.noiseMode = mode;
     const room = this.room;
     if (!room) return;
-    const pub = room.localParticipant.getTrackPublication(Track.Source.Microphone);
-    const track = pub?.audioTrack;
-    if (!track || pub?.isMuted) return;
-    try {
-      await this.discardMicrophone(room);
-      await this.createAndEnableMicrophone(room);
-    } catch (e) {
-      this.noiseMode = previous;
-      if (this.isActive(room)) {
-        try {
-          // 新設定での作り直しに失敗しても、旧設定のマイクへ戻せるなら戻す。
-          await this.createAndEnableMicrophone(room);
-        } catch {
-          if (this.isActive(room)) {
-            // 戻せない場合は録音中ではないことを記録し、後の復帰処理で勝手に
-            // マイクが再取得されないようにする(UI は公開トラックからオフ表示になる)。
-            this.wantMicrophone = false;
-            this.emitParticipants();
-          }
+    // ノイズ設定の変更はマイクをオフにする操作ではないので世代を進めない
+    // (進めると進行中のマイク有効化を無効化して中止させ、設定変更後にオフのまま
+    // 残る)。並びは withMicLock が直列化し、自処理が古くなったかは現在の世代との
+    // 比較で判定する。オフへの変更(世代を進める)は末尾で検出して中断する。
+    const op = this.micOpSeq;
+    await this.withMicLock(async () => {
+      if (!this.micOperationCurrent(room, op)) return;
+      const pub = room.localParticipant.getTrackPublication(Track.Source.Microphone);
+      const track = pub?.audioTrack;
+      if (!track || pub?.isMuted) return;
+      try {
+        await this.discardMicrophone(room);
+        if (!this.micOperationCurrent(room, op)) {
+          if (this.isActive(room) && this.micOpSeq !== op) await this.abortStaleMicrophone(room);
+          return;
         }
-      } else {
-        this.wantMicrophone = false;
+        const ready = await this.createAndEnableMicrophone(room, op);
+        if (!ready || !this.micOperationCurrent(room, op)) {
+          if (this.isActive(room) && this.micOpSeq !== op) await this.abortStaleMicrophone(room);
+          return;
+        }
+        this.wantMicrophone = true;
+      } catch (e) {
+        if (this.micOpSeq === op) this.noiseMode = previous;
+        if (this.micOperationCurrent(room, op)) {
+          try {
+            // 新設定での作り直しに失敗しても、旧設定のマイクへ戻せるなら戻す。
+            const ready = await this.createAndEnableMicrophone(room, op);
+            if (!ready && this.micOperationCurrent(room, op)) {
+              this.wantMicrophone = false;
+              this.emitParticipants();
+            }
+          } catch {
+            if (this.micOperationCurrent(room, op)) {
+              // 戻せない場合は録音中ではないことを記録し、後の復帰処理で勝手に
+              // マイクが再取得されないようにする(UI は公開トラックからオフ表示になる)。
+              this.wantMicrophone = false;
+              this.emitParticipants();
+            }
+          }
+        } else {
+          if (this.isActive(room) && this.micOpSeq !== op) await this.abortStaleMicrophone(room);
+          return;
+        }
+        throw e;
       }
-      throw e;
-    }
+    });
   }
 
   private createKeepAliveAudio(root: HTMLDivElement): HTMLAudioElement | null {
@@ -1543,13 +1692,31 @@ export class SpaceAudioSession {
         pub.isMuted;
       if (interrupted) {
         this.clearLocalTrackWatch("camera");
+        const op = ++this.cameraOpSeq;
         try {
-          await this.discardCameraTrack(room);
-          if (!this.isActive(room)) return;
-          await this.publishCamera(room);
+          await this.withCameraLock(async () => {
+            if (!this.cameraOperationCurrent(room, op)) return;
+            if (!this.wantCamera || this.localRole === "listener") return;
+            // ロック待ちの間にユーザーが OFF にした・向きを変えた可能性があるので
+            // 現在のトラック状態と希望をもう一度確かめる。
+            const pubNow = room.localParticipant.getTrackPublication(Track.Source.Camera);
+            const trackNow = pubNow?.videoTrack?.mediaStreamTrack;
+            const stillInterrupted =
+              !pubNow ||
+              !trackNow ||
+              trackNow.readyState === "ended" ||
+              trackNow.muted === true ||
+              pubNow.isMuted;
+            if (stillInterrupted) await this.discardCameraTrack(room);
+            if (!this.cameraOperationCurrent(room, op)) return;
+            if (!this.wantCamera) return;
+            await this.publishCamera(room, op);
+          });
         } catch (e) {
-          failed = true;
-          if (this.isActive(room)) this.callbacks.onLocalMediaError?.("camera", e);
+          if (this.cameraOperationCurrent(room, op)) {
+            failed = true;
+            this.callbacks.onLocalMediaError?.("camera", e);
+          }
         }
       }
     }
@@ -1566,8 +1733,13 @@ export class SpaceAudioSession {
     this.currentKeyHex = "";
     this.keyGraceUntil = 0;
     this.outputPaused = false;
+    this.micOpSeq += 1;
+    this.cameraOpSeq += 1;
     this.wantMicrophone = false;
     this.wantCamera = false;
+    this.micQueue = Promise.resolve();
+    this.cameraQueue = Promise.resolve();
+    this.micEnabling = 0;
     this.clearLocalTrackWatch("mic");
     this.clearLocalTrackWatch("camera");
     this.cancelLocalMediaRecovery();

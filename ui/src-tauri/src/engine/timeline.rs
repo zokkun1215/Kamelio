@@ -18,6 +18,12 @@ use super::*;
 use kamelio_core::objects::{DeviceList, ModFlag, PublicPost, SignedObject};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+/// 開始したアカウントの世代のままか。ネットワーク待ちの間に切り替わっていたら
+/// 現在の Client の VersionGate や共有キャッシュを変更しない。
+fn generation_current(state: &AppState, gen: u64) -> bool {
+    state.session_gen.load(std::sync::atomic::Ordering::SeqCst) == gen
+}
+
 /// フェーズ A の結果(著者 1 人分の準備)。
 struct AuthorSetup {
     account: AccountId,
@@ -47,6 +53,7 @@ struct DevQuery {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn sync_round(
     state: &AppState,
+    gen: u64,
     nodes: &[String],
     authors: &[String],
     cursors: &[FeedCursor],
@@ -55,15 +62,24 @@ pub(crate) fn sync_round(
     self_hex: &str,
     route: NetRoute,
 ) -> Vec<AuthorSync> {
+    if !generation_current(state, gen) {
+        return Vec::new();
+    }
     let mut conns = NodeConns::new(state, nodes, route);
 
     // ---- フェーズ A: 端末リスト(とプロフィール)の一括取得 ----
-    let setups = prefetch_device_lists(state, &mut conns, authors, now);
+    let setups = prefetch_device_lists(state, &mut conns, authors, now, gen);
+    if !generation_current(state, gen) {
+        return Vec::new();
+    }
     let profiles = if want_profiles {
         prefetch_profiles(state, &mut conns, authors, self_hex, &setups)
     } else {
         HashMap::new()
     };
+    if !generation_current(state, gen) {
+        return Vec::new();
+    }
 
     // ---- フェーズ B の問い合わせを組み立てる ----
     let fresh_cursor = |author_hex: &str, device_hex: &str| FeedCursor {
@@ -130,6 +146,9 @@ pub(crate) fn sync_round(
                 max_pages,
             });
         }
+    }
+    if !generation_current(state, gen) {
+        return Vec::new();
     }
     let listings = prefetch_listings(&mut conns, &devs);
 
@@ -219,9 +238,15 @@ pub(crate) fn sync_round(
             posts.entry(k.clone()).or_insert(FeedItem::Deleted);
         }
     }
+    if !generation_current(state, gen) {
+        return Vec::new();
+    }
 
     // ---- フェーズ C2: 著者の ModFlag の取得・署名検証 ----
-    let mod_flags = prefetch_mod_flags(state, &mut conns, authors, &setups, now);
+    let mod_flags = prefetch_mod_flags(state, &mut conns, authors, &setups, now, gen);
+    if !generation_current(state, gen) {
+        return Vec::new();
+    }
 
     // ---- フェーズ D: カーソル遷移(従来のロジックをオラクル差し替えで駆動) ----
     let mut out: Vec<AuthorSync> = Vec::new();
@@ -529,12 +554,16 @@ fn prefetch_mod_flags(
     authors: &[String],
     setups: &HashMap<String, AuthorSetup>,
     now: u64,
+    gen: u64,
 ) -> HashMap<String, Vec<StoredModFlag>> {
     const MAX_NEGATIVE_MOD_FLAG_KEYS: usize = 8192;
     const MAX_NEGATIVE_MOD_FLAG_NODE_KEYS: usize = 8192;
     const MAX_NEGATIVE_MOD_FLAG_CONTEXT_KEYS: usize = 8192;
 
     let mut out: HashMap<String, Vec<StoredModFlag>> = HashMap::new();
+    if !generation_current(state, gen) {
+        return out;
+    }
     let mut round_budget = kamelio_client::moderation::ModFlagFetchBudget::for_round();
     let mut skips: HashMap<String, HashSet<Vec<u8>>> = HashMap::new();
     for author_hex in authors {
@@ -547,6 +576,9 @@ fn prefetch_mod_flags(
     }
     let batch_need = batch_mod_flag_authors(state, conns, authors, setups, &skips);
     for author_hex in authors {
+        if !generation_current(state, gen) {
+            return out;
+        }
         if round_budget.exhausted() {
             break;
         }
@@ -599,7 +631,7 @@ fn prefetch_mod_flags(
                         skip_keys.insert(key.clone());
                         bad_keys.push(key);
                     }
-                    if !report.invalid_node_keys.is_empty() {
+                    if !report.invalid_node_keys.is_empty() && generation_current(state, gen) {
                         if let Ok(mut bad) = state.mod_flag_node_bad_keys.lock() {
                             let mut total: usize =
                                 bad.values().map(std::collections::HashSet::len).sum();
@@ -628,7 +660,7 @@ fn prefetch_mod_flags(
             }
         }
         if objects.is_empty() {
-            if !bad_keys.is_empty() {
+            if !bad_keys.is_empty() && generation_current(state, gen) {
                 if let Ok(mut bad) = state.mod_flag_bad_keys.lock() {
                     for key in bad_keys {
                         if bad.len() >= MAX_NEGATIVE_MOD_FLAG_KEYS {
@@ -689,7 +721,7 @@ fn prefetch_mod_flags(
                 created_at: f.created_at,
             });
         }
-        if !bad_keys.is_empty() {
+        if !bad_keys.is_empty() && generation_current(state, gen) {
             if let Ok(mut bad) = state.mod_flag_bad_keys.lock() {
                 // 負の記憶も有界にする。満杯でも同期予算自体は別にあるため、
                 // ここでは新しい鍵を諦めるだけにする(既存の記憶を追い出さない)。
@@ -701,7 +733,7 @@ fn prefetch_mod_flags(
                 }
             }
         }
-        if !context_bad_keys.is_empty() {
+        if !context_bad_keys.is_empty() && generation_current(state, gen) {
             if let Ok(mut bad) = state.mod_flag_context_bad_keys.lock() {
                 // 同じ著者の古い端末リスト版の記憶はもう skip に使わないので先に掃除する。
                 // 満杯のときは最も古い版を落とし、新しい失敗を必ず覚えられるようにする
@@ -730,6 +762,9 @@ fn prefetch_mod_flags(
             }
         }
         if !flags.is_empty() {
+            if !generation_current(state, gen) {
+                return out;
+            }
             flags.sort_by_key(|f| (std::cmp::Reverse(f.created_at), f.key.clone()));
             flags.truncate(MAX_STORED_MOD_FLAGS_PER_ACCOUNT);
             out.insert(author_hex.clone(), flags);
@@ -800,8 +835,12 @@ fn prefetch_device_lists(
     conns: &mut NodeConns,
     authors: &[String],
     now: u64,
+    gen: u64,
 ) -> HashMap<String, AuthorSetup> {
     let mut out: HashMap<String, AuthorSetup> = HashMap::new();
+    if !generation_current(state, gen) {
+        return out;
+    }
     let mut missing: Vec<(String, AccountId)> = Vec::new();
     for author_hex in authors {
         let Some(account) = hex_to_account(author_hex) else {
@@ -851,18 +890,25 @@ fn prefetch_device_lists(
         },
     );
     for (author_hex, account) in &missing {
+        if !generation_current(state, gen) {
+            return out;
+        }
         let key = account.to_vec();
         let Some((list, hash)) = lists.get(&key) else {
             continue;
         };
-        // 巻き戻しゲート(クライアントのロック下。通らないものは採用しない)。
-        if with_client(state, |c| {
+        // 巻き戻しゲートは開始時のアカウントのままであることを確かめてから通す。
+        // (切り替え後の Client へ旧アカウントの端末リスト版を記録しない。)
+        if with_same_client(state, gen, |c| {
             c.accept_device_list_gate(account, list.version, *hash)
                 .map_err(|_| "gate".to_string())
         })
         .is_err()
         {
             continue;
+        }
+        if !generation_current(state, gen) {
+            return out;
         }
         let Some(root_vk) = roots.get(account).cloned().or_else(|| root_of(&key)) else {
             continue;
@@ -898,8 +944,9 @@ pub(super) fn prefetch_device_lists_batch(
     conns: &mut NodeConns,
     authors: &[String],
     now: u64,
+    gen: u64,
 ) -> HashMap<String, DeviceList> {
-    prefetch_device_lists(state, conns, authors, now)
+    prefetch_device_lists(state, conns, authors, now, gen)
         .into_iter()
         .map(|(author, setup)| (author, setup.list))
         .collect()

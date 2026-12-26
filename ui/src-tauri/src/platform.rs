@@ -112,6 +112,11 @@ pub fn spawn(name: &str, f: impl FnOnce() + Send + 'static) -> bool {
 /// 接続が最初の要求まで通信しないか(ブラウザ版だけ true)。
 pub const CONNECT_IS_LAZY: bool = false;
 
+/// ネイティブ版は常に通信経路がある(ブラウザ版はゲートウェイ未確定などを判定する)。
+pub fn node_route_available(_addr: &str) -> bool {
+    true
+}
+
 /// 直通ノードへの接続の待ち時間。落ちたノードで受信・投稿を長く止めない(以前は 30 秒で、
 /// 落ちたノードが 1 つ混ざるだけで操作のたびに待たされた)。
 const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6);

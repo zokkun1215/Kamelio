@@ -4042,9 +4042,10 @@ fn verified_sender_device_list(
         conns.failed_senders.insert(memo);
         return None;
     }
+    let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
     for i in 0..conns.addrs.len() {
         let Some(conn) = conns.get(i) else { continue };
-        if let Ok(Some((l, _))) = fetch_device_list_fresh(state, conn, acc) {
+        if let Ok(Some((l, _))) = fetch_device_list_fresh(state, conn, acc, gen) {
             saw_list = true;
             if has_vk(&l) {
                 return Some(l);
@@ -6009,6 +6010,7 @@ fn recent_page_core(
         &mut conns,
         &author_hexes,
         t_now,
+        scope.gen,
     );
     let (raw, incomplete) = if post_keys.is_empty() {
         (HashMap::new(), false)

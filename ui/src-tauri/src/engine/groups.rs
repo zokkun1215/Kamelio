@@ -232,10 +232,28 @@ pub(crate) fn remove_member_core_impl(
         let group_hex = hex_encode(gid);
         if let Ok(_persist) = state.persist_lock.lock() {
             if ensure_generation_locked(state, gen).is_ok() {
-                let _ = with_app_data(state, |d| {
-                    d.pending_seed_groups.retain(|p| p.group_hex != group_hex);
-                })
-                .and_then(|_| crate::persist_vault_locked(state));
+                let roster_now: Option<Vec<(AccountId, [u8; 16])>> =
+                    with_same_client(state, gen, |c| {
+                        let mut v: Vec<(AccountId, [u8; 16])> = c
+                            .group_members(gid)
+                            .iter()
+                            .map(|m| (m.account, m.device))
+                            .collect();
+                        v.sort();
+                        Ok(v)
+                    })
+                    .ok();
+                let expected: Vec<(AccountId, [u8; 16])> = roster_before
+                    .iter()
+                    .filter(|(a, dev)| !(a == account && target_devices.contains(dev)))
+                    .copied()
+                    .collect();
+                if roster_now.as_ref() == Some(&expected) {
+                    let _ = with_app_data(state, |d| {
+                        d.pending_seed_groups.retain(|p| p.group_hex != group_hex);
+                    })
+                    .and_then(|_| crate::persist_vault_locked(state));
+                }
             }
         }
     }
@@ -297,49 +315,182 @@ fn leave_group_core_with(
         (gen, nodes, route)
     };
     let now = now();
-    let (is_creator, notify_targets) = with_same_client(state, gen, |c| {
-        let mine = c.account().account_id();
-        let is_creator = c.is_group_creator(&gid);
-        let targets: Vec<AccountId> = if !notify_network {
-            Vec::new()
-        } else if is_creator {
-            // 作成者の退出は解散: 自分以外の全メンバーに名簿更新(追放)を送る。
-            let mut others: Vec<AccountId> = c
-                .group_members(&gid)
+    let (is_creator, notify_targets, roster_before, epoch_before) =
+        with_same_client(state, gen, |c| {
+            let mine = c.account().account_id();
+            let is_creator = c.is_group_creator(&gid);
+            let members = c.group_members(&gid);
+            let mut roster_before: Vec<(AccountId, [u8; 16])> = members
                 .iter()
-                .map(|m| m.account)
-                .filter(|a| *a != mine)
+                .map(|m| (m.account, m.device))
                 .collect();
-            others.sort();
-            others.dedup();
-            others
-        } else {
-            // 非作成者の退出は作成者だけに通知する(名簿を変更できるのは作成者のみ)。
-            c.group_creator(&gid)
-                .filter(|a| *a != mine)
-                .into_iter()
-                .collect()
-        };
-        Ok((is_creator, targets))
-    })?;
-    let mut prepared: Vec<(Vec<Destination>, Vec<u8>)> = Vec::new();
-    let jobs: Vec<PeerJob> = if !nodes.is_empty() && !notify_targets.is_empty() {
-        let mut js = Vec::new();
-        for acc in &notify_targets {
-            if let Ok(found) = discover_peer_devices(state, &nodes, acc, now, route) {
-                js.extend(found);
+            roster_before.sort();
+            let epoch_before = c.group_epoch(&gid);
+            let targets: Vec<AccountId> = if !notify_network {
+                Vec::new()
+            } else if is_creator {
+                // 作成者の退出は解散: 自分の別端末も含めた全メンバーに解散配布を送る。
+                // (自分の別端末が残ったままだと、後からその端末の配布で復活しないよう
+                // 解散の署名を受け取る必要がある。送信元のこの端末自身には送らない。)
+                let mut others: Vec<AccountId> = members
+                    .iter()
+                    .map(|m| m.account)
+                    .chain(std::iter::once(mine))
+                    .collect();
+                others.sort();
+                others.dedup();
+                others
+            } else {
+                // 非作成者の退出は作成者だけに通知する(名簿を変更できるのは作成者のみ)。
+                c.group_creator(&gid)
+                    .filter(|a| *a != mine)
+                    .into_iter()
+                    .collect()
+            };
+            Ok((is_creator, targets, roster_before, epoch_before))
+        })?;
+
+    if notify_network && is_creator {
+        // 作成者の解散: エポックを 1 進めて名簿を自分だけにした署名済み配布を作る。
+        // 受け取った側は全員「自分が名簿から外れた」としてグループを破棄し墓標を残す。
+        //
+        // 手元の破棄を先に確定させる(メンバーの端末が1台も見つからない・配送が
+        // 部分的に失敗する状況で、作成者だけがグループに残り続けるのを防ぐ)。
+        // その代わり未達の相手は Vault の `pending_group_dissolves` に残し、
+        // ポーリングで同じ署名済み配布を外側だけ新しく暗号化して再送する。
+        // 送信元端末の判定用(名簿・エポックの検査後に現在状態で作り直す)。
+        let initial_payload = with_same_client(state, gen, |c| {
+            c.prepare_group_dissolve(&gid)
+                .map_err(|_| "解散通知の組み立てに失敗しました".to_string())
+        })?;
+        let origin = kamelio_client::DistributionMessage::peek_sender(&initial_payload)
+            .ok()
+            .map(|(sender, dev, _)| (sender, dev));
+        let mut jobs: Vec<PeerJob> = Vec::new();
+        let mut undiscovered_accounts: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        if !nodes.is_empty() {
+            for acc in &notify_targets {
+                match discover_peer_devices(state, &nodes, acc, now, route) {
+                    Ok(found) => jobs.extend(found),
+                    Err(_) => {
+                        undiscovered_accounts.insert(hex_encode(acc));
+                    }
+                }
             }
         }
-        js
-    } else {
-        Vec::new()
-    };
-    // 作成者の解散は残る全メンバーへ名簿更新を届けて初めて成立する。誰の端末も
-    // 見つからないまま手元だけ破棄すると、他のメンバーに作成者が残ったグループが
-    // 取り残されるので、通信が戻ってからやり直せるよう中断する。
-    if notify_network && is_creator && !notify_targets.is_empty() && jobs.is_empty() {
-        return Err("メンバーの端末を発見できませんでした。通信が戻ってからやり直してください".into());
+        if let Some((sender, dev)) = origin {
+            jobs.retain(|j| !(j.peer.account == sender && j.peer.device_id == dev));
+        }
+        // 自分の別端末が 1 台も発見できなかった場合だけ mine を未達として残す
+        // (送信元の端末自身には送らないので、1 端末だけの作成者の mine は残さない)。
+        let mut accounts_hex: Vec<String> = undiscovered_accounts.into_iter().collect();
+        accounts_hex.sort();
+        accounts_hex.dedup();
+        let mut devices_hex: Vec<String> = jobs
+            .iter()
+            .map(|j| dissolve_device_key(&hex_encode(&j.peer.account), &j.peer.device_id))
+            .collect();
+        devices_hex.sort();
+        devices_hex.dedup();
+        // (端末キー, 預け先, 暗号文)。同じアカウントの全端末分を個別に試す。
+        let prepared: Vec<(String, Vec<Destination>, Vec<u8>)> = {
+            let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
+            send_gate_locked(state, &own)?;
+            let mut payload_now: Vec<u8> = Vec::new();
+            let prepared = with_same_client(state, gen, |c| {
+                // 発見の間(ネットワーク待ち)に名簿・エポックが変わっていたら、
+                // 古い名簿向けの解散配布を作らず退出自体をやり直してもらう。
+                let mut current: Vec<(AccountId, [u8; 16])> = c
+                    .group_members(&gid)
+                    .iter()
+                    .map(|m| (m.account, m.device))
+                    .collect();
+                current.sort();
+                if current != roster_before
+                    || c.group_epoch(&gid) != epoch_before
+                    || !c.is_group_creator(&gid)
+                {
+                    return Err("グループの名簿が変更されました。もう一度試してください".to_string());
+                }
+                let payload = c
+                    .prepare_group_dissolve(&gid)
+                    .map_err(|_| "解散通知の組み立てに失敗しました".to_string())?;
+                bind_job_session_vks(c, &jobs);
+                let mut prepared = Vec::new();
+                for job in &jobs {
+                    if let Ok(blob) =
+                        c.send_signed_group_control(&job.peer, &payload, now)
+                    {
+                        let dev_key = dissolve_device_key(
+                            &hex_encode(&job.peer.account),
+                            &job.peer.device_id,
+                        );
+                        prepared.push((dev_key, job.dests.clone(), blob));
+                    }
+                }
+                // 手元の状態を先に破棄する(墓標を残すので遅れた古い配布で再参加しない)。
+                c.leave_group(&gid);
+                payload_now = payload;
+                Ok(prepared)
+            })?;
+            with_app_data(state, |d| {
+                d.group_messages.retain(|m| m.group_hex != ghex);
+                d.group_read.retain(|(g, _)| *g != ghex);
+                d.pending_seed_groups.retain(|p| p.group_hex != ghex);
+                d.pending_group_invites.retain(|p| p.group_hex != ghex);
+                if !devices_hex.is_empty() || !accounts_hex.is_empty() {
+                    d.pending_group_dissolves
+                        .retain(|p| p.group_hex != ghex);
+                    if d.pending_group_dissolves.len() >= MAX_PENDING_DISSOLVES {
+                        let drop_count = d.pending_group_dissolves.len() + 1 - MAX_PENDING_DISSOLVES;
+                        d.pending_group_dissolves.drain(..drop_count);
+                    }
+                    d.pending_group_dissolves.push(PendingGroupDissolve {
+                        group_hex: ghex.clone(),
+                        payload: payload_now.clone(),
+                        accounts: accounts_hex,
+                        devices: devices_hex,
+                        started: now,
+                        last_attempt: now,
+                    });
+                }
+            })?;
+            // 送信で進んだ 1 対 1 セッション状態と手元の破棄・未達キューを
+            // 配送より先に永続化する(§15.7)。
+            crate::persist_vault_locked(state)?;
+            prepared
+        };
+
+        ensure_generation_current(state, gen)?;
+        let expires = now + 30 * 86400;
+        let mut delivered_keys: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        for (dev_key, dests, blob) in &prepared {
+            if deposit_to_dests(state, dests, blob, expires, route) > 0 {
+                delivered_keys.insert(dev_key.clone());
+            }
+        }
+        clear_delivered_dissolve(
+            state,
+            gen,
+            &ghex,
+            &delivered_keys,
+            &Default::default(),
+        )?;
+        return Ok(());
     }
+
+    let mut jobs: Vec<PeerJob> = Vec::new();
+    if notify_network && !nodes.is_empty() && !notify_targets.is_empty() {
+        if let Some(creator) = notify_targets.first() {
+            if let Ok(found) = discover_peer_devices(state, &nodes, creator, now, route) {
+                jobs.extend(found);
+            }
+        }
+    }
+    let expires = now + 30 * 86400;
+    let mut prepared: Vec<(Vec<Destination>, Vec<u8>)> = Vec::new();
     {
         let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
         if notify_network {
@@ -350,19 +501,7 @@ fn leave_group_core_with(
             if !jobs.is_empty() {
                 bind_job_session_vks(c, &jobs);
             }
-            if is_creator {
-                // 解散: 全員を名簿から外し、外れたことを伝える(名簿だけの配布)。
-                for m in c.group_members(&gid) {
-                    if m.account != c.account().account_id() {
-                        let _ = c.group_remove_member(&gid, &m.account, &m.device);
-                    }
-                }
-                for job in &jobs {
-                    if let Ok(blob) = c.send_group_distribution(&job.peer, &gid, true, now) {
-                        prepared.push((job.dests.clone(), blob));
-                    }
-                }
-            } else if !jobs.is_empty() {
+            if !is_creator && !jobs.is_empty() {
                 // 退出の通知(作成者だけへ送る)。
                 let meta = social::AppMeta {
                     group_leave: Some(ghex.clone()),
@@ -384,17 +523,299 @@ fn leave_group_core_with(
             d.group_read.retain(|(g, _)| *g != ghex);
             d.pending_seed_groups.retain(|p| p.group_hex != ghex);
             d.pending_group_invites.retain(|p| p.group_hex != ghex);
+            d.pending_group_dissolves.retain(|p| p.group_hex != ghex);
         })?;
         crate::persist_vault_locked(state)?;
     }
     if notify_network {
         ensure_generation_current(state, gen)?;
     }
-    let expires = now + 30 * 86400;
     for (dests, blob) in &prepared {
         deposit_to_dests(state, dests, blob, expires, route);
     }
     Ok(())
+}
+
+const MAX_PENDING_DISSOLVES: usize = 16;
+/// 解散配布の再送を打ち切るまでの期間(7 日)。それ以上届かないメンバーは
+/// 次にグループを開いたときでも手元のグループが古いままなので、同じ解散配布が
+/// 未達なら届くたびに効く。7 日後は諦める。
+const DISSOLVE_RETRY_SECS: u64 = 7 * 86400;
+const DISSOLVE_RETRY_INTERVAL: u64 = 15 * 60;
+
+/// `<account_hex>:<device_id_hex>` 形式の未達端末キーを作る。
+fn dissolve_device_key(acc_hex: &str, device_id: &[u8; 16]) -> String {
+    format!("{acc_hex}:{}", hex_encode(device_id))
+}
+
+/// 届いた端末(および全端末に届いたアカウント)を解散再送キューから外す。
+/// 未達アカウント・未達端末のどちらも無くなった項目は削除する。
+pub(crate) fn clear_delivered_dissolve(
+    state: &AppState,
+    gen: u64,
+    group_hex: &str,
+    delivered_keys: &std::collections::HashSet<String>,
+    resolved_accounts: &std::collections::HashMap<String, Vec<String>>,
+) -> Result<(), String> {
+    let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
+    ensure_generation_locked(state, gen)?;
+    let changed = with_app_data(state, |d| {
+        let mut changed = false;
+        for p in &mut d.pending_group_dissolves {
+            if p.group_hex != group_hex {
+                continue;
+            }
+            let before_devs = p.devices.len();
+            p.devices.retain(|k| !delivered_keys.contains(k));
+            changed |= p.devices.len() != before_devs;
+            for (acc, expected_devs) in resolved_accounts {
+                let prefix = format!("{acc}:");
+                // 解決できたアカウントは「未発見アカウント」から外し、未達端末の
+                // 集合へ現在の発見結果を足す。discover_peer_devices は端末の
+                // バンドル取得・版ゲート拒否で一部端末をスキップした部分的な一覧を
+                // 返しうるため、既存の未達端末(今回届いていないもの)は消さずに残す。
+                // 新しい端末は未達として追加し、届いた端末は先頭の retain で既に外れている。
+                let before_accounts = p.accounts.len();
+                p.accounts.retain(|a| a != acc);
+                changed |= p.accounts.len() != before_accounts;
+                let mut before: Vec<String> = p
+                    .devices
+                    .iter()
+                    .filter(|k| k.starts_with(&prefix))
+                    .cloned()
+                    .collect();
+                before.sort();
+                before.dedup();
+                let mut desired = before.clone();
+                for k in expected_devs {
+                    if !delivered_keys.contains(k) && !desired.iter().any(|x| x == k) {
+                        desired.push(k.clone());
+                    }
+                }
+                desired.sort();
+                desired.dedup();
+                changed |= before != desired;
+                p.devices.retain(|k| !k.starts_with(&prefix));
+                p.devices.extend(desired);
+            }
+        }
+        let before_items = d.pending_group_dissolves.len();
+        d.pending_group_dissolves
+            .retain(|p| !p.accounts.is_empty() || !p.devices.is_empty());
+        changed || d.pending_group_dissolves.len() != before_items
+    })?;
+    if changed {
+        crate::persist_vault_locked(state)?;
+    }
+    Ok(())
+}
+
+/// 選択時に進めた `last_attempt` を未試行の項目(現在以降)について元へ戻して永続化する。
+/// 呼び出し側は persist_lock を保持していること。
+fn restore_pending_dissolve_attempts(state: &AppState, items: &[(String, u64)]) {
+    let changed = with_app_data(state, |d| {
+        let mut changed = false;
+        for (ghex, prev) in items {
+            for p in &mut d.pending_group_dissolves {
+                if p.group_hex == *ghex && p.last_attempt != *prev {
+                    p.last_attempt = *prev;
+                    changed = true;
+                }
+            }
+        }
+        changed
+    })
+    .unwrap_or(false);
+    if changed {
+        let _ = crate::persist_vault_locked(state);
+    }
+}
+
+/// 解散の未達通知を再送する(ポーリング末尾から呼ぶ)。
+/// 手元のグループは既に破棄済みなので、`Client` のグループ状態ではなく
+/// 保存しておいた署名済み配布を使う。
+pub(crate) fn process_pending_group_dissolves(state: &AppState) {
+    /// (group_hex, 署名済み配布, 未達アカウント, 未達端末キー, 経路, 実効ノード, 前回試行時刻)
+    type DueDissolve = (String, Vec<u8>, Vec<String>, Vec<String>, NetRoute, Vec<String>, u64);
+
+    let now = now();
+    let Ok((gen, own)) = (|| {
+        let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
+        let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
+        let own = own_node_addrs(state);
+        Ok::<_, String>((gen, own))
+    })() else {
+        return;
+    };
+    // 試行対象(間隔が空いている・期限内)を最大 4 件選び、last_attempt を先に進めて永続化する。
+    let due: Vec<DueDissolve> = {
+        let Ok(_persist) = state.persist_lock.lock() else { return };
+        if ensure_generation_locked(state, gen).is_err() || send_gate_locked(state, &own).is_err() {
+            return;
+        }
+        let (route, nodes) = match state.app_data.lock() {
+            Ok(d) => (NetRoute::from_data(&d), effective_nodes(&d, &own)),
+            Err(_) => return,
+        };
+        let mut picked: Vec<DueDissolve> = Vec::new();
+        let mut dirty = false;
+        {
+            // persist_vault_locked は内部で app_data を再ロックするため、
+            // このスコープを抜けて app_data のガードを手放してから呼ぶ。
+            if let Ok(mut d) = state.app_data.lock() {
+                // 最後に試した時刻が古い順に選ぶ(先頭の 4 件が毎回選ばれて
+                // 後続の項目が永遠に送られない飢餓を防ぐ)。
+                let mut due_indices: Vec<usize> = d
+                    .pending_group_dissolves
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, p)| {
+                        now.saturating_sub(p.started) <= DISSOLVE_RETRY_SECS
+                            && (p.last_attempt == 0
+                                || now.saturating_sub(p.last_attempt) >= DISSOLVE_RETRY_INTERVAL)
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+                due_indices.sort_by_key(|&i| d.pending_group_dissolves[i].last_attempt);
+                for i in due_indices.into_iter().take(4) {
+                    let p = &mut d.pending_group_dissolves[i];
+                    let previous = p.last_attempt;
+                    p.last_attempt = now;
+                    dirty = true;
+                    picked.push((
+                        p.group_hex.clone(),
+                        p.payload.clone(),
+                        p.accounts.clone(),
+                        p.devices.clone(),
+                        route,
+                        nodes.clone(),
+                        previous,
+                    ));
+                }
+                // 期限切れの項目を掃除する。
+                let before = d.pending_group_dissolves.len();
+                d.pending_group_dissolves
+                    .retain(|p| now.saturating_sub(p.started) <= DISSOLVE_RETRY_SECS);
+                dirty = dirty || d.pending_group_dissolves.len() != before;
+            }
+        }
+        if dirty && crate::persist_vault_locked(state).is_err() {
+            return;
+        }
+        picked
+    };
+
+    let expires = now + 30 * 86400;
+    // 送信ゲートで中断した場合に last_attempt を戻すための控え(選択時に進めた前の値)。
+    let restore_plan: Vec<(String, u64)> = due
+        .iter()
+        .map(|(ghex, _, _, _, _, _, previous)| (ghex.clone(), *previous))
+        .collect();
+    for (due_idx, (ghex, payload, accounts, pending_devices, route, nodes, _previous)) in
+        due.into_iter().enumerate()
+    {
+        if ensure_generation_current(state, gen).is_err() {
+            return;
+        }
+        let origin = kamelio_client::DistributionMessage::peek_sender(&payload)
+            .ok()
+            .map(|(sender, dev, _)| (sender, dev));
+        let is_origin = |j: &PeerJob| {
+            origin
+                .as_ref()
+                .is_some_and(|(s, d)| &j.peer.account == s && &j.peer.device_id == d)
+        };
+        // 未達端末を持つアカウントと未達アカウントの両方を再探索し、現在の端末一覧を
+        // 確定する。届いた端末だけ外し、まだ 1 台でも届いていない端末が残るなら
+        // アカウント・端末の両方を残して次回再送する。
+        let mut probe_accs: std::collections::BTreeSet<String> =
+            accounts.iter().cloned().collect();
+        for k in &pending_devices {
+            if let Some((a, _)) = k.split_once(':') {
+                probe_accs.insert(a.to_string());
+            }
+        }
+        let mut jobs: Vec<PeerJob> = Vec::new();
+        let mut resolved_accounts: std::collections::HashMap<String, Vec<String>> =
+            std::collections::HashMap::new();
+        for a_hex in &probe_accs {
+            let Some(acc) = hex_to_account(a_hex) else {
+                continue;
+            };
+            if let Ok(found) = discover_peer_devices(state, &nodes, &acc, now, route) {
+                let expected: Vec<String> = found
+                    .iter()
+                    .filter(|j| !is_origin(j))
+                    .map(|j| {
+                        dissolve_device_key(&hex_encode(&j.peer.account), &j.peer.device_id)
+                    })
+                    .collect();
+                resolved_accounts.insert(a_hex.clone(), expected);
+                for j in found.into_iter().filter(|j| !is_origin(j)) {
+                    jobs.push(j);
+                }
+            }
+        }
+        let mut all_jobs: Vec<PeerJob> = Vec::new();
+        let mut seen_dev: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for j in jobs {
+            let k = dissolve_device_key(&hex_encode(&j.peer.account), &j.peer.device_id);
+            if seen_dev.insert(k) {
+                all_jobs.push(j);
+            }
+        }
+        if all_jobs.is_empty() {
+            // 探索だけできた分(別端末が増えた・片方の端末だけ残っていた場合など)を反映する。
+            let _ = clear_delivered_dissolve(
+                state,
+                gen,
+                &ghex,
+                &Default::default(),
+                &resolved_accounts,
+            );
+            continue;
+        }
+        let encrypted: Vec<(String, Vec<Destination>, Vec<u8>)> = {
+            let Ok(_persist) = state.persist_lock.lock() else { return };
+            if ensure_generation_locked(state, gen).is_err() {
+                return;
+            }
+            if send_gate_locked(state, &own).is_err() {
+                // 送信ゲート(端末失効・有効ノードなし等)で送れなかった現在以降の
+                // 項目は、選択時に進めた last_attempt を元へ戻す。送っていない項目を
+                // 15 分待たせず、ゲート解除後すぐ再試行できるようにする。
+                restore_pending_dissolve_attempts(state, &restore_plan[due_idx..]);
+                return;
+            }
+            let Ok(prepared) = with_same_client(state, gen, |c| {
+                bind_job_session_vks(c, &all_jobs);
+                let mut out = Vec::new();
+                for job in &all_jobs {
+                    if let Ok(blob) = c.send_signed_group_control(&job.peer, &payload, now) {
+                        let dev_key = dissolve_device_key(
+                            &hex_encode(&job.peer.account),
+                            &job.peer.device_id,
+                        );
+                        out.push((dev_key, job.dests.clone(), blob));
+                    }
+                }
+                Ok(out)
+            }) else {
+                continue;
+            };
+            if crate::persist_vault_locked(state).is_err() {
+                continue;
+            }
+            prepared
+        };
+        let mut delivered: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for (dev_key, dests, blob) in &encrypted {
+            if deposit_to_dests(state, dests, blob, expires, route) > 0 {
+                delivered.insert(dev_key.clone());
+            }
+        }
+        let _ = clear_delivered_dissolve(state, gen, &ghex, &delivered, &resolved_accounts);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -460,7 +881,10 @@ pub(crate) fn accept_group_invite_core(state: &AppState, group_hex: &str) -> Res
         if c.group_members(&gid).is_empty() {
             return Err("招待のデータがまだ届いていません".to_string());
         }
-        c.promote_group_invite(&gid);
+        c.promote_group_invite(&gid).map_err(|_| {
+            "参加できるグループ数の上限に達しています(不要なグループを退出してから再試行してください)"
+                .to_string()
+        })?;
         Ok(())
     })?;
     let now = now();

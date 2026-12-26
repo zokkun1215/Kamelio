@@ -352,6 +352,8 @@ impl Client {
 
     /// 他端末のプレキーバンドルを取得して検証する。
     /// コンタクトカード不要で初回コンタクトできる(§7.2 の公開配布)。
+    /// 本番のピア発見では `fetch_bundle_raw` で取得・検証してから
+    /// `accept_bundle_gated` をクライアントのロック下で通すこと。
     pub fn fetch_bundle<S: Read + Write>(
         client: &mut NodeClient<S>,
         account: &AccountId,
@@ -359,6 +361,19 @@ impl Client {
         device_vk: &kamelio_core::hybrid::HybridVerifyingKey,
         now: u64,
     ) -> ClientResult<Option<kamelio_core::prekey::PrekeyBundle>> {
+        Ok(Self::fetch_bundle_raw(client, account, device, device_vk, now)?
+            .map(|(bundle, _hash)| bundle))
+    }
+
+    /// 相手のプレキーバンドルを取得・検証し、ハッシュ付きで返す(ゲートなし)。
+    /// 呼び出し側は `accept_bundle_gated` でバージョンの巻き戻しを拒否する。
+    pub fn fetch_bundle_raw<S: Read + Write>(
+        client: &mut NodeClient<S>,
+        account: &AccountId,
+        device: &[u8; 16],
+        device_vk: &kamelio_core::hybrid::HybridVerifyingKey,
+        now: u64,
+    ) -> ClientResult<Option<(kamelio_core::prekey::PrekeyBundle, [u8; 32])>> {
         let mut key = Vec::with_capacity(64);
         key.extend_from_slice(&account[..]);
         key.extend_from_slice(&device[..]);
@@ -368,9 +383,10 @@ impl Client {
         let Some((_ver, bytes)) = res else {
             return Ok(None);
         };
+        let hash = kamelio_crypto::hash::sha256(&bytes);
         let bundle = kamelio_core::prekey::PrekeyBundle::decode(&bytes).map_err(ClientError::Core)?;
         bundle.verify(device_vk, now).map_err(ClientError::Core)?;
-        Ok(Some(bundle))
+        Ok(Some((bundle, hash)))
     }
 
     /// タイムライン収集:フォロー中アカウントの公開投稿を列挙・取得する。
@@ -816,23 +832,29 @@ impl Client {
         device_vk: &kamelio_core::hybrid::HybridVerifyingKey,
         now: u64,
     ) -> ClientResult<Option<kamelio_core::prekey::PrekeyBundle>> {
+        let Some((bundle, hash)) = Self::fetch_bundle_raw(client, account, device, device_vk, now)?
+        else {
+            return Ok(None);
+        };
+        self.accept_bundle_gated(account, device, &bundle, hash)?;
+        Ok(Some(bundle))
+    }
+
+    /// 取得・検証済みのプレキーバンドルを VersionGate に通す。
+    /// ネットワーク I/O の間にクライアントのロックを持たないための分離。
+    pub fn accept_bundle_gated(
+        &mut self,
+        account: &AccountId,
+        device: &[u8; 16],
+        bundle: &kamelio_core::prekey::PrekeyBundle,
+        hash: [u8; 32],
+    ) -> ClientResult<()> {
         let mut key = Vec::with_capacity(64);
         key.extend_from_slice(&account[..]);
         key.extend_from_slice(&device[..]);
-        let res = client
-            .get_object(kinds::BUNDLE, &key)
-            .map_err(|_| ClientError::Network)?;
-        let Some((_ver, bytes)) = res else {
-            return Ok(None);
-        };
-        let hash = kamelio_crypto::hash::sha256(&bytes);
-        let bundle = kamelio_core::prekey::PrekeyBundle::decode(&bytes).map_err(ClientError::Core)?;
-        bundle.verify(device_vk, now).map_err(ClientError::Core)?;
-        let epoch = bundle.epoch;
         self.gate
-            .check_and_accept(kinds::BUNDLE, &key, epoch, hash)
-            .map_err(ClientError::Core)?;
-        Ok(Some(bundle))
+            .check_and_accept(kinds::BUNDLE, &key, bundle.epoch, hash)
+            .map_err(ClientError::Core)
     }
 
     /// 巻き戻しゲートの参照(永続化用)。

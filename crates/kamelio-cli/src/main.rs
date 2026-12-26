@@ -194,8 +194,13 @@ fn write_atomic(path: &str, data: &[u8]) -> std::io::Result<()> {
 
 
 fn save_client(path: &str, password: &str, client: &Client, entropy: &[u8; 32]) {
+    // CLI の Vault はスナップショットだけを直接封入するので、Vault ペイロード上限
+    // いっぱいまで使う(旧版の 8 MiB 超スナップショットも保存できるようにする)。
     let snapshot = client
-        .export_state(entropy)
+        .export_state_with_limit(
+            entropy,
+            kamelio_core::vault::MAX_PAYLOAD_LEN.saturating_sub(4096),
+        )
         .unwrap_or_else(|_| die("vault: cannot export state"));
     let data = Vault::seal(password.as_bytes(), &snapshot)
         .unwrap_or_else(|_| die("vault: cannot seal"));

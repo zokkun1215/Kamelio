@@ -899,13 +899,15 @@ pub(crate) fn purge_expired_messages(d: &mut AppData, now_ts: u64) -> bool {
         });
     }
     // 通知の抜粋(先頭 40 文字)も同じ期限で消す — 本文は消えたのに通知に残っていては
-    // 消去の保証が破れる。通知は発言ごとに受信時刻で更新されるので、期限は
-    // 最新発言の消える時刻と実質同じになる。OS に出済みの通知は対象外(取り消せない)。
+    // 消去の保証が破れる。通知の event_at には対応する発言の at を入れる
+    // (遅れて届いたメッセージでも本文と同じ時刻で期限切れにする)。旧データは
+    // event_at が無いので受信時刻 at にフォールバックする。
     let before_notif = d.notifications.len();
     if !d.dm_disappear_secs.is_empty() || !d.group_disappear_secs.is_empty() {
         let dm_rules = d.dm_disappear_secs.clone();
         let gr_rules = d.group_disappear_secs.clone();
         d.notifications.retain(|n| {
+            let occurred_at = if n.event_at > 0 { n.event_at } else { n.at };
             if n.kind == "dm" {
                 let peer = n.id.strip_prefix("dm:").unwrap_or("");
                 let ttl = dm_rules
@@ -913,7 +915,7 @@ pub(crate) fn purge_expired_messages(d: &mut AppData, now_ts: u64) -> bool {
                     .find(|(p, ..)| *p == peer)
                     .map(|(_, t, _)| *t)
                     .unwrap_or(0);
-                return ttl == 0 || now_ts.saturating_sub(n.at) < ttl;
+                return ttl == 0 || now_ts.saturating_sub(occurred_at) < ttl;
             }
             if n.kind == "group_message" {
                 let group = n.id.strip_prefix("gmsg:").unwrap_or("");
@@ -922,7 +924,7 @@ pub(crate) fn purge_expired_messages(d: &mut AppData, now_ts: u64) -> bool {
                     .find(|(g, _)| *g == group)
                     .map(|(_, t)| *t)
                     .unwrap_or(0);
-                return ttl == 0 || now_ts.saturating_sub(n.at) < ttl;
+                return ttl == 0 || now_ts.saturating_sub(occurred_at) < ttl;
             }
             true
         });
@@ -930,6 +932,27 @@ pub(crate) fn purge_expired_messages(d: &mut AppData, now_ts: u64) -> bool {
     d.messages.len() != before_dm
         || d.group_messages.len() != before_gr
         || d.notifications.len() != before_notif
+}
+
+/// 期限切れで AppData の通知一覧から消えた DM/グループ通知を、まだ表示前の
+/// OS 通知待ち行列からも除去する。
+pub(crate) fn prune_os_notifications(state: &AppState) {
+    let live: Vec<(String, u64, String)> = match state.app_data.lock() {
+        Ok(d) => d
+            .notifications
+            .iter()
+            .map(|n| (n.id.clone(), n.at, n.text.clone()))
+            .collect(),
+        Err(_) => return,
+    };
+    if let Ok(mut queue) = state.os_notifs.lock() {
+        queue.retain(|n| {
+            !matches!(n.kind.as_str(), "dm" | "group_message")
+                || live
+                    .iter()
+                    .any(|(id, at, text)| *id == n.id && *at == n.at && *text == n.text)
+        });
+    }
 }
 
 pub(crate) fn purge_expired_messages_and_persist(state: &AppState, gen: u64) {
@@ -943,6 +966,7 @@ pub(crate) fn purge_expired_messages_and_persist(state: &AppState, gen: u64) {
     let purged = with_app_data(state, |d| purge_expired_messages(d, now_ts)).unwrap_or(false);
     if purged {
         let _ = crate::persist_vault_locked(state);
+        prune_os_notifications(state);
     }
 }
 
@@ -970,6 +994,7 @@ pub fn set_dm_disappear(
     state: tauri::State<AppState>,
 ) -> Result<(), String> {
     let (hex, ttl, now_ts, gen) = set_dm_disappear_local(&state, &peer, ttl_secs)?;
+    prune_os_notifications(&state);
     // 制御メッセージの送信は相手の端末発見を伴うネットワーク往復なので裏に回す。
     // 設定トグルの応答を Tor の接続待ちで遅らせない。失敗しても設定自体は
     // 効く — 次の DM や既読通知に同じヒントが乗る。
@@ -1159,7 +1184,9 @@ pub fn set_group_disappear(
             d.group_disappear_secs.push((hex.clone(), ttl));
         }
         purge_expired_messages(d, now_ts);
-    })
+    })?;
+    prune_os_notifications(&state);
+    Ok(())
 }
 
 /// ミュートしたスレッドに属する投稿か。

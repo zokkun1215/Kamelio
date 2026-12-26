@@ -36,8 +36,17 @@ fn err() -> CoreError {
     CoreError::MalformedObject("client snapshot")
 }
 
-/// スナップショットの最大長。Vault のペイロード上限と揃える。
+/// スナップショット単体を読み込むときの最大長。Vault のペイロード上限と揃える
+/// (旧版が書いた大きな Vault も読めるようにする)。
 pub const MAX_SNAPSHOT_LEN: usize = kamelio_core::vault::MAX_PAYLOAD_LEN;
+
+/// エクスポートするクライアントスナップショットの最大長。
+/// Vault のペイロード上限から、エンジン側の app_data 予算(8 MiB)と CBOR
+/// エンベロープのオーバーヘッドを差し引いて、合成後に必ず Vault へ収まるようにする。
+/// (ここで上限を使い切ると app_data と合わせて seal に失敗し、永続化できなくなる。)
+pub const MAX_EXPORT_SNAPSHOT_LEN: usize = kamelio_core::vault::MAX_PAYLOAD_LEN
+    - 8 * 1024 * 1024
+    - 4096;
 
 impl Client {
     /// 状態を CBOR にエクスポートする。
@@ -51,18 +60,34 @@ impl Client {
     /// 返り値は秘密鍵素材を含むため、破棄時にゼロ化される `Zeroizing` で返す
     /// (中間の値ツリーも同様にゼロ化する)。
     ///
-    /// 出力はスナップショット上限 `MAX_SNAPSHOT_LEN`(Vault のペイロード上限)
-    /// 以内に収める。超える場合はベストエフォートの記録(会話ごとの重複検出
+    /// 出力はエクスポート上限 `MAX_EXPORT_SNAPSHOT_LEN`(Vault のペイロード上限から
+    /// app_data とエンベロープの余白を引いた値)以内に収める。超える場合はベストエフォートの記録(会話ごとの重複検出
     /// 記録 seen・先行受信 seq、最後に追い出し済みセッションのリプレイ履歴)を
     /// 古い順に段階的に削る。保留バッファは削らない
     /// (取得済み・ack 済みの暗号文の唯一の保管先であるため)。
     ///
     /// それでも超える場合はエラーにする(読み戻せない Vault を書かないため)。
-    /// 鍵・セッション・グループなどの必須状態は削らない。
+    /// 鍵・セッション・グループ・ラチェットのスキップ鍵・初期メッセージ履歴は削らない
+    /// (削ると未受信の順序逆転分が復号不能になって ack で喪失したり、初期メッセージの
+    /// リプレイ履歴喪失でセッション巻き戻しが通りやすくなったりするため)。
     pub fn export_state(&self, entropy: &[u8; ENTROPY_LEN]) -> ClientResult<Zeroizing<Vec<u8>>> {
-        // 保留(順序逆転の暗号文)は削らない。アプリは保存後に取得分を
-        // ノードで ack するため、ここで捨てるとメッセージが失われる。
-        // 保留は 1 MiB で有界なので、削るのはベストエフォートの記録だけ。
+        self.export_state_with_limit(entropy, MAX_EXPORT_SNAPSHOT_LEN)
+    }
+
+    /// エクスポート上限を呼び出し側が指定する版。Vault に実際に入る app_data の
+    /// 大きさに応じて余白を使えるよう、永続化側はこちらを使う。上限は
+    /// `MAX_SNAPSHOT_LEN` を超えない(旧版が書いた 8 MiB 超のスナップショットも、
+    /// app_data が小さければ保存し続けられる)。
+    pub fn export_state_with_limit(
+        &self,
+        entropy: &[u8; ENTROPY_LEN],
+        max_len: usize,
+    ) -> ClientResult<Zeroizing<Vec<u8>>> {
+        let max_len = max_len.min(MAX_SNAPSHOT_LEN);
+        // 保留(順序逆転の暗号文)・セッション・スキップ鍵は削らない。アプリは保存後に
+        // 取得分をノードで ack するため、ここで捨てるとメッセージが失われる。
+        // 削るのはベストエフォートの重複検出記録(seen/ahead)と追い出し済みセッションの
+        // リプレイ履歴だけにする。
         for (limit, retired) in [
             (usize::MAX, usize::MAX),
             (1024usize, usize::MAX),
@@ -72,7 +97,7 @@ impl Client {
             (0, 0),
         ] {
             let out = self.export_state_degraded(entropy, limit, retired)?;
-            if out.len() <= MAX_SNAPSHOT_LEN {
+            if out.len() <= max_len {
                 return Ok(out);
             }
         }
@@ -97,9 +122,10 @@ impl Client {
         let mut sessions: Zeroizing<Vec<Value>> = Zeroizing::new(Vec::new());
         for (peer_key, session) in self.sessions_iter() {
             {
+                let exported = session.export()?;
                 let mut entries = vec![
                     ("peer_key", Value::bytes(peer_key.to_vec())),
-                    ("data", Value::bytes(session.export()?.to_vec())),
+                    ("data", Value::bytes(exported.to_vec())),
                 ];
                 if let Some(u) = self.session_last_used(peer_key) {
                     entries.push(("last_used", Value::Uint(u)));
@@ -161,9 +187,10 @@ impl Client {
 
         let mut groups: Zeroizing<Vec<Value>> = Zeroizing::new(Vec::new());
         for (id, gs) in self.groups.iter() {
+            let exported = gs.export().map_err(|_| err())?;
             groups.push(Value::map(vec![
                 ("id", Value::bytes(id.to_vec())),
-                ("data", Value::bytes(gs.export().map_err(|_| err())?.to_vec())),
+                ("data", Value::bytes(exported.to_vec())),
             ]));
         }
         let tombstones: Vec<Value> = self
@@ -675,5 +702,119 @@ mod tests {
         let vault_bytes = kamelio_core::vault::Vault::seal(b"correct", &snapshot).unwrap();
         // パスワードを忘れたら復元できない(§24.4)。
         assert!(kamelio_core::vault::Vault::open(b"wrong", &vault_bytes).is_err());
+    }
+}
+
+#[cfg(test)]
+mod degradation_tests {
+    use super::*;
+    use crate::client::PeerDevice;
+
+    #[test]
+    fn export_state_never_trims_skipped_sessions_or_initial_history() {
+        // 必須状態(セッション・スキップ鍵・初期メッセージ履歴・account/peer_vk 束縛)は
+        // 削らない。スキップ鍵が残っていれば、復元後も順序逆転で届いた古い分を復号できる。
+        let na = Account::create(1000).unwrap();
+        let entropy = na.recovery_phrase.to_entropy().unwrap();
+        let mut alice = Client::new(Account::create(1000).unwrap().account, 5, 5);
+        let mut bob = Client::new(na.account, 5, 5);
+        let bundle = bob.issue_bundle(1, 1000, 99999).unwrap();
+        let b_peer = PeerDevice {
+            account: bob.account().account_id(),
+            device_id: bob.account().device().device_id(),
+            ikx_public: bob.account().device().ikx_secret().public_key(),
+            bundle,
+        };
+        let first = alice.send_text(&b_peer, "init", 1000).unwrap();
+        bob.receive(&first, 1000).unwrap();
+        // 512 件飛ばしを 4 回行うと 2048 件のスキップ鍵ができる。
+        // 飛ばした各回の先頭(i=10)を後から届ける。
+        let mut delayed = Vec::new();
+        for round in 0..4u32 {
+            let mut last = Vec::new();
+            for i in 0..=512u32 {
+                let m = alice.send_text(&b_peer, &format!("s{round}-{i}"), 1001).unwrap();
+                if i == 10 {
+                    delayed.push(m.clone());
+                }
+                if i == 512 {
+                    last = m;
+                }
+            }
+            bob.receive(&last, 1001).unwrap();
+        }
+
+        let snap = bob.export_state(&entropy).expect("export within budget");
+        assert!(snap.len() <= MAX_EXPORT_SNAPSHOT_LEN);
+        let (mut restored, _) = Client::import_state(&snap).expect("roundtrip");
+        assert_eq!(restored.session_count(), bob.session_count());
+        // 復元したクライアントが遅延分をすべて復号できる(スキップ鍵が削られていない)。
+        for m in &delayed {
+            let evs = restored.receive(m, 1002).expect("delayed message must decrypt");
+            assert_eq!(evs.len(), 1);
+        }
+
+        // セッションの束縛(account / peer_vk / initials)も保たれること。
+        let restored_keys: Vec<[u8; 32]> = restored.sessions_iter().map(|(k, _)| *k).collect();
+        for pk in restored_keys {
+            assert_eq!(
+                restored.session_peer_account(&pk),
+                bob.session_peer_account(&pk)
+            );
+            assert_eq!(restored.session_peer_vk(&pk), bob.session_peer_vk(&pk));
+            assert_eq!(restored.session_initials_of(&pk), bob.session_initials_of(&pk));
+        }
+
+        // 巨大な必須状態(セッションの skipped 合計が上限超過)は削らずに Err を返す。
+        let mut big = Client::new(Account::create(1000).unwrap().account, 5, 5);
+        let template = bob.sessions_iter().next().unwrap().1.export().unwrap();
+        for i in 0..700usize {
+            let mut pk2 = [0u8; 32];
+            pk2[..2].copy_from_slice(&(i as u16).to_be_bytes());
+            pk2[2] = 0xAA;
+            big.insert_session_for_test(
+                pk2,
+                Session::import(&template).unwrap(),
+                (i as u64) + 1,
+            );
+        }
+        assert!(
+            big.export_state(&entropy).is_err(),
+            "must fail rather than drop sessions/skipped"
+        );
+
+        // 旧版が許容した 8 MiB 超(16 MiB 未満)のスナップショットも、app_data 分の
+        // 余白がある限り動的上限付きで保存できる。
+        let empty = Client::new(Account::create(1000).unwrap().account, 1, 1)
+            .export_state_with_limit(&entropy, MAX_SNAPSHOT_LEN)
+            .unwrap();
+        let mut one = Client::new(Account::create(1000).unwrap().account, 1, 1);
+        let mut pk1 = [0u8; 32];
+        pk1[0] = 0x7e;
+        one.insert_session_for_test(pk1, Session::import(&template).unwrap(), 1);
+        let one_len = one
+            .export_state_with_limit(&entropy, MAX_SNAPSHOT_LEN)
+            .unwrap()
+            .len();
+        let per = one_len.saturating_sub(empty.len());
+        assert!(per > 0);
+        let target = MAX_EXPORT_SNAPSHOT_LEN + 256 * 1024;
+        let count = ((target.saturating_sub(empty.len())) / per).max(1);
+        let mut mid = Client::new(Account::create(1000).unwrap().account, 1, 1);
+        for i in 0..count {
+            let mut pk = [0u8; 32];
+            pk[..4].copy_from_slice(&(i as u32).to_be_bytes());
+            pk[31] = 0xAD;
+            mid.insert_session_for_test(pk, Session::import(&template).unwrap(), (i as u64) + 1);
+        }
+        assert!(
+            mid.export_state(&entropy).is_err(),
+            "fixed 8 MiB budget rejects a legacy 8-16 MiB snapshot"
+        );
+        let snap = mid
+            .export_state_with_limit(&entropy, MAX_SNAPSHOT_LEN.saturating_sub(4096))
+            .expect("dynamic budget must preserve a legacy 8-16 MiB snapshot");
+        assert!(snap.len() > MAX_EXPORT_SNAPSHOT_LEN);
+        assert!(snap.len() <= MAX_SNAPSHOT_LEN);
     }
 }

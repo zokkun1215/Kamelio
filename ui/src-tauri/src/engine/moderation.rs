@@ -1121,7 +1121,13 @@ pub(crate) fn sync_subscribed_mod_lists(state: &AppState) -> Result<bool, String
             let pos = d.mod_list_states.iter().position(|x| x.account_hex == account_hex);
             let next = StoredModListState { account_hex, seq, targets: flat };
             match pos {
-                Some(i) => d.mod_list_states[i] = next,
+                Some(i) => {
+                    // 並行する同期が古い版を先に受理していた場合でも、
+                    // 保存済みのより新しい seq を古い版で巻き戻さない。
+                    if seq >= d.mod_list_states[i].seq {
+                        d.mod_list_states[i] = next;
+                    }
+                }
                 None => d.mod_list_states.push(next),
             }
         }

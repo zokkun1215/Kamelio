@@ -107,8 +107,34 @@ impl Client {
     }
 
     /// 未関連付け招待グループを通常の参加枠へ昇格させる(承認時に呼ぶ)。
-    pub fn promote_group_invite(&mut self, group: &[u8; 32]) -> bool {
-        self.unassociated_groups.remove(group).is_some()
+    /// 通常枠の上限に既に達している場合は拒否し、未関連付けのまま残す。
+    pub fn promote_group_invite(&mut self, group: &[u8; 32]) -> ClientResult<bool> {
+        if !self.unassociated_groups.contains_key(group) {
+            return Ok(false);
+        }
+        let Some(gs) = self.groups.get(group) else {
+            self.unassociated_groups.remove(group);
+            return Ok(false);
+        };
+        let creator = gs.creator;
+        let from_creator = self
+            .groups
+            .iter()
+            .filter(|(id, g)| !self.unassociated_groups.contains_key(*id) && g.creator == creator)
+            .count();
+        if from_creator >= Self::MAX_GROUPS_PER_CREATOR {
+            return Err(ClientError::Verification);
+        }
+        let own = self.account().account_id();
+        let joined = self
+            .groups
+            .iter()
+            .filter(|(id, g)| !self.unassociated_groups.contains_key(*id) && g.creator != own)
+            .count();
+        if joined >= Self::MAX_GROUPS {
+            return Err(ClientError::Verification);
+        }
+        Ok(self.unassociated_groups.remove(group).is_some())
     }
 
     /// 未関連付け招待グループを墓標を残さずに破棄する(dm_open=false で拒否したとき用)。
@@ -200,6 +226,31 @@ impl Client {
             device: self.account().device().device_id(),
             device_vk: self.account().device().verifying_key().to_bytes(),
         }
+    }
+
+    /// 解散用の署名済み配布を作る(作成者のみ・状態は変更しない)。
+    /// 全メンバー宛てで共通の 1 つの署名済みバイト列になり、未達分の再送にも
+    /// 同じものを使える。外側の 1 対 1 暗号化は送るたびに行う。
+    pub fn prepare_group_dissolve(&self, group: &[u8; 32]) -> ClientResult<Vec<u8>> {
+        let gs = self.groups.get(group).ok_or(ClientError::Verification)?;
+        let dist = gs
+            .dissolve_distribution()
+            .map_err(|_| ClientError::Verification)?;
+        let signed = dist
+            .encode_signed(self.account().device().signing_key())
+            .map_err(|_| ClientError::Verification)?;
+        Ok(signed.to_vec())
+    }
+
+    /// 署名済みのグループ制御ペイロード(解散配布の再送など)を外側の 1 対 1
+    /// チャネルで暗号化する。
+    pub fn send_signed_group_control(
+        &mut self,
+        peer: &PeerDevice,
+        signed: &[u8],
+        now: u64,
+    ) -> ClientResult<Vec<u8>> {
+        self.send_control_payload(peer, signed.to_vec(), true, now)
     }
 
     /// グループにメンバーを追加する(作成者のみ)。

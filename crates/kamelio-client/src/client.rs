@@ -592,23 +592,63 @@ impl Client {
             .count()
     }
 
-    /// 保留バッファに追加する(重複は無視、上限超過は古いものから押し出す)。
+    /// 保留中のうち「既存セッションの既知チェーン宛てではない」投機的保留かを返す。
     ///
-    /// 保留分はスナップショットに永続化されるので、アプリケーションは
-    /// 永続化の後に取得分をすべて受領確認(ack)してよい。これによりノード側に
-    /// 復号できないエンベロープ(ごみ・順序逆転)が溜まって取得が詰まらない。
+    /// メールボックスへの預け入れは無認証なので、誰でも正しいラチェットヘッダー形式の
+    /// ごみを送りつけて保留バッファを埋められる。既知チェーンの保留(正規の順序逆転で
+    /// 初期メッセージの到着待ち)を守るため、投機的保留は件数・容量を別枠で強く制限し、
+    /// 超過時は新しい方を保持せず `PendingFull`(ack せずノードに残す)を返す。
+    /// 保持済みの保留を押し出さない(既に ack 済みで、ノードに写しが無いため)。
+    fn is_speculative_pending(&self, blob: &[u8]) -> bool {
+        !self.sessions.values().any(|s| s.knows_message_chain(blob))
+    }
+
+    /// 投機的保留の別枠上限(件数・合計バイト)。未知チェーンの保留が既知チェーンの
+    /// 枠を圧迫しないよう、合計上限とは別に制限する。保持期限は既知チェーンと同じ 7 日。
+    const PENDING_SPEC_MAX: usize = 32;
+    const PENDING_SPEC_BYTES: usize = 256 * 1024;
+
+    /// 保留バッファに追加する。
     ///
     /// 保持済みのものは古い側から押し出さない(取得済み・ack 済みのため、
-    /// 押し出すと既に受け入れたメッセージが失われる)。満杯なら新しいものを
+    /// 押し出すと既に入力したメッセージが失われる)。満杯なら新しいものを
     /// 保持せず `PendingFull`(一時的: ack せずノードに残す)を返す。
-    /// 保持から `PENDING_TTL_SECS` を過ぎたものは期限切れで捨てる。
     pub(crate) fn push_pending(&mut self, blob: &[u8], now: u64) -> ClientResult<()> {
+        let speculative = self.is_speculative_pending(blob);
+        self.push_pending_kind(blob, now, speculative)
+    }
+
+    fn push_pending_kind(
+        &mut self,
+        blob: &[u8],
+        now: u64,
+        speculative: bool,
+    ) -> ClientResult<()> {
         self.expire_pending(now);
         if self.pending.iter().any(|(_, p)| p == blob) {
             return Ok(());
         }
         let total: usize = self.pending.iter().map(|(_, b)| b.len()).sum();
-        if self.pending.len() >= Self::MAX_PENDING
+        if speculative {
+            let mut spec_count = 0usize;
+            let mut spec_bytes = 0usize;
+            for (_, p) in &self.pending {
+                if self.is_speculative_pending(p) {
+                    spec_count += 1;
+                    spec_bytes = spec_bytes.saturating_add(p.len());
+                }
+            }
+            // 投機枠・総量上限のどちらも満たさない場合は 1 件も押し出さずに拒否する
+            // (満たないまま export すると import_state の MAX_PENDING 検査を通らず
+            // Vault が開けなくなるため、必ず満たすこと)。
+            if spec_count >= Self::PENDING_SPEC_MAX
+                || spec_bytes.saturating_add(blob.len()) > Self::PENDING_SPEC_BYTES
+                || self.pending.len() >= Self::MAX_PENDING
+                || total.saturating_add(blob.len()) > Self::MAX_PENDING_BYTES
+            {
+                return Err(ClientError::PendingFull);
+            }
+        } else if self.pending.len() >= Self::MAX_PENDING
             || total.saturating_add(blob.len()) > Self::MAX_PENDING_BYTES
         {
             return Err(ClientError::PendingFull);
@@ -617,8 +657,8 @@ impl Client {
         Ok(())
     }
 
-    /// 保留の保持期限(秒)。7 日。順序逆転の正規メッセージは通常、数分〜数時間で
-    /// 初期メッセージ等が届いて解消する。ごみが保留を占有し続けないよう短めにする。
+    /// 保留の保持期限(秒)。7 日。順序逆転のメッセージは通常数分〜数時間で初期メッセージ等が
+    /// 届いて解消するが、複数ノードの配送遅延・長時間オフラインも許容する。
     pub(crate) const PENDING_TTL_SECS: u64 = 7 * 24 * 3600;
 
     fn expire_pending(&mut self, now: u64) {
@@ -680,8 +720,15 @@ impl Client {
             // 新しく確立したセッションでだけ保留分を再試行する。保留分は
             // 「どのセッションでも復号できなかった」ものなので、他のセッションで
             // 再試行しても無駄であり、ごみの保留による CPU 増幅になる。
-            out.extend(self.drain_pending_for(new_peer, usize::MAX));
+            // 通常受信と同じ件数予算をかける(1 MiB の保留全部にスキップ鍵導出を
+            // 走らせる無制限 drain を防ぎ、残りはラウンドロビンで次回以降に回す)。
+            out.extend(self.drain_pending_for(new_peer, Self::PENDING_RETRY_BUDGET));
         } else {
+            // 処理済み・スキップ鍵も残っていない重複配送は、全セッションへの投機的
+            // 復号試行(skipped のクローンを伴う)を行わずに即座に拒否する。
+            if !blob.is_empty() && self.sessions.values().any(|s| s.is_stale_duplicate(blob)) {
+                return Err(ClientError::DuplicateMessage);
+            }
             match self.try_decrypt(blob) {
                 Some(Ok(r)) => {
                     let key = r.peer_key;
@@ -708,6 +755,11 @@ impl Client {
                     if self.sessions.values().any(|s| s.is_stale_duplicate(blob)) {
                         return Err(ClientError::DuplicateMessage);
                     }
+                    // 保留(投機的・既知チェーンのどちらも)が満杯なら保持済みを
+                    // 押し出さず、新しい blob は PendingFull(一時的: ack せずノードに残す)
+                    // を返す。アプリ側は次の poll で再復号せずに ack してノードから
+                    // 消す(未認証の封筒を未 ack のまま残し続けてメールボックスを
+                    // 埋め尽くされないよう、猶予は短く有界)。
                     self.push_pending(blob, now)?;
                     return Err(ClientError::UnknownSession);
                 }
@@ -716,14 +768,37 @@ impl Client {
         Ok(out)
     }
 
+    /// 復号を試す全セッションに共通の作業量予算。1 セッションの最大見積もり
+    /// (1 + MAX_SKIP×2 = 1025)を許しつつ、なりすまし blob で複数セッションの
+    /// スキップ鍵導出を総当たりさせる CPU 増幅を抑える(関連付け済みセッションも対象)。
+    const TRY_DECRYPT_WORK_BUDGET: u32 = 2048;
+    /// 見積もりが小さくても 1 回の復号試行は状態複製を伴うため最低課金額を置く。
+    const TRY_DECRYPT_MIN_CHARGE: u32 = 64;
+
     /// 確立済みセッションでの復号を試みる。
     /// 復号は投機的で失敗時に状態を壊さないため、総当たりでよい
-    /// (セッション数は端末数程度で小さい)。
+    /// (セッション数は端末数程度で小さい)。関連付けの有無にかかわらず
+    /// `decrypt_work` の見積もりと全体の作業量予算で CPU 増幅を抑える。
     /// 返り値: `None` = どのセッションでも復号できない、`Some(Ok)` = 受理、
     /// `Some(Err)` = 復号できたが内容が不正(鍵は消費済み)。
     fn try_decrypt(&mut self, blob: &[u8]) -> Option<ClientResult<Received>> {
-        let keys: Vec<[u8; 32]> = self.sessions.keys().copied().collect();
-        for key in keys {
+        let mut candidates: Vec<(u32, bool, [u8; 32])> = Vec::new();
+        for (&key, session) in &self.sessions {
+            let Some(cost) = session.decrypt_work(blob) else {
+                continue;
+            };
+            let associated = self.session_accounts.contains_key(&key);
+            candidates.push((cost, associated, key));
+        }
+        // 関連付け済みセッションを先に試し、同じ区分では見積もりが安い順にする。
+        candidates.sort_by_key(|(cost, associated, _)| (!*associated, *cost));
+        let mut budget = Self::TRY_DECRYPT_WORK_BUDGET;
+        for (cost, _, key) in candidates {
+            let charge = cost.max(Self::TRY_DECRYPT_MIN_CHARGE);
+            if charge > budget {
+                break;
+            }
+            budget -= charge;
             if let Some(r) = self.try_decrypt_with(key, blob) {
                 return Some(r);
             }
@@ -739,64 +814,103 @@ impl Client {
         Some(self.accept_plaintext(key, &pt))
     }
 
-    /// 通常メッセージの受信後、ラチェット鍵が未知の保留を再試行する件数の上限
-    /// (DH 計算を伴うので CPU 増幅対策として制限し、ラウンドロビンで回す)。
-    /// 鍵が既知(同じチェーン)の保留は DH なしで判定でき、毎回すべて再試行する。
+    /// 保留再試行で「復号できなかった(投機的試行の失敗)」分にのみ課す 1 セッションあたりの予算。
+    /// 復号に成功したもの・復号できて内容不正で破棄したもの(どちらも二度と残す必要がない)は
+    /// 予算を消費しないので、正規の保留が 8 件を超えて溜まっていても一度に届く。
     const PENDING_RETRY_BUDGET: usize = 8;
+
+    /// 保留再試行で 1 drain あたりに課すチェーンステップの総予算。
+    /// 1 件の最大見積もり(`decrypt_work`)は新 DH の前進で 1 + MAX_SKIP + MAX_SKIP = 1025
+    /// なので、それより小さいと正規の保留が永久に試行されない。余裕を含めて 2048 とする。
+    const PENDING_RETRY_WORK_BUDGET: u32 = 2048;
+
+    /// 全セッションに対して保留分を再試行し、復号できたものを返す(ポーリングから呼ぶ用)。
+    ///
+    /// 初期メッセージや新たな 1 通の受信がなくても、保留分が後から別経路で届いた
+    /// 初期メッセージや中間の欠落分で復号可能になっていることがあるため、
+    /// アプリケーションはポーリングのたびにこれを呼んでよい。
+    /// セッションごとに投機的失敗の件数予算と事前見積もり(`decrypt_work`)の
+    /// 作業量予算を課すため、悪意ある保留を毎 poll 復号しても CPU 増幅にはならない。
+    pub fn retry_pending(&mut self, now: u64) -> Vec<Received> {
+        self.expire_pending(now);
+        let mut keys: Vec<[u8; 32]> = self.sessions.keys().copied().collect();
+        keys.sort_unstable();
+        let mut out = Vec::new();
+        for key in keys {
+            out.extend(self.drain_pending_for(key, Self::PENDING_RETRY_BUDGET));
+        }
+        out
+    }
 
     /// 保留メッセージを指定セッションで再試行し、復号できたものを返す。
     ///
-    /// 前回の続き(ラウンドロビン)から最大 `budget` 件を試し、進展があれば
-    /// 古い側から繰り返す(間を埋めたことで復号可能になった後続も拾う)。
-    /// 試行位置は呼び出しをまたいで進むため、ごみが先頭を占めても
-    /// すべての保留がいずれ再試行される。復号できたが内容が不正なものは
-    /// 二度と復号できないので破棄する。順序(古い順)は保たれる。
+    /// 前回の続き(ラウンドロビン)から試行し、復号に失敗したもの(投機的試行)だけを
+    /// `budget` 件まで課金する。復号に成功したものと復号できたが内容が不正なもの
+    /// (二度と復号できないので破棄)は課金せず、そのパスで処理しきる。
+    /// 既に処理済みの重複になっている保留は即座に除去する。順序(古い順)は保たれる。
+    /// `decrypt_work` で事前見積もりを行い、`None`(このセッションでは現時点で復号前に
+    /// 拒否されるもの)は試さず、作業量の合計を `PENDING_RETRY_WORK_BUDGET` までに制限する。
     fn drain_pending_for(&mut self, key: [u8; 32], budget: usize) -> Vec<Received> {
         let mut out = Vec::new();
+        let mut work_budget = Self::PENDING_RETRY_WORK_BUDGET;
         let mut slots: Vec<Option<(u64, Vec<u8>)>> =
             std::mem::take(&mut self.pending).into_iter().map(Some).collect();
         let len = slots.len();
         if len == 0 {
+            self.pending_cursor = 0;
             return out;
         }
         let mut attempts = 0usize;
-        let mut start = self.pending_cursor % len;
+        let start = self.pending_cursor % len;
         let mut next_cursor = start;
-        loop {
-            let mut progressed = false;
+        'scan: {
             for step in 0..len {
                 let idx = (start + step) % len;
+                if attempts >= budget || work_budget == 0 {
+                    break 'scan;
+                }
                 let Some((held_at, blob)) = slots[idx].take() else {
                     continue;
                 };
-                // 同じチェーンの保留(既知のラチェット鍵)は予算外で常に試す。
-                let known = self
+                let stale = self
                     .sessions
                     .get(&key)
-                    .is_some_and(|s| s.knows_message_chain(&blob));
-                if !known {
-                    if attempts >= budget {
-                        slots[idx] = Some((held_at, blob));
-                        continue;
-                    }
-                    attempts += 1;
+                    .is_some_and(|s| s.is_stale_duplicate(&blob));
+                if stale {
+                    // すでに受け取り済みの再送。二度と有効にならないので捨てる(課金なし)。
                     next_cursor = (idx + 1) % len;
+                    continue;
                 }
+                let Some(cost) = self.sessions.get(&key).and_then(|s| s.decrypt_work(&blob))
+                else {
+                    // このセッションでは現時点で復号前に拒否される入力(知らない dh の
+                    // ごみや射程外の先行分)は復号を試さない。先行分が射程内に入れば
+                    // 次回以降 decrypt_work が Some を返すので自然に再試行される。
+                    next_cursor = (idx + 1) % len;
+                    slots[idx] = Some((held_at, blob));
+                    continue;
+                };
+                if cost > work_budget {
+                    next_cursor = (idx + 1) % len;
+                    slots[idx] = Some((held_at, blob));
+                    continue;
+                }
+                next_cursor = (idx + 1) % len;
                 match self.try_decrypt_with(key, &blob) {
                     Some(Ok(r)) => {
                         out.push(r);
-                        progressed = true;
                     }
                     Some(Err(_)) => {
-                        progressed = true; // 消費済みの不正内容は破棄
+                        // 消費済みの不正内容は破棄(課金なし)。
                     }
-                    None => slots[idx] = Some((held_at, blob)),
+                    None => {
+                        // 復号失敗(投機的試行)のときだけ見積もり分を課金する。
+                        attempts += 1;
+                        work_budget = work_budget.saturating_sub(cost);
+                        slots[idx] = Some((held_at, blob));
+                    }
                 }
             }
-            if !progressed {
-                break;
-            }
-            start = 0;
         }
         // 試行位置を、詰めた後の添字に変換する(除去された分だけ前にずらす)。
         let removed_before = slots[..next_cursor.min(slots.len())]
@@ -1063,6 +1177,17 @@ impl Client {
     }
     pub(crate) fn sessions_iter(&self) -> impl Iterator<Item = (&[u8; 32], &Session)> {
         self.sessions.iter()
+    }
+    #[cfg(test)]
+    pub(crate) fn insert_session_for_test(
+        &mut self,
+        peer_key: [u8; 32],
+        session: kamelio_session::Session,
+        last_used: u64,
+    ) {
+        self.sessions.insert(peer_key, session);
+        self.use_clock = self.use_clock.max(last_used);
+        self.session_last_used.insert(peer_key, last_used);
     }
     pub(crate) fn session_account(&self, peer_key: &[u8; 32]) -> Option<AccountId> {
         self.session_accounts.get(peer_key).copied()
@@ -1378,28 +1503,288 @@ mod tests {
         // 保持済みの保留は押し出さない(ack 済みの唯一のコピー)。満杯なら
         // 新しいものを保持せず PendingFull(一時的: ノードに残す)を返す。
         let (_a, mut bob) = make_client_pair();
+        // 既知チェーンの保留(speculative = false)は 256 件・1 MiB まで保持され、
+        // 満杯でも古い分を押し出さない。
         let first = 0u32.to_be_bytes();
         for i in 0..(Client::MAX_PENDING as u32) {
-            bob.push_pending(&i.to_be_bytes(), 1000).unwrap();
+            bob.push_pending_kind(&i.to_be_bytes(), 1000, false).unwrap();
         }
-        let r = bob.push_pending(b"one more", 1000);
+        let r = bob.push_pending_kind(b"one more", 1000, false);
         assert!(matches!(r, Err(ClientError::PendingFull)));
         assert!(r.unwrap_err().is_retryable());
         assert!(bob.pending_iter().any(|b| b[..] == first[..]), "oldest kept");
         // 重複は成功扱いで追加しない。
-        assert!(bob.push_pending(&first, 1000).is_ok());
+        assert!(bob.push_pending_kind(&first, 1000, false).is_ok());
         assert_eq!(bob.pending_count(), Client::MAX_PENDING);
         // バイト上限。
         let (_a2, mut bob2) = make_client_pair();
         let big = vec![1u8; Client::MAX_PENDING_BYTES / 2 + 1];
-        bob2.push_pending(&big, 1000).unwrap();
+        bob2.push_pending_kind(&big, 1000, false).unwrap();
         let mut big2 = big.clone();
         big2[0] = 2;
-        assert!(matches!(bob2.push_pending(&big2, 1000), Err(ClientError::PendingFull)));
-        // 期限(ノードの保管期限と同じ)を過ぎたものは捨てられ、空きができる。
+        assert!(matches!(
+            bob2.push_pending_kind(&big2, 1000, false),
+            Err(ClientError::PendingFull)
+        ));
+        // 期限(7 日)を過ぎたものは捨てられ、空きができる。
         let later = 1000 + Client::PENDING_TTL_SECS;
-        assert!(bob2.push_pending(&big2, later).is_ok());
+        assert!(bob2.push_pending_kind(&big2, later, false).is_ok());
         assert_eq!(bob2.pending_count(), 1);
+    }
+
+    #[test]
+    fn speculative_pending_respects_total_caps_and_snapshot_roundtrip() {
+        // 既知チェーンの保留が総量上限近くにあるとき、投機的保留を追加しても
+        // MAX_PENDING / MAX_PENDING_BYTES を超えず、export→import が必ず通る。
+        let (mut alice, mut bob) = make_client_pair();
+        let bob_peer = peer_of(&bob);
+        let init = alice.send_text(&bob_peer, "init", 1000).unwrap();
+        bob.receive(&init, 1000).unwrap();
+        // Bob の現在チェーンに属する実メッセージを MAX_SKIP 超の先頭から作り、
+        // receive を通さずに保留へ積む(全て knows_message_chain = true の既知保留)。
+        let mut known = Vec::new();
+        for i in 0..776 {
+            let blob = alice.send_text(&bob_peer, &format!("k{i}"), 1000).unwrap();
+            if i >= 522 {
+                assert!(!bob.is_speculative_pending(&blob));
+                bob.push_pending_kind(&blob, 1000, false).unwrap();
+                known.push(blob);
+            }
+        }
+        assert_eq!(bob.pending_count(), Client::MAX_PENDING - 2);
+        for i in 0..100u32 {
+            let mut dh = [0u8; 32];
+            dh[..4].copy_from_slice(&i.to_be_bytes());
+            let h = kamelio_session::ratchet::RatchetHeader { dh, pn: 0, n: 0 }.encode().unwrap();
+            let junk = kamelio_session::ratchet::encode_message(&h, &[0u8; 64]).unwrap();
+            let r = bob.push_pending(&junk, 1000);
+            // 総量上限(256)が残り 2 枠しかないので、32 件投機的枠があっても入れられるのは 2 件だけ。
+            if i < 2 {
+                assert!(r.is_ok(), "first 2 speculative fit: {r:?}");
+            } else {
+                assert!(matches!(r, Err(ClientError::PendingFull)));
+            }
+        }
+        assert_eq!(bob.pending_count(), Client::MAX_PENDING);
+        assert!(known.iter().all(|k| bob.pending.iter().any(|(_, p)| p == k)));
+        let entropy = [42u8; 32];
+        let snap = bob.export_state(&entropy).unwrap();
+        let (restored, _) = Client::import_state(&snap).expect("snapshot must load back");
+        assert_eq!(restored.pending_count(), Client::MAX_PENDING);
+    }
+
+    #[test]
+    fn speculative_pending_full_rejects_without_evicting() {
+        // 総量上限に近い既知チェーン保留がある状態で投機的保留を入れ、投機枠が
+        // 一杯になったら新しい投機的 blob は PendingFull で拒否し、既存の保留を
+        // 1 件も押し出さない(既知チェーン・投機的のどちらも失わない)。
+        let (mut alice, mut bob) = make_client_pair();
+        let bob_peer = peer_of(&bob);
+        let init = alice.send_text(&bob_peer, "init", 1000).unwrap();
+        bob.receive(&init, 1000).unwrap();
+        // 既知チェーン宛ての実メッセージで MAX_PENDING_BYTES の 64 KiB 手前まで埋める。
+        // 件数上限(MAX_PENDING=256)にも余裕を残せるよう 1 通を 6 KiB 程度にする。
+        let padding = "k".repeat(6000);
+        let target = Client::MAX_PENDING_BYTES - 64 * 1024;
+        let mut known = Vec::new();
+        let mut known_total = 0usize;
+        for i in 0..400 {
+            let blob = alice
+                .send_text(&bob_peer, &format!("{i}:{padding}"), 1000)
+                .unwrap();
+            assert!(!bob.is_speculative_pending(&blob));
+            if known_total + blob.len() > target {
+                break;
+            }
+            known_total += blob.len();
+            known.push(blob);
+        }
+        assert!(known_total > target - 5000, "known_total = {known_total}");
+        for blob in &known {
+            bob.pending.push((1000, blob.clone()));
+        }
+        // 1 KiB の投機的保留を 32 件入れる(投機枠ちょうど)。
+        let mut spec = Vec::new();
+        for i in 0..Client::PENDING_SPEC_MAX {
+            let mut b = vec![0xA1u8; 1024];
+            b[0] = i as u8;
+            bob.push_pending_kind(&b, 1000, true).expect("spec fits");
+            spec.push(b);
+        }
+        let before_count = bob.pending_count();
+        // 投機枠が一杯なら、容量に収まる小さな blob も含めて新しい方は拒否し、
+        // 既存の投機的保留・既知チェーン保留を 1 件も失わない。
+        let too_big = vec![0xB2u8; 100 * 1024];
+        assert!(matches!(
+            bob.push_pending_kind(&too_big, 1000, true),
+            Err(ClientError::PendingFull)
+        ));
+        let small = vec![0xC3u8; 512];
+        assert!(matches!(
+            bob.push_pending_kind(&small, 1000, true),
+            Err(ClientError::PendingFull)
+        ));
+        assert_eq!(bob.pending_count(), before_count);
+        assert!(spec.iter().all(|s| bob.pending.iter().any(|(_, p)| p == s)));
+        assert!(known.iter().all(|k| bob.pending.iter().any(|(_, p)| p == k)));
+        let total: usize = bob.pending.iter().map(|(_, b)| b.len()).sum();
+        assert!(total <= Client::MAX_PENDING_BYTES);
+    }
+
+    #[test]
+    fn speculative_overflow_returns_pending_full_without_dropping_held_entries() {
+        // 投機的保留が上限(32 件)に達した後は新しい未知チェーンの blob を保持せず
+        // PendingFull(一時的: ack せずアプリ側の有界な猶予で処理)を返し、保持済みの
+        // 32 件は押し出さない。
+        let (_alice, mut bob) = make_client_pair();
+        let junk = |i: u32| {
+            let mut dh = [0u8; 32];
+            dh[..4].copy_from_slice(&i.to_be_bytes());
+            let h = kamelio_session::ratchet::RatchetHeader { dh, pn: 0, n: 0 }
+                .encode()
+                .unwrap();
+            kamelio_session::ratchet::encode_message(&h, &[0u8; 64]).unwrap()
+        };
+        let mut first = Vec::new();
+        for i in 0..Client::PENDING_SPEC_MAX as u32 {
+            let b = junk(i + 1);
+            if i == 0 {
+                first = b.clone();
+            }
+            assert!(matches!(
+                bob.receive(&b, 1000),
+                Err(ClientError::UnknownSession)
+            ));
+        }
+        assert_eq!(bob.pending_count(), Client::PENDING_SPEC_MAX);
+        let overflow = junk(999);
+        assert!(matches!(
+            bob.receive(&overflow, 1000),
+            Err(ClientError::PendingFull)
+        ));
+        assert_eq!(bob.pending_count(), Client::PENDING_SPEC_MAX);
+        assert!(bob.pending.iter().any(|(_, p)| p == &first));
+        assert!(!bob.pending.iter().any(|(_, p)| p == &overflow));
+        let entropy = [7u8; 32];
+        let snap = bob.export_state(&entropy).unwrap();
+        assert!(Client::import_state(&snap).is_ok());
+    }
+
+    #[test]
+    fn retry_pending_decrypts_held_chain_messages_and_skips_far_ahead() {
+        // receive 経路の即時 drain を通さず保留に入れた正規のメッセージが、
+        // ポーリングの retry_pending だけで復号・回収され、射程外のものは残る。
+        let (mut alice, mut bob) = make_client_pair();
+        let bob_peer = peer_of(&bob);
+        let init = alice.send_text(&bob_peer, "init", 1000).unwrap();
+        bob.receive(&init, 1000).unwrap();
+        let mut held = Vec::new();
+        for i in 0..12 {
+            let b = alice.send_text(&bob_peer, &format!("held-{i}"), 1000).unwrap();
+            bob.push_pending(&b, 1000).unwrap();
+            held.push(b);
+        }
+        let far = alice
+            .send_text(&bob_peer, "far", 1000)
+            .unwrap();
+        // far まで間のメッセージを 600 件作って 1 通飛ばし、MAX_SKIP 超の far を保留に入れる。
+        let mut last = far.clone();
+        for i in 0..600 {
+            last = alice.send_text(&bob_peer, &format!("x{i}"), 1000).unwrap();
+        }
+        bob.push_pending(&last, 1000).unwrap();
+        assert_eq!(bob.pending_count(), 13);
+        // 射程外の 1 件は残り、射程内の 12 件だけが retry_pending で届く。
+        let retried = bob.retry_pending(1001);
+        assert_eq!(retried.len(), 12, "in-range held messages must all be decrypted");
+        assert_eq!(bob.pending_count(), 1, "only far-ahead message stays");
+        assert!(bob.retry_pending(1002).is_empty());
+        assert_eq!(bob.pending_count(), 1);
+        let _ = held;
+    }
+
+    #[test]
+    fn initial_message_drains_all_decryptable_pending_and_budget_only_counts_failures() {
+        // 正規の保留(復号できるもの)は PENDING_RETRY_BUDGET(8) を超えていても
+        // 1 回で全部 drain される。予算は復号失敗(ごみ)の試行にだけ使う。
+        let mut alice = make_client_pair().0;
+        let nb = Account::create(1000).unwrap();
+        let mut bob = Client::new(nb.account, 5, 5);
+        let bob_peer = peer_of(&bob);
+        let budget = Client::PENDING_RETRY_BUDGET;
+        let total = budget * 3;
+        let mut blobs = Vec::new();
+        for i in 0..total {
+            blobs.push(alice.send_text(&bob_peer, &format!("m{i}"), 1000).unwrap());
+        }
+        for b in &blobs[1..] {
+            assert!(bob.receive(b, 1000).is_err());
+        }
+        assert_eq!(bob.pending_count(), total - 1);
+
+        let ev = bob.receive(&blobs[0], 1001).unwrap();
+        let drained = ev.len() - 1;
+        assert_eq!(drained, total - 1, "all valid pending messages must arrive");
+        assert_eq!(bob.pending_count(), 0);
+
+        // 復号不能な投機的ごみだけを溜めると、1 回の試行では budget 件で打ち切られる。
+        for i in 0..30u32 {
+            let mut dh = [0u8; 32];
+            dh[..4].copy_from_slice(&i.to_be_bytes());
+            let h = kamelio_session::ratchet::RatchetHeader { dh, pn: 0, n: 0 }.encode().unwrap();
+            let junk = kamelio_session::ratchet::encode_message(&h, &[0u8; 32]).unwrap();
+            let _ = bob.receive(&junk, 1002);
+        }
+        let before = bob.pending_count();
+        assert_eq!(before, 30);
+        // 復号不能なごみは予算内だけ試され、1 回の drain では全部試し切らない(残りは次回以降)。
+        let _ = bob.retry_pending(1003);
+        assert_eq!(bob.pending_count(), 30);
+        // 次の drain ではカーソルが進むため、同じ先頭のごみばかり試す飢餓が起きない。
+        // カーソルが進むことを直接確認する。
+        let cur0 = bob.pending_cursor;
+        let _ = bob.retry_pending(1004);
+        assert_ne!(bob.pending_cursor, cur0, "cursor must advance past failed entries");
+    }
+
+    #[test]
+    fn speculative_junk_cannot_evict_known_chain_pending() {
+        // 既知チェーンの保留(正規の順序逆転)が入っている状態で、未知チェーンの
+        // 投機的ごみを大量に送りつけても、既知チェーンの保留は押し出されない。
+        let (mut alice, mut bob) = make_client_pair();
+        let bob_peer = peer_of(&bob);
+        let first = alice.send_text(&bob_peer, "start", 1000).unwrap();
+        bob.receive(&first, 1000).unwrap();
+        // MAX_SKIP より遠い番号を送ると ChainTooFarAhead で保留される(既知チェーン)。
+        let mut far = Vec::new();
+        for i in 0..(kamelio_session::ratchet::MAX_SKIP as usize + 20) {
+            far.push(alice.send_text(&bob_peer, &format!("m{i}"), 1000).unwrap());
+        }
+        assert!(bob.receive(&far[far.len() - 1], 1000).is_err());
+        assert_eq!(bob.pending_count(), 1);
+        // 投機的ごみを 100 件送る。
+        for i in 0..100u32 {
+            let mut dh = [0u8; 32];
+            dh[..4].copy_from_slice(&i.to_be_bytes());
+            let h = kamelio_session::ratchet::RatchetHeader { dh, pn: 0, n: 0 }.encode().unwrap();
+            let junk = kamelio_session::ratchet::encode_message(&h, &[0u8; 32]).unwrap();
+            let r = bob.receive(&junk, 1000);
+            // ごみは ack してもよい(保持済みの UnknownSession、または重複/満杯)。
+            assert!(r.is_err());
+        }
+        // 投機的枠(32 件)＋既知 1 件に収まり、既知の 1 件は残っている。
+        assert!(bob.pending_count() <= Client::PENDING_SPEC_MAX + 1, "count = {}", bob.pending_count());
+        assert_eq!(bob.pending_count(), Client::PENDING_SPEC_MAX + 1);
+        // 欠落をすべて埋めれば、投機的ごみに埋もれていても保留分が復号される。
+        let mut got_far = false;
+        for m in &far[..far.len() - 1] {
+            for e in bob.receive(m, 1001).unwrap() {
+                if e.message.content.body == format!("m{}", far.len() - 1) {
+                    got_far = true;
+                }
+            }
+        }
+        assert!(got_far, "far pending message must be decrypted once gap is filled");
     }
 
     #[test]

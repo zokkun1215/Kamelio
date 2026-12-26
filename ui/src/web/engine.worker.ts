@@ -42,6 +42,9 @@ function rpcUrl(addr: string): string | null {
     if (own === addr || selfAddr === addr) return `${gateway}rpc`;
     if (relay) return `${gateway}rpc?to=${encodeURIComponent(addr)}`;
   }
+  // HTTPS ページから http:// ノードへは混在コンテンツで届かない。直接投げて
+  // 失敗を積むのではなく、ゲートウェイの中継口経由でのみ接続する。
+  if (self.location.protocol === "https:") return null;
   return `http://${addr}/rpc`;
 }
 
@@ -89,6 +92,10 @@ function rpcUrl(addr: string): string | null {
       // 通知イベントの失敗でエンジン本体を止めない。
     }
   },
+  /** ノードへの通信経路が構成されているか(ゲートウェイ未確定・非中継なら false)。 */
+  routeAvailable(addr: string): boolean {
+    return rpcUrl(addr) !== null;
+  },
   /** 実行中の WASM 呼び出しがバックグラウンドのタブで始まったか。 */
   isInvocationHidden(): boolean {
     return hiddenDuringInvocation;
@@ -100,10 +107,10 @@ function rpcUrl(addr: string): string | null {
       const x = new XMLHttpRequest();
       x.open("POST", url, false);
       x.responseType = "arraybuffer";
-      // 停止した他ノードへの中継(?to=)はゲートウェイ側が最大 10 秒接続を待つ。
-      // ブラウザ版は単一 Worker がその間まるごと止まるので、中継だけ短く
-      // 打ち切る(自分自身・配信元ノードへの要求は 10 秒のまま)。
-      x.timeout = url.includes("?to=") ? 5_000 : 10_000;
+      // 中継(?to=)はゲートウェイ側が接続最大 4 秒 + フレーム最大 8 秒で 502 を返す。
+      // それより少し長い 14 秒にして、中継先が届かないときは 502 で確実に区別できるようにする
+      // (先にブラウザ側が切るとゲートウェイ本体の応答と区別できなくなる)。
+      x.timeout = url.includes("?to=") ? 14_000 : 10_000;
       // Content-Type を付けない(単純リクエストにして事前確認の往復を省く)。
       x.send(body.slice());
       if (x.status !== 200 || !(x.response instanceof ArrayBuffer)) return null;

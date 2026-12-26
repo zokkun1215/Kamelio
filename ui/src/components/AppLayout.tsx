@@ -98,6 +98,10 @@ export function AppLayout() {
     let timer: ReturnType<typeof setTimeout> | undefined;
     let running = false;
     let rerun = false;
+    let morePending = false;
+    let fastPolls = 0;
+    const FAST_POLL_DELAY_MS = 400;
+    const MAX_FAST_POLLS = 8;
     const runPoll = async (): Promise<void> => {
       if (!alive) return;
       if (running) {
@@ -105,6 +109,7 @@ export function AppLayout() {
         return;
       }
       running = true;
+      morePending = false;
       if (timer !== undefined) {
         clearTimeout(timer);
         timer = undefined;
@@ -112,6 +117,7 @@ export function AppLayout() {
       try {
         const r = await pollMessages();
         if (!alive) return;
+        morePending = r.deferred_by_cap === true;
         if (r.notifications_changed) bumpNotifications();
         if (r.received > 0 || r.read_receipts_advanced) {
           // 既読水位だけの制御メッセージでも既読表示が変わるので版は進める。
@@ -131,7 +137,13 @@ export function AppLayout() {
       if (rerun) {
         rerun = false;
         void runPoll();
+      } else if (morePending && fastPolls < MAX_FAST_POLLS) {
+        // 1 poll の復号上限で残りがある。バックログは短い間隔で続けて消化するが、
+        // 連続回数と最低間隔を有界にして未認証の預け入れで fast loop を固定させない。
+        fastPolls += 1;
+        timer = setTimeout(() => void runPoll(), FAST_POLL_DELAY_MS);
       } else {
+        fastPolls = 0;
         timer = setTimeout(() => void runPoll(), activeChatRef.current ? 8000 : 15000);
       }
     };
@@ -161,7 +173,13 @@ export function AppLayout() {
       wake();
     };
     const onOnline = () => wakeFreshNetwork();
-    const onGatewayReady = () => wake();
+    // ゲートウェイ準備完了ではバックオフを解除しない(回線復帰の online だけ解除する)。
+    // ゲートウェイ未確定の間に通信経路が無い失敗は記録しないため、ここでの解除は不要。
+    // ただし online と同時に届くと直前の wake に 2 秒スロットルで握られるため、時刻を戻す。
+    const onGatewayReady = () => {
+      lastWakeAt = 0;
+      wake();
+    };
     document.addEventListener("visibilitychange", onVisibility);
     window.addEventListener("focus", wake);
     window.addEventListener("online", onOnline);

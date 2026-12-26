@@ -63,16 +63,18 @@ impl HybridSigningKey {
     /// `label || 0x00 || body` に署名する。
     pub fn sign(&self, label: &str, body: &[u8]) -> CoreResult<HybridSignature> {
         let input = signed_input(label, body);
-        let ed_sig = self.ed.sign(&input);
-        let pq_sig = self.pq.sign(&input, label.as_bytes())?;
+        let ed_sig = self.ed.sign(&input[..]);
+        let pq_sig = self.pq.sign(&input[..], label.as_bytes())?;
         Ok(HybridSignature { ed: ed_sig, pq: pq_sig })
     }
 }
 
 /// 署名入力の構成。ラベルとボディの境界を 0x00 で区切る。
 /// (ラベルは ASCII 識別子で 0x00 を含まないため、連結のあいまいさがない)
-pub(crate) fn signed_input(label: &str, body: &[u8]) -> Vec<u8> {
-    let mut v = Vec::with_capacity(label.len() + 1 + body.len());
+///
+/// ボディにはグループ配布のシードなど秘密値が含まれるため、破棄時にゼロ化する。
+pub(crate) fn signed_input(label: &str, body: &[u8]) -> Zeroizing<Vec<u8>> {
+    let mut v = Zeroizing::new(Vec::with_capacity(label.len() + 1 + body.len()));
     v.extend_from_slice(label.as_bytes());
     v.push(0);
     v.extend_from_slice(body);
@@ -124,10 +126,10 @@ impl HybridVerifyingKey {
     pub fn verify(&self, label: &str, body: &[u8], sig: &HybridSignature) -> CoreResult<()> {
         let input = signed_input(label, body);
         self.ed
-            .verify(&input, &sig.ed)
+            .verify(&input[..], &sig.ed)
             .map_err(|_| CoreError::InvalidSignature)?;
         self.pq
-            .verify(&input, label.as_bytes(), &sig.pq)
+            .verify(&input[..], label.as_bytes(), &sig.pq)
             .map_err(|_| CoreError::InvalidSignature)?;
         Ok(())
     }

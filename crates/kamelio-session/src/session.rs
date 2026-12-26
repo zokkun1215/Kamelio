@@ -175,10 +175,12 @@ impl Session {
 
     /// ラチェット付きメッセージとして形式が正しいか(復号はしない)。
     pub fn is_well_formed_message(bytes: &[u8]) -> bool {
-        match crate::ratchet::decode_message(bytes) {
-            Ok((h, _)) => crate::ratchet::RatchetHeader::decode(&h).is_ok(),
-            Err(_) => false,
-        }
+        crate::ratchet::message_is_well_formed(bytes)
+    }
+
+    /// 事前認証の復号作業量の見積もり(チェーンステップ数)。
+    pub fn decrypt_work(&self, bytes: &[u8]) -> Option<u32> {
+        self.ratchet.decrypt_work(bytes)
     }
 
     /// メッセージを復号する(順序外対応)。

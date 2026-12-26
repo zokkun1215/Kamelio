@@ -76,8 +76,11 @@ const MAX_HEAD: usize = 16 * 1024;
 /// 以前は 8 MiB 上限つきで全読みしており、モデル導入で上限を超えたファイルが
 /// 404 になって判定系が静かに停止していた(2026-12-14 の事故)。
 const STATIC_FILE_CHUNK: usize = 64 * 1024;
-/// 中継先への接続タイムアウト。
-const FORWARD_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// 中継先への接続タイムアウト。ブラウザ版は単一 Worker で待つため短く打ち切る。
+const FORWARD_CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
+/// 中継先との 1 フレームの送受信期限(接続タイムアウトと合わせてブラウザの
+/// 中継 XHR タイムアウト 14 秒の内側に収める)。
+const FORWARD_FRAME_DEADLINE: Duration = Duration::from_secs(8);
 
 /// HTML に付けるコンテンツセキュリティポリシー。ノードへの通信は任意の http(s) 先、
 /// スクリプトは同一オリジンと WebAssembly だけ。
@@ -630,11 +633,16 @@ pub fn parse_operator_from_node_json(body: &str) -> Option<String> {
     parse_node_info_json(body)?.operator
 }
 
+/// `/kamelio-node.json` の応答を読む最大バイト数。
+/// `operatorInfo` は各フィールドの文字数上限の合計が約 3700 文字あり、
+/// UTF-8 の日本語などでは 4 KiB を超えるため余裕を持たせる。
+const MAX_NODE_INFO_RESPONSE: usize = 64 * 1024;
+
 /// 任意の `Read + Write` ストリーム上で `/kamelio-node.json` を取得する
 /// (組み込み Tor クライアント経由の運営者確認用)。
 ///
-/// HTTP/1.0 で Connection: close を送り、応答は 4 KiB まで読む。タイムアウトは
-/// ストリーム側(呼び出し側)が持つ。未信頼入力(ノードの応答)なので panic しない。
+/// HTTP/1.0 で Connection: close を送り、応答は `MAX_NODE_INFO_RESPONSE` まで読む。
+/// タイムアウトはストリーム側(呼び出し側)が持つ。未信頼入力(ノードの応答)なので panic しない。
 pub fn fetch_node_info_over_stream<S: Read + Write>(
     mut stream: S,
     host: &str,
@@ -655,7 +663,7 @@ pub fn fetch_node_info_over_stream<S: Read + Write>(
     let mut header_end: Option<usize> = None;
     let mut expected_total: Option<usize> = None;
     let mut interrupted = 0u8;
-    while buf.len() < 4096 {
+    while buf.len() < MAX_NODE_INFO_RESPONSE {
         if let Some(total) = expected_total {
             if buf.len() >= total {
                 break;
@@ -732,7 +740,7 @@ fn fetch_node_json_body_from_sock(
     let mut chunk = [0u8; 1024];
     let mut header_end: Option<usize> = None;
     let mut expected_total: Option<usize> = None;
-    while buf.len() < 4096 {
+    while buf.len() < MAX_NODE_INFO_RESPONSE {
         if let Some(total) = expected_total {
             if buf.len() >= total {
                 break;
@@ -1053,7 +1061,7 @@ fn forward(to: &str, frame: &[u8], opts: &HttpOptions) -> Result<Vec<u8>, Forwar
     let mut s = std::net::TcpStream::connect_timeout(&sa, FORWARD_CONNECT_TIMEOUT)
         .map_err(|_| ForwardError::Unreachable)?;
     s.set_nodelay(true).ok();
-    let deadline = Instant::now() + FRAME_DEADLINE;
+    let deadline = Instant::now() + FORWARD_FRAME_DEADLINE;
     write_frame_all_tcp(&mut s, frame, deadline).map_err(|_| ForwardError::Unreachable)?;
     let hdr = read_frame_body_tcp(&mut s, 4, deadline).map_err(|_| ForwardError::Unreachable)?;
     let len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
@@ -1769,6 +1777,29 @@ mod tests {
         let info = fetch_node_info_over_stream(stream, "168.138.222.165:9393").expect("node info");
         assert_eq!(info.operator, Some(acct));
         assert_eq!(info.advertise.as_deref(), Some("168.138.222.165:9393"));
+
+        // 長い日本語の運営者情報(4 KiB 超)も欠けずに読める。
+        let long_policy = "あ".repeat(2000);
+        let long_body = format!(
+            "{{\"kamelio\":1,\"operatorInfo\":{{\"extraPolicy\":\"{long_policy}\"}}}}"
+        );
+        assert!(long_body.len() > 4096);
+        let long_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            long_body.len(),
+            long_body
+        );
+        let stream = MemStream {
+            input: std::io::Cursor::new(long_resp.into_bytes()),
+            output: Vec::new(),
+        };
+        let info = fetch_node_info_over_stream(stream, "168.138.222.165:9393").expect("long node info");
+        assert_eq!(
+            info.operator_info
+                .map(|i| i.extra_policy)
+                .map(|n| n.chars().count()),
+            Some(2000)
+        );
 
         let not_found = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
         let stream = MemStream {

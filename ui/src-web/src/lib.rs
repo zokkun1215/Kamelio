@@ -43,6 +43,7 @@ fn handler() -> tauri::Handler {
             engine::get_nodes,
             engine::notify_network_restored,
             engine::get_connection_diagnostics,
+            engine::retry_node_connections,
             engine::get_operator_node,
             engine::set_operator_node,
             engine::get_operator_nodes,

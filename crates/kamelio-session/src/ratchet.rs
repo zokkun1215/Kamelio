@@ -102,6 +102,192 @@ pub fn decode_message(bytes: &[u8]) -> SessionResult<(Vec<u8>, Vec<u8>)> {
     Ok((h.to_vec(), c.to_vec()))
 }
 
+/// CBOR のヘッダー(1 アイテム分)だけを読む。最短形式以外・不定長・予約値は拒否する。
+fn peek_cbor_head(bytes: &[u8], pos: &mut usize) -> Option<(u8, u64)> {
+    let first = *bytes.get(*pos)?;
+    *pos += 1;
+    let major = first >> 5;
+    let ai = first & 0x1f;
+    let val = match ai {
+        0..=23 => u64::from(ai),
+        24 => {
+            let b = *bytes.get(*pos)?;
+            if b < 24 {
+                return None;
+            }
+            *pos += 1;
+            u64::from(b)
+        }
+        25 => {
+            let end = (*pos).checked_add(2)?;
+            let s = bytes.get(*pos..end)?;
+            *pos = end;
+            let v = u64::from(u16::from_be_bytes([s[0], s[1]]));
+            if v <= 0xff {
+                return None;
+            }
+            v
+        }
+        26 => {
+            let end = (*pos).checked_add(4)?;
+            let s = bytes.get(*pos..end)?;
+            *pos = end;
+            let v = u64::from(u32::from_be_bytes([s[0], s[1], s[2], s[3]]));
+            if v <= 0xffff {
+                return None;
+            }
+            v
+        }
+        27 => {
+            let end = (*pos).checked_add(8)?;
+            let s = bytes.get(*pos..end)?;
+            *pos = end;
+            let v = u64::from_be_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]);
+            if v <= 0xffff_ffff {
+                return None;
+            }
+            v
+        }
+        _ => return None,
+    };
+    Some((major, val))
+}
+
+/// 値をコピーせず読み飛ばす(ヘッダー探索用。深さと残りバイト数を検査する)。
+fn peek_skip_value(bytes: &[u8], pos: &mut usize, depth: usize) -> Option<()> {
+    if depth > 16 {
+        return None;
+    }
+    let (major, val) = peek_cbor_head(bytes, pos)?;
+    match major {
+        0 | 1 => Some(()),
+        2 | 3 => {
+            let len = usize::try_from(val).ok()?;
+            let end = (*pos).checked_add(len)?;
+            bytes.get(*pos..end)?;
+            *pos = end;
+            Some(())
+        }
+        4 => {
+            if val > bytes.len().saturating_sub(*pos) as u64 {
+                return None;
+            }
+            for _ in 0..val {
+                peek_skip_value(bytes, pos, depth + 1)?;
+            }
+            Some(())
+        }
+        5 => {
+            let items = val.checked_mul(2)?;
+            if items > bytes.len().saturating_sub(*pos) as u64 {
+                return None;
+            }
+            for _ in 0..items {
+                peek_skip_value(bytes, pos, depth + 1)?;
+            }
+            Some(())
+        }
+        7 => {
+            if matches!(val, 20..=22) {
+                Some(())
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// メッセージ全体(暗号文の複製を含む CBOR デコード)を行わず、外側マップの
+/// `v`/`h`/`c` を読み飛ばしてヘッダーだけを取り出す。未信頼入力なので範囲検査を
+/// 徹底し、形式不正は None。既知チェーン・重複・作業量見積もりの述語専用で、
+/// 実際の復号は従来どおり `decode_message` を使う。
+pub(crate) fn peek_message_header(bytes: &[u8]) -> Option<RatchetHeader> {
+    let mut pos = 0usize;
+    let (major, count) = peek_cbor_head(bytes, &mut pos)?;
+    if major != 5 || count > 16 {
+        return None;
+    }
+    let mut version = false;
+    let mut header_slice: Option<&[u8]> = None;
+    let mut cipher = false;
+    for _ in 0..count {
+        let (kmajor, klen) = peek_cbor_head(bytes, &mut pos)?;
+        if kmajor != 3 {
+            return None;
+        }
+        let klen = usize::try_from(klen).ok()?;
+        let key_end = pos.checked_add(klen)?;
+        let key = bytes.get(pos..key_end)?;
+        pos = key_end;
+        match key {
+            b"v" => {
+                if version {
+                    return None;
+                }
+                version = true;
+                let (vmajor, vv) = peek_cbor_head(bytes, &mut pos)?;
+                if vmajor != 0 || vv != 1 {
+                    return None;
+                }
+            }
+            b"h" => {
+                if header_slice.is_some() {
+                    return None;
+                }
+                let (hmajor, hlen) = peek_cbor_head(bytes, &mut pos)?;
+                if hmajor != 2 {
+                    return None;
+                }
+                let hlen = usize::try_from(hlen).ok()?;
+                if hlen > 1024 {
+                    return None;
+                }
+                let hend = pos.checked_add(hlen)?;
+                header_slice = Some(bytes.get(pos..hend)?);
+                pos = hend;
+            }
+            b"c" => {
+                if cipher {
+                    return None;
+                }
+                cipher = true;
+                let (cmajor, clen) = peek_cbor_head(bytes, &mut pos)?;
+                if cmajor != 2 {
+                    return None;
+                }
+                let clen = usize::try_from(clen).ok()?;
+                let cend = pos.checked_add(clen)?;
+                bytes.get(pos..cend)?;
+                pos = cend;
+            }
+            _ => peek_skip_value(bytes, &mut pos, 0)?,
+        }
+    }
+    if pos != bytes.len() || !version || !cipher {
+        return None;
+    }
+    let h = header_slice?;
+    let v = kamelio_cbor::decode(h).ok()?;
+    if v.get_uint("v") != Some(1) {
+        return None;
+    }
+    let dh = v.get_bytes("dh")?;
+    if dh.len() != 32 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(dh);
+    let pn = u32::try_from(v.get_uint("pn")?).ok()?;
+    let n = u32::try_from(v.get_uint("n")?).ok()?;
+    Some(RatchetHeader { dh: out, pn, n })
+}
+
+/// メッセージとして形式が正しいか(暗号文の複製をせずヘッダーだけ確かめる)。
+pub(crate) fn message_is_well_formed(bytes: &[u8]) -> bool {
+    peek_message_header(bytes).is_some()
+}
+
 /// スキップ済みメッセージ鍵の索引。(ラチェット公開鍵, メッセージ番号)。
 type SkipKey = ([u8; 32], u32);
 
@@ -202,23 +388,18 @@ impl Ratchet {
     /// (現在の受信チェーン、またはスキップ鍵を持つ過去のチェーン)か。
     /// DH 計算なしで判定できる(保留の再試行候補の絞り込み用)。
     pub fn knows_message_chain(&self, bytes: &[u8]) -> bool {
-        let Ok((h, _)) = decode_message(bytes) else {
+        let Some(header) = peek_message_header(bytes) else {
             return false;
         };
-        let Ok(header) = RatchetHeader::decode(&h) else {
-            return false;
-        };
-        self.dhr == Some(header.dh) || self.skipped.keys().any(|(d, _)| *d == header.dh)
+        self.dhr == Some(header.dh)
+            || self.skipped.keys().any(|(d, _)| *d == header.dh)
     }
 
     /// 既に処理済み(または二度と復号できない)メッセージの重複か。
     /// 既知のチェーン上で、受信位置より前かつスキップ鍵が残っていない番号なら
     /// 重複配送(取得済みメッセージの再着)である。DH 計算なしで判定する。
     pub fn is_stale_duplicate(&self, bytes: &[u8]) -> bool {
-        let Ok((h, _)) = decode_message(bytes) else {
-            return false;
-        };
-        let Ok(header) = RatchetHeader::decode(&h) else {
+        let Some(header) = peek_message_header(bytes) else {
             return false;
         };
         let has_key = self.skipped.contains_key(&(header.dh, header.n));
@@ -260,11 +441,54 @@ impl Ratchet {
         encode_message(&header_bytes, &ct)
     }
 
+    /// 事前認証の復号で発生するチェーンステップ(スキップ鍵導出)の見積もり。
+    /// 未関連付けセッションの総当たりに CPU 予算を設けるための判定で、
+    /// 形式不正や上限超過で復号前に拒否されるものは None。
+    pub fn decrypt_work(&self, bytes: &[u8]) -> Option<u32> {
+        let header = peek_message_header(bytes)?;
+        if self.skipped.contains_key(&(header.dh, header.n)) {
+            return Some(1);
+        }
+        if self.dhr != Some(header.dh) {
+            let mut work: u32 = 1;
+            if self.ckr.is_some() && header.pn >= self.nr {
+                let skipped = header.pn - self.nr;
+                if skipped > MAX_SKIP {
+                    return None;
+                }
+                work = work.saturating_add(skipped);
+            }
+            if header.n > MAX_SKIP {
+                return None;
+            }
+            Some(work.saturating_add(header.n))
+        } else if self.ckr.is_none() {
+            // 受信チェーンが無く DH も進まない入力は decrypt_inner が即座に失敗する。
+            // 実際には skipped の clone が起きるためコストは 1 より大きい。
+            Some(64)
+        } else if header.n < self.nr {
+            Some(64)
+        } else {
+            let skipped = header.n - self.nr;
+            if skipped > MAX_SKIP {
+                return None;
+            }
+            Some(1u32.saturating_add(skipped))
+        }
+    }
+
     /// メッセージを復号する。順序外配送に対応する。
     ///
     /// 状態遷移は投機的に行い、AEAD 認証に成功した場合だけ確定する。
     /// 偽造メッセージでラチェット状態を進めさせるセッション脱同期攻撃を防ぐ。
     pub fn decrypt(&mut self, bytes: &[u8]) -> SessionResult<Zeroizing<Vec<u8>>> {
+        // 処理済み・鍵も残っていない古いメッセージは、skipped(最大 2048 件)の
+        // クローンを作る前に拒否する(未信頼入力による clone/heap 割り当て増幅の防止)。
+        // 新しい DH を含むヘッダーだけは dh_ratchet_step で prev_dhrs へ積まれる前なので
+        // ここで拒否してはいけない。
+        if self.is_stale_duplicate(bytes) {
+            return Err(SessionError::DuplicateMessage);
+        }
         let mut work = self.clone_state();
         let pt = work.decrypt_inner(bytes)?;
         *self = work;
@@ -576,6 +800,34 @@ mod tests {
         let m = alice.encrypt(b"hello").unwrap();
         let pt = bob.decrypt(&m).unwrap();
         assert_eq!(&pt[..], b"hello");
+    }
+
+    #[test]
+    fn peek_message_header_matches_decode_without_copying_ciphertext() {
+        let (mut alice, _) = setup();
+        let m = alice.encrypt(b"hello").unwrap();
+        let (h, _) = decode_message(&m).unwrap();
+        let want = RatchetHeader::decode(&h).unwrap();
+        assert_eq!(peek_message_header(&m), Some(want.clone()));
+        // 大きな暗号文でも同じヘッダーを返す(ヘッダー探索は暗号文を複製しない)。
+        let big = encode_message(&h, &vec![7u8; 1024 * 1024]).unwrap();
+        assert_eq!(peek_message_header(&big), Some(want.clone()));
+        assert!(message_is_well_formed(&big));
+        assert!(peek_message_header(&[]).is_none());
+        let mut trailing = m.clone();
+        trailing.push(0);
+        assert!(peek_message_header(&trailing).is_none());
+        assert!(peek_message_header(b"\xa3\x61v\x01").is_none());
+        // 未知の追加フィールドは読み飛ばす(decode_message と同じく有効)。
+        let extra = kamelio_cbor::encode(&Value::map(vec![
+            ("v", Value::Uint(1)),
+            ("h", Value::bytes(h.clone())),
+            ("c", Value::bytes(vec![1u8, 2, 3])),
+            ("x", Value::Array(vec![Value::Uint(1), Value::text("y")])),
+        ]))
+        .unwrap();
+        assert_eq!(peek_message_header(&extra), Some(want));
+        assert!(decode_message(&extra).is_ok());
     }
 
     #[test]

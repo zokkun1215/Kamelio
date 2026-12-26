@@ -274,7 +274,7 @@ export default function App() {
   // オンボーディング中・ロック中は動かさない(作成中の pending を消さないため)。
   // 音声スペース参加中はバックグラウンド再生を続けるため自動ロックを止め、退出後に計時をやり直す。
   React.useEffect(() => {
-    if (runtime() === "mock" || !onboarded || !unlocked || spaceActive) return;
+    if (runtime() === "mock" || !onboarded || !unlocked || spaceActive || addingAccount) return;
     let alive = true;
     let lastActivity = Date.now();
     let firing = false;
@@ -324,7 +324,7 @@ export default function App() {
       events.forEach((e) => document.removeEventListener(e, onActivity));
       window.clearInterval(tick);
     };
-  }, [onboarded, unlocked, sessionEpoch, spaceActive, setUnlocked, resetSession, setLockMinsState]);
+  }, [onboarded, unlocked, sessionEpoch, spaceActive, addingAccount, setUnlocked, resetSession, setLockMinsState]);
 
   React.useEffect(() => {
     if (runtime() !== "desktop" && runtime() !== "android") return;

@@ -378,6 +378,11 @@ pub(crate) fn revoke_device_core(state: &AppState, device: String) -> Result<(),
             if !d.revoked_devices.contains(&hex) {
                 d.revoked_devices.push(hex.clone());
             }
+            // 端末リストの再公開が完了するまで dirty のままにする(公開失敗時は
+            // 自動再公開の周期を待たずに再試行する)。版も進め、並行する古い公開の
+            // 完了が dirty を消さないようにする。
+            d.device_list_version = d.device_list_version.saturating_add(1);
+            d.identity_dirty = true;
             super::social::push_notif(
                 d,
                 Notif {

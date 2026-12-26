@@ -524,6 +524,8 @@ export interface PollResult {
   read_receipts_advanced: boolean;
   /** 通知一覧の中身が変わった(通知画面は即座に読み直す)。 */
   notifications_changed: boolean;
+  /** 1 poll の復号上限で後回しにした封筒がある(続けて次の poll を呼ぶ)。 */
+  deferred_by_cap: boolean;
 }
 
 /** オンライン復帰時にノードの一時的な失敗バックオフを解除する(スマホの回線切替対策)。 */
@@ -538,7 +540,7 @@ export async function notifyNetworkRestored(): Promise<void> {
 
 export async function pollMessages(): Promise<PollResult> {
   if (inTauri()) return invoke<PollResult>("poll_messages");
-  return { received: 0, errors: 0, read_receipts_advanced: false, notifications_changed: false };
+  return { received: 0, errors: 0, read_receipts_advanced: false, notifications_changed: false, deferred_by_cap: false };
 }
 
 export interface MessageInfo {
@@ -1709,6 +1711,7 @@ export interface NodeDiagnostic {
   last_fail: number;
   fails: number;
   hung: boolean;
+  backoff_remaining_secs: number;
 }
 
 export interface ConnectionDiagnostics {
@@ -1734,6 +1737,12 @@ export async function getConnectionDiagnostics(): Promise<ConnectionDiagnostics>
     last_identity_publish: mock.now() - 3600,
     last_post_refresh: mock.now() - 7200,
   };
+}
+
+/** 「再確認」: バックオフを解除し、実際に各ノードへ問い合わせた結果の診断情報を返す。 */
+export async function retryNodeConnections(): Promise<ConnectionDiagnostics> {
+  if (inTauri()) return invoke<ConnectionDiagnostics>("retry_node_connections", {}, "high");
+  return getConnectionDiagnostics();
 }
 
 export interface Badges {

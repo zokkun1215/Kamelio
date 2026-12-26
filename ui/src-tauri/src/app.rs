@@ -104,6 +104,13 @@ struct AppState {
     pending_deep_link: Mutex<Option<String>>,
     /// エクスポート待ちの Vault バックアップ(ブラウザ版のバイナリ側路用。取り出したら消える)。
     vault_backup_cache: Mutex<Option<Vec<u8>>>,
+    /// 保留バッファ満杯(PendingFull)で前回 ack を見送った封筒 ID(→ (記録時刻, 試行回数))。
+    /// 同じ内容の封筒は複数ノードに重複して置かれるため、poll 側で ID ごとに 1 回だけ処理し、
+    /// 猶予も ID 単位で数える。上限回数で再復号せず ack する。ロック・切り替えで破棄する。
+    deferred_envelopes: Mutex<std::collections::HashMap<[u8; 32], (u64, u8)>>,
+    /// 1 poll の復号上限で後回しにした封筒 ID の優先キュー(→ (記録時刻, 優先順))。
+    /// 古い順に次の poll から先に処理する(新しい預け入れに割り込まれ続けない)。
+    budget_deferred: Mutex<std::collections::HashMap<[u8; 32], (u64, u64)>>,
 }
 
 /// 検証用の分離モード(デスクトップ: 環境変数 `KAMELIO_DATA_DIR`、ブラウザ版: 配信元
@@ -149,6 +156,8 @@ impl AppState {
             unlocked_at: std::sync::atomic::AtomicU64::new(0),
             pending_deep_link: Mutex::new(None),
             vault_backup_cache: Mutex::new(None),
+            deferred_envelopes: Mutex::new(std::collections::HashMap::new()),
+            budget_deferred: Mutex::new(std::collections::HashMap::new()),
         }
     }
 }
@@ -237,6 +246,12 @@ fn clear_session_caches(state: &AppState) {
     }
     if let Ok(mut backup) = state.vault_backup_cache.lock() {
         *backup = None;
+    }
+    if let Ok(mut deferred) = state.deferred_envelopes.lock() {
+        deferred.clear();
+    }
+    if let Ok(mut budget) = state.budget_deferred.lock() {
+        budget.clear();
     }
     if let Ok(mut op) = state.operator_cache.lock() {
         op.clear();
@@ -503,20 +518,11 @@ pub(crate) fn persist_vault_locked(state: &AppState) -> Result<(), String> {
     // スナップショットの取得だけを client ロック下で行い、シール(cached VaultKey +
     // HKDF/AEAD、未キャッシュ時のみ Argon2id)と書き出しの間は client ロックを手放す。
     // 書き出し順は persist_lock が保証する。
-    let (snapshot, password, cached_key) = {
-        let c = state.client.lock().map_err(|_| "lock poisoned")?;
-        let e = state.entropy.lock().map_err(|_| "lock poisoned")?;
-        let p = state.password.lock().map_err(|_| "lock poisoned")?;
-        let k = state.vault_key.lock().map_err(|_| "lock poisoned")?;
-        match (c.as_ref(), e.as_ref(), p.as_ref()) {
-            (Some(client), Some(entropy), Some(password)) => (
-                client.export_state(entropy).map_err(|_| "export failed")?,
-                password.clone(),
-                k.clone(),
-            ),
-            _ => return Err("locked".into()),
-        }
-    };
+    // app_data の実サイズを先に確定し、スナップショット上限を Vault の残り容量へ
+    // 合わせる(app_data が小さければ旧版の 8 MiB 超スナップショットも保存できる)。
+    if state.client.lock().map_err(|_| "lock poisoned")?.is_none() {
+        return Err("locked".into());
+    }
     let app_bytes = state
         .app_data
         .lock()
@@ -526,6 +532,25 @@ pub(crate) fn persist_vault_locked(state: &AppState) -> Result<(), String> {
             engine::enforce_cbor_budget(&mut d)
         })
         .unwrap_or_default();
+    let snapshot_limit = kamelio_core::vault::MAX_PAYLOAD_LEN
+        .saturating_sub(app_bytes.len())
+        .saturating_sub(4096);
+    let (snapshot, password, cached_key) = {
+        let c = state.client.lock().map_err(|_| "lock poisoned")?;
+        let e = state.entropy.lock().map_err(|_| "lock poisoned")?;
+        let p = state.password.lock().map_err(|_| "lock poisoned")?;
+        let k = state.vault_key.lock().map_err(|_| "lock poisoned")?;
+        match (c.as_ref(), e.as_ref(), p.as_ref()) {
+            (Some(client), Some(entropy), Some(password)) => (
+                client
+                    .export_state_with_limit(entropy, snapshot_limit)
+                    .map_err(|_| "export failed")?,
+                password.clone(),
+                k.clone(),
+            ),
+            _ => return Err("locked".into()),
+        }
+    };
     let envelope = engine::wrap_envelope(&snapshot, &app_bytes);
     let key = match cached_key {
         Some(k) => k,
@@ -553,8 +578,14 @@ fn seal_and_write(
     app_data: &engine::AppData,
     path: &std::path::Path,
 ) -> Result<VaultKey, String> {
-    let snapshot = client.export_state(entropy).map_err(|_| "export failed")?;
-    let envelope = engine::wrap_envelope(&snapshot, &engine::app_data_to_cbor(app_data));
+    let app_bytes = engine::app_data_to_cbor(app_data);
+    let snapshot_limit = kamelio_core::vault::MAX_PAYLOAD_LEN
+        .saturating_sub(app_bytes.len())
+        .saturating_sub(4096);
+    let snapshot = client
+        .export_state_with_limit(entropy, snapshot_limit)
+        .map_err(|_| "export failed")?;
+    let envelope = engine::wrap_envelope(&snapshot, &app_bytes);
     let key = derive_vault_key(password.as_bytes())?;
     let data = Vault::seal_with_key(&key, &envelope).map_err(|_| "seal failed".to_string())?;
     platform::write_durable(path, &data)?;

@@ -340,7 +340,10 @@ function Lightbox({ url, alt, onClose }: { url: string; alt?: string; onClose: (
       role="dialog"
       aria-modal="true"
       aria-label="画像"
-      onClick={onClose}
+      onClick={(e) => {
+        e.stopPropagation();
+        onClose();
+      }}
       style={{
         position: "fixed",
         inset: 0,
@@ -357,7 +360,10 @@ function Lightbox({ url, alt, onClose }: { url: string; alt?: string; onClose: (
       <button
         type="button"
         aria-label="閉じる"
-        onClick={onClose}
+        onClick={(e) => {
+          e.stopPropagation();
+          onClose();
+        }}
         style={{ position: "absolute", top: 12, left: 12, background: "rgba(0,0,0,0.6)", border: "none", borderRadius: "var(--radius-pill)", padding: 8, color: "#fff", cursor: "pointer", display: "flex" }}
       >
         <Icon name="close" size={20} />

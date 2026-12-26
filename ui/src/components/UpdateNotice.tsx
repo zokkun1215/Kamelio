@@ -23,6 +23,10 @@ export function UpdateNotice() {
   const [detailsOpen, setDetailsOpen] = React.useState(false);
   const rt = runtime();
   React.useEffect(() => setDetailsOpen(false), [state.version]);
+  // インストール失敗はバナー下段と詳細ダイアログの両方で知らせる。
+  React.useEffect(() => {
+    if (state.error === "install failed") setDetailsOpen(true);
+  }, [state.error]);
   React.useEffect(() => {
     if (!detailsOpen) return;
     const onKey = (e: KeyboardEvent) => {
@@ -75,7 +79,9 @@ export function UpdateNotice() {
               : installing
                 ? "インストーラーを起動しています…"
                 : ready
-                  ? "再起動すると更新が適用されます"
+                  ? state.error === "install failed"
+                    ? "インストールに失敗しました。詳細を確認してください"
+                    : "再起動すると更新が適用されます"
                   : autoInstallable
                     ? state.error === "tor blocked"
                       ? "Tor 接続中のため自動ダウンロードを停止しています"
@@ -89,7 +95,7 @@ export function UpdateNotice() {
           詳細
         </Button>
         {ready && (
-          <Button size="sm" style={{ flexShrink: 0 }} onClick={() => void installDownloadedUpdate().catch(() => {})}>
+          <Button size="sm" style={{ flexShrink: 0 }} onClick={() => void installDownloadedUpdate().catch(logFailure("install update"))}>
             再起動して適用
           </Button>
         )}
@@ -182,7 +188,7 @@ export function UpdateNotice() {
                     }}>
                     後で
                   </Button>
-                  <Button disabled={!ready || installing} onClick={() => void installDownloadedUpdate().catch(() => {})}>
+                  <Button disabled={!ready || installing} onClick={() => void installDownloadedUpdate().catch(logFailure("install update"))}>
                     {installing ? "起動中…" : "再起動して適用"}
                   </Button>
                 </div>

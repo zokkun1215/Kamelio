@@ -44,8 +44,11 @@ pub(crate) enum Event {
 
 /// 記録するノードの上限。
 pub(crate) const MAX_HEALTH: usize = 64;
-/// 間隔の上限(落ちたノードも 1 時間に 1 回は確かめ直す)。
-const BACKOFF_MAX_SECS: u64 = 3600;
+/// 間隔の上限(落ちたノードも 5 分に 1 回は確かめ直す。長いバックオフが残ると
+/// 回復後も「繋がらない」状態が続くため)。
+const BACKOFF_MAX_SECS: u64 = 300;
+/// 応答なし(hung)だけのノードの待機上限(60 秒)。
+const HUNG_ONLY_BACKOFF_MAX_SECS: u64 = 60;
 /// これより前に何もつながっていなければ、失敗はネットワーク自体の不通とみなして数えない
 /// (オフラインの間に全ノードの間隔が伸び、復帰後もつながらなくなるのを防ぐ)。
 const NETWORK_UP_WINDOW: u64 = 120;
@@ -73,11 +76,25 @@ pub(crate) fn health<'a>(d: &'a AppData, addr: &str) -> Option<&'a NodeHealth> {
 /// 接続後に応答が無かった(hung)ノードは 1 回でも間隔を空ける。待ち時間が長く、
 /// 毎回試すとブラウザ版の単一 Worker がその間止まるため。
 pub(crate) fn backed_off(d: &AppData, addr: &str, now: u64) -> bool {
-    health(d, addr).is_some_and(|h| {
-        // 応答なし(hung)は 1 回でも間隔を空ける。回線全体の不通と区別できない
-        // 場合も含めて、連続タイムアウトを繰り返さない。
-        let misses = h.fails >= 2 || h.hung;
-        misses && now < h.last_fail.saturating_add(backoff_secs(h.fails.max(2)))
+    backoff_remaining(d, addr, now) > 0
+}
+
+/// バックオフの残り秒数(0 = 間隔待ちではない)。
+pub(crate) fn backoff_remaining(d: &AppData, addr: &str, now: u64) -> u64 {
+    health(d, addr).map_or(0, |h| {
+        // 応答なし(hung)は 1 回でも間隔を空ける。ただし hung だけ(fails < 2)の
+        // 待機は短く抑え、恒久的な間隔待ちにしない。
+        if h.fails >= 2 {
+            h.last_fail
+                .saturating_add(backoff_secs(h.fails))
+                .saturating_sub(now)
+        } else if h.hung {
+            h.last_fail
+                .saturating_add(HUNG_ONLY_BACKOFF_MAX_SECS)
+                .saturating_sub(now)
+        } else {
+            0
+        }
     })
 }
 
@@ -176,11 +193,26 @@ pub(crate) fn update(d: &mut AppData, addr: &str, ev: Event, now: u64, network_u
         Event::Answered => ok(h),
         Event::ConnectFailed => fail(h),
         Event::NoAnswer => {
-            // 接続後に応答が無い(ブラウザ版では接続自体が遅延評価なので、回線断との
-            // 区別がつかない)。少なくとも hung としてバックオフ期限は更新する。
-            h.last_fail = now;
-            fail(h);
-            h.hung = true;
+            if network_up {
+                fail(h);
+                h.hung = true;
+            } else {
+                // 回線全体の不通なのか、対象ノード(群)が死んでいるのか区別できない
+                // ため失敗回数は増やさない。ただし応答なしを放置すると死んだノードに
+                // 毎回フルタイムアウトを払う(Web は単一 Worker の同期 XHR で固まる)
+                // ので、既に間隔待ちの途中なら期限を動かさず、待機が明けて試した
+                // 分にだけ次の待機(既定 60 秒)を設定する。
+                let waiting = if h.fails >= 2 {
+                    now < h.last_fail.saturating_add(backoff_secs(h.fails))
+                } else {
+                    h.hung
+                        && now < h.last_fail.saturating_add(HUNG_ONLY_BACKOFF_MAX_SECS)
+                };
+                if !waiting {
+                    h.last_fail = now;
+                    h.hung = true;
+                }
+            }
         }
     }
 }
@@ -197,12 +229,47 @@ pub(crate) fn record(state: &AppState, addr: &str, ev: Event) {
     }
     let now = now();
     let reached = matches!(ev, Event::Connected(_) | Event::Answered);
+    // 通信経路自体が構成されていない(ブラウザ版でゲートウェイ未確定など)間の失敗は
+    // ノードの障害ではないので記録しない。ゲートウェイ準備完了後に解除処理を呼ばなくても
+    // 余計なバックオフが残らない。
+    if !reached && !crate::platform::node_route_available(addr) {
+        return;
+    }
     if reached {
         LAST_ANY_OK.store(now, Ordering::Relaxed);
     }
     let network_up = reached || now.saturating_sub(LAST_ANY_OK.load(Ordering::Relaxed)) <= NETWORK_UP_WINDOW;
     if let Ok(mut d) = state.app_data.lock() {
         update(&mut d, addr, ev, now, network_up);
+    }
+}
+
+/// 手動の再確認プローブの結果を記録する。対象ノードの以前の失敗・バックオフは解除し、
+/// 結果を新しい 1 回分として数え直す。ネットワーク全体の応答状況(LAST_ANY_OK)に
+/// 関係なく、明示的に試した失敗を無視しない(失敗時は 60 秒の間隔待ちを残す)。
+pub(crate) fn record_probe(state: &AppState, addr: &str, ev: Event) {
+    if crate::platform::invocation_hidden() {
+        return;
+    }
+    if !matches!(ev, Event::Answered | Event::Connected(_))
+        && !crate::platform::node_route_available(addr)
+    {
+        return;
+    }
+    let now = now();
+    let Ok(mut d) = state.app_data.lock() else {
+        return;
+    };
+    forgive(&mut d, addr);
+    let reps = match ev {
+        Event::NoAnswer | Event::ConnectFailed => 2,
+        _ => 1,
+    };
+    if matches!(ev, Event::Answered | Event::Connected(_)) {
+        LAST_ANY_OK.store(now, Ordering::Relaxed);
+    }
+    for _ in 0..reps {
+        update(&mut d, addr, ev, now, true);
     }
 }
 
@@ -227,6 +294,9 @@ pub(crate) fn note_network_restored(d: &mut AppData, now: u64) -> bool {
 pub(crate) fn forgive(d: &mut AppData, addr: &str) {
     if let Some(h) = d.node_health.iter_mut().find(|h| h.addr == addr) {
         h.fails = 0;
+        h.fail_since = 0;
+        h.hung = false;
+        h.last_fail = 0;
     }
 }
 
@@ -644,16 +714,31 @@ mod tests {
     }
 
     #[test]
-    fn hung_node_backs_off_even_when_network_down() {
+    fn no_answer_while_offline_bounds_retries_without_extending_existing_backoff() {
         let mut d = data();
         let b = "3.3.3.3:1";
+        // 一度も応答が無い(Web のように接続確認の通信自体が無い)状態でも、応答なしを
+        // 60 秒の間隔待ちにして死んだノードへ毎回フルタイムアウトを払わない。
         update(&mut d, b, Event::NoAnswer, 1000, false);
         assert_eq!(health(&d, b).map(|h| h.hung), Some(true));
-        assert!(backed_off(&d, b, 1001), "回線断扱いでも応答なしは間隔を空ける");
+        assert_eq!(health(&d, b).map(|h| h.fails), Some(0), "オフライン中は失敗回数を増やさない");
+        assert!(backed_off(&d, b, 1001));
         assert!(!backed_off(&d, b, 1060));
-        // 次に試してまた応答が無ければ、期限を更新してまた間隔を空ける。
-        update(&mut d, b, Event::NoAnswer, 1060, false);
+        // オンライン中の応答なしは失敗回数を数え、短い間隔(60 秒)で空ける。
+        update(&mut d, b, Event::NoAnswer, 1060, true);
+        assert_eq!(health(&d, b).map(|h| h.hung), Some(true));
+        assert_eq!(health(&d, b).map(|h| h.fails), Some(1));
         assert!(backed_off(&d, b, 1061));
+        assert!(!backed_off(&d, b, 1120));
+        // 待機中に届いたオフライン中の再失敗は期限を延ばさない。
+        update(&mut d, b, Event::NoAnswer, 1080, false);
+        assert!(!backed_off(&d, b, 1120));
+        assert_eq!(health(&d, b).map(|h| h.last_fail), Some(1060));
+        // 待機が明けてから試した応答なしには次の 60 秒を設定する。
+        update(&mut d, b, Event::NoAnswer, 1120, false);
+        assert_eq!(health(&d, b).map(|h| h.last_fail), Some(1120));
+        assert!(backed_off(&d, b, 1121));
+        assert!(!backed_off(&d, b, 1180));
     }
 
     #[test]

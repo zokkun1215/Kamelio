@@ -5736,3 +5736,365 @@ fn e2e_oversized_dm_body_is_dropped() {
         messages(&b).iter().map(|m| m.body.len()).collect::<Vec<_>>()
     );
 }
+
+#[test]
+fn e2e_pending_full_envelopes_are_not_acked_and_stay_on_node() {
+    // 保留バッファ(256 件)が満杯で PendingFull(一時的エラー)が返ったエンベロープは、
+    // 永続化後の ack 対象から外れてノードに残り、後から再取得できること。
+    let node = start_node();
+    let b = device("pf-bob", &node);
+    let b_hex = create_account(&b, &node, "Bob");
+    let _ = b_hex;
+    poll_messages_core(&b.state).unwrap();
+
+    // 送信者 1 人から、初期メッセージ 1 件 + 通常ラチェットメッセージ 320 件を作る。
+    // 初期メッセージを送ってから通常分だけを B に届けると、B には 1 つのセッションが
+    // できるだけで 320 件の通常分は別セッション(存在しない)扱いで保留に入る。
+    let na = kamelio_core::account::Account::create(now()).unwrap();
+    let mut sender = Client::new(na.account, 5, 5);
+    let bob_peer = with_client(&b.state, |c| {
+        let bundle = c.issue_bundle(1, now(), now() + 86400).map_err(|e| format!("{e:?}"))?;
+        Ok(PeerDevice {
+            account: c.account().account_id(),
+            device_id: c.account().device().device_id(),
+            ikx_public: c.account().device().ikx_secret().public_key(),
+            bundle,
+        })
+    })
+    .unwrap();
+    // 最初の 1 通で送信者側のセッションを確立し、残りを通常ラチェットメッセージにする。
+    let init_blob = sender.send_text(&bob_peer, "init", now()).unwrap();
+    // MAX_SKIP(512) より先の通常ラチェットメッセージを 320 件用意する。
+    let total = 512usize + 350;
+    let mut all = Vec::new();
+    for i in 0..total {
+        all.push(sender.send_text(&bob_peer, &format!("m{i}"), now()).unwrap());
+    }
+    // 初期メッセージは先に B へ届けてセッションを確立させる。
+    {
+        let (mbox, _) = with_client(&b.state, |c| {
+            let master = *c.account().device().mailbox_master();
+            let mbox = kamelio_net::protocol::mailbox_id_for(&master, node.as_bytes()).to_vec();
+            Ok((mbox, master))
+        })
+        .unwrap();
+        let mut c0 = NodeClient::connect(&node).unwrap();
+        c0.deposit(&mbox, &init_blob, now() + 3600).unwrap();
+        poll_messages_core(&b.state).unwrap();
+    }
+    // そのうえで MAX_SKIP より先の通常ラチェットメッセージだけを 320 件届けると、
+    // B の既知チェーンに属するのに ChainTooFarAhead で 320 件とも保留される。
+    let skip = total - 320;
+    let blobs = all.split_off(skip);
+
+    // B のメールボックス(アドレスの mbox)へ預け入れる。
+    let (mbox, master) = with_client(&b.state, |c| {
+        let master = *c.account().device().mailbox_master();
+        let mbox = kamelio_net::protocol::mailbox_id_for(&master, node.as_bytes()).to_vec();
+        Ok((mbox, master))
+    })
+    .unwrap();
+    let mut conn = NodeClient::connect(&node).unwrap();
+    for blob in &blobs {
+        conn.deposit(&mbox, blob, now() + 3600).unwrap();
+    }
+
+    // 1 回の poll は最大 64 封筒なので、256 件が既知チェーンの保留に入るまで
+    // 4 回 poll する(各 64 件は永続化後に ack される)。
+    for _ in 0..4 {
+        let r = poll_messages_core(&b.state).unwrap();
+        assert_eq!(r.errors, 0, "expected 0 user-facing errors, got {}", r.errors);
+    }
+    assert_eq!(with_client(&b.state, |c| Ok(c.pending_count())).unwrap(), 256);
+    // 5 回目は残り 64 件が PendingFull(ack されずノードに残る)。利用者に
+    // 見せる受信エラー(errors)には数えない。
+    let r = poll_messages_core(&b.state).unwrap();
+    assert_eq!(r.errors, 0, "expected 0 user-facing errors, got {}", r.errors);
+
+    // ノードに 64 件が残っていること(読み取りケイパビリティで fetch)。
+    let fetch_remaining = || {
+        let cap =
+            mailbox::derive_capability(&master, node.as_bytes(), &mbox, MailboxOp::Read).unwrap();
+        let mut conn2 = NodeClient::connect(&node).unwrap();
+        let (ch, exp) = conn2.challenge().unwrap();
+        let proof = mailbox::prove(&cap, &mbox, &mailbox::ProofRequest::Read, &ch, exp);
+        conn2.fetch(&mbox, &proof, &ch, exp).unwrap()
+    };
+    assert_eq!(
+        fetch_remaining().len(),
+        64,
+        "deferred envelopes must remain on the node"
+    );
+    // 2 回目の poll は上限まで再試行し、それでも PendingFull(保留バッファがまだ満杯)。
+    poll_messages_core(&b.state).unwrap();
+    assert_eq!(
+        fetch_remaining().len(),
+        64,
+        "still-full pending may retry for a bounded poll"
+    );
+    // 上限回数に達しても最低猶予時間(実時間)内は ack せず未 ack のまま待つ。
+    poll_messages_core(&b.state).unwrap();
+    assert_eq!(
+        fetch_remaining().len(),
+        64,
+        "minimum wall-clock grace must delay the forced ack"
+    );
+    // 猶予時間を過ぎたことにして次を poll すると、再復号せず ack してノードから消す。
+    if let Ok(mut memo) = b.state.deferred_envelopes.lock() {
+        for (first, _) in memo.values_mut() {
+            *first = first.saturating_sub(DEFERRED_ENVELOPE_MIN_GRACE_SECS + 1);
+        }
+    }
+    poll_messages_core(&b.state).unwrap();
+    assert_eq!(
+        fetch_remaining().len(),
+        0,
+        "deferred envelopes must be drained after the bounded retry"
+    );
+}
+
+#[test]
+fn e2e_bundle_dirty_retry_advances_epoch_and_publishes() {
+    let node = start_node();
+    let a = device("bundle-epoch", &node);
+    create_account(&a, &node, "Alice");
+    poll_messages_core(&a.state).unwrap();
+
+    let (aid, dev_id) = with_client(&a.state, |c| {
+        Ok((c.account().account_id(), c.account().device().device_id()))
+    })
+    .unwrap();
+    let mut key = Vec::new();
+    key.extend_from_slice(&aid);
+    key.extend_from_slice(&dev_id);
+
+    // dirty 再試行(在庫補充なし)を 2 回連続で実行しても版が進み公開される。
+    for _ in 0..2 {
+        with_app_data(&a.state, |d| {
+            d.bundle_epoch = d.bundle_epoch.max(1);
+            d.bundle_dirty = true;
+            d.last_identity_publish = now();
+        })
+        .unwrap();
+        refresh_bundle_if_consumed(&a.state).unwrap();
+    }
+
+    let mut conn = NodeClient::connect(&node).unwrap();
+    let (ver, bytes) = conn
+        .get_object(kamelio_net::protocol::objkind::BUNDLE, &key)
+        .unwrap()
+        .expect("bundle must be published on node");
+    let published = kamelio_core::prekey::PrekeyBundle::decode(&bytes).unwrap();
+    assert_eq!(ver, published.epoch);
+    assert!(published.epoch >= 3, "epoch must advance on dirty retries: {}", published.epoch);
+    assert!(!a.state.app_data.lock().unwrap().bundle_dirty);
+}
+
+#[test]
+fn envelope_work_dedupes_duplicate_ids_across_nodes_and_keeps_priority() {
+    let id = |b: u8| {
+        let mut x = [0u8; 32];
+        x[0] = b;
+        x
+    };
+    let fetched = vec![vec![id(1), id(2)], vec![id(1), id(3)]];
+    let mut priority = std::collections::HashMap::new();
+    priority.insert(id(3), 1u64);
+    priority.insert(id(2), 2u64);
+    let work = plan_envelope_work(&fetched, &priority);
+    assert_eq!(work.len(), 3, "duplicate id across nodes must be processed once");
+    assert_eq!(work[0], (1, 1, id(3)), "prioritized id first");
+    assert_eq!(work[1].2, id(2), "next prioritized id");
+    assert_eq!(work[2].2, id(1));
+    assert_eq!(work.iter().filter(|(_, _, x)| *x == id(1)).count(), 1);
+}
+
+#[test]
+fn clear_delivered_dissolve_tracks_new_undelivered_devices() {
+    let a = device("dissolve-clear", "127.0.0.1:1");
+    let na = kamelio_core::account::Account::create(now()).unwrap();
+    let entropy = na.recovery_phrase.to_entropy().unwrap();
+    let client = Client::new(na.account, 5, 5);
+    crate::install_new_account(
+        &a.state,
+        client,
+        entropy,
+        Zeroizing::new(PASSWORD.into()),
+        AppData::new(),
+    )
+    .unwrap();
+    let ghex = "ab".repeat(32);
+    let acc = "cd".repeat(32);
+    let d1 = format!("{acc}:{}", "01".repeat(16));
+    let d2 = format!("{acc}:{}", "02".repeat(16));
+    with_app_data(&a.state, |d| {
+        d.pending_group_dissolves.push(PendingGroupDissolve {
+            group_hex: ghex.clone(),
+            payload: Vec::new(),
+            accounts: Vec::new(),
+            devices: vec![d1.clone()],
+            started: now(),
+            last_attempt: now(),
+        });
+    })
+    .unwrap();
+    let mut resolved = std::collections::HashMap::new();
+    resolved.insert(acc.clone(), vec![d1.clone(), d2.clone()]);
+    // d1 だけ届き、新しく増えた d2 が未達の場合は d2 を未達端末として残す。
+    let delivered1: std::collections::HashSet<String> = [d1.clone()].into_iter().collect();
+    groups::clear_delivered_dissolve(
+        &a.state,
+        gen_of(&a.state),
+        &ghex,
+        &delivered1,
+        &resolved,
+    )
+    .unwrap();
+    {
+        let d = a.state.app_data.lock().unwrap();
+        assert_eq!(d.pending_group_dissolves.len(), 1, "new undelivered device must keep the entry");
+        assert_eq!(d.pending_group_dissolves[0].devices, vec![d2.clone()]);
+    }
+    // 一部端末の発見しか返らなくても、既存の未達端末(d2)を消さない。
+    let partial_resolved = {
+        let mut m = std::collections::HashMap::new();
+        m.insert(acc.clone(), vec![d1.clone()]);
+        m
+    };
+    groups::clear_delivered_dissolve(
+        &a.state,
+        gen_of(&a.state),
+        &ghex,
+        &delivered1,
+        &partial_resolved,
+    )
+    .unwrap();
+    {
+        let d = a.state.app_data.lock().unwrap();
+        assert_eq!(d.pending_group_dissolves.len(), 1);
+        assert_eq!(
+            d.pending_group_dissolves[0].devices,
+            vec![d2.clone()],
+            "partial discovery must not drop a pending undelivered device"
+        );
+    }
+    // 再送では見つかった全端末へ配るので、d1・d2 の両方へ届いたら項目は消える。
+    let delivered2: std::collections::HashSet<String> =
+        [d1.clone(), d2.clone()].into_iter().collect();
+    groups::clear_delivered_dissolve(
+        &a.state,
+        gen_of(&a.state),
+        &ghex,
+        &delivered2,
+        &resolved,
+    )
+    .unwrap();
+    assert!(a.state.app_data.lock().unwrap().pending_group_dissolves.is_empty());
+}
+
+#[test]
+fn e2e_creator_leave_dissolves_group_for_all_members_and_recovers_undelivered() {
+    let node = start_node();
+    let a = device("dissolve-a", &node);
+    let b = device("dissolve-b", &node);
+    let c = device("dissolve-c", &node);
+    let a_hex = create_account(&a, &node, "A");
+    let b_hex = create_account(&b, &node, "B");
+    let c_hex = create_account(&c, &node, "C");
+    let _ = a_hex;
+
+    let gid = with_client(&a.state, |cl| Ok(cl.create_group())).unwrap();
+    let ghex = hex_encode(&gid);
+    for member_hex in [&b_hex, &c_hex] {
+    invite_to_group_core(&a.state, ghex.clone(), member_hex.clone()).unwrap();
+    }
+    for m in [&b, &c] {
+    poll_messages_core(&m.state).unwrap();
+    groups::accept_group_invite_core(&m.state, &ghex).unwrap();
+    poll_messages_core(&m.state).unwrap();
+    }
+    poll_messages_core(&a.state).unwrap();
+    poll_messages_core(&b.state).unwrap();
+    poll_messages_core(&c.state).unwrap();
+    assert!(with_client(&b.state, |cl| Ok(cl.group_ids().contains(&gid))).unwrap());
+    assert!(with_client(&c.state, |cl| Ok(cl.group_ids().contains(&gid))).unwrap());
+
+    groups::leave_group_core(&a.state, &ghex).unwrap();
+    assert!(!with_client(&a.state, |cl| Ok(cl.group_ids().contains(&gid))).unwrap());
+    assert!(a.state.app_data.lock().unwrap().pending_group_dissolves.is_empty());
+
+    for m in [&b, &c] {
+    poll_messages_core(&m.state).unwrap();
+        assert!(!with_client(&m.state, |cl| Ok(cl.group_ids().contains(&gid))).unwrap());
+        assert!(m
+            .state
+            .app_data
+            .lock()
+            .unwrap()
+            .notifications
+            .iter()
+            .any(|n| n.kind == "group_removed" && n.text == ghex));
+    }
+
+    // 未達キューに残った解散通知が再送で届き、キューから外れること。
+    let a2 = device("dissolve-a2", &node);
+    let b2 = device("dissolve-b2", &node);
+    create_account(&a2, &node, "A2");
+    let b2_hex = create_account(&b2, &node, "B2");
+    let gid2 = with_client(&a2.state, |cl| Ok(cl.create_group())).unwrap();
+    let ghex2 = hex_encode(&gid2);
+    invite_to_group_core(&a2.state, ghex2.clone(), b2_hex.clone()).unwrap();
+    poll_messages_core(&b2.state).unwrap();
+    groups::accept_group_invite_core(&b2.state, &ghex2).unwrap();
+    poll_messages_core(&b2.state).unwrap();
+    poll_messages_core(&a2.state).unwrap();
+    assert!(with_client(&b2.state, |cl| Ok(cl.group_ids().contains(&gid2))).unwrap());
+
+    // payload は正常に作成できるが、未達キューに偽装して last_attempt = 0 で再送させる。
+    let payload = with_client(&a2.state, |cl| {
+        cl.prepare_group_dissolve(&gid2).map_err(|e| format!("{e:?}"))
+    })
+    .unwrap();
+    groups::leave_group_core(&a2.state, &ghex2).unwrap();
+    with_app_data(&a2.state, |d| {
+        d.pending_group_dissolves.push(PendingGroupDissolve {
+            group_hex: ghex2.clone(),
+            payload,
+            accounts: vec![b2_hex.clone()],
+            devices: Vec::new(),
+            started: now(),
+            last_attempt: 0,
+        });
+    })
+    .unwrap();
+    {
+    let _persist = a2.state.persist_lock.lock().unwrap();
+        crate::persist_vault_locked(&a2.state).unwrap();
+    }
+    {
+    let d = a2.state.app_data.lock().unwrap();
+    let back = app_data_from_cbor(&app_data_to_cbor(&d));
+        assert_eq!(back.pending_group_dissolves.len(), 1);
+        assert_eq!(back.pending_group_dissolves[0].accounts.len(), 1);
+    }
+    poll_messages_core(&a2.state).unwrap();
+    assert!(a2.state.app_data.lock().unwrap().pending_group_dissolves.is_empty());
+    poll_messages_core(&b2.state).unwrap();
+    assert!(!with_client(&b2.state, |cl| Ok(cl.group_ids().contains(&gid2))).unwrap());
+}
+
+#[test]
+fn enforce_cbor_budget_trims_non_history_fields_under_limit() {
+    let mut d = AppData::new();
+    // 履歴系は空のまま、モデレーションの購読リスト target や通知などの非履歴項目を膨らませる。
+    d.mod_list_states.push(StoredModListState {
+        account_hex: "11".repeat(32),
+        seq: 1,
+        targets: (0..120_000usize)
+            .map(|i| ("account".to_string(), format!("{i:064x}")))
+            .collect(),
+    });
+    assert!(app_data_to_cbor(&d).len() > 8 * 1024 * 1024);
+    let encoded = enforce_cbor_budget(&mut d);
+    assert!(encoded.len() <= 8 * 1024 * 1024, "len = {}", encoded.len());
+}

@@ -54,13 +54,15 @@ fn wrap_canonical(
     )
 }
 
-/// 検証済み端末リストを取得する。ノードは複数候補を順に当たり、最初に
-/// 検証できたリストを返す。失敗理由は詳細を漏らさず短く返す。
+/// 検証済み端末リストを取得する。全候補ノードから期限内の検証済みリストを集め、
+/// 最大 version のものを返す(古いリストで失効端末へ鍵を包まない)。失敗理由は詳細を
+/// 漏らさず短く返す。
 fn fetch_peer_device_list(
     state: &AppState,
     account: &AccountId,
 ) -> Result<kamelio_core::objects::DeviceList, String> {
     let own = own_node_addrs(state);
+    let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
     let (nodes, route) = state
         .app_data
         .lock()
@@ -73,10 +75,16 @@ fn fetch_peer_device_list(
     // 端末リスト探索全体に時間予算を設ける。
     let deadline = crate::platform::monotonic_ms().saturating_add(20_000);
     let mut last_err = "相手の端末リストを取得できませんでした".to_string();
+    let mut best: Option<kamelio_core::objects::DeviceList> = None;
     for addr in nodes {
         if crate::platform::monotonic_ms() >= deadline {
-            last_err = "端末リストの取得がタイムアウトしました".into();
+            if best.is_none() {
+                last_err = "端末リストの取得がタイムアウトしました".into();
+            }
             break;
+        }
+        if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
+            return Err("account switched".into());
         }
         let mut conn = match connect_node(state, &addr, route) {
             Ok(c) => c,
@@ -85,7 +93,7 @@ fn fetch_peer_device_list(
                 continue;
             }
         };
-        match fetch_device_list_fresh(state, &mut conn, account) {
+        match fetch_device_list_fresh(state, &mut conn, account, gen) {
             Ok(Some((list, _root_vk))) => {
                 if now() >= list.expires_at {
                     last_err = "相手の端末リストの有効期限が切れています".into();
@@ -99,7 +107,12 @@ fn fetch_peer_device_list(
                     last_err = "相手の端末が登録されていません".into();
                     continue;
                 }
-                return Ok(list);
+                if best
+                    .as_ref()
+                    .is_none_or(|cur| list.version > cur.version)
+                {
+                    best = Some(list);
+                }
             }
             Ok(None) => {
                 last_err = "相手の端末リストが見つかりません".into();
@@ -109,7 +122,13 @@ fn fetch_peer_device_list(
             }
         }
     }
-    Err(last_err)
+    if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
+        return Err("account switched".into());
+    }
+    match best {
+        Some(list) => Ok(list),
+        None => Err(last_err),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -121,16 +121,28 @@ pub(crate) async fn check(
         return Err("update unsupported on this bundle".into());
     }
     clear_pending();
+    let gen = slot().generation.load(Ordering::SeqCst);
     let updater = app
         .updater_builder()
         .timeout(Duration::from_secs(15))
         .build()
         .map_err(|e| format!("updater: {e}"))?;
-    let update = updater
-        .check()
-        .await
-        .map_err(|e| format!("update check: {e}"))?;
-    // 取得中に Tor 接続へ切り替わった・ロックされた場合は結果を使わない。
+    // clear_pending(Tor 有効化・ロック・アカウント切替)で世代が進んだら、
+    // 進行中の check future を短い間隔(25ms)で見張って破棄する。
+    let mut check_fut = Box::pin(updater.check());
+    let update = loop {
+        if slot().generation.load(Ordering::SeqCst) != gen {
+            return Err("update cancelled".into());
+        }
+        match tokio::time::timeout(Duration::from_millis(25), check_fut.as_mut()).await {
+            Ok(res) => break res.map_err(|e| format!("update check: {e}"))?,
+            Err(_) => continue,
+        }
+    };
+    // 取得中に Tor 接続・ロック・アカウント切替が起きた場合は結果を使わない。
+    if slot().generation.load(Ordering::SeqCst) != gen {
+        return Err("update cancelled".into());
+    }
     ensure_allowed(state)?;
     let Some(update) = update else {
         clear_pending();
@@ -148,6 +160,9 @@ pub(crate) async fn check(
         date,
     };
     let mut p = slot().pending.lock().map_err(|_| "lock poisoned")?;
+    if slot().generation.load(Ordering::SeqCst) != gen {
+        return Err("update cancelled".into());
+    }
     *p = PendingUpdate {
         update: Some(update),
         bytes: None,
@@ -195,30 +210,39 @@ pub(crate) async fn download(app: &tauri::AppHandle, state: &AppState) -> Result
     let app_chunk = app.clone();
     let app_finish = app.clone();
     let mut started = false;
-    let bytes = update
-        .download(
-            move |chunk_length, content_length| {
-                if !started {
-                    started = true;
-                    let _ = app_chunk.emit(
-                        "update-download-progress",
-                        UpdateDownloadEvent::Started { content_length },
-                    );
-                }
+    let mut download_fut = Box::pin(update.download(
+        move |chunk_length, content_length| {
+            if !started {
+                started = true;
                 let _ = app_chunk.emit(
                     "update-download-progress",
-                    UpdateDownloadEvent::Progress { chunk_length },
+                    UpdateDownloadEvent::Started { content_length },
                 );
-            },
-            move || {
-                let _ = app_finish.emit("update-download-progress", UpdateDownloadEvent::Finished);
-            },
-        )
-        .await
-        .map_err(|e| format!("update download: {e}"))?;
+            }
+            let _ = app_chunk.emit(
+                "update-download-progress",
+                UpdateDownloadEvent::Progress { chunk_length },
+            );
+        },
+        move || {
+            let _ = app_finish.emit("update-download-progress", UpdateDownloadEvent::Finished);
+        },
+    ));
+    let bytes = loop {
+        if slot().generation.load(Ordering::SeqCst) != gen {
+            return Err("update cancelled".into());
+        }
+        match tokio::time::timeout(Duration::from_millis(25), download_fut.as_mut()).await {
+            Ok(res) => break res.map_err(|e| format!("update download: {e}"))?,
+            Err(_) => continue,
+        }
+    };
     // ダウンロード中に Tor 接続へ切り替わった・ロックされた場合は保持しない。
     // Tor をオフに戻したあと再試行できるよう、更新情報そのものは残す
     // (ロック時は clear_session_caches が全体を破棄する)。
+    if slot().generation.load(Ordering::SeqCst) != gen {
+        return Err("update cancelled".into());
+    }
     if let Err(e) = ensure_allowed(state) {
         if let Ok(mut p) = slot().pending.lock() {
             if slot().generation.load(Ordering::SeqCst) == gen {

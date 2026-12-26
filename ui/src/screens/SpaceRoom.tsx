@@ -318,6 +318,8 @@ export function SpaceRoomScreen() {
   const shareLinkRepairAtRef = React.useRef(0);
   const actionBusyRef = React.useRef<string | null>(null);
   const approveJoinRequestInflightRef = React.useRef<Set<string>>(new Set());
+  /** 最新の roster(自動承認で既存メンバーの招待トークンを晒さない判定に使う)。 */
+  const rosterRef = React.useRef<SpaceRosterResponse | null>(null);
   /** 自動承認が一時的に失敗したリクエストの再試行時刻。 */
   const autoJoinRetryAfterRef = React.useRef<Map<string, number>>(new Map());
   const roomPublic = room?.public === true;
@@ -423,6 +425,7 @@ export function SpaceRoomScreen() {
     setEncryptionError("");
     setParticipants([]);
     setRoster(null);
+    rosterRef.current = null;
     setJoinRequests([]);
     setPublicBusy(false);
     setLastInvite(null);
@@ -838,6 +841,7 @@ export function SpaceRoomScreen() {
     try {
       const r = await getSpaceRoster(roomId, managerCredential);
       if (roomGenRef.current !== gen) return;
+      rosterRef.current = r;
       setRoster(r);
       setRoom(r.room);
     } catch (e) {
@@ -871,6 +875,20 @@ export function SpaceRoomScreen() {
       auto: boolean,
     ): Promise<"approved" | "denied" | "skipped" | "failed"> => {
       if (!hostKey) return "skipped";
+      // roster 未取得の間は既存メンバーかを判別できないため承認しない
+      // (既存の話者・共同ホストの招待トークン再発行を防ぐ)。
+      const currentRoster = rosterRef.current;
+      if (!currentRoster) {
+        if (!auto) showToast("メンバー一覧の取得中です。しばらくしてからお試しください");
+        return "skipped";
+      }
+      if (currentRoster.members.some((m) => m.account === req.account)) {
+        // 既存メンバーのリクエストはサーバーが受付時に拒否する(受付後にメンバーに
+        // なった競合分もここで除外する)。既存メンバーの再接続は元の招待/共有 URL へ。
+        setJoinRequests((cur) => cur.filter((x) => x.account !== req.account));
+        if (!auto) showToast("この相手はすでにメンバーです(再接続は元の招待または共有URLから)");
+        return "skipped";
+      }
       if (approveJoinRequestInflightRef.current.has(req.requestId)) return "skipped";
       const gen = roomGenRef.current;
       const epochNow = epochRef.current;
@@ -945,6 +963,7 @@ export function SpaceRoomScreen() {
             "invite_self",
             "member_role_locked",
             "member_link_exists",
+            "already_member",
           ].includes(e.code)
         ) {
           await resolveSpaceJoinRequest(roomId, {
@@ -976,6 +995,11 @@ export function SpaceRoomScreen() {
 
   const approveJoinRequest = async (req: SpaceJoinRequestInfo) => {
     if (!hostKey || actionBusy || approveJoinRequestInflightRef.current.size > 0) return;
+    if (!rosterRef.current) {
+      showToast("メンバー一覧を取得してから承認してください");
+      void refreshRoster();
+      return;
+    }
     await approveJoinRequestCore(req, false);
   };
 
@@ -1100,6 +1124,7 @@ export function SpaceRoomScreen() {
           // 待つ間にローカルでローテーション等が進んだ場合、古い応答で
           // 画面や hosted 記録を巻き戻さない(次回のポーリングに任せる)。
           if (r.room.epoch >= epochRef.current) {
+            rosterRef.current = r;
             setRoster(r);
             setRoom(r.room);
             if (!r.room.active) {
@@ -1416,6 +1441,7 @@ export function SpaceRoomScreen() {
       try {
         const r = await getSpaceRoster(roomId, memberToken);
         if (!alive) return;
+        rosterRef.current = r;
         setRoster(r);
         setRoom(r.room);
       } catch (e) {
@@ -1431,6 +1457,7 @@ export function SpaceRoomScreen() {
   }, [phase, role, cohost, roomId, memberToken]);
 
   // 公開スペースの参加リクエストをホストが定期確認し、承認操作なしで自動承認する。
+  const hasRoster = roster !== null;
   React.useEffect(() => {
     if (phase !== "in-room" || role !== "host" || !hostKey || !roomPublic) {
       setJoinRequests([]);
@@ -1446,17 +1473,37 @@ export function SpaceRoomScreen() {
         for (const id of autoJoinRetryAfterRef.current.keys()) {
           if (!liveIds.has(id)) autoJoinRetryAfterRef.current.delete(id);
         }
-        let pending = r.requests;
-        for (const req of r.requests) {
+        // roster 未取得の間は既存メンバーかを判別できないので自動承認しない。
+        // 次の 1 秒ごとの巡回(または roster 更新による effect 再実行)で再試行する。
+        if (!rosterRef.current) {
+          if (alive) {
+            setJoinRequests([]);
+            timer = window.setTimeout(() => void tick(), 1000);
+          }
+          return;
+        }
+        // 既存メンバー(話者・共同ホスト等)のリクエストはサーバーが受付時に拒否する。
+        // 受付後にメンバーになった競合分は即座に拒否して依頼者を待たせない。
+        // (既存メンバーの招待トークンをアカウント ID だけで自動承認で漏らさない)。
+        const existingAccounts = new Set(rosterRef.current.members.map((m) => m.account));
+        for (const req of r.requests.filter((q) => existingAccounts.has(q.account))) {
+          void resolveSpaceJoinRequest(roomId, {
+            hostKey,
+            requestId: req.requestId,
+            action: "deny",
+          }).catch((err) => reportQuiet("space deny existing member request", err, "debug"));
+        }
+        let remaining = r.requests.filter((q) => !existingAccounts.has(q.account));
+        for (const req of [...remaining]) {
           if (!alive || actionBusyRef.current !== null) break;
-          if (!pending.some((x) => x.requestId === req.requestId)) continue;
+          if (!remaining.some((x) => x.requestId === req.requestId)) continue;
           const retryAt = autoJoinRetryAfterRef.current.get(req.requestId) ?? 0;
           if (retryAt > Date.now()) continue;
           const result = await approveJoinRequestCore(req, true);
           if (!alive) return;
           if (result === "approved" || result === "denied") {
             autoJoinRetryAfterRef.current.delete(req.requestId);
-            pending = pending.filter((x) => x.account !== req.account);
+            remaining = remaining.filter((x) => x.account !== req.account);
           } else if (result === "failed") {
             autoJoinRetryAfterRef.current.set(req.requestId, Date.now() + 5000);
             break;
@@ -1465,7 +1512,7 @@ export function SpaceRoomScreen() {
             break;
           }
         }
-        if (alive) setJoinRequests(pending);
+        if (alive) setJoinRequests(remaining);
       } catch (e) {
         if (alive) reportQuiet("space join requests", e, "debug");
       }
@@ -1476,7 +1523,7 @@ export function SpaceRoomScreen() {
       alive = false;
       if (timer !== undefined) window.clearTimeout(timer);
     };
-  }, [phase, role, hostKey, roomId, roomPublic, keyNudge, approveJoinRequestCore]);
+  }, [phase, role, hostKey, roomId, roomPublic, keyNudge, hasRoster, approveJoinRequestCore]);
 
   // ホストの招待候補(連絡先)。
   React.useEffect(() => {

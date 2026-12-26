@@ -12,7 +12,7 @@ on:
         default: ""
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-macos:
@@ -32,6 +32,8 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          # ビルドで走る依存・スクリプトへ書き込み権限付きトークンを渡さない。
+          persist-credentials: false
           # workflow_dispatch で入力タグを指定したときは、そのタグのソースをビルドする。
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag != '' && inputs.tag || github.ref }}
 
@@ -96,8 +98,29 @@ jobs:
             ui/src-tauri/target/universal-apple-darwin/release/bundle/macos/*.app.tar.gz.sig
           if-no-files-found: error
 
+  publish-release:
+    needs: build-macos
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    env:
+      # リポジトリを checkout しないジョブなので gh の対象を明示する
+      # (gh は GITHUB_REPOSITORY を自動では読まない)。
+      GH_REPO: ${{ github.repository }}
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - name: Download built macOS artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-files
+          gh run download "$RUN_ID" --name kamelio-macos-universal --dir release-files
+          find release-files -type f -print
       - name: Attach to GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.tag != '' && inputs.tag || github.ref_name }}
@@ -107,12 +130,7 @@ jobs:
             echo "invalid release tag: $RELEASE_TAG" >&2
             exit 1
           fi
-          shopt -s nullglob
-          FILES=(
-            ui/src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg
-            ui/src-tauri/target/universal-apple-darwin/release/bundle/macos/*.app.tar.gz
-            ui/src-tauri/target/universal-apple-darwin/release/bundle/macos/*.app.tar.gz.sig
-          )
+          mapfile -t FILES < <(find release-files -type f \( -name '*.dmg' -o -name '*.app.tar.gz' -o -name '*.app.tar.gz.sig' \) | sort)
           if [ ${#FILES[@]} -eq 0 ]; then
             echo "No release files found" >&2
             exit 1

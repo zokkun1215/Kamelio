@@ -136,7 +136,10 @@ export function useExternalLinkWarning(): {
         zIndex: 1000,
         padding: 16,
       }}
-      onClick={close}
+      onClick={(e) => {
+        e.stopPropagation();
+        close();
+      }}
     >
       <div
         style={{

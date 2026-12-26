@@ -1283,6 +1283,17 @@ fn create_join_request(service: &SpaceService, id: &str, body: &[u8], now: u64) 
             "このスペースには参加できません",
         );
     }
+    if room.members.values().any(|m| m.account == account) {
+        // 既存メンバーの再接続に公開参加リクエストを使わせない。リクエストには
+        // アカウント所有証明が無く、第三者でも既存メンバーのアカウント ID を名乗れる。
+        // 本人は元の招待リンク/共有 URL、またはホストの再招待で戻る。
+        return SpaceReply::error(
+            409,
+            "Conflict",
+            "already_member",
+            "既存のメンバーです。元の招待リンクまたは共有URLから再接続するか、ホストに退出させてもらってから再参加してください",
+        );
+    }
     let listener_full = {
         let listeners = room.listener_accounts();
         !listeners.contains(account.as_str()) && listeners.len() >= MAX_LISTENERS
@@ -1544,6 +1555,17 @@ fn resolve_join_request(service: &SpaceService, id: &str, body: &[u8], now: u64)
             "denied"
         }
         "approve" => {
+            // 既存メンバーの再接続を公開参加リクエスト経由で承認しない。リクエストに
+            // 所有証明が無いため、承認すると既存メンバーの招待トークン・セッションが
+            // 依頼者へ渡り、役割・席を乗っ取られる。本人は元の招待/共有 URL を使う。
+            if room.members.values().any(|m| m.account == pending.account) {
+                return SpaceReply::error(
+                    409,
+                    "Conflict",
+                    "already_member",
+                    "既存のメンバーです。元の招待リンクまたは共有URLから再接続するか、ホストに退出させてもらってから再参加してください",
+                );
+            }
             let invite_token = req
                 .get("inviteToken")
                 .and_then(Value::as_str)
@@ -1748,10 +1770,30 @@ fn create_invite(service: &SpaceService, id: &str, body: &[u8], now: u64) -> Spa
             }
         }
     }
-    let token = existing
-        .as_ref()
-        .map(|i| i.token.clone())
-        .unwrap_or_else(random_hex::<24>);
+    // 既存メンバーまたは承認済みの参加リクエストが参照している招待は、
+    // 同じトークンを使い回す(差し替えると古いトークンで参加できなくなるため)。
+    // それ以外の未参加アカウントの招待を差し替えるときはトークンを作り直し、
+    // 古いトークンを持つ遅延キャンセル(cancel_invite)が更新後の招待を消せないようにする。
+    let keep_token = existing.as_ref().is_some_and(|i| {
+        room.member_by_invite(&i.token).is_some()
+            || room
+                .join_requests
+                .values()
+                .any(|q| q.invite_token.as_deref() == Some(i.token.as_str()))
+    });
+    // トークンを使い回すときは公開スペース承認由来の印(via_public)も引き継ぐ。
+    // 失うと退出時に招待が解放されず(ゴースト招待)、再接続時の共同ホスト権限の
+    // 非引き継ぎ(join_with_invite)も効かなくなる。
+    let via_public = keep_token
+        && existing.as_ref().is_some_and(|i| i.via_public);
+    let token = if keep_token {
+        existing
+            .as_ref()
+            .map(|i| i.token.clone())
+            .unwrap_or_else(random_hex::<24>)
+    } else {
+        random_hex::<24>()
+    };
     let stored: Vec<Value> = envelopes.into_iter().map(|(_, v)| v).collect();
     // ラップ文は 1 個あたり数 KiB あり、無認証の招待発行でノードのメモリを
     // 増やされ続けないよう、ルーム単位・ノード全体で保管数を有界化する。
@@ -1784,7 +1826,7 @@ fn create_invite(service: &SpaceService, id: &str, body: &[u8], now: u64) -> Spa
             role: effective_role.clone(),
             name: name.clone(),
             created_at: now,
-            via_public: false,
+            via_public,
         },
     );
     SpaceReply::json(
@@ -1973,6 +2015,12 @@ fn join_with_invite(service: &SpaceService, id: &str, body: &[u8], now: u64) -> 
     }
     let existing = room.member_by_invite(&invite.token).cloned();
     let member = if let Some(mut m) = existing {
+        if invite.via_public {
+            // 公開スペースの参加リクエスト経由の再利用はアカウントの所有証明が
+            // ない(受容済みの既知の限界)。役割は資料の受容範囲どおり維持するが、
+            // 管理 API を触れる共同ホスト権限は引き継がない。
+            m.cohost = false;
+        }
         if let Some(avatar) = avatar {
             m.avatar = avatar;
         }
@@ -5920,15 +5968,17 @@ mod tests {
         assert_eq!(list["rooms"][0]["speakerSeatsUsed"], 2);
         assert_eq!(list["rooms"][0]["listenerSeatsUsed"], 0);
 
-        // タブ終了などで /leave が届かず話者メンバーが残ったまま再リクエストする。
+        // タブ終了などで /leave が届かず話者メンバーが残った状態でも、公開参加
+        // リクエストは受付自体を拒否する(所有証明が無く、アカウント ID だけで
+        // 既存メンバーの招待トークン・セッションを第三者へ渡さない)。
         let (st, req2) = call(
             &s,
             "POST",
             &format!("/space/rooms/{id}/join-request"),
             json!({ "account": guest, "name": "ゲスト" }),
         );
-        assert_eq!(st, 200, "{req2}");
-        let request2_id = req2["requestId"].as_str().unwrap().to_string();
+        assert_eq!(st, 409, "{req2}");
+        assert_eq!(req2["error"], "already_member");
         let (st, locked) = call(
             &s,
             "POST",
@@ -5960,18 +6010,7 @@ mod tests {
         assert_eq!(inv2["role"], "speaker");
         let invite2 = inv2["inviteToken"].as_str().unwrap().to_string();
         assert_eq!(invite2, invite_token);
-        let (st, resolved2) = call(
-            &s,
-            "POST",
-            &format!("/space/rooms/{id}/join-request-resolve"),
-            json!({
-                "hostKey": host_key,
-                "requestId": &request2_id,
-                "action": "approve",
-                "inviteToken": &invite2,
-            }),
-        );
-        assert_eq!(st, 200, "{resolved2}");
+        // ホストの再招待(元の招待トークンを使い回す)なら既存話者として再接続できる。
         let (st, rejoined) = call(
             &s,
             "POST",
@@ -6341,5 +6380,193 @@ mod tests {
             assert!(room.invites.contains_key(&peer));
             assert!(room.key_envelopes.contains_key(&peer));
         }
+    }
+
+    #[test]
+    fn approved_join_request_token_survives_invite_recreate() {
+        let s = service();
+        let host = "a".repeat(64);
+        let guest = "b".repeat(64);
+        let (id, host_key) = create(&s, &host);
+        let (st, _) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/public"),
+            json!({ "hostKey": host_key, "public": true }),
+        );
+        assert_eq!(st, 200);
+
+        let (st, req) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/join-request"),
+            json!({ "account": guest, "name": "ゲスト" }),
+        );
+        assert_eq!(st, 200, "{req}");
+        let request_id = req["requestId"].as_str().unwrap().to_string();
+        let request_token = req["token"].as_str().unwrap().to_string();
+
+        let (st, inv) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/invites"),
+            json!({
+                "hostKey": &host_key,
+                "account": &guest,
+                "role": "listener",
+                "name": "ゲスト",
+                "envelopes": [fake_envelope(&id, 1, &host, &guest, 7)],
+            }),
+        );
+        assert_eq!(st, 200, "{inv}");
+        let invite_token = inv["inviteToken"].as_str().unwrap().to_string();
+        let (st, resolved) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/join-request-resolve"),
+            json!({
+                "hostKey": &host_key,
+                "requestId": &request_id,
+                "action": "approve",
+                "inviteToken": &invite_token,
+            }),
+        );
+        assert_eq!(st, 200, "{resolved}");
+        {
+            let rooms = s.rooms.lock().unwrap();
+            let room = rooms.get(&id).unwrap();
+            assert!(room.invites.get(&guest).unwrap().via_public);
+        }
+
+        // 未参加のまま別の招待作成(再発行)が走っても、承認済みリクエストが
+        // 参照するトークンは差し替わらない。
+        let (st, inv2) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/invites"),
+            json!({
+                "hostKey": &host_key,
+                "account": &guest,
+                "role": "listener",
+                "name": "ゲスト",
+                "envelopes": [fake_envelope(&id, 1, &host, &guest, 8)],
+            }),
+        );
+        assert_eq!(st, 200, "{inv2}");
+        assert_eq!(inv2["inviteToken"], invite_token);
+
+        let (st, status) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/join-request-status"),
+            json!({ "requestId": &request_id, "token": &request_token }),
+        );
+        assert_eq!(st, 200, "{status}");
+        assert_eq!(status["status"], "approved");
+        assert_eq!(status["inviteToken"], invite_token);
+
+        let (st, joined) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/join"),
+            json!({ "invite": &invite_token, "account": &guest }),
+        );
+        assert_eq!(st, 200, "{joined}");
+        let member_token = joined["memberToken"].as_str().unwrap().to_string();
+
+        // via_public も維持されているので、退出時に招待・リクエストが解放される。
+        let (st, left) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/leave"),
+            json!({ "memberToken": &member_token }),
+        );
+        assert_eq!(st, 200, "{left}");
+        {
+            let rooms = s.rooms.lock().unwrap();
+            let room = rooms.get(&id).unwrap();
+            assert!(!room.invites.contains_key(&guest));
+            assert!(!room.key_envelopes.contains_key(&guest));
+            assert!(room
+                .join_requests
+                .values()
+                .all(|q| q.invite_token.as_deref() != Some(invite_token.as_str())));
+        }
+        let (st, old_join) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/join"),
+            json!({ "invite": &invite_token, "account": &guest }),
+        );
+        assert_eq!(st, 403, "{old_join}");
+        assert_eq!(old_join["error"], "invite_invalid");
+    }
+
+    #[test]
+    fn join_request_only_reference_keeps_token_without_marking_via_public() {
+        let s = service();
+        let host = "a".repeat(64);
+        let peer = "b".repeat(64);
+        let (id, host_key) = create(&s, &host);
+        let (st, inv) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/invites"),
+            json!({
+                "hostKey": &host_key,
+                "account": &peer,
+                "role": "listener",
+                "name": "ゲスト",
+                "envelopes": [fake_envelope(&id, 1, &host, &peer, 12)],
+            }),
+        );
+        assert_eq!(st, 200, "{inv}");
+        let token1 = inv["inviteToken"].as_str().unwrap().to_string();
+        {
+            let mut rooms = s.rooms.lock().unwrap();
+            let room = rooms.get_mut(&id).unwrap();
+            room.join_requests.insert(
+                "req1".into(),
+                JoinRequest {
+                    id: "req1".into(),
+                    token: "d".repeat(48),
+                    account: peer.clone(),
+                    name: "ゲスト".into(),
+                    avatar: String::new(),
+                    created_at: 0,
+                    expires_at: u64::MAX,
+                    invite_token: Some(token1.clone()),
+                    denied: false,
+                },
+            );
+        }
+
+        let (st, inv2) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/invites"),
+            json!({
+                "hostKey": &host_key,
+                "account": &peer,
+                "role": "listener",
+                "name": "ゲスト",
+                "envelopes": [fake_envelope(&id, 1, &host, &peer, 13)],
+            }),
+        );
+        assert_eq!(st, 200, "{inv2}");
+        assert_eq!(inv2["inviteToken"], token1);
+        {
+            let rooms = s.rooms.lock().unwrap();
+            let room = rooms.get(&id).unwrap();
+            // 手動招待をリクエストが参照しているだけの場合は公開承認扱いにしない。
+            assert!(!room.invites.get(&peer).unwrap().via_public);
+        }
+        let (st, joined) = call(
+            &s,
+            "POST",
+            &format!("/space/rooms/{id}/join"),
+            json!({ "invite": &token1, "account": &peer }),
+        );
+        assert_eq!(st, 200, "{joined}");
     }
 }

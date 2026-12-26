@@ -711,6 +711,36 @@ impl GroupSession {
         }
     }
 
+    /// 解散用の名簿更新配布(作成者のみ)。エポックを 1 だけ進め、名簿を作成者
+    /// 自身のエントリだけにする。これを受けた他のメンバーは全員自分が名簿から
+    /// 外れたものとしてグループを破棄する。メンバー数回の remove_member を
+    /// 中間エポックなしに一括で反映するのと同じ効果で、同じバイト列を何度でも
+    /// 再送できる(冪等)ため、部分配送失敗からの回復に使える。
+    pub fn dissolve_distribution(&self) -> GroupResult<DistributionMessage> {
+        if self.own_account != self.creator {
+            return Err(GroupError::Unauthorized);
+        }
+        let own_entry = self
+            .members
+            .iter()
+            .find(|m| m.account == self.own_account && m.device == self.own_device)
+            .cloned()
+            .ok_or(GroupError::Unauthorized)?;
+        let next_epoch = self
+            .epoch
+            .checked_add(1)
+            .ok_or(GroupError::CapacityExceeded)?;
+        Ok(DistributionMessage {
+            group_id: self.group_id,
+            epoch: next_epoch,
+            sender: self.own_account,
+            sender_device: self.own_device,
+            seed: Zeroizing::new([0u8; 32]),
+            roster_only: true,
+            roster: vec![own_entry],
+        })
+    }
+
     /// グループにメッセージを送信する。
     ///
     /// 1 回の Camellia-256/GCM 暗号化で全メンバーに届く

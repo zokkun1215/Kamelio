@@ -558,7 +558,12 @@ function EmbeddedPost({ postKey }: { postKey: string }) {
         e.stopPropagation();
         navigate(postPath(p.key));
       }}
-      onKeyDown={(e) => e.key === "Enter" && navigate(postPath(p.key))}
+      onKeyDown={(e) => {
+        if (e.key === "Enter" && e.target === e.currentTarget) {
+          e.preventDefault();
+          navigate(postPath(p.key));
+        }
+      }}
       style={{ marginTop: 12, padding: 12, border: "1px solid var(--border)", borderRadius: "var(--radius-card)", cursor: "pointer" }}
     >
       <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
@@ -759,17 +764,22 @@ function PostBody({
   const navigate = useNavigate();
   // 押した直後に反映し、失敗したら該当欄だけ戻す。進行中の楽観更新は親の prop 更新で潰さない。
   const [state, setState] = React.useState(post);
+  const stateRef = React.useRef(state);
+  stateRef.current = state;
   const pendingReactRef = React.useRef({ like: false, repost: false });
+  const bookmarkInFlightRef = React.useRef(false);
   React.useEffect(() => {
     setState((prev) => {
       if (prev.key !== post.key) {
         pendingReactRef.current = { like: false, repost: false };
+        bookmarkInFlightRef.current = false;
         return post;
       }
       return {
         ...post,
         ...(pendingReactRef.current.like ? { liked: prev.liked, like_count: prev.like_count } : {}),
         ...(pendingReactRef.current.repost ? { reposted: prev.reposted, repost_count: prev.repost_count } : {}),
+        ...(bookmarkInFlightRef.current ? { bookmarked: prev.bookmarked } : {}),
       };
     });
   }, [post]);
@@ -936,10 +946,23 @@ function PostBody({
       kind === "like"
         ? { ...state, liked: on, like_count: Math.max(0, state.like_count + (on ? 1 : -1)) }
         : { ...state, reposted: on, repost_count: Math.max(0, state.repost_count + (on ? 1 : -1)) };
+    stateRef.current = nextState;
     setState(nextState);
     try {
       await reactPost(key, kind === "like" ? (on ? "like" : "unlike") : on ? "repost" : "unrepost");
       // ホームのキャッシュにも反映しておき、画面移動や再描画でいいね前の状態に戻らないようにする。
+      // キャッシュはこの操作の欄だけを反映し、onUpdated には await の間に
+      // ブックマーク・別種の反応などで進んだ現在の状態をマージして渡す
+      // (開始時のスナップショットを渡すと親の再描画で新しい変更を巻き戻す)。
+      const current = stateRef.current;
+      if (current.key === key) {
+        const updatedState: PostInfo =
+          kind === "like"
+            ? { ...current, liked: nextState.liked, like_count: nextState.like_count }
+            : { ...current, reposted: nextState.reposted, repost_count: nextState.repost_count };
+        stateRef.current = updatedState;
+        onUpdated?.(updatedState);
+      }
       const patchList = (list: PostInfo[]) =>
         list.map((p) =>
           p.key === key
@@ -952,19 +975,24 @@ function PostBody({
         ...(s.cachedTimeline ? { cachedTimeline: patchList(s.cachedTimeline) } : {}),
         ...(s.cachedPublic ? { cachedPublic: { ...s.cachedPublic, posts: patchList(s.cachedPublic.posts) } } : {}),
       }));
-      onUpdated?.(nextState);
       if (kind === "repost") {
         showToast(on ? "リポストしました" : "リポストを取り消しました");
         bumpFeed();
       }
       onChanged?.();
     } catch (e) {
-      setState((s) => {
-        if (s.key !== key) return s;
-        return kind === "like"
-          ? { ...s, liked: !on, like_count: Math.max(0, s.like_count + (on ? -1 : 1)) }
-          : { ...s, reposted: !on, repost_count: Math.max(0, s.repost_count + (on ? -1 : 1)) };
-      });
+      // 失敗した欄だけを現在の状態(ブックマーク・別種の反応の確定分を含む)から戻し、
+      // 親の一覧にも同じロールバック結果を伝える(成功時に楽観状態を親へ渡しているため)。
+      const current = stateRef.current;
+      if (current.key === key) {
+        const rolled: PostInfo =
+          kind === "like"
+            ? { ...current, liked: !on, like_count: Math.max(0, current.like_count + (on ? -1 : 1)) }
+            : { ...current, reposted: !on, repost_count: Math.max(0, current.repost_count + (on ? -1 : 1)) };
+        stateRef.current = rolled;
+        setState((s) => (s.key === key ? rolled : s));
+        onUpdated?.(rolled);
+      }
       showToast(friendlyError(e));
     } finally {
       pendingReactRef.current[kind] = false;
@@ -972,12 +1000,30 @@ function PostBody({
   };
 
   const bookmark = async () => {
+    if (bookmarkInFlightRef.current) return;
+    bookmarkInFlightRef.current = true;
+    const key = stateRef.current.key;
     try {
-      const on = await toggleBookmark(state.key);
-      setState((s) => ({ ...s, bookmarked: on }));
+      const on = await toggleBookmark(key);
+      const prev = stateRef.current;
+      if (prev.key === key) {
+        const nextState: PostInfo = { ...prev, bookmarked: on };
+        stateRef.current = nextState;
+        setState(nextState);
+        onUpdated?.(nextState);
+      }
+      const patchList = (list: PostInfo[]) =>
+        list.map((p) => (p.key === key ? { ...p, bookmarked: on } : p));
+      useUiStore.setState((s) => ({
+        ...(s.cachedTimeline ? { cachedTimeline: patchList(s.cachedTimeline) } : {}),
+        ...(s.cachedPublic ? { cachedPublic: { ...s.cachedPublic, posts: patchList(s.cachedPublic.posts) } } : {}),
+      }));
+      onChanged?.();
       showToast(on ? "ブックマークに追加しました" : "ブックマークから外しました");
     } catch (e) {
       showToast(friendlyError(e));
+    } finally {
+      bookmarkInFlightRef.current = false;
     }
   };
 

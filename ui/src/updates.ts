@@ -152,6 +152,14 @@ function sessionChanged(gen: number): boolean {
   return gen !== sessionGeneration;
 }
 
+/** Tor 接続を切り替えたときに、Rust 側の保留更新の破棄へ画面状態を同期させる。 */
+export function resetUpdatesAfterTorChange(): void {
+  sessionGeneration += 1;
+  inflight = null;
+  downloading = false;
+  useUpdateStore.setState({ ...initialUpdateState });
+}
+
 function errorMessage(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }
@@ -237,9 +245,14 @@ async function startDesktopDownload(expectedGen = sessionGeneration): Promise<vo
       if (sessionChanged(gen)) return;
       reportQuiet("update download", e, "debug");
       const message = errorMessage(e);
+      // Tor 有効化で中断した場合は、ダウンロード失敗ではなく Tor 接続中として案内する。
+      const torBlocked =
+        message.includes("tor blocked") ||
+        (message.includes("update cancelled") && (await desktopTorEnabled().catch(() => true)));
+      if (sessionChanged(gen)) return;
       useUpdateStore.setState({
         phase: "available",
-        error: message.includes("tor blocked") ? "tor blocked" : "download failed",
+        error: torBlocked ? "tor blocked" : "download failed",
       });
     } finally {
       unlisten?.();
@@ -372,7 +385,9 @@ export async function checkForUpdates(): Promise<UpdateCheckResult> {
 }
 
 export async function retryUpdateDownload(): Promise<void> {
-  if (useUpdateStore.getState().update) await startDesktopDownload();
+  // Tor 接続の切り替えやロックで Rust 側の保留更新が破棄されている場合があるため、
+  // 古い保留情報へ直接ダウンロードを頼まず、更新確認からやり直して保留を作り直す。
+  await checkForUpdates();
 }
 
 export async function installDownloadedUpdate(): Promise<void> {
