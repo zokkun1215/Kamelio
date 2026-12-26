@@ -67,12 +67,14 @@ export function classifyGatewayResponse(status: number, ok: boolean, text: strin
       // 静的ホスティングの SPA フォールバック(index.html)は確定してノードではない。
       const t = text.trim();
       if (t === "" || t.startsWith("{")) return { kind: "retry" };
-      // HTML は kamelio の index.html と確認できたときだけ確定の none にする。
-      // プロキシ・回線事業者・WAF などが返す HTML(200)を静的ホスティングと
-      // 誤認して再試行を止め、通信経路を永久に失わないため。
+      // HTML は kamelio の SPA シェル(#root と /assets/ 参照がある)と確認できたときだけ
+      // 確定の none にする。プロキシ・回線事業者・WAF などが返す HTML(200)を
+      // 静的ホスティングと誤認して再試行を止め、通信経路を永久に失わないため。
       const head = t.slice(0, 4096);
       const looksHtml = /^<!doctype\s+html/i.test(head) || /^<html[\s>]/i.test(head);
-      if (looksHtml && !/\bkamelio\b/i.test(head)) return { kind: "retry" };
+      const isAppShell =
+        looksHtml && /id=["']root["']/i.test(head) && /(?:^|["'(])(?:\.\/|\/)?assets\//i.test(head);
+      if (!isAppShell) return { kind: "retry" };
     }
     return { kind: "none" };
   }

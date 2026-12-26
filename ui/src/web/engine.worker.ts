@@ -30,8 +30,20 @@ let dead: string | null = null;
 let latestHidden = false;
 /** 現在実行中の WASM 呼び出しが非表示のタブで始まったか。 */
 let hiddenDuringInvocation = false;
+/** 直近の RPC が失敗したノード(成功したら解除する)。通信エラー理由を画面の診断に出す。 */
+const rpcErrored = new Set<string>();
 
 const post = (m: unknown) => (self as unknown as Worker).postMessage(m);
+
+function reportRpcOutcome(addr: string, reason: string | null) {
+  if (reason === null) {
+    if (!rpcErrored.delete(addr)) return;
+    post({ type: "event", event: "kamelio:rpc-status", payload: { addr, ok: true } });
+    return;
+  }
+  rpcErrored.add(addr);
+  post({ type: "event", event: "kamelio:rpc-status", payload: { addr, ok: false, reason } });
+}
 
 /** ノードのアドレス(IP:ポート)から HTTP の受け口の URL を決める。 */
 function rpcUrl(addr: string): string | null {
@@ -102,7 +114,10 @@ function rpcUrl(addr: string): string | null {
   },
   rpc(addr: string, body: Uint8Array): Uint8Array | null {
     const url = rpcUrl(addr);
-    if (!url) return null;
+    if (!url) {
+      reportRpcOutcome(addr, "route-unavailable");
+      return null;
+    }
     try {
       const x = new XMLHttpRequest();
       x.open("POST", url, false);
@@ -110,12 +125,21 @@ function rpcUrl(addr: string): string | null {
       // 中継(?to=)はゲートウェイ側が接続最大 4 秒 + フレーム最大 8 秒で 502 を返す。
       // それより少し長い 14 秒にして、中継先が届かないときは 502 で確実に区別できるようにする
       // (先にブラウザ側が切るとゲートウェイ本体の応答と区別できなくなる)。
-      x.timeout = url.includes("?to=") ? 14_000 : 10_000;
+      // 直接(/rpc)はモバイル回線で大きな取得に時間がかかっても途中で失敗扱いにしないよう長めに取る。
+      x.timeout = url.includes("?to=") ? 14_000 : 15_000;
       // Content-Type を付けない(単純リクエストにして事前確認の往復を省く)。
       x.send(body.slice());
-      if (x.status !== 200 || !(x.response instanceof ArrayBuffer)) return null;
+      if (x.status !== 200 || !(x.response instanceof ArrayBuffer)) {
+        const statusText = typeof x.statusText === "string" ? x.statusText.slice(0, 40) : "";
+        reportRpcOutcome(addr, x.status === 0 ? "no-response" : `HTTP ${x.status}${statusText ? " " + statusText : ""}`);
+        return null;
+      }
+      reportRpcOutcome(addr, null);
       return new Uint8Array(x.response);
-    } catch {
+    } catch (e) {
+      const name =
+        e && typeof e === "object" && "name" in e ? String((e as { name?: unknown }).name) : "";
+      reportRpcOutcome(addr, name === "TimeoutError" ? "timeout" : `network error (${name || "error"})`);
       return null;
     }
   },

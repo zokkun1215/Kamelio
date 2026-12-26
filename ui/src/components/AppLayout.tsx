@@ -148,6 +148,8 @@ export function AppLayout() {
       }
     };
     let lastWakeAt = 0;
+    let hiddenAt = 0;
+    let lastRestoreAt = 0;
     const wake = () => {
       if (!alive) return;
       const now = Date.now();
@@ -166,10 +168,20 @@ export function AppLayout() {
       });
     };
     const onVisibility = () => {
-      if (document.visibilityState === "hidden") return;
-      // タブ復帰でノードのバックオフを解除しない。停止したテストノードなどを
-      // 復帰のたびに再試行してタイムアウト待ちになるのを防ぐ(回線復帰は
-      // online イベントで別に処理する)。
+      if (document.visibilityState === "hidden") {
+        hiddenAt = Date.now();
+        return;
+      }
+      const hiddenFor = hiddenAt === 0 ? 0 : Date.now() - hiddenAt;
+      hiddenAt = 0;
+      // スマホでは画面ロック・アプリ切替でページが長時間止まる。復帰時に前の失敗の
+      // バックオフが残っていると「切断されたまま」に見えるため、ある程度隠れていたときは
+      // 解除してから即巡回する(ごく短い切替では解除しない — 停止ノードの再試行を避ける)。
+      if (hiddenFor >= 10_000 && Date.now() - lastRestoreAt >= 30_000) {
+        lastRestoreAt = Date.now();
+        wakeFreshNetwork();
+        return;
+      }
       wake();
     };
     const onOnline = () => wakeFreshNetwork();

@@ -21,6 +21,10 @@ export function gatewayBase(): string | null {
   return null;
 }
 
+export function webRpcStatus(): { reason: string; at: number } | null {
+  return null;
+}
+
 export function importVaultBackup(): Promise<string> {
   return Promise.reject("web engine is not available in this build");
 }

@@ -13,6 +13,7 @@ import {
   webInvoke,
   webListen,
   resetWebStorage,
+  webRpcStatus,
 } from "kamelio:web-engine";
 
 export type Runtime = "desktop" | "android" | "web" | "mock";
@@ -50,6 +51,12 @@ export async function resetWebAppStorage(): Promise<void> {
 /** ブラウザ版の配信元ノード基底 URL(静的ホスティング等では null)。 */
 export function webGatewayBase(): string | null {
   return gatewayBase();
+}
+
+/** ブラウザ版: そのノードへの直近の RPC 失敗理由(成功したら消える)。 */
+export function webRpcErrorOf(addr: string): { reason: string; at: number } | null {
+  if (runtime() !== "web") return null;
+  return webRpcStatus(addr);
 }
 
 /** ブラウザ版で Vault バックアップを復元する。 */

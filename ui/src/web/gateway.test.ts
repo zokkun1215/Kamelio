@@ -18,11 +18,20 @@ describe("classifyGatewayResponse", () => {
   });
 
   it("treats static hosting and 404 as a definitive non-node", () => {
-    expect(
-      classifyGatewayResponse(200, true, "<!doctype html><html><head><title>kamelio</title></head></html>"),
-    ).toEqual({ kind: "none" });
+    const shell =
+      '<!doctype html><html><head><title>kamelio</title><script type="module" src="./assets/index-abc.js"></script></head><body><div id="root"></div></body></html>';
+    expect(classifyGatewayResponse(200, true, shell)).toEqual({ kind: "none" });
     expect(classifyGatewayResponse(404, false, "not found")).toEqual({ kind: "none" });
     expect(classifyGatewayResponse(200, true, JSON.stringify({ kamelio: 0 }))).toEqual({ kind: "none" });
+  });
+
+  it("does not settle on proxy or WAF HTML pages", () => {
+    expect(
+      classifyGatewayResponse(200, true, "<!doctype html><html><head><title>kamelio.top</title></head><body>Just a moment...</body></html>"),
+    ).toEqual({ kind: "retry" });
+    expect(
+      classifyGatewayResponse(200, true, '<!doctype html><html><body><div id="root">blocked</div></body></html>'),
+    ).toEqual({ kind: "retry" });
   });
 
   it("retries transient failures and truncated JSON", () => {

@@ -101,6 +101,7 @@ import {
   type WebStorageInfo,
 } from "../web/storageInfo";
 import { useOnlineStatus } from "../components/OfflineBanner";
+import { webRpcErrorOf } from "../transport";
 import { Avatar } from "../components/Avatar";
 import { OperatorBadge, invalidateOperatorStatus, primeOperatorStatus } from "../components/OperatorBadge";
 import { DesktopDownloadLink } from "../components/DesktopDownload";
@@ -757,7 +758,14 @@ function TorConnectionSection() {
   );
 }
 
-function ConnectionDiagnosticsSection() {
+function rpcErrorText(reason: string): string {
+  if (reason === "timeout") return "タイムアウト";
+  if (reason === "route-unavailable") return "通信経路なし";
+  if (reason === "no-response") return "応答なし";
+  return reason;
+}
+
+function ConnectionDiagnosticsSection({ active = true }: { active?: boolean }) {
   const online = useOnlineStatus();
   const [diag, setDiag] = React.useState<ConnectionDiagnostics | null>(null);
   const [nodeInfo, setNodeInfo] = React.useState<WebNodeMeta | null>(null);
@@ -767,6 +775,8 @@ function ConnectionDiagnosticsSection() {
   const [loading, setLoading] = React.useState(false);
   const [failed, setFailed] = React.useState(false);
   const seqRef = React.useRef(0);
+  const nodeInfoSeqRef = React.useRef(0);
+  const nodeInfoBusyRef = React.useRef(false);
   const mountedRef = React.useRef(true);
   React.useEffect(() => {
     mountedRef.current = true;
@@ -774,11 +784,90 @@ function ConnectionDiagnosticsSection() {
       mountedRef.current = false;
     };
   }, []);
-  const fetchDiagnostics = React.useCallback(async (isAlive: () => boolean = () => mountedRef.current, probe = false) => {
+
+  const fetchNodeInfo = React.useCallback(async (isAlive: () => boolean = () => mountedRef.current, quiet = false) => {
+    if (runtime() !== "web") {
+      setNodeInfoLoading(false);
+      return;
+    }
+    // 定期取得(quiet)は前の要求が終わるまで重ねない。失敗が続く環境で
+    // 8 秒×2 回の取得を 5 秒ごとに重ねて通信を増やさないため。
+    if (quiet && nodeInfoBusyRef.current) return;
+    const seq = ++nodeInfoSeqRef.current;
+    const current = () => isAlive() && seq === nodeInfoSeqRef.current;
+    nodeInfoBusyRef.current = true;
+    if (!quiet) setNodeInfoLoading(true);
+    const load = async (): Promise<WebNodeMeta | null> => {
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        if (!current()) return null;
+        const ctl = new AbortController();
+        const timer = window.setTimeout(() => ctl.abort(), 8_000);
+        try {
+          const r = await fetch(new URL("kamelio-node.json", window.location.href), {
+            cache: "no-store",
+            signal: ctl.signal,
+          });
+          if (!r.ok) {
+            if (r.status >= 500 || r.status === 408 || r.status === 429) continue;
+            return null;
+          }
+          const j: unknown = await r.json();
+          if (!j || typeof j !== "object" || (j as { kamelio?: unknown }).kamelio !== 1) return null;
+          const o = j as Record<string, unknown>;
+          let operatorInfo: NodeOperatorInfo | undefined;
+          const rawInfo = o.operatorInfo;
+          if (rawInfo && typeof rawInfo === "object") {
+            const r2 = rawInfo as Record<string, unknown>;
+            const pick = (k: string) => (typeof r2[k] === "string" ? (r2[k] as string) : "");
+            const info: NodeOperatorInfo = {
+              name: pick("name"),
+              operator: pick("operator"),
+              contact: pick("contact"),
+              jurisdiction: pick("jurisdiction"),
+              logging: pick("logging"),
+              extraPolicy: pick("extraPolicy"),
+              policyUrl: pick("policyUrl"),
+              transparencyUrl: pick("transparencyUrl"),
+              updatedAt: pick("updatedAt"),
+            };
+            if (Object.values(info).some((v) => v.trim() !== "")) operatorInfo = info;
+          }
+          return {
+            gateway: o.gateway === true,
+            isolated: o.isolated === true,
+            objget: o.objget === true,
+            advertise: typeof o.advertise === "string" ? o.advertise : undefined,
+            operator: typeof o.operator === "string" ? o.operator : undefined,
+            registerPow: typeof o.registerPow === "number" ? o.registerPow : undefined,
+            operatorInfo,
+          };
+        } catch {
+          if (attempt === 0) await new Promise((resolve) => window.setTimeout(resolve, 800));
+        } finally {
+          window.clearTimeout(timer);
+        }
+      }
+      return null;
+    };
+    const meta = await load();
+    if (seq === nodeInfoSeqRef.current) nodeInfoBusyRef.current = false;
+    if (!current()) return;
+    if (meta) {
+      setNodeInfo(meta);
+      setNodeInfoLoading(false);
+    } else if (!quiet) {
+      setNodeInfo(null);
+      setNodeInfoLoading(false);
+    }
+  }, []);
+
+  const fetchDiagnostics = React.useCallback(async (isAlive: () => boolean = () => mountedRef.current, probe = false, quiet = false) => {
     const seq = ++seqRef.current;
     const current = () => isAlive() && seq === seqRef.current;
-    setLoading(true);
-    setFailed(false);
+    if (!quiet) {
+      setLoading(true);
+      setFailed(false);
+    }
     // エンジン呼び出しが詰まっても画面が「確認中…」のまま固まらないよう上限を設ける。
     // Web 版は単一 Worker で、設定画面を開いた直後は同期処理と競合しうるため長めに取り、
     // 失敗時は一度だけ自動で取り直す(接続診断の再確認は上位 3 ノードの逐次プローブ)。
@@ -805,70 +894,6 @@ function ConnectionDiagnosticsSection() {
       if (!current()) throw first;
       return requestDiagnostics();
     });
-
-    if (runtime() === "web") {
-      setNodeInfoLoading(true);
-      const loadNodeInfo = async (): Promise<WebNodeMeta | null> => {
-        for (let attempt = 0; attempt < 2; attempt += 1) {
-          if (!current()) return null;
-          const ctl = new AbortController();
-          const timer = window.setTimeout(() => ctl.abort(), 8_000);
-          try {
-            const r = await fetch(new URL("kamelio-node.json", window.location.href), {
-              cache: "no-store",
-              signal: ctl.signal,
-            });
-            if (!r.ok) {
-              if (r.status >= 500 || r.status === 408 || r.status === 429) continue;
-              return null;
-            }
-            const j: unknown = await r.json();
-            if (!j || typeof j !== "object" || (j as { kamelio?: unknown }).kamelio !== 1) return null;
-            const o = j as Record<string, unknown>;
-            let operatorInfo: NodeOperatorInfo | undefined;
-            const rawInfo = o.operatorInfo;
-            if (rawInfo && typeof rawInfo === "object") {
-              const r = rawInfo as Record<string, unknown>;
-              const pick = (k: string) => (typeof r[k] === "string" ? (r[k] as string) : "");
-              const info: NodeOperatorInfo = {
-                name: pick("name"),
-                operator: pick("operator"),
-                contact: pick("contact"),
-                jurisdiction: pick("jurisdiction"),
-                logging: pick("logging"),
-                extraPolicy: pick("extraPolicy"),
-                policyUrl: pick("policyUrl"),
-                transparencyUrl: pick("transparencyUrl"),
-                updatedAt: pick("updatedAt"),
-              };
-              if (Object.values(info).some((v) => v.trim() !== "")) operatorInfo = info;
-            }
-            return {
-              gateway: o.gateway === true,
-              isolated: o.isolated === true,
-              objget: o.objget === true,
-              advertise: typeof o.advertise === "string" ? o.advertise : undefined,
-              operator: typeof o.operator === "string" ? o.operator : undefined,
-              registerPow: typeof o.registerPow === "number" ? o.registerPow : undefined,
-              operatorInfo,
-            };
-          } catch {
-            if (attempt === 0) await new Promise((resolve) => window.setTimeout(resolve, 800));
-          } finally {
-            window.clearTimeout(timer);
-          }
-        }
-        return null;
-      };
-      void loadNodeInfo().then((meta) => {
-        if (!current()) return;
-        setNodeInfo(meta);
-        setNodeInfoLoading(false);
-      });
-    } else {
-      setNodeInfoLoading(false);
-    }
-
     try {
       const d = await diagnostics;
       if (!current()) return;
@@ -876,25 +901,58 @@ function ConnectionDiagnosticsSection() {
       setFailed(false);
     } catch (e) {
       if (!current()) return;
-      setFailed(true);
-      logFailure("getConnectionDiagnostics", "debug")(e);
+      if (!quiet) {
+        setFailed(true);
+        logFailure("getConnectionDiagnostics", "debug")(e);
+      }
     } finally {
-      if (current()) setLoading(false);
+      if (!quiet && current()) setLoading(false);
     }
   }, []);
+
+  const refreshAll = React.useCallback(
+    (probe = false) => {
+      const alive = () => mountedRef.current;
+      void fetchNodeInfo(alive, false);
+      void fetchDiagnostics(alive, probe, false);
+    },
+    [fetchNodeInfo, fetchDiagnostics],
+  );
+
   React.useEffect(() => {
-    let alive = true;
     const load = () => {
-      if (alive) void fetchDiagnostics(() => alive && mountedRef.current);
+      if (mountedRef.current) refreshAll(false);
     };
-    load();
+    refreshAll(false);
     // 配信元設定の再取得に成功したら、取得できていなかった情報も更新する。
     window.addEventListener("kamelio:gateway-ready", load);
     return () => {
-      alive = false;
       window.removeEventListener("kamelio:gateway-ready", load);
     };
-  }, [fetchDiagnostics, online]);
+  }, [refreshAll, online]);
+
+  // 表示中(ネットワークタブかつ可視)は定期的に取り直し、バックオフからの復帰を反映する。
+  React.useEffect(() => {
+    if (!active) return;
+    let lastNodeInfoTry = 0;
+    const tick = () => {
+      if (document.visibilityState === "hidden" || !mountedRef.current) return;
+      void fetchDiagnostics(() => mountedRef.current, false, true);
+      if (nodeInfo === null && !nodeInfoLoading && Date.now() - lastNodeInfoTry >= 30_000) {
+        lastNodeInfoTry = Date.now();
+        void fetchNodeInfo(() => mountedRef.current, true);
+      }
+    };
+    const timer = window.setInterval(tick, 5_000);
+    const onVisible = () => {
+      if (document.visibilityState === "visible") tick();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, [active, fetchDiagnostics, fetchNodeInfo, nodeInfo, nodeInfoLoading]);
   return (
     <Section title="接続診断">
       <p style={muted}>
@@ -924,7 +982,7 @@ function ConnectionDiagnosticsSection() {
         <Button
           variant="secondary"
           disabled={loading}
-          onClick={() => void fetchDiagnostics(() => mountedRef.current, true)}
+          onClick={() => refreshAll(true)}
           style={{ height: 30, fontSize: 12 }}
         >
           {loading ? "確認中…" : "再確認"}
@@ -1062,6 +1120,15 @@ function ConnectionDiagnosticsSection() {
                     {n.backoff_remaining_secs > 0 ? `・再接続まで約 ${Math.ceil(n.backoff_remaining_secs / 60) || 1} 分の間隔待ち` : ""}
                     {n.last_ok > 0 && n.last_fail > n.last_ok ? `・最終失敗 ${ago(n.last_fail)}` : ""}
                   </div>
+                  {(() => {
+                    const err = webRpcErrorOf(n.addr);
+                    if (!err || !(n.fails > 0 || n.hung || n.last_fail > n.last_ok)) return null;
+                    return (
+                      <div style={{ color: "var(--red)" }}>
+                        最後の通信エラー: {rpcErrorText(err.reason)}（{ago(err.at)}）
+                      </div>
+                    );
+                  })()}
                 </div>
               </div>
             ))
@@ -2241,7 +2308,7 @@ export function SettingsScreen() {
         </div>
       </Section>
 
-      <ConnectionDiagnosticsSection />
+      <ConnectionDiagnosticsSection active={tab === "network"} />
 
       <Section title="ノード">
         <p style={muted}>

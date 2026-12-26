@@ -15,6 +15,8 @@ declare module "kamelio:web-engine" {
   export function decryptMediaBinary(ref: string, ciphertext: Uint8Array): Promise<Uint8Array>;
   /** 配信元ノードの基底 URL(末尾 /)。静的ホスティング・開発サーバーでは null。 */
   export function gatewayBase(): string | null;
+  /** そのノードへの直近の RPC 失敗理由(成功したら消える)。無ければ null。 */
+  export function webRpcStatus(addr: string): { reason: string; at: number } | null;
   /** ブラウザ版で Vault バックアップを復元する。成功時はアカウント ID を返す。 */
   export function importVaultBackup(bytes: Uint8Array, password: string): Promise<string>;
 }

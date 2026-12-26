@@ -8,6 +8,17 @@ import { classifyGatewayResponse, provisionalGatewayConfig, type GatewayConfig }
 import { rememberMediaBlobUrl } from "../mediaObjectUrls";
 
 type Pending = { resolve: (v: unknown) => void; reject: (e: unknown) => void };
+/** 直近の RPC 失敗理由(接続診断の表示用。再読み込みで消える一時情報)。 */
+export interface WebRpcStatus {
+  reason: string;
+  at: number;
+}
+const rpcStatuses = new Map<string, WebRpcStatus>();
+const RPC_STATUS_CAP = 64;
+
+export function webRpcStatus(addr: string): WebRpcStatus | null {
+  return rpcStatuses.get(addr) ?? null;
+}
 /** 呼び出しの優先度。background は画像復号や通常コマンドが落ち着いてから Worker に渡す。 */
 export type InvokePriority = "high" | "normal" | "background";
 type QueuedCall =
@@ -309,6 +320,23 @@ function start() {
       return;
     }
     if (m?.type === "event" && typeof m.event === "string") {
+      if (m.event === "kamelio:rpc-status" && m.payload && typeof m.payload === "object") {
+        const p = m.payload as { addr?: unknown; ok?: unknown; reason?: unknown };
+        if (typeof p.addr === "string") {
+          if (p.ok === true) {
+            rpcStatuses.delete(p.addr);
+          } else {
+            if (!rpcStatuses.has(p.addr) && rpcStatuses.size >= RPC_STATUS_CAP) {
+              const first = rpcStatuses.keys().next().value;
+              if (first !== undefined) rpcStatuses.delete(first);
+            }
+            rpcStatuses.set(p.addr, {
+              reason: typeof p.reason === "string" ? p.reason : "unknown",
+              at: Math.floor(Date.now() / 1000),
+            });
+          }
+        }
+      }
       for (const cb of eventListeners.get(m.event) ?? []) {
         try {
           cb(m.payload);
