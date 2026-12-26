@@ -1,6 +1,6 @@
 [package]
 name = "kamelio-app-host"
-version = "0.2.15"
+version = "0.2.16"
 edition = "2021"
 license = "AGPL-3.0-only"
 rust-version = "1.92"  # arti-client 0.49 (std::fs::File::try_lock is 1.89)
