@@ -514,7 +514,9 @@ async function buildAndPackage(version, key, notes) {
   step(`インストーラのビルドと署名(${version})`);
   const env = {
     ...process.env,
-    TAURI_SIGNING_PRIVATE_KEY: key.keyPath,
+    // TAURI_SIGNING_PRIVATE_KEY は秘密鍵ファイルのパスではなく中身(base64)を期待する。
+    // パスを渡すと base64 デコードに失敗して tauri build がバンドル後の署名で失敗する。
+    TAURI_SIGNING_PRIVATE_KEY: readFileSync(key.keyPath, "utf8").trim(),
     TAURI_SIGNING_PRIVATE_KEY_PASSWORD: key.password,
   };
   delete env.TAURI_SIGNING_PRIVATE_KEY_PATH;
