@@ -761,6 +761,9 @@ function ConnectionDiagnosticsSection() {
   const online = useOnlineStatus();
   const [diag, setDiag] = React.useState<ConnectionDiagnostics | null>(null);
   const [nodeInfo, setNodeInfo] = React.useState<WebNodeMeta | null>(null);
+  // 配信元ノード情報は接続診断と独立に取得・表示する(診断が遅い・失敗しても
+  // 「取得できません」を先に見せたり、取得済みの情報を捨てたりしない)。
+  const [nodeInfoLoading, setNodeInfoLoading] = React.useState(runtime() === "web");
   const [loading, setLoading] = React.useState(false);
   const [failed, setFailed] = React.useState(false);
   const seqRef = React.useRef(0);
@@ -775,17 +778,51 @@ function ConnectionDiagnosticsSection() {
     const seq = ++seqRef.current;
     const current = () => isAlive() && seq === seqRef.current;
     setLoading(true);
-    try {
-      let nodeFetch: Promise<WebNodeMeta | null> = Promise.resolve(null);
-      if (runtime() === "web") {
-        const ctl = new AbortController();
-        const timer = window.setTimeout(() => ctl.abort(), 8000);
-        nodeFetch = fetch(new URL("kamelio-node.json", window.location.href), {
-          cache: "no-store",
-          signal: ctl.signal,
-        })
-          .then((r) => (r.ok ? r.json() : null))
-          .then((j) => {
+    setFailed(false);
+    // エンジン呼び出しが詰まっても画面が「確認中…」のまま固まらないよう上限を設ける。
+    // Web 版は単一 Worker で、設定画面を開いた直後は同期処理と競合しうるため長めに取り、
+    // 失敗時は一度だけ自動で取り直す(接続診断の再確認は上位 3 ノードの逐次プローブ)。
+    const requestDiagnostics = () =>
+      new Promise<ConnectionDiagnostics>((resolve, reject) => {
+        const timer = window.setTimeout(
+          () => reject(new Error("connection diagnostics timed out")),
+          probe ? 75_000 : 45_000,
+        );
+        (probe ? retryNodeConnections() : getConnectionDiagnostics()).then(
+          (d) => {
+            window.clearTimeout(timer);
+            resolve(d);
+          },
+          (e) => {
+            window.clearTimeout(timer);
+            reject(e);
+          },
+        );
+      });
+    const diagnostics = requestDiagnostics().catch(async (first) => {
+      if (!current()) throw first;
+      await new Promise((resolve) => window.setTimeout(resolve, 600));
+      if (!current()) throw first;
+      return requestDiagnostics();
+    });
+
+    if (runtime() === "web") {
+      setNodeInfoLoading(true);
+      const loadNodeInfo = async (): Promise<WebNodeMeta | null> => {
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          if (!current()) return null;
+          const ctl = new AbortController();
+          const timer = window.setTimeout(() => ctl.abort(), 8_000);
+          try {
+            const r = await fetch(new URL("kamelio-node.json", window.location.href), {
+              cache: "no-store",
+              signal: ctl.signal,
+            });
+            if (!r.ok) {
+              if (r.status >= 500 || r.status === 408 || r.status === 429) continue;
+              return null;
+            }
+            const j: unknown = await r.json();
             if (!j || typeof j !== "object" || (j as { kamelio?: unknown }).kamelio !== 1) return null;
             const o = j as Record<string, unknown>;
             let operatorInfo: NodeOperatorInfo | undefined;
@@ -815,40 +852,27 @@ function ConnectionDiagnosticsSection() {
               registerPow: typeof o.registerPow === "number" ? o.registerPow : undefined,
               operatorInfo,
             };
-          })
-          .catch(() => null)
-          .finally(() => window.clearTimeout(timer));
-      }
-      // エンジン呼び出しが詰まっても画面が「確認中…」のまま固まらないよう上限を設ける。
-      // Web 版は単一 Worker で、設定画面を開いた直後は同期処理と競合しうるため長めに取り、
-      // 失敗時は一度だけ自動で取り直す(接続診断の再確認は上位 3 ノードの逐次プローブ)。
-      const requestDiagnostics = () =>
-        new Promise<ConnectionDiagnostics>((resolve, reject) => {
-          const timer = window.setTimeout(
-            () => reject(new Error("connection diagnostics timed out")),
-            probe ? 75_000 : 45_000,
-          );
-          (probe ? retryNodeConnections() : getConnectionDiagnostics()).then(
-            (d) => {
-              window.clearTimeout(timer);
-              resolve(d);
-            },
-            (e) => {
-              window.clearTimeout(timer);
-              reject(e);
-            },
-          );
-        });
-      const diagnostics = requestDiagnostics().catch(async (first) => {
-        if (!current()) throw first;
-        await new Promise((resolve) => window.setTimeout(resolve, 600));
-        if (!current()) throw first;
-        return requestDiagnostics();
+          } catch {
+            if (attempt === 0) await new Promise((resolve) => window.setTimeout(resolve, 800));
+          } finally {
+            window.clearTimeout(timer);
+          }
+        }
+        return null;
+      };
+      void loadNodeInfo().then((meta) => {
+        if (!current()) return;
+        setNodeInfo(meta);
+        setNodeInfoLoading(false);
       });
-      const [d, ni] = await Promise.all([diagnostics, nodeFetch]);
+    } else {
+      setNodeInfoLoading(false);
+    }
+
+    try {
+      const d = await diagnostics;
       if (!current()) return;
       setDiag(d);
-      setNodeInfo(ni);
       setFailed(false);
     } catch (e) {
       if (!current()) return;
@@ -860,9 +884,15 @@ function ConnectionDiagnosticsSection() {
   }, []);
   React.useEffect(() => {
     let alive = true;
-    void fetchDiagnostics(() => alive && mountedRef.current);
+    const load = () => {
+      if (alive) void fetchDiagnostics(() => alive && mountedRef.current);
+    };
+    load();
+    // 配信元設定の再取得に成功したら、取得できていなかった情報も更新する。
+    window.addEventListener("kamelio:gateway-ready", load);
     return () => {
       alive = false;
+      window.removeEventListener("kamelio:gateway-ready", load);
     };
   }, [fetchDiagnostics, online]);
   return (
@@ -952,9 +982,11 @@ function ConnectionDiagnosticsSection() {
                 )}
               </div>
             </>
+          ) : nodeInfoLoading ? (
+            <div style={{ color: "var(--text-secondary)" }}>配信元ノードの情報を確認中…</div>
           ) : (
             <div style={{ color: "var(--text-secondary)" }}>
-              配信元ノードの情報を取得できません（一時的な通信失敗、または静的ホスティングの可能性があります）。
+              配信元ノードの情報を取得できません（通信が不安定か、静的ホスティングの可能性があります）。「再確認」でもう一度取得できます。
             </div>
           )}
         </div>

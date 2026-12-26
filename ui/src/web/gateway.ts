@@ -8,6 +8,43 @@ export type GatewayResponseClass =
   | { kind: "none" }
   | { kind: "retry" };
 
+/** 配信元ノードの設定。client.ts の GatewayConfig と同じ形。 */
+export interface GatewayConfig {
+  /** 配信元ノードの基底 URL(末尾 /)。ノードから配信されていなければ null。 */
+  base: string | null;
+  /** 配信元ノードが他ノードへの中継を許すか。 */
+  relay: boolean;
+  /** 公式シードを使わない(配信元ノードの --web-isolated、または開発時の VITE_KAMELIO_ISOLATED=1)。 */
+  isolated: boolean;
+  /** 配信元ノードのアドレス(IP:ポート)。シードとして使う。 */
+  seed: string | null;
+}
+
+const IP_PORT = /^(\d{1,3}(\.\d{1,3}){3}|\[[0-9a-fA-F:]+\]):\d{1,5}$/;
+
+/**
+ * `/kamelio-node.json` を取得できない間の暫定設定。
+ *
+ * ページを配信しているのが kamelio ノードなら、設定の取得が一時的に失敗・時間切れになっても
+ * 同じオリジンの `/rpc`(中継)と `/obj` はそのまま使える。以前は取得できるまで通信経路を
+ * 持たず、モバイル回線の遅い初回取得や一時的な失敗でノードが一切使えなくなっていた。
+ * 静的ホスティングでは `/rpc` が 404 になるだけなので、確定で `none` と分かった時点で解除する。
+ */
+export function provisionalGatewayConfig(href: string, isolated: boolean): GatewayConfig {
+  let base: string | null = null;
+  let seed: string | null = null;
+  try {
+    const u = new URL(href);
+    if (u.protocol === "http:" || u.protocol === "https:") {
+      base = new URL(".", u.href).href;
+      if (IP_PORT.test(u.host)) seed = u.host;
+    }
+  } catch {
+    // 不正な URL では経路なし
+  }
+  return { base, relay: base !== null, isolated, seed };
+}
+
 export function classifyGatewayResponse(status: number, ok: boolean, text: string): GatewayResponseClass {
   if (ok) {
     try {
@@ -30,6 +67,12 @@ export function classifyGatewayResponse(status: number, ok: boolean, text: strin
       // 静的ホスティングの SPA フォールバック(index.html)は確定してノードではない。
       const t = text.trim();
       if (t === "" || t.startsWith("{")) return { kind: "retry" };
+      // HTML は kamelio の index.html と確認できたときだけ確定の none にする。
+      // プロキシ・回線事業者・WAF などが返す HTML(200)を静的ホスティングと
+      // 誤認して再試行を止め、通信経路を永久に失わないため。
+      const head = t.slice(0, 4096);
+      const looksHtml = /^<!doctype\s+html/i.test(head) || /^<html[\s>]/i.test(head);
+      if (looksHtml && !/\bkamelio\b/i.test(head)) return { kind: "retry" };
     }
     return { kind: "none" };
   }

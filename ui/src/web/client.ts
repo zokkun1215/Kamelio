@@ -4,7 +4,7 @@
 // 配信元が kamelio のノード(`/kamelio-node.json` に応答する)なら、そのノードを
 // 中継口として使う(HTTPS のページから http:// のノードを直接は呼べないため)。
 
-import { classifyGatewayResponse } from "./gateway";
+import { classifyGatewayResponse, provisionalGatewayConfig, type GatewayConfig } from "./gateway";
 import { rememberMediaBlobUrl } from "../mediaObjectUrls";
 
 type Pending = { resolve: (v: unknown) => void; reject: (e: unknown) => void };
@@ -56,20 +56,9 @@ const ready = new Promise<void>((r) => {
   markReady = r;
 });
 
-interface GatewayConfig {
-  /** 配信元ノードの基底 URL(末尾 /)。ノードから配信されていなければ null。 */
-  base: string | null;
-  /** 配信元ノードが他ノードへの中継を許すか。 */
-  relay: boolean;
-  /** 公式シードを使わない(配信元ノードの --web-isolated、または開発時の VITE_KAMELIO_ISOLATED=1)。 */
-  isolated: boolean;
-  /** 配信元ノードのアドレス(IP:ポート)。シードとして使う。 */
-  seed: string | null;
-}
-
-const IP_PORT = /^(\d{1,3}(\.\d{1,3}){3}|\[[0-9a-fA-F:]+\]):\d{1,5}$/;
-const GATEWAY_PROBE_TIMEOUT_MS = 4_000;
+const GATEWAY_PROBE_TIMEOUT_MS = 8_000;
 const GATEWAY_RETRY_MS = [1_000, 2_000, 5_000, 10_000, 20_000, 30_000] as const;
+const IP_PORT = /^(\d{1,3}(\.\d{1,3}){3}|\[[0-9a-fA-F:]+\]):\d{1,5}$/;
 
 function fallbackGatewayConfig(): GatewayConfig {
   return {
@@ -81,10 +70,8 @@ function fallbackGatewayConfig(): GatewayConfig {
 }
 
 async function probeGatewayConfig(): Promise<{ cfg: GatewayConfig; transient: boolean }> {
-  if (typeof navigator !== "undefined" && navigator.onLine === false) {
-    return { cfg: fallbackGatewayConfig(), transient: true };
-  }
   const devIsolated = import.meta.env.VITE_KAMELIO_ISOLATED === "1";
+  const provisional = () => provisionalGatewayConfig(location.href, devIsolated);
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), GATEWAY_PROBE_TIMEOUT_MS);
   try {
@@ -95,7 +82,9 @@ async function probeGatewayConfig(): Promise<{ cfg: GatewayConfig; transient: bo
     const text = await r.text();
     const cls = classifyGatewayResponse(r.status, r.ok, text);
     if (cls.kind === "retry") {
-      return { cfg: fallbackGatewayConfig(), transient: true };
+      // 設定を取得できない間も、同じオリジンのノード中継はそのまま使えるものとして
+      // 暫定設定で起動する(取得でき次第、確定した設定へ更新する)。
+      return { cfg: provisional(), transient: true };
     }
     if (cls.kind === "none") {
       // ノードから配信されていない(開発サーバー・静的ホスティング)。
@@ -111,8 +100,8 @@ async function probeGatewayConfig(): Promise<{ cfg: GatewayConfig; transient: bo
       transient: false,
     };
   } catch {
-    // オフライン・タイムアウト・回線切替中。再試行する。
-    return { cfg: fallbackGatewayConfig(), transient: true };
+    // オフライン・タイムアウト・回線切替中。暫定設定で動かしつつ再試行する。
+    return { cfg: provisional(), transient: true };
   } finally {
     clearTimeout(timer);
   }
