@@ -117,6 +117,12 @@ pub fn node_route_available(_addr: &str) -> bool {
     true
 }
 
+/// 直前のノード RPC の応答時間(ミリ秒)。ネイティブは接続時に Connected(ms) で
+/// 記録するためここでは None を返す(ブラウザ版のみ使用)。
+pub fn last_rpc_rtt_ms() -> Option<u32> {
+    None
+}
+
 /// 直通ノードへの接続の待ち時間。落ちたノードで受信・投稿を長く止めない(以前は 30 秒で、
 /// 落ちたノードが 1 つ混ざるだけで操作のたびに待たされた)。
 const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6);

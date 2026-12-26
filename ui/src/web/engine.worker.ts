@@ -39,6 +39,8 @@ const rpcErrored = new Set<string>();
  * "transient" = 中継経路の一時的な失敗(中継の混雑・中継先への一時的な接続失敗で、ノード本体の障害とは限らない)。
  */
 let lastRpcErrorKind = "";
+/** 直前に成功した `host_rpc` の所要時間(ミリ秒)。失敗時や未実行は 0。 */
+let lastRpcRttMs = 0;
 
 const post = (m: unknown) => (self as unknown as Worker).postMessage(m);
 
@@ -123,7 +125,11 @@ function rpcUrl(addr: string): string | null {
   lastRpcErrorKind(): string {
     return lastRpcErrorKind;
   },
+  lastRpcRttMs(): number {
+    return lastRpcRttMs;
+  },
   rpc(addr: string, body: Uint8Array): Uint8Array | null {
+    lastRpcRttMs = 0;
     const url = rpcUrl(addr);
     if (!url) {
       lastRpcErrorKind = "route-unavailable";
@@ -132,6 +138,7 @@ function rpcUrl(addr: string): string | null {
     }
     const viaRelay = url.includes("?to=");
     lastRpcErrorKind = "";
+    const startedAt = performance.now();
     try {
       const x = new XMLHttpRequest();
       x.open("POST", url, false);
@@ -158,6 +165,7 @@ function rpcUrl(addr: string): string | null {
         reportRpcOutcome(addr, x.status === 0 ? "no-response" : `HTTP ${x.status}${statusText ? " " + statusText : ""}`);
         return null;
       }
+      lastRpcRttMs = Math.max(1, Math.min(0xffffffff, Math.round(performance.now() - startedAt)));
       reportRpcOutcome(addr, null);
       return new Uint8Array(x.response);
     } catch (e) {

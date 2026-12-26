@@ -27,6 +27,10 @@ pub(crate) struct NodeHealth {
     /// つながった後に応答しなかった(受け付けるだけで答えないノード)。応答があるまで、
     /// 接続できたことでは失敗の数を戻さない。
     pub hung: bool,
+    /// 接続失敗(中継の一時的な混雑・タイムアウト等)による短い再接続待ちの期限(秒、0 = なし)。
+    /// 1 回の散発的な 502 で長時間の間隔待ち(60 秒)には入れず、かつ全ノード不通の間も
+    /// 14 秒級の中継タイムアウトを毎回連打しないようにするために使う。
+    pub cfail_until: u64,
 }
 
 /// 記録する出来事。
@@ -49,6 +53,14 @@ pub(crate) const MAX_HEALTH: usize = 64;
 const BACKOFF_MAX_SECS: u64 = 300;
 /// 応答なし(hung)だけのノードの待機上限(60 秒)。
 const HUNG_ONLY_BACKOFF_MAX_SECS: u64 = 60;
+/// 接続失敗(中継の一時的な 502 等)1 回目の短い再接続間隔(秒)。散発的な中継混雑で
+/// 60 秒の間隔待ちに入れず、直後の定期処理からの連打だけを防ぐ。
+const CONNECT_FAIL_SHORT_SECS: u64 = 5;
+/// ネットワーク全体が不通とみなされる間の接続失敗の基本再試行間隔(秒)。
+/// 1 回の巡回が複数の不通ノードの中継タイムアウト(各約 4 秒)で数十秒かかるため、
+/// これより短い待機だと巡回の途中で先頭ノードの待機が明け、直列スイープが途切れず
+/// 続いて単一 Worker を占有し続ける。ノードごとの固定ジッタで再試行時刻を散らす。
+const OFFLINE_CONNECT_FAIL_SECS: u64 = 45;
 /// これより前に何もつながっていなければ、失敗はネットワーク自体の不通とみなして数えない
 /// (オフラインの間に全ノードの間隔が伸び、復帰後もつながらなくなるのを防ぐ)。
 const NETWORK_UP_WINDOW: u64 = 120;
@@ -84,7 +96,7 @@ pub(crate) fn backoff_remaining(d: &AppData, addr: &str, now: u64) -> u64 {
     health(d, addr).map_or(0, |h| {
         // 応答なし(hung)は 1 回でも間隔を空ける。ただし hung だけ(fails < 2)の
         // 待機は短く抑え、恒久的な間隔待ちにしない。
-        if h.fails >= 2 {
+        let regular = if h.fails >= 2 {
             h.last_fail
                 .saturating_add(backoff_secs(h.fails))
                 .saturating_sub(now)
@@ -94,7 +106,8 @@ pub(crate) fn backoff_remaining(d: &AppData, addr: &str, now: u64) -> u64 {
                 .saturating_sub(now)
         } else {
             0
-        }
+        };
+        regular.max(h.cfail_until.saturating_sub(now))
     })
 }
 
@@ -165,6 +178,13 @@ pub(crate) fn update(d: &mut AppData, addr: &str, ev: Event, now: u64, network_u
         h.fails = 0;
         h.fail_since = 0;
         h.hung = false;
+        h.cfail_until = 0;
+    };
+    let record_rtt = |h: &mut NodeHealth, ms: u64| {
+        if ms > 0 {
+            let ms = u32::try_from(ms).unwrap_or(u32::MAX);
+            h.rtt_ms = if h.rtt_ms == 0 { ms } else { ((u64::from(h.rtt_ms) * 3 + u64::from(ms)) / 4) as u32 };
+        }
     };
     let fail = |h: &mut NodeHealth| {
         // ネットワーク自体が落ちている間の失敗は数えない。既存のバックオフ期限も
@@ -180,18 +200,45 @@ pub(crate) fn update(d: &mut AppData, addr: &str, ev: Event, now: u64, network_u
     };
     match ev {
         Event::Connected(ms) => {
-            if ms > 0 {
-                let ms = u32::try_from(ms).unwrap_or(u32::MAX);
-                h.rtt_ms = if h.rtt_ms == 0 { ms } else { ((u64::from(h.rtt_ms) * 3 + u64::from(ms)) / 4) as u32 };
-            }
+            record_rtt(h, ms);
             // 応答しないノードは、接続できただけでは戻さない(戻すと失敗が 0 と 1 を往復して
             // 間隔が空かない)。
             if !h.hung {
                 ok(h);
             }
         }
-        Event::Answered => ok(h),
-        Event::ConnectFailed => fail(h),
+        Event::Answered => {
+            // ブラウザ版は接続が遅延評価で Connected(ms) を記録しないため、実際に応答した
+            // RPC の所要時間から応答時間を記録する(診断の「応答時間」と健康順の並び替えに使う)。
+            if let Some(ms) = crate::platform::last_rpc_rtt_ms() {
+                record_rtt(h, u64::from(ms));
+            }
+            ok(h);
+        }
+        Event::ConnectFailed => {
+            let already_waiting = now < h.cfail_until
+                || (h.fails >= 2
+                    && now < h.last_fail.saturating_add(backoff_secs(h.fails)))
+                || (h.hung
+                    && now < h.last_fail.saturating_add(HUNG_ONLY_BACKOFF_MAX_SECS));
+            if network_up {
+                fail(h);
+                // 1 回目の接続失敗(中継の散発的な 502 等)は失敗回数を 2 回未満に保って
+                // 長い間隔待ちには入れず、短い間隔(5 秒)だけ空けて連打を防ぐ。
+                if h.fails < 2 && !already_waiting {
+                    h.cfail_until = now.saturating_add(CONNECT_FAIL_SHORT_SECS);
+                }
+            } else if !already_waiting {
+                // 全ノード不通などでネットワーク全体がつながっていない間も、試すたびに
+                // 中継タイムアウト(各数秒〜14 秒)を払い続けないよう待機を入れる。
+                // 失敗回数・fail_since は増やさず、既存のバックオフ期限も延ばさない。
+                // ノードごとに固定のずらし(0〜29 秒)を入れ、複数ノードの再試行が
+                // 同時に解禁されて毎回まとめて長時間スイープになるのを防ぐ。
+                let jitter = addr.as_bytes().iter().fold(0u64, |a, &b| (a.wrapping_mul(31).wrapping_add(u64::from(b))) % 30);
+                h.last_fail = now;
+                h.cfail_until = now.saturating_add(OFFLINE_CONNECT_FAIL_SECS + jitter);
+            }
+        },
         Event::NoAnswer => {
             if network_up {
                 fail(h);
@@ -297,16 +344,16 @@ pub(crate) fn record_probe(state: &AppState, addr: &str, ev: Event) {
 pub(crate) fn note_network_restored(d: &mut AppData, now: u64) -> bool {
     let mut changed = false;
     for h in &mut d.node_health {
-        if h.fails != 0 || h.fail_since != 0 || h.hung {
+        if h.fails != 0 || h.fail_since != 0 || h.hung || h.cfail_until > now {
             h.fails = 0;
             h.fail_since = 0;
             h.hung = false;
+            h.cfail_until = 0;
             changed = true;
         }
     }
     // LAST_ANY_OK は「実際にノードへ届いた最終時刻」なので、復帰通知だけで進めると
     // 回線がまだ戻っていないのに network_up と判定されて失敗が積み上がる。
-    let _ = now;
     changed
 }
 
@@ -317,6 +364,7 @@ pub(crate) fn forgive(d: &mut AppData, addr: &str) {
         h.fail_since = 0;
         h.hung = false;
         h.last_fail = 0;
+        h.cfail_until = 0;
     }
 }
 
@@ -362,6 +410,7 @@ pub(crate) fn encode(d: &AppData) -> kamelio_cbor::Value {
                     ("fs", Value::Uint(h.fail_since)),
                     ("r", Value::Uint(u64::from(h.rtt_ms))),
                     ("h", Value::Uint(u64::from(h.hung))),
+                    ("cu", Value::Uint(h.cfail_until)),
                 ])
             })
             .collect(),
@@ -383,6 +432,7 @@ pub(crate) fn decode(v: &kamelio_cbor::Value, out: &mut AppData) {
                 fail_since: i.get_uint("fs").unwrap_or(0),
                 rtt_ms: u32::try_from(i.get_uint("r").unwrap_or(0)).unwrap_or(u32::MAX),
                 hung: i.get_uint("h").unwrap_or(0) != 0,
+                cfail_until: i.get_uint("cu").unwrap_or(0),
             });
         }
     }
@@ -698,8 +748,13 @@ mod tests {
         let a = "2.2.2.2:1";
         update(&mut d, a, Event::ConnectFailed, 100, false);
         update(&mut d, a, Event::ConnectFailed, 101, false);
-        assert!(!backed_off(&d, a, 102), "オフラインの間の失敗は数えない");
+        // オフライン中も失敗回数・fail_since は数えず失敗ノード扱い(rank 降格)にしないが、
+        // 中継タイムアウトを毎回連打しないよう短い待機(cfail_until)だけは入れる。
+        assert_eq!(health(&d, a).map(|h| h.fails), Some(0));
         assert_eq!(health(&d, a).map(|h| h.fail_since), Some(0));
+        assert_eq!(rank(&d, a), (1, u32::MAX));
+        assert!(backed_off(&d, a, 115));
+        assert!(!backed_off(&d, a, 175), "オフライン中の待機は最大でも 74 秒で明ける");
         update(&mut d, a, Event::ConnectFailed, 200, true);
         update(&mut d, a, Event::ConnectFailed, 201, true);
         assert!(backed_off(&d, a, 202));
@@ -865,11 +920,33 @@ mod tests {
 
         let mut d = data();
         let a = "2.2.2.2:1";
-        // 散発的な中継の一時失敗が 1 回だけ続いても hung にならず、バックオフも入らない。
+        // 散発的な中継の一時失敗が 1 回だけでは hung にならず、60 秒の長いバックオフにも
+        // 入らない(直後の連打だけを防ぐ 5 秒の短い間隔のみ)。
         update(&mut d, a, Event::ConnectFailed, 100, true);
-        assert!(!backed_off(&d, a, 101));
+        assert!(backed_off(&d, a, 101));
+        assert!(!backed_off(&d, a, 105));
         assert!(!health(&d, a).unwrap().hung);
-        update(&mut d, a, Event::Answered, 102, true);
+        update(&mut d, a, Event::Answered, 106, true);
         assert_eq!(health(&d, a).map(|h| h.fails), Some(0));
+    }
+
+    #[test]
+    fn connect_failed_offline_backs_off_hammering_without_counting_node_failures() {
+        let mut d = data();
+        let a = "2.2.2.2:1";
+        let b = "3.3.3.3:1";
+        // ネットワーク全体が不通(1 度も応答成功なし)の状態で中継が 502/タイムアウトを返し続けても、
+        // 45〜74 秒の間隔で再試行し、fails は 0 のままなのでノード自体の評価(rank)は下がらない。
+        for t in 1000..1010 {
+            update(&mut d, a, Event::ConnectFailed, t, false);
+            update(&mut d, b, Event::ConnectFailed, t, false);
+        }
+        assert_eq!(health(&d, a).map(|h| h.fails), Some(0));
+        assert!(backed_off(&d, a, 1044), "45〜74 秒のジッタ付き待機中は試さない");
+        assert!(backed_off(&d, b, 1010));
+        // ネットワーク復帰通知ですぐに解除できる。
+        assert!(note_network_restored(&mut d, 1011));
+        assert!(!backed_off(&d, a, 1011));
+        assert!(!backed_off(&d, b, 1011));
     }
 }

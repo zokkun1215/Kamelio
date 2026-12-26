@@ -38,6 +38,8 @@ const LOW_PRIORITY_CMDS = new Set([
   "get_badges",
   "sync_mod_lists_now",
   "get_discovered_nodes",
+  "list_operator_directory",
+  "resolve_operator_badges",
 ]);
 
 /** background キューを始める前に、他の処理や復号が静かであることを求める時間。 */
@@ -60,6 +62,8 @@ let backgroundTimer: ReturnType<typeof setTimeout> | undefined;
 /** 最後に前景の処理(通常コマンド・復号)があった時刻。 */
 let foregroundAt = Date.now();
 const pending = new Map<number, Pending>();
+/** キュー内の同じ読み取りコマンド(get_connection_diagnostics)に相乗りした呼び出し ID。 */
+const callAliases = new Map<number, number[]>();
 const eventListeners = new Map<string, Set<(payload: unknown) => void>>();
 let fatal: string | null = null;
 let markReady: () => void = () => {};
@@ -185,6 +189,7 @@ function fail(reason: string) {
   }
   for (const p of pending.values()) p.reject(reason);
   pending.clear();
+  callAliases.clear();
   // 復号の側路も同じ理由で失敗させる。放置すると待っている側が永遠に解決せず、
   // メディアの取得パイプラインがハングする。
   for (const d of pendingDecrypts.values()) d.reject(new Error(reason));
@@ -373,12 +378,23 @@ function start() {
     const p = pending.get(m?.id);
     if (!p) return;
     pending.delete(m.id);
+    const aliasIds = callAliases.get(m.id) ?? [];
+    callAliases.delete(m.id);
+    const settleAll = (apply: (pr: Pending) => void) => {
+      apply(p);
+      for (const aid of aliasIds) {
+        const ap = pending.get(aid);
+        if (!ap) continue;
+        pending.delete(aid);
+        apply(ap);
+      }
+    };
     workerBusy = false;
     if (m.ok) {
       // Vault バックアップはメタ情報に本体のバイト列を添えて返す。
       if (m.backup instanceof ArrayBuffer) {
         const value = m.value && typeof m.value === "object" ? (m.value as Record<string, unknown>) : {};
-        p.resolve({ ...value, bytes: new Uint8Array(m.backup) });
+        settleAll((pr) => pr.resolve({ ...value, bytes: new Uint8Array(m.backup) }));
         noteForegroundActivity();
         pumpQueue();
         return;
@@ -395,12 +411,12 @@ function start() {
             out[item.r] = blob ? rememberMediaBlobUrl(URL.createObjectURL(blob), blob) : null;
           }
         }
-        p.resolve(out);
+        settleAll((pr) => pr.resolve(out));
       } else {
-        p.resolve(m.value);
+        settleAll((pr) => pr.resolve(m.value));
       }
     } else {
-      p.reject(m.error);
+      settleAll((pr) => pr.reject(m.error));
     }
     // 応答を待っていた UI が次に画像復号などを頼む余地を残してから背景へ進む。
     noteForegroundActivity();
@@ -452,6 +468,20 @@ export async function webInvoke(
     pending.set(id, { resolve, reject });
     const effective: InvokePriority =
       priority ?? (LOW_PRIORITY_CMDS.has(cmd) ? "normal" : "high");
+    // 診断情報の読み取りは副作用がないため、まだ Worker に渡していない同一の要求が
+    // キューに既にあれば相乗りさせる(タイムアウト後のリトライや定期 tick が
+    // キューに何件も積み上がるのを防ぐ)。
+    if (cmd === "get_connection_diagnostics") {
+      const existing = highQueue.find(
+        (c) => c.kind === "call" && c.cmd === cmd && c.args === JSON.stringify(args ?? {}),
+      );
+      if (existing) {
+        const ids = callAliases.get(existing.id) ?? [];
+        ids.push(id);
+        callAliases.set(existing.id, ids);
+        return;
+      }
+    }
     const item: QueuedCall = {
       kind: "call",
       id,

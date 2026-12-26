@@ -781,6 +781,7 @@ function ConnectionDiagnosticsSection({ active = true }: { active?: boolean }) {
   const nodeInfoSeqRef = React.useRef(0);
   const nodeInfoBusyRef = React.useRef(false);
   const diagBusyRef = React.useRef(false);
+  const diagProbeBusyRef = React.useRef(false);
   const mountedRef = React.useRef(true);
   React.useEffect(() => {
     mountedRef.current = true;
@@ -866,8 +867,12 @@ function ConnectionDiagnosticsSection({ active = true }: { active?: boolean }) {
   }, []);
 
   const fetchDiagnostics = React.useCallback(async (isAlive: () => boolean = () => mountedRef.current, probe = false, quiet = false) => {
-    if (quiet && diagBusyRef.current) return;
+    // 実行中の要求があるときは重ねない。通常取得の最中なら定期(quiet)だけでなく
+    // 再マウント・オンライン復帰の非 quiet 取得も現在の実行に任せ、seq を進めて
+    // 実行中の結果を捨てることがないようにする(明示的な「再確認」プローブのみ上書き)。
+    if (diagBusyRef.current && (quiet || !probe || diagProbeBusyRef.current)) return;
     diagBusyRef.current = true;
+    diagProbeBusyRef.current = probe;
     const seq = ++seqRef.current;
     const current = () => isAlive() && seq === seqRef.current;
     if (!quiet) {
@@ -875,8 +880,9 @@ function ConnectionDiagnosticsSection({ active = true }: { active?: boolean }) {
       setFailed(false);
     }
     // エンジン呼び出しが詰まっても画面が「確認中…」のまま固まらないよう上限を設ける。
-    // Web 版は単一 Worker で、設定画面を開いた直後は同期処理と競合しうるため長めに取り、
-    // 失敗時は一度だけ自動で取り直す(接続診断の再確認は上位 3 ノードの逐次プローブ)。
+    // Web 版は単一 Worker で、設定画面を開いた直後は同期処理と競合しうるため長めに取る。
+    // 自動リトライは副作用のない診断取得(probe=false)だけに限り、実際にノードを
+    // 叩く再確認プローブはタイムアウト後に自動で二重実行しない。
     const requestDiagnostics = () =>
       new Promise<ConnectionDiagnostics>((resolve, reject) => {
         const timer = window.setTimeout(
@@ -894,12 +900,14 @@ function ConnectionDiagnosticsSection({ active = true }: { active?: boolean }) {
           },
         );
       });
-    const diagnostics = requestDiagnostics().catch(async (first) => {
-      if (!current()) throw first;
-      await new Promise((resolve) => window.setTimeout(resolve, 600));
-      if (!current()) throw first;
-      return requestDiagnostics();
-    });
+    const diagnostics = probe
+      ? requestDiagnostics()
+      : requestDiagnostics().catch(async (first) => {
+          if (!current()) throw first;
+          await new Promise((resolve) => window.setTimeout(resolve, 600));
+          if (!current()) throw first;
+          return requestDiagnostics();
+        });
     try {
       const d = await diagnostics;
       if (!current()) return;
@@ -912,7 +920,11 @@ function ConnectionDiagnosticsSection({ active = true }: { active?: boolean }) {
         logFailure("getConnectionDiagnostics", "debug")(e);
       }
     } finally {
-      diagBusyRef.current = false;
+      // 上書きされた古い呼び出しの完了で、新しい呼び出しの busy 印を消さない。
+      if (seq === seqRef.current) {
+        diagBusyRef.current = false;
+        diagProbeBusyRef.current = false;
+      }
       if (!quiet && current()) setLoading(false);
     }
   }, []);

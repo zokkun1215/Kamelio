@@ -30,6 +30,8 @@ extern "C" {
     fn host_rpc(addr: &str, body: &[u8]) -> Option<Vec<u8>>;
     #[wasm_bindgen(js_namespace = __kamelioHost, js_name = lastRpcErrorKind)]
     fn host_rpc_error_kind() -> String;
+    #[wasm_bindgen(js_namespace = __kamelioHost, js_name = lastRpcRttMs)]
+    fn host_last_rpc_rtt_ms() -> u32;
     #[wasm_bindgen(js_namespace = __kamelioHost, js_name = nodeInfo)]
     fn host_node_info(addr: &str) -> Option<Vec<u8>>;
     #[wasm_bindgen(js_namespace = __kamelioHost, js_name = isInvocationHidden)]
@@ -559,6 +561,12 @@ pub const CONNECT_IS_LAZY: bool = true;
 /// 中継できないノードでは false になり、その間の失敗をノードの障害として記録しない。
 pub fn node_route_available(addr: &str) -> bool {
     host_route_available(addr)
+}
+
+/// 直前の RPC(同期 XHR)が成功したときの応答時間(ミリ秒)。失敗時や計測なしは None。
+pub fn last_rpc_rtt_ms() -> Option<u32> {
+    let ms = host_last_rpc_rtt_ms();
+    if ms > 0 { Some(ms) } else { None }
 }
 
 pub fn connect_clearnet(addr: &str) -> Result<BoxedNodeClient, String> {

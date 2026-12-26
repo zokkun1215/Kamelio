@@ -3900,7 +3900,14 @@ pub(crate) fn resolve_operator_accounts(
     if search_list.is_empty() {
         return out.into_iter().map(|s| s.unwrap_or_default()).collect();
     }
-    let mut conns = NodeConns::new(state, &search_list, route);
+    let conns = NodeConns::new(state, &search_list, route);
+    // ブラウザ版は単一 Worker で動くため、運営者バッジ・ディレクトリの裏側取得が
+    // 到達不能ノードの中継タイムアウト(最大 14 秒 × ノード数)をノード数ぶん回し続けないよう、
+    // ルート鍵・プロフィール拡張の取得全体に時間予算を設ける。
+    #[cfg(kamelio_web)]
+    let mut conns = conns.with_budget_ms(WASM_OPERATOR_CHECK_BUDGET_MS);
+    #[cfg(not(kamelio_web))]
+    let mut conns = conns;
     let mut idx_acc: Vec<(usize, AccountId)> = Vec::new();
     let mut acc_ids: Vec<AccountId> = Vec::new();
     for &i in &missing {
@@ -3998,6 +4005,24 @@ pub(crate) fn resolve_operator_accounts(
         };
         cache_operator_status(state, status.clone());
         out[i] = Some(status);
+    }
+    // 途中の通信失敗・時間予算切れ(incomplete)で未確定のまま残った相手は、結果を
+    // キャッシュしないとバッジ表示や運営者ディレクトリの呼び出しごとに全ノードを
+    // 取り直し、単一 Worker を占有し続ける。短い期間(120 秒)だけ負キャッシュして
+    // 連続照会を防ぐ(長期の「運営者ではない」確定キャッシュとは区別する)。
+    let short_checked_at =
+        now().saturating_sub(OPERATOR_CACHE_TTL_SECS.saturating_sub(120));
+    for &i in &missing {
+        if out[i].as_ref().is_some_and(|s| !s.verified && s.checked_at == 0) {
+            let status = OperatorAccountStatus {
+                account: requested[i].clone(),
+                verified: false,
+                nodes: Vec::new(),
+                checked_at: short_checked_at,
+            };
+            cache_operator_status(state, status.clone());
+            out[i] = Some(status);
+        }
     }
     out.into_iter().map(|s| s.unwrap_or_default()).collect()
 }
@@ -8145,9 +8170,40 @@ pub(crate) fn poll_messages_core(state: &AppState) -> Result<PollResult, String>
         });
     }
     let same_session = || state.session_gen.load(std::sync::atomic::Ordering::SeqCst) == gen;
+    // ブラウザ版は 1 回の poll で多数の到達不能ノードの中継タイムアウト(各約 4〜5 秒の
+    // 同期 XHR)を連続して待つと、単一 Worker が数十秒占有されて診断・画面操作が待たされる。
+    // 新規接続の失敗が一定数を超えたら、残りの未接続ノードは次の poll に回す。
+    // (応答できているノードは失敗数を消費しないので毎回試される。クールダウン中の
+    // ノードは 0 秒でスキップするので失敗数には数えない。)
+    #[cfg(kamelio_web)]
+    const WEB_POLL_MAX_CONNECT_FAILS: usize = 2;
+    #[cfg(kamelio_web)]
+    let poll_connect_fails = std::sync::atomic::AtomicUsize::new(0);
     let fetch_batch = |batch: &[ReadTarget]| -> Vec<Fetched> {
         nodes::par_map(batch, |t| -> Option<Fetched> {
-            let mut conn = connect_node(state, &t.addr, route).ok()?;
+            #[cfg(kamelio_web)]
+            {
+                let was_backed_off = state
+                    .app_data
+                    .lock()
+                    .map(|d| nodes::backed_off(&d, &t.addr, now()))
+                    .unwrap_or(false);
+                if was_backed_off
+                    || poll_connect_fails.load(std::sync::atomic::Ordering::Relaxed)
+                        >= WEB_POLL_MAX_CONNECT_FAILS
+                {
+                    return None;
+                }
+            }
+            let conn_result = connect_node(state, &t.addr, route);
+            let mut conn = match conn_result {
+                Ok(c) => c,
+                Err(_) => {
+                    #[cfg(kamelio_web)]
+                    poll_connect_fails.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return None;
+                }
+            };
             let r = (|| -> Result<Fetched, kamelio_net::client::NetError> {
                 let (ch, exp) = conn.challenge()?;
                 let proof = mailbox::prove(&t.cap, &t.mbox, &mailbox::ProofRequest::Read, &ch, exp);
@@ -8183,6 +8239,12 @@ pub(crate) fn poll_messages_core(state: &AppState) -> Result<PollResult, String>
                 Ok(_) => Some(nodes::Event::Answered),
                 Err(e) => nodes::net_error_event(e),
             };
+            // ブラウザ版は接続が遅延評価なので、通信待ちを伴う失敗はここ(challenge/fetch の
+            // 中継タイムアウト・応答なし)で初めて分かる。この失敗を 1 回の poll の上限に数える。
+            #[cfg(kamelio_web)]
+            if matches!(ev, Some(nodes::Event::ConnectFailed | nodes::Event::NoAnswer)) {
+                poll_connect_fails.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             // 途中でアカウントが切り替わったら、前のアカウントのノードの記録を次のアカウントの
             // データに書かない。中継拒否(ev が None)はノードの障害ではないので記録しない。
             if same_session() {
@@ -9963,6 +10025,10 @@ pub(crate) struct NodeConns<'a> {
     /// この回の処理で端末リストを確かめられなかった (アカウント, 送信端末鍵)。
     /// 同じ通知行列の中で同じ相手を何度も問い合わせない。
     failed_senders: std::collections::HashSet<([u8; 32], String)>,
+    /// 任意の時間予算の期限(`platform::monotonic_ms()` 基準)。設定されていると期限切れ後の
+    /// 取得は新たな通信をせず `incomplete` を返す(運営者バッジ照会が単一 Worker を
+    /// 長時間占有しないようにするため)。
+    budget_deadline_ms: Option<u64>,
 }
 
 /// fetch_objects_verified の検証述語(キー・本文 → 検証に通ったら値)。
@@ -9982,7 +10048,20 @@ impl<'a> NodeConns<'a> {
             answered: addrs.iter().map(|_| false).collect(),
             legacy: addrs.iter().map(|_| false).collect(),
             failed_senders: std::collections::HashSet::new(),
+            budget_deadline_ms: None,
         }
+    }
+
+    #[cfg(kamelio_web)]
+    fn with_budget_ms(mut self, ms: u64) -> Self {
+        self.budget_deadline_ms =
+            Some(crate::platform::monotonic_ms().saturating_add(ms));
+        self
+    }
+
+    fn budget_exhausted(&self) -> bool {
+        self.budget_deadline_ms
+            .is_some_and(|until| crate::platform::monotonic_ms() >= until)
     }
 
     fn get(&mut self, i: usize) -> Option<&mut BoxedNodeClient> {
@@ -10207,6 +10286,10 @@ impl<'a> NodeConns<'a> {
             if missing.is_empty() {
                 break;
             }
+            if self.budget_exhausted() {
+                failed = true;
+                break;
+            }
             if !self.legacy[i] {
                 let mut conn_failed = false;
                 'chunks: for chunk in missing.chunks(kamelio_net::protocol::MAX_BATCH_KEYS) {
@@ -10228,6 +10311,11 @@ impl<'a> NodeConns<'a> {
                             .collect();
                         if keys_chunk.is_empty() {
                             break;
+                        }
+                        if self.budget_exhausted() {
+                            failed = true;
+                            conn_failed = true;
+                            break 'chunks;
                         }
                         let Some(c) = self.get(i) else {
                             conn_failed = true;
@@ -10314,6 +10402,10 @@ impl<'a> NodeConns<'a> {
             for key in &missing {
                 if !best_mode && out.contains_key(key) {
                     continue;
+                }
+                if self.budget_exhausted() {
+                    failed = true;
+                    break;
                 }
                 let Some(c) = self.get(i) else { break };
                 match c.get_object(kind, key) {

@@ -153,14 +153,15 @@ export async function resolveOperatorBadges(
   force = false,
 ): Promise<OperatorAccountStatus[]> {
   if (inTauri()) {
-    return invoke<OperatorAccountStatus[]>("resolve_operator_badges", { accounts, force });
+    // 名前横バッジの裏側照会は前景の操作(診断取得・画面遷移)より後でよい。
+    return invoke<OperatorAccountStatus[]>("resolve_operator_badges", { accounts, force }, "normal");
   }
   return accounts.filter((a) => /^[0-9a-f]{64}$/i.test(a)).map(mockOperatorStatus);
 }
 
 /// このクライアントで稼働を確認できた運営ノードの一覧。
 export async function listOperatorDirectory(force = false): Promise<OperatorDirectoryEntry[]> {
-  if (inTauri()) return invoke<OperatorDirectoryEntry[]>("list_operator_directory", { force });
+  if (inTauri()) return invoke<OperatorDirectoryEntry[]>("list_operator_directory", { force }, "normal");
   if (!MOCK_OPERATOR_ACCOUNT) return [];
   const c = mock.contacts[0];
   return [
