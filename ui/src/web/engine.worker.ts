@@ -7,7 +7,7 @@
 // - 通信: ノードの HTTP 受け口へ同期 XHR(Worker 内では許される)。
 // - コマンドは 1 つずつ順に実行し、応答を返した後に後回しの処理を実行する。
 
-import init, { kamelio_configure_platform, kamelio_decrypt_media, kamelio_import_vault_backup, kamelio_invoke, kamelio_run_deferred, kamelio_start, kamelio_take_media, kamelio_take_vault_backup } from "kamelio:wasm";
+import init, { kamelio_configure_platform, kamelio_decrypt_media, kamelio_has_deferred, kamelio_import_vault_backup, kamelio_invoke, kamelio_run_deferred, kamelio_start, kamelio_take_media, kamelio_take_vault_backup } from "kamelio:wasm";
 
 interface SyncHandle {
   getSize(): number;
@@ -32,6 +32,13 @@ let latestHidden = false;
 let hiddenDuringInvocation = false;
 /** 直近の RPC が失敗したノード(成功したら解除する)。通信エラー理由を画面の診断に出す。 */
 const rpcErrored = new Set<string>();
+/**
+ * 直近の `host_rpc` が null を返した理由の種別。
+ * "" = 直接経路の失敗(ノード障害として記録してよい)、
+ * "route-unavailable" = 通信経路未構成、"denied" = ゲートウェイが中継を拒否(ノード障害ではない)、
+ * "transient" = 中継経路の一時的な失敗(中継の混雑・中継先への一時的な接続失敗で、ノード本体の障害とは限らない)。
+ */
+let lastRpcErrorKind = "";
 
 const post = (m: unknown) => (self as unknown as Worker).postMessage(m);
 
@@ -112,12 +119,19 @@ function rpcUrl(addr: string): string | null {
   isInvocationHidden(): boolean {
     return hiddenDuringInvocation;
   },
+  /** 直前の `rpc` が失敗した理由の種別(rust 側が失敗をノードの障害として記録するかの判定に使う)。 */
+  lastRpcErrorKind(): string {
+    return lastRpcErrorKind;
+  },
   rpc(addr: string, body: Uint8Array): Uint8Array | null {
     const url = rpcUrl(addr);
     if (!url) {
+      lastRpcErrorKind = "route-unavailable";
       reportRpcOutcome(addr, "route-unavailable");
       return null;
     }
+    const viaRelay = url.includes("?to=");
+    lastRpcErrorKind = "";
     try {
       const x = new XMLHttpRequest();
       x.open("POST", url, false);
@@ -126,17 +140,28 @@ function rpcUrl(addr: string): string | null {
       // それより少し長い 14 秒にして、中継先が届かないときは 502 で確実に区別できるようにする
       // (先にブラウザ側が切るとゲートウェイ本体の応答と区別できなくなる)。
       // 直接(/rpc)はモバイル回線で大きな取得に時間がかかっても途中で失敗扱いにしないよう長めに取る。
-      x.timeout = url.includes("?to=") ? 14_000 : 15_000;
+      x.timeout = viaRelay ? 14_000 : 15_000;
       // Content-Type を付けない(単純リクエストにして事前確認の往復を省く)。
       x.send(body.slice());
       if (x.status !== 200 || !(x.response instanceof ArrayBuffer)) {
         const statusText = typeof x.statusText === "string" ? x.statusText.slice(0, 40) : "";
+        if (viaRelay) {
+          // 403/400 等は中継先や中継設定に対する拒否(ノード本体の障害ではない)。
+          // 502/503/504 や status 0 は中継経路の混雑・一時失敗の可能性がある。
+          lastRpcErrorKind =
+            x.status === 403 || x.status === 400 || x.status === 404 || x.status === 413 || x.status === 431
+              ? "denied"
+              : x.status === 502 || x.status === 503 || x.status === 504 || x.status === 0
+                ? "transient"
+                : "";
+        }
         reportRpcOutcome(addr, x.status === 0 ? "no-response" : `HTTP ${x.status}${statusText ? " " + statusText : ""}`);
         return null;
       }
       reportRpcOutcome(addr, null);
       return new Uint8Array(x.response);
     } catch (e) {
+      if (viaRelay) lastRpcErrorKind = "transient";
       const name =
         e && typeof e === "object" && "name" in e ? String((e as { name?: unknown }).name) : "";
       reportRpcOutcome(addr, name === "TimeoutError" ? "timeout" : `network error (${name || "error"})`);
@@ -234,21 +259,28 @@ function closeAllHandles() {
   handles = [];
 }
 
-function scheduleDeferred() {
+function scheduleDeferred(soon = false) {
   // 連続する UI コマンドの合間に重い裏同期が割り込まないよう、アイドル時間(800ms)を待つ。
+  // ただし後回しのタスクがまだ残っている間の分割実行では、次のタスクを短い間隔(100ms)で回し、
+  // 8 パス一括実行で前景コマンドを長時間塞いでいた従来の占有を防ぐ。
   clearDeferredTimer();
   deferredTimer = setTimeout(() => {
     deferredTimer = undefined;
     if (dead || resetting) return;
     hiddenDuringInvocation = latestHidden;
+    let more = false;
     try {
       kamelio_run_deferred();
+      more = kamelio_has_deferred();
     } catch (err) {
       crashed(err);
     } finally {
       hiddenDuringInvocation = false;
     }
-  }, 800);
+    if (more && !dead && !resetting) {
+      scheduleDeferred(true);
+    }
+  }, soon ? 100 : 800);
 }
 
 self.onmessage = async (e: MessageEvent) => {

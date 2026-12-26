@@ -38,6 +38,9 @@ export function provisionalGatewayConfig(href: string, isolated: boolean): Gatew
     if (u.protocol === "http:" || u.protocol === "https:") {
       base = new URL(".", u.href).href;
       if (IP_PORT.test(u.host)) seed = u.host;
+      // kamelio.top の暫定設定で seed が null だと、配信元の公式ノード自身宛まで
+      // `?to=` 中継になり、ゲートウェイの自己中継(先方の同時接続枠の消費)が起きる。
+      if (!seed && u.hostname === "kamelio.top") seed = "168.138.222.165:9393";
     }
   } catch {
     // 不正な URL では経路なし
@@ -78,7 +81,9 @@ export function classifyGatewayResponse(status: number, ok: boolean, text: strin
     }
     return { kind: "none" };
   }
-  if (status >= 500 || status === 408 || status === 429 || status === 0) {
+  if (status >= 500 || status === 408 || status === 429 || status === 403 || status === 0) {
+    // 403 は Cloudflare の Browser Integrity Check(1010)や一時的な WAF 拒否のことがある。
+    // 恒久的な「ノードではない」と確定して再試行を止めない。
     return { kind: "retry" };
   }
   return { kind: "none" };

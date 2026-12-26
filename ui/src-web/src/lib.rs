@@ -231,6 +231,12 @@ pub fn kamelio_run_deferred() {
     platform::run_deferred();
 }
 
+/// 後回しの処理がまだ残っているか(`kamelio_run_deferred` が 1 件ずつしか実行しないため)。
+#[wasm_bindgen]
+pub fn kamelio_has_deferred() -> bool {
+    platform::has_deferred()
+}
+
 /// 復号済みメディアの平文をバイトのまま取り出す(get_media_batch_meta の後に呼ぶ)。
 /// データ URL・JSON を経由せず 1 回の複製でフロントへ渡す。無ければ空。
 #[wasm_bindgen]

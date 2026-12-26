@@ -128,8 +128,8 @@ function scheduleGatewayRetry() {
   }, delay);
 }
 
-async function probeAndApplyGateway(): Promise<void> {
-  if (gatewayProbePending || gatewaySettled || !worker || fatal) return;
+async function probeAndApplyGateway(force = false): Promise<void> {
+  if (gatewayProbePending || (gatewaySettled && !force) || !worker || fatal) return;
   gatewayProbePending = true;
   let res: { cfg: GatewayConfig; transient: boolean };
   try {
@@ -418,16 +418,17 @@ function start() {
   void probeAndApplyGateway();
   // オンライン復帰・タブ復帰時は、次のバックオフを待たずに配信元設定を取り直す。
   if (typeof window !== "undefined") {
-    const retryNow = () => {
-      if (gatewaySettled || fatal) return;
+    const retryNow = (force = false) => {
+      if (fatal || (gatewaySettled && !force)) return;
       if (gatewayTimer !== undefined) {
         clearTimeout(gatewayTimer);
         gatewayTimer = undefined;
       }
       gatewayAttempt = 0;
-      void probeAndApplyGateway();
+      void probeAndApplyGateway(force);
     };
-    window.addEventListener("online", retryNow);
+    // 回線復帰(online)のときは確定済みの設定が一時的な拒否(403 等)由来でも再確認できるようにする。
+    window.addEventListener("online", () => retryNow(true));
     document.addEventListener("visibilitychange", () => {
       if (document.visibilityState === "visible") {
         retryNow();

@@ -498,8 +498,8 @@ fn batch_mod_flag_authors(
             let results = match c.list_objects_multi(kamelio_net::protocol::objkind::MOD_FLAG, &items) {
                 Ok(r) => r,
                 Err(kamelio_net::client::NetError::NodeError(_)) => return None,
-                Err(_) => {
-                    conns.mark_failed(i);
+                Err(e) => {
+                    conns.mark_error(i, Some(&e));
                     node_failed = true;
                     break;
                 }
@@ -1107,8 +1107,8 @@ fn prefetch_listings(
                             restart_legacy = true;
                             break;
                         }
-                        Err(_) => {
-                            conns.mark_failed(i);
+                        Err(e) => {
+                            conns.mark_error(i, Some(&e));
                             conn_dead = true;
                             break;
                         }
@@ -1176,8 +1176,8 @@ fn prefetch_listings(
                     ) {
                         Ok(k) => k,
                         Err(kamelio_net::client::NetError::NodeError(_)) => break,
-                        Err(_) => {
-                            conns.mark_failed(i);
+                        Err(e) => {
+                            conns.mark_error(i, Some(&e));
                             break;
                         }
                     };

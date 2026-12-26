@@ -2900,10 +2900,9 @@ fn fetch_single_post_with_conns(
     }
     let (vk_bytes, max_seq) = if let Some(entry) = list.devices.iter().find(|d| d.device_id == k.device) {
         (&entry.verify_key, None)
-    } else if let Some(r) = list.retired_devices.iter().find(|r| r.device_id == k.device) {
-        (&r.verify_key, Some(r.max_sequence_exclusive))
     } else {
-        return None;
+        let r = list.retired_devices.iter().find(|r| r.device_id == k.device)?;
+        (&r.verify_key, Some(r.max_sequence_exclusive))
     };
     let vk = HybridVerifyingKey::from_bytes(vk_bytes).ok()?;
     let (author, device, post_id) = (k.author, k.device, k.post_id);
@@ -5939,7 +5938,7 @@ fn recent_page_core(
                 break;
             }
             Err(kamelio_net::client::NetError::NodeError(_)) => unsupported = true,
-            Err(_) => conns.mark_failed(i),
+            Err(e) => conns.mark_error(i, Some(&e)),
         }
     }
     let Some((mut keys, src)) = keys else {
@@ -6296,7 +6295,7 @@ pub(crate) fn reaction_counts_core(
                     .collect());
             }
             Err(kamelio_net::client::NetError::NodeError(_)) => continue,
-            Err(_) => conns.mark_failed(i),
+            Err(e) => conns.mark_error(i, Some(&e)),
         }
     }
     Ok(Vec::new())

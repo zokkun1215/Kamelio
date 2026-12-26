@@ -28,6 +28,8 @@ extern "C" {
     fn host_store_truncate(slot: u32, len: f64) -> bool;
     #[wasm_bindgen(js_namespace = __kamelioHost, js_name = rpc)]
     fn host_rpc(addr: &str, body: &[u8]) -> Option<Vec<u8>>;
+    #[wasm_bindgen(js_namespace = __kamelioHost, js_name = lastRpcErrorKind)]
+    fn host_rpc_error_kind() -> String;
     #[wasm_bindgen(js_namespace = __kamelioHost, js_name = nodeInfo)]
     fn host_node_info(addr: &str) -> Option<Vec<u8>>;
     #[wasm_bindgen(js_namespace = __kamelioHost, js_name = isInvocationHidden)]
@@ -478,16 +480,25 @@ pub fn spawn(_name: &str, f: impl FnOnce() + Send + 'static) -> bool {
     true
 }
 
-/// 積まれた処理を実行する(実行中に積まれた分も、数回まで続けて)。
+/// 後回しのキューに残っている処理があるか(Worker が小分けの再スケジュールに使う)。
+pub fn has_deferred() -> bool {
+    DEFERRED.with(|q| !q.borrow().is_empty())
+}
+
+/// 積まれた処理を 1 件だけ実行する。以前は最大 8 パス(実行中に積まれた分も含む)を
+/// 一括で回していたため、裏の再公開や配布が前景の操作より先に長く占有しうる状態だった。
+/// 残りは Worker が `has_deferred` を見て短いタイマーで次に回す。
 pub fn run_deferred() {
-    for _ in 0..8 {
-        let tasks = DEFERRED.with(|q| std::mem::take(&mut *q.borrow_mut()));
-        if tasks.is_empty() {
-            return;
+    let task = DEFERRED.with(|q| {
+        let mut q = q.borrow_mut();
+        if q.is_empty() {
+            None
+        } else {
+            Some(q.remove(0))
         }
-        for t in tasks {
-            t();
-        }
+    });
+    if let Some(t) = task {
+        t();
     }
 }
 
@@ -520,7 +531,15 @@ impl Read for HttpStream {
                 return Ok(0);
             }
             let resp = host_rpc(&self.addr, &self.out).ok_or_else(|| {
-                std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "node unreachable")
+                let kind = host_rpc_error_kind();
+                match kind.as_str() {
+                    "denied" => std::io::Error::other(kamelio_net::client::RELAY_DENIED_MSG),
+                    "transient" => std::io::Error::other(kamelio_net::client::RELAY_TRANSIENT_MSG),
+                    _ => std::io::Error::new(
+                        std::io::ErrorKind::ConnectionRefused,
+                        "node unreachable",
+                    ),
+                }
             })?;
             self.out.clear();
             self.inp = resp;

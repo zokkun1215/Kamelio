@@ -22,6 +22,7 @@ describe("classifyGatewayResponse", () => {
       '<!doctype html><html><head><title>kamelio</title><script type="module" src="./assets/index-abc.js"></script></head><body><div id="root"></div></body></html>';
     expect(classifyGatewayResponse(200, true, shell)).toEqual({ kind: "none" });
     expect(classifyGatewayResponse(404, false, "not found")).toEqual({ kind: "none" });
+    expect(classifyGatewayResponse(403, false, "error code: 1010")).toEqual({ kind: "retry" });
     expect(classifyGatewayResponse(200, true, JSON.stringify({ kamelio: 0 }))).toEqual({ kind: "none" });
   });
 
@@ -51,13 +52,13 @@ describe("classifyGatewayResponse", () => {
       base: "https://kamelio.top/",
       relay: true,
       isolated: false,
-      seed: null,
+      seed: "168.138.222.165:9393",
     });
     expect(provisionalGatewayConfig("https://kamelio.top/web/", true)).toEqual({
       base: "https://kamelio.top/web/",
       relay: true,
       isolated: true,
-      seed: null,
+      seed: "168.138.222.165:9393",
     });
     expect(provisionalGatewayConfig("http://168.138.222.165:9393/", false)).toEqual({
       base: "http://168.138.222.165:9393/",

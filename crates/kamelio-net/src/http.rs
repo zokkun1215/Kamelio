@@ -23,8 +23,9 @@ use crate::protocol::{Request, Response, MAX_FRAME_LEN};
 use crate::server::{read_frame_body_tcp, write_frame_all_tcp, IoTimeout, NodeServer, FRAME_DEADLINE, IO_TIMEOUT};
 use kamelio_delivery::MailboxNode;
 use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 use web_time::Instant;
 
@@ -81,6 +82,23 @@ const FORWARD_CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
 /// 中継先との 1 フレームの送受信期限(接続タイムアウトと合わせてブラウザの
 /// 中継 XHR タイムアウト 14 秒の内側に収める)。
 const FORWARD_FRAME_DEADLINE: Duration = Duration::from_secs(8);
+
+// --- 中継先ごとのコネクションプール ---
+// PEX で配られた第三者ノードへの中継がゲートウェイの IP から 1 RPC ごとに新規 TCP で
+// 集中すると、先方の 1 送信元あたり同時接続上限(MAX_CONNECTIONS_PER_SOURCE = 16)を
+// 全利用者で超えて 502 が多発する。宛先ごとに接続を使い回し、同時接続数を上限で抑える。
+/// 宛先 1 つあたりの同時接続の上限(先方の 16 より十分小さく取る)。
+const POOL_MAX_ACTIVE: usize = 12;
+/// 宛先 1 つあたりに保持するアイドル接続の数。
+const POOL_MAX_IDLE: usize = 8;
+/// プールを保持する宛先の数(使っていないものから捨てる)。
+const POOL_MAX_TARGETS: usize = 32;
+/// アイドル接続を使い回す期限(先方の無通信切断 IO_TIMEOUT = 30s より短く)。
+const POOL_IDLE_TTL: Duration = Duration::from_secs(15);
+/// 1 接続の最大利用年齢(先方の MAX_CONN_LIFETIME = 600s より短く)。
+const POOL_CONN_MAX_AGE: Duration = Duration::from_secs(540);
+/// 同時接続枠の空きを待つ上限の時間。
+const POOL_SLOT_WAIT: Duration = Duration::from_secs(3);
 
 /// HTML に付けるコンテンツセキュリティポリシー。ノードへの通信は任意の http(s) 先、
 /// スクリプトは同一オリジンと WebAssembly だけ。
@@ -174,7 +192,12 @@ pub(crate) fn serve_http<S: Read + Write + IoTimeout>(
         }
         let head_only = req.method == "HEAD";
         let resp = route(&req, &body, node, opts);
-        let keep = req.keep_alive && resp.status < 400;
+        // 接続寿命の残りが短い間に keep-alive で応答すると、次のリクエスト送信直後に
+        // 寿命切れで閉じられてプロキシ(Caddy)側に 502 が出ることがある。余裕がなければ
+        // ここで明示的に Connection: close で閉じる。
+        let keep = req.keep_alive
+            && resp.status < 400
+            && conn_deadline.saturating_duration_since(Instant::now()) > IO_TIMEOUT + Duration::from_secs(5);
         write_response(stream, &resp, head_only, keep, conn_deadline)?;
         if !keep {
             return Ok(());
@@ -909,6 +932,7 @@ fn rpc(req: &HttpRequest, body: &[u8], node: &Arc<Mutex<MailboxNode>>, opts: &Ht
             match forward(&to, body, opts) {
                 Ok(p) => p,
                 Err(ForwardError::Denied) => return HttpResponse::text(403, "Forbidden", "destination not allowed"),
+                Err(ForwardError::Busy) => return HttpResponse::text(503, "Service Unavailable", "relay busy"),
                 Err(ForwardError::Unreachable) => return HttpResponse::text(502, "Bad Gateway", "node unreachable"),
             }
         }
@@ -1024,6 +1048,7 @@ fn serve_object(req: &HttpRequest, node: &Arc<Mutex<MailboxNode>>, opts: &HttpOp
             let payload = match forward(&to, &frame, opts) {
                 Ok(p) => p,
                 Err(ForwardError::Denied) => return HttpResponse::text(403, "Forbidden", "destination not allowed"),
+                Err(ForwardError::Busy) => return HttpResponse::text(503, "Service Unavailable", "relay busy"),
                 Err(ForwardError::Unreachable) => return HttpResponse::text(502, "Bad Gateway", "node unreachable"),
             };
             match crate::protocol::Response::decode(&payload) {
@@ -1035,8 +1060,11 @@ fn serve_object(req: &HttpRequest, node: &Arc<Mutex<MailboxNode>>, opts: &HttpOp
     }
 }
 
+#[derive(Debug)]
 enum ForwardError {
     Denied,
+    /// 宛先ごとの同時接続枠が空かなかった(一時的な混雑。HTTP 503 で返す)。
+    Busy,
     Unreachable,
 }
 
@@ -1052,25 +1080,264 @@ fn forward_target(to: &str, opts: &HttpOptions) -> Option<std::net::SocketAddr> 
     Some(sa)
 }
 
+static FORWARD_POOLS: OnceLock<Mutex<std::collections::HashMap<SocketAddr, Arc<TargetPool>>>> =
+    OnceLock::new();
+
+struct TargetPool {
+    addr: SocketAddr,
+    mu: Mutex<PoolInner>,
+    cv: Condvar,
+}
+
+#[derive(Default)]
+struct PoolInner {
+    idle: Vec<PooledConn>,
+    active: usize,
+    last_used: Option<Instant>,
+}
+
+struct PooledConn {
+    stream: TcpStream,
+    opened_at: Instant,
+    last_used: Instant,
+}
+
+struct PoolLease {
+    pool: Arc<TargetPool>,
+    stream: Option<TcpStream>,
+    opened_at: Instant,
+    reused: bool,
+    finished: bool,
+}
+
+impl PoolLease {
+    fn exchange(&mut self, frame: &[u8]) -> ForwardAttempt {
+        match self.stream.as_mut() {
+            Some(s) => forward_exchange(s, frame),
+            None => ForwardAttempt::Broken,
+        }
+    }
+
+    /// 接続を返却する(reusable ならプールのアイドルに戻し、そうでなければ閉じる)。
+    fn finish(mut self, reusable: bool) {
+        self.recycle(reusable);
+    }
+
+    fn recycle(&mut self, reusable: bool) {
+        if self.finished {
+            return;
+        }
+        let mut inner = self.pool.mu.lock().unwrap_or_else(|e| e.into_inner());
+        if reusable {
+            if let Some(s) = self.stream.take() {
+                if inner.idle.len() < POOL_MAX_IDLE {
+                    inner.idle.push(PooledConn {
+                        stream: s,
+                        opened_at: self.opened_at,
+                        last_used: Instant::now(),
+                    });
+                }
+            }
+        } else {
+            self.stream.take();
+        }
+        inner.active = inner.active.saturating_sub(1);
+        inner.last_used = Some(Instant::now());
+        self.pool.cv.notify_one();
+        self.finished = true;
+    }
+}
+
+impl Drop for PoolLease {
+    fn drop(&mut self) {
+        self.recycle(false);
+    }
+}
+
+impl TargetPool {
+    fn new(addr: SocketAddr) -> Self {
+        Self {
+            addr,
+            mu: Mutex::new(PoolInner::default()),
+            cv: Condvar::new(),
+        }
+    }
+
+    /// 同時接続枠(または空きアイドル接続)を確保する。枠が満杯なら最大 POOL_SLOT_WAIT だけ待つ。
+    /// ロックは TCP connect の間は手放す。
+    fn acquire(self: &Arc<Self>) -> Result<PoolLease, ForwardError> {
+        self.acquire_timeout(POOL_SLOT_WAIT)
+    }
+
+    fn acquire_timeout(self: &Arc<Self>, wait: Duration) -> Result<PoolLease, ForwardError> {
+        let deadline = Instant::now() + wait;
+        let mut inner = self.mu.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let now = Instant::now();
+            inner.idle.retain(|c| {
+                now.saturating_duration_since(c.last_used) < POOL_IDLE_TTL
+                    && now.saturating_duration_since(c.opened_at) < POOL_CONN_MAX_AGE
+            });
+            if let Some(c) = inner.idle.pop() {
+                inner.active += 1;
+                return Ok(PoolLease {
+                    pool: Arc::clone(self),
+                    stream: Some(c.stream),
+                    opened_at: c.opened_at,
+                    reused: true,
+                    finished: false,
+                });
+            }
+            if inner.active < POOL_MAX_ACTIVE {
+                inner.active += 1;
+                inner.last_used = Some(now);
+                drop(inner);
+                match TcpStream::connect_timeout(&self.addr, FORWARD_CONNECT_TIMEOUT) {
+                    Ok(s) => {
+                        s.set_nodelay(true).ok();
+                        return Ok(PoolLease {
+                            pool: Arc::clone(self),
+                            stream: Some(s),
+                            opened_at: Instant::now(),
+                            reused: false,
+                            finished: false,
+                        });
+                    }
+                    Err(_) => {
+                        let mut inner = self.mu.lock().unwrap_or_else(|e| e.into_inner());
+                        inner.active = inner.active.saturating_sub(1);
+                        self.cv.notify_one();
+                        return Err(ForwardError::Unreachable);
+                    }
+                }
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(ForwardError::Busy);
+            }
+            let (guard, _) = self
+                .cv
+                .wait_timeout(inner, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            inner = guard;
+        }
+    }
+}
+
+fn target_pool(sa: SocketAddr) -> Arc<TargetPool> {
+    let map = FORWARD_POOLS.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(p) = guard.get(&sa) {
+        return Arc::clone(p);
+    }
+    if guard.len() >= POOL_MAX_TARGETS {
+        // 開放中の接続を抱えないプールから、最後に使ってから時間が経ったものを捨てる。
+        // 捨てても使用中のリースがあれば Arc で残り、最後のリース解放時に閉じる。
+        let mut oldest: Option<(SocketAddr, Instant)> = None;
+        for (k, p) in guard.iter() {
+            let inner = p.mu.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.active != 0 {
+                continue;
+            }
+            let t = inner.last_used.unwrap_or_else(Instant::now);
+            if oldest.is_none_or(|(_, ot)| t < ot) {
+                oldest = Some((*k, t));
+            }
+        }
+        if let Some((k, _)) = oldest {
+            guard.remove(&k);
+        }
+    }
+    let pool = Arc::new(TargetPool::new(sa));
+    guard.insert(sa, Arc::clone(&pool));
+    pool
+}
+
+enum ForwardAttempt {
+    Ok(Vec<u8>),
+    /// 書き込み中または応答ヘッダ受領前の切断系失敗(タイムアウトを除く)。アイドルから
+    /// 取り出した接続が先方で閉じられていただけの可能性があるので、新規接続で 1 回だけやり直せる。
+    ClosedEarly,
+    /// ヘッダ受領後の失敗・フレーム上限超過・不正な応答。やり直さない。
+    Broken,
+}
+
+/// 応答を 1 バイトも受け取る前の切断系失敗かどうか。
+/// タイムアウト(TimedOut/WouldBlock)は先方が処理中の可能性があるため含めない。
+fn closed_before_response(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::UnexpectedEof
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::WriteZero
+    )
+}
+
+fn forward_exchange(stream: &mut TcpStream, frame: &[u8]) -> ForwardAttempt {
+    let deadline = Instant::now() + FORWARD_FRAME_DEADLINE;
+    if let Err(e) = write_frame_all_tcp(stream, frame, deadline) {
+        return if closed_before_response(&e) {
+            ForwardAttempt::ClosedEarly
+        } else {
+            ForwardAttempt::Broken
+        };
+    }
+    // 応答待ちのタイムアウト(TimedOut/WouldBlock)は先方が処理中の可能性があるため
+    // 再試行しない。先方からの切断(EOF/リセット)だけを接続再利用の失敗とみなす。
+    let hdr = match read_frame_body_tcp(stream, 4, deadline) {
+        Ok(h) => h,
+        Err(ref e) if closed_before_response(e) => return ForwardAttempt::ClosedEarly,
+        Err(_) => return ForwardAttempt::Broken,
+    };
+    let len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+    if len > MAX_FRAME_LEN {
+        return ForwardAttempt::Broken;
+    }
+    let Ok(payload) = read_frame_body_tcp(stream, len as usize, deadline) else {
+        return ForwardAttempt::Broken;
+    };
+    if Response::decode(&payload).is_err() {
+        return ForwardAttempt::Broken;
+    }
+    ForwardAttempt::Ok(payload.to_vec())
+}
+
 /// フレームを中継先へ送り、応答フレームの本体を返す(応答も形を確かめる)。
 /// 中継先は IP リテラルのみ(clearnet)。onion への中継は廃止した。
+/// 宛先ごとのコネクションプールで接続を使い回し、先方の 1 送信元あたりの接続数上限を
+/// 超えないようにする。
 fn forward(to: &str, frame: &[u8], opts: &HttpOptions) -> Result<Vec<u8>, ForwardError> {
     let Some(sa) = forward_target(to, opts) else {
         return Err(ForwardError::Denied);
     };
-    let mut s = std::net::TcpStream::connect_timeout(&sa, FORWARD_CONNECT_TIMEOUT)
-        .map_err(|_| ForwardError::Unreachable)?;
-    s.set_nodelay(true).ok();
-    let deadline = Instant::now() + FORWARD_FRAME_DEADLINE;
-    write_frame_all_tcp(&mut s, frame, deadline).map_err(|_| ForwardError::Unreachable)?;
-    let hdr = read_frame_body_tcp(&mut s, 4, deadline).map_err(|_| ForwardError::Unreachable)?;
-    let len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
-    if len > MAX_FRAME_LEN {
-        return Err(ForwardError::Unreachable);
+    let pool = target_pool(sa);
+    let mut lease = pool.acquire()?;
+    match lease.exchange(frame) {
+        ForwardAttempt::Ok(p) => {
+            lease.finish(true);
+            Ok(p)
+        }
+        ForwardAttempt::ClosedEarly if lease.reused => {
+            lease.finish(false);
+            let mut lease = pool.acquire()?;
+            match lease.exchange(frame) {
+                ForwardAttempt::Ok(p) => {
+                    lease.finish(true);
+                    Ok(p)
+                }
+                ForwardAttempt::ClosedEarly | ForwardAttempt::Broken => {
+                    lease.finish(false);
+                    Err(ForwardError::Unreachable)
+                }
+            }
+        }
+        ForwardAttempt::ClosedEarly | ForwardAttempt::Broken => {
+            lease.finish(false);
+            Err(ForwardError::Unreachable)
+        }
     }
-    let payload = read_frame_body_tcp(&mut s, len as usize, deadline).map_err(|_| ForwardError::Unreachable)?;
-    Response::decode(&payload).map_err(|_| ForwardError::Unreachable)?;
-    Ok(payload.to_vec())
 }
 
 /// `%XX` を戻す(`+` は空白にしない — アドレスには現れない)。
@@ -1322,6 +1589,127 @@ mod tests {
         assert!(forward_target("8.8.8.8:0", &opts).is_none());
         let private = HttpOptions { gateway: true, gateway_private: true, ..Default::default() };
         assert!(forward_target("127.0.0.1:9393", &private).is_some());
+    }
+
+    /// テスト用の簡易 TCP 中継先サーバー。`one_per_conn` が true なら 1 応答ごとに接続を閉じる。
+    fn spawn_mock_node(one_per_conn: bool) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let accepted = std::sync::Arc::new(AtomicUsize::new(0));
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let reply = Response::NotFound.encode().unwrap();
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&(reply.len() as u32).to_be_bytes());
+        frame.extend_from_slice(&reply);
+        let accepted_bg = std::sync::Arc::clone(&accepted);
+        let stop_bg = std::sync::Arc::clone(&stop);
+        std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut s, _)) => {
+                        // Windows では non-blocking リスナーの accept 結果は非ブロッキング属性を
+                        // 継承するため、通常のブロッキングノードと同じ挙動に戻す。
+                        s.set_nonblocking(false).unwrap();
+                        accepted_bg.fetch_add(1, Ordering::Relaxed);
+                        let frame = frame.clone();
+                        let close_after_one = one_per_conn;
+                        std::thread::spawn(move || {
+                            let _ = s.set_nodelay(true);
+                            loop {
+                                let now = Instant::now();
+                                let Ok(hdr) = read_frame_body_tcp(&mut s, 4, now + Duration::from_secs(3)) else {
+                                    break;
+                                };
+                                let len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+                                if len > 1024 * 1024
+                                    || read_frame_body_tcp(&mut s, len, now + Duration::from_secs(3)).is_err()
+                                {
+                                    break;
+                                }
+                                if write_frame_all_tcp(&mut s, &frame, now + Duration::from_secs(3)).is_err() {
+                                    break;
+                                }
+                                if close_after_one {
+                                    break;
+                                }
+                            }
+                        });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        (addr, accepted, stop)
+    }
+
+    fn test_frame() -> Vec<u8> {
+        let payload = Request::ListNodes.encode().unwrap();
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        frame.extend_from_slice(&payload);
+        frame
+    }
+
+    #[test]
+    fn forward_pool_reuses_connections() {
+        use std::sync::atomic::Ordering;
+        let (addr, accepted, stop) = spawn_mock_node(false);
+        let opts = HttpOptions { gateway: true, gateway_private: true, ..Default::default() };
+        let frame = test_frame();
+        for _ in 0..20 {
+            let out = forward(&addr, &frame, &opts).unwrap();
+            assert_eq!(Response::decode(&out).unwrap(), Response::NotFound);
+        }
+        assert!(
+            accepted.load(Ordering::Relaxed) <= 2,
+            "20 回の中継で接続を使い回すはず(accept 数 = {})",
+            accepted.load(Ordering::Relaxed)
+        );
+        stop.store(true, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn forward_pool_retries_connection_closed_by_peer() {
+        use std::sync::atomic::Ordering;
+        // 先方が 1 応答ごとに接続を閉じるケース: プールから取り出した接続が既に閉じられて
+        // いても、新規接続で 1 回再試行して成功する。
+        let (addr, accepted, stop) = spawn_mock_node(true);
+        let opts = HttpOptions { gateway: true, gateway_private: true, ..Default::default() };
+        let frame = test_frame();
+        for _ in 0..5 {
+            assert!(forward(&addr, &frame, &opts).is_ok());
+        }
+        assert!(accepted.load(Ordering::Relaxed) >= 5);
+        stop.store(true, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn forward_pool_limits_active_and_reports_busy() {
+        use std::sync::atomic::Ordering;
+        let (addr, _accepted, stop) = spawn_mock_node(false);
+        let pool = target_pool(addr.parse().unwrap());
+        let mut leases = Vec::new();
+        for _ in 0..POOL_MAX_ACTIVE {
+            leases.push(pool.acquire_timeout(Duration::from_millis(50)).unwrap());
+        }
+        assert!(matches!(
+            pool.acquire_timeout(Duration::from_millis(50)),
+            Err(ForwardError::Busy)
+        ));
+        let lease = leases.pop().unwrap();
+        lease.finish(true);
+        let again = pool.acquire_timeout(Duration::from_millis(50)).unwrap();
+        again.finish(false);
+        for l in leases {
+            l.finish(false);
+        }
+        stop.store(true, Ordering::Relaxed);
     }
 
     #[test]

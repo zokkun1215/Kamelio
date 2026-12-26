@@ -244,9 +244,27 @@ pub(crate) fn record(state: &AppState, addr: &str, ev: Event) {
     }
 }
 
+/// 通信エラーをノード健康記録の出来事に変換する。
+/// - `None` を返す場合はノードの失敗として記録しない(ゲートウェイが中継を拒否した等、
+///   ノード本体の障害ではないため)。
+/// - 中継経路の一時的な混雑・接続失敗は `ConnectFailed` にする(`hung` を立てないので
+///   散発的な 502/503 では 1 回で 60 秒の間隔待ちに入らず、応答があればすぐ戻る)。
+/// - それ以外の通信失敗・壊れた応答は従来どおり `NoAnswer`。
+pub(crate) fn net_error_event(err: &kamelio_net::client::NetError) -> Option<Event> {
+    use kamelio_net::client::{relay_denied, relay_transient, NetError};
+    match err {
+        NetError::NodeError(_) => Some(Event::Answered),
+        e if relay_denied(e) => None,
+        e if relay_transient(e) => Some(Event::ConnectFailed),
+        _ => Some(Event::NoAnswer),
+    }
+}
+
 /// 手動の再確認プローブの結果を記録する。対象ノードの以前の失敗・バックオフは解除し、
 /// 結果を新しい 1 回分として数え直す。ネットワーク全体の応答状況(LAST_ANY_OK)に
-/// 関係なく、明示的に試した失敗を無視しない(失敗時は 60 秒の間隔待ちを残す)。
+/// 関係なく、明示的に試した失敗を無視しない。
+/// 応答なし(NoAnswer)は 1 回でも間隔を空けるが、接続失敗(ConnectFailed: 中継混雑など)は
+/// 1 回では間隔待ちを入れない(60 秒待たずに再試行できるようにする)。
 pub(crate) fn record_probe(state: &AppState, addr: &str, ev: Event) {
     if crate::platform::invocation_hidden() {
         return;
@@ -262,7 +280,7 @@ pub(crate) fn record_probe(state: &AppState, addr: &str, ev: Event) {
     };
     forgive(&mut d, addr);
     let reps = match ev {
-        Event::NoAnswer | Event::ConnectFailed => 2,
+        Event::NoAnswer => 2,
         _ => 1,
     };
     if matches!(ev, Event::Answered | Event::Connected(_)) {
@@ -286,7 +304,9 @@ pub(crate) fn note_network_restored(d: &mut AppData, now: u64) -> bool {
             changed = true;
         }
     }
-    LAST_ANY_OK.store(now, Ordering::Relaxed);
+    // LAST_ANY_OK は「実際にノードへ届いた最終時刻」なので、復帰通知だけで進めると
+    // 回線がまだ戻っていないのに network_up と判定されて失敗が積み上がる。
+    let _ = now;
     changed
 }
 
@@ -751,7 +771,8 @@ mod tests {
         assert!(note_network_restored(&mut d, 103));
         assert!(!backed_off(&d, a, 103), "復帰後はバックオフを待たずに再接続できる");
         assert_eq!(health(&d, a).map(|h| h.fails), Some(0));
-        assert_eq!(LAST_ANY_OK.load(Ordering::Relaxed), 103);
+        // 実際の応答が無いのに LAST_ANY_OK は進まない(次の失敗が network_up 扱いで積まれないように)。
+        assert_ne!(LAST_ANY_OK.load(Ordering::Relaxed), 103);
         // 失敗記録が無ければ変化なし(余分な Vault 書き込みを避ける)。
         assert!(!note_network_restored(&mut d, 104));
     }
@@ -826,5 +847,29 @@ mod tests {
         let seeds = vec!["8.8.8.8:1".to_string()];
         let got = rank_candidates(&lists, &seeds, |a| a == "7.7.7.1:1", 10);
         assert_eq!(got, vec!["8.8.8.8:1", "7.7.7.2:1", "7.7.7.3:1"]);
+    }
+
+    #[test]
+    fn relay_error_classification_does_not_mark_node_hung() {
+        use kamelio_net::client::{NetError, RELAY_DENIED_MSG, RELAY_TRANSIENT_MSG};
+        let transient = NetError::Io(std::io::Error::other(RELAY_TRANSIENT_MSG));
+        let denied = NetError::Io(std::io::Error::other(RELAY_DENIED_MSG));
+        let dead = NetError::Io(std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            "connection refused",
+        ));
+        assert_eq!(net_error_event(&NetError::NodeError("x".into())), Some(Event::Answered));
+        assert_eq!(net_error_event(&transient), Some(Event::ConnectFailed));
+        assert_eq!(net_error_event(&denied), None);
+        assert_eq!(net_error_event(&dead), Some(Event::NoAnswer));
+
+        let mut d = data();
+        let a = "2.2.2.2:1";
+        // 散発的な中継の一時失敗が 1 回だけ続いても hung にならず、バックオフも入らない。
+        update(&mut d, a, Event::ConnectFailed, 100, true);
+        assert!(!backed_off(&d, a, 101));
+        assert!(!health(&d, a).unwrap().hung);
+        update(&mut d, a, Event::Answered, 102, true);
+        assert_eq!(health(&d, a).map(|h| h.fails), Some(0));
     }
 }

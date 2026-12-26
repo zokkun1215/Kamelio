@@ -762,6 +762,9 @@ function rpcErrorText(reason: string): string {
   if (reason === "timeout") return "タイムアウト";
   if (reason === "route-unavailable") return "通信経路なし";
   if (reason === "no-response") return "応答なし";
+  if (reason.startsWith("HTTP 502") || reason.startsWith("HTTP 503") || reason.startsWith("HTTP 504")) {
+    return `中継経路の一時的な混雑・接続失敗（${reason}）`;
+  }
   return reason;
 }
 
@@ -777,6 +780,7 @@ function ConnectionDiagnosticsSection({ active = true }: { active?: boolean }) {
   const seqRef = React.useRef(0);
   const nodeInfoSeqRef = React.useRef(0);
   const nodeInfoBusyRef = React.useRef(false);
+  const diagBusyRef = React.useRef(false);
   const mountedRef = React.useRef(true);
   React.useEffect(() => {
     mountedRef.current = true;
@@ -862,6 +866,8 @@ function ConnectionDiagnosticsSection({ active = true }: { active?: boolean }) {
   }, []);
 
   const fetchDiagnostics = React.useCallback(async (isAlive: () => boolean = () => mountedRef.current, probe = false, quiet = false) => {
+    if (quiet && diagBusyRef.current) return;
+    diagBusyRef.current = true;
     const seq = ++seqRef.current;
     const current = () => isAlive() && seq === seqRef.current;
     if (!quiet) {
@@ -906,6 +912,7 @@ function ConnectionDiagnosticsSection({ active = true }: { active?: boolean }) {
         logFailure("getConnectionDiagnostics", "debug")(e);
       }
     } finally {
+      diagBusyRef.current = false;
       if (!quiet && current()) setLoading(false);
     }
   }, []);

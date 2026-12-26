@@ -41,6 +41,26 @@ impl From<kamelio_core::error::CoreError> for NetError {
     }
 }
 
+/// ゲートウェイの中継そのものが一時的に失敗した(混雑・中継先へ届かない 502/503 等)ことを
+/// 表す io::Error メッセージ。中継経路の一時的な失敗でノード本体が停止したとは限らないため、
+/// 受け取る側は `hung`(応答なし)とは区別して扱う。
+pub const RELAY_TRANSIENT_MSG: &str = "kamelio relay temporarily unavailable";
+/// ゲートウェイが中継を拒否した(宛先制限・中継無効など、ノードの障害ではない)ことを
+/// 表す io::Error メッセージ。ノードの失敗記録に数えてはいけない。
+pub const RELAY_DENIED_MSG: &str = "kamelio relay refused forwarding";
+
+/// 中継経路の一時的な失敗かどうか(ノード本体の `NoAnswer` とは別扱い)。
+pub fn relay_transient(err: &NetError) -> bool {
+    matches!(err, NetError::Io(e)
+        if e.kind() == std::io::ErrorKind::Other && e.to_string() == RELAY_TRANSIENT_MSG)
+}
+
+/// ゲートウェイによる中継拒否(ノードの障害ではない)かどうか。
+pub fn relay_denied(err: &NetError) -> bool {
+    matches!(err, NetError::Io(e)
+        if e.kind() == std::io::ErrorKind::Other && e.to_string() == RELAY_DENIED_MSG)
+}
+
 pub type NetResult<T> = Result<T, NetError>;
 
 /// GetObjects の応答 1 件分(キー・版・本文)。

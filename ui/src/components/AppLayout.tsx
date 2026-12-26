@@ -114,6 +114,14 @@ export function AppLayout() {
         clearTimeout(timer);
         timer = undefined;
       }
+      // 非表示のタブでは定期 poll を回さない。ブラウザが裏のタイマーを間引いた直後に
+      // 短時間で失敗が積み上がってノードをバックオフさせるのを防ぎ、復帰時に wake で取り直す。
+      if (document.visibilityState === "hidden") {
+        running = false;
+        fastPolls = 0;
+        timer = setTimeout(() => void runPoll(), 15_000);
+        return;
+      }
       try {
         const r = await pollMessages();
         if (!alive) return;
@@ -148,8 +156,6 @@ export function AppLayout() {
       }
     };
     let lastWakeAt = 0;
-    let hiddenAt = 0;
-    let lastRestoreAt = 0;
     const wake = () => {
       if (!alive) return;
       const now = Date.now();
@@ -157,8 +163,9 @@ export function AppLayout() {
       lastWakeAt = now;
       void runPoll();
     };
-    // 回線切替(online)では、ノードの失敗バックオフを解除してから即巡回する
-    // (長時間のバックオフが残っていると、接続が戻っていても「接続できない」ままになる)。
+    // 回線復帰(online)のときだけ、ノードの失敗バックオフを解除してから即巡回する。
+    // タブの表示復帰では解除しない(停止ノードが残っているのに何度も再試行し、
+    // そのたびにブラウザ版の単一 Worker が詰まるのを防ぐ)。
     const wakeFreshNetwork = () => {
       if (!alive) return;
       void notifyNetworkRestored().finally(() => {
@@ -168,20 +175,7 @@ export function AppLayout() {
       });
     };
     const onVisibility = () => {
-      if (document.visibilityState === "hidden") {
-        hiddenAt = Date.now();
-        return;
-      }
-      const hiddenFor = hiddenAt === 0 ? 0 : Date.now() - hiddenAt;
-      hiddenAt = 0;
-      // スマホでは画面ロック・アプリ切替でページが長時間止まる。復帰時に前の失敗の
-      // バックオフが残っていると「切断されたまま」に見えるため、ある程度隠れていたときは
-      // 解除してから即巡回する(ごく短い切替では解除しない — 停止ノードの再試行を避ける)。
-      if (hiddenFor >= 10_000 && Date.now() - lastRestoreAt >= 30_000) {
-        lastRestoreAt = Date.now();
-        wakeFreshNetwork();
-        return;
-      }
+      if (document.visibilityState === "hidden") return;
       wake();
     };
     const onOnline = () => wakeFreshNetwork();

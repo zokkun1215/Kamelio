@@ -4408,6 +4408,8 @@ fn probe_node_once(state: &AppState, addr: &str, route: NetRoute) -> ProbeOutcom
     };
     match conn.list_nodes() {
         Ok(_) => ProbeOutcome::Answered,
+        Err(ref e) if kamelio_net::client::relay_denied(e) => ProbeOutcome::Skipped,
+        Err(ref e) if kamelio_net::client::relay_transient(e) => ProbeOutcome::ConnectFailed,
         Err(_) => ProbeOutcome::NoAnswer,
     }
 }
@@ -8171,13 +8173,15 @@ pub(crate) fn poll_messages_core(state: &AppState) -> Result<PollResult, String>
             // つながった後に応答しないノードは失敗として記録する(ブラウザ版は接続が通信を
             // 伴わないので、これが唯一の記録)。
             let ev = match &r {
-                Ok(_) | Err(kamelio_net::client::NetError::NodeError(_)) => nodes::Event::Answered,
-                Err(_) => nodes::Event::NoAnswer,
+                Ok(_) => Some(nodes::Event::Answered),
+                Err(e) => nodes::net_error_event(e),
             };
             // 途中でアカウントが切り替わったら、前のアカウントのノードの記録を次のアカウントの
-            // データに書かない。
+            // データに書かない。中継拒否(ev が None)はノードの障害ではないので記録しない。
             if same_session() {
-                nodes::record(state, &t.addr, ev);
+                if let Some(ev) = ev {
+                    nodes::record(state, &t.addr, ev);
+                }
             }
             r.ok()
         })
@@ -9996,6 +10000,12 @@ impl<'a> NodeConns<'a> {
     }
 
     fn mark_failed(&mut self, i: usize) {
+        self.mark_error(i, None);
+    }
+
+    /// 接続が切れたノードの処理(この回では張り直さない)と、原因エラーに応じた健康記録。
+    /// 中継経路の一時的な混雑や拒否をノード本体の「応答なし(hung)」と混同しない。
+    fn mark_error(&mut self, i: usize, err: Option<&kamelio_net::client::NetError>) {
         // 接続が切れた。この回の残りでは張り直さない(Tor の待ちを繰り返さない)。
         self.conns[i] = None;
         self.dead[i] = true;
@@ -10003,8 +10013,12 @@ impl<'a> NodeConns<'a> {
         // ブラウザ版は接続が遅延評価で、ゲートウェイ中継のタイムアウトも
         // ここで初めて分かる。失敗をノードの健康記録にも残し、次の回から
         // バックオフで間引く(残さないと同じ停止ノードを毎回待ち続ける)。
-        if let Some(addr) = self.addrs.get(i) {
-            nodes::record(self.state, addr, nodes::Event::NoAnswer);
+        let ev = match err {
+            Some(e) => nodes::net_error_event(e),
+            None => Some(nodes::Event::NoAnswer),
+        };
+        if let (Some(ev), Some(addr)) = (ev, self.addrs.get(i)) {
+            nodes::record(self.state, addr, ev);
         }
     }
 
@@ -10056,8 +10070,8 @@ impl<'a> NodeConns<'a> {
                     self.mark_answered(i);
                     answered = true;
                 }
-                Err(_) => {
-                    self.mark_failed(i);
+                Err(e) => {
+                    self.mark_error(i, Some(&e));
                     failed = true;
                 }
             }
@@ -10103,8 +10117,8 @@ impl<'a> NodeConns<'a> {
                     self.mark_answered(i);
                     answered = true;
                 }
-                Err(_) => {
-                    self.mark_failed(i);
+                Err(e) => {
+                    self.mark_error(i, Some(&e));
                     failed = true;
                 }
             }
@@ -10270,8 +10284,8 @@ impl<'a> NodeConns<'a> {
                                 self.legacy[i] = true;
                                 break 'chunks;
                             }
-                            Err(_) => {
-                                self.mark_failed(i);
+                            Err(e) => {
+                                self.mark_error(i, Some(&e));
                                 failed = true;
                                 conn_failed = true;
                                 break 'chunks;
@@ -10319,8 +10333,8 @@ impl<'a> NodeConns<'a> {
                         self.mark_answered(i);
                         answered = true;
                     }
-                    Err(_) => {
-                        self.mark_failed(i);
+                    Err(e) => {
+                        self.mark_error(i, Some(&e));
                         failed = true;
                         break;
                     }
@@ -10416,8 +10430,8 @@ impl<'a> NodeConns<'a> {
                             self.legacy[i] = true;
                             break;
                         }
-                        Err(_) => {
-                            self.mark_failed(i);
+                        Err(e) => {
+                            self.mark_error(i, Some(&e));
                             failed = true;
                             conn_failed = true;
                             break;
@@ -10447,8 +10461,8 @@ impl<'a> NodeConns<'a> {
                         self.mark_answered(i);
                         answered = true;
                     }
-                    Err(_) => {
-                        self.mark_failed(i);
+                    Err(e) => {
+                        self.mark_error(i, Some(&e));
                         failed = true;
                         break;
                     }
@@ -10496,8 +10510,8 @@ impl<'a> NodeConns<'a> {
                         self.mark_answered(i);
                         break;
                     }
-                    Err(_) => {
-                        self.mark_failed(i);
+                    Err(e) => {
+                        self.mark_error(i, Some(&e));
                         break;
                     }
                 };
