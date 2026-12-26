@@ -392,7 +392,7 @@ fn distribute_mod_list_object(
     nodes: &[String],
     route: NetRoute,
 ) -> usize {
-    let expires = now() + 60 * 86400;
+    let expires = now() + OBJECT_TTL_SECS;
     let mut stored = 0usize;
     for addr in nodes {
         if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
@@ -634,7 +634,7 @@ fn publish_flag_impl_with_hook(
     };
     before_network();
     ensure_generation_current(state, gen)?;
-    let expires = now + 60 * 86400;
+    let expires = now + OBJECT_TTL_SECS;
     let mut stored = 0usize;
     for addr in &nodes {
         if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {

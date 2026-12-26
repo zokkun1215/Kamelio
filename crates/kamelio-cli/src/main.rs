@@ -27,6 +27,9 @@ fn now() -> u64 {
         .as_secs()
 }
 
+/// 公開オブジェクトのノード保管期限の要求値(ノード上限 90 日から時計ずれの余裕 1 日を引いた 89 日)。
+const OBJECT_TTL_SECS: u64 = 89 * 86400;
+
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
@@ -272,7 +275,7 @@ fn main() {
             let (client, _) = load_client(path, pass);
             let master = client.account().device().mailbox_master();
             let mbox = mailbox_id_for(master, addr.as_bytes()).to_vec();
-            let bundle = client.issue_bundle(1, now(), now() + 60 * 86400).unwrap();
+            let bundle = client.issue_bundle(1, now(), now() + OBJECT_TTL_SECS).unwrap();
             let device = client.account().device();
             use kamelio_cbor::Value;
             let card = kamelio_cbor::encode(&Value::map(vec![
@@ -448,12 +451,12 @@ fn main() {
             // 永続化規律: 公開前にローカル版を保存し、クラッシュ時の同版別内容署名を防ぐ。
             save_client(path, pass, &client, &entropy);
             client
-                .publish_profile(&mut conn, name, bio, version, now(), now() + 60 * 86400)
+                .publish_profile(&mut conn, name, bio, version, now(), now() + OBJECT_TTL_SECS)
                 .unwrap_or_else(|e| die(&format!("profile publish failed: {e:?}")));
             println!("profile published: name={name} version={version}");
             // アカウント ID だけで見つけてもらえるよう、ルート鍵も公開(期限を延長)する。
             // プロフィールの公開とは独立した付加的な手順なので、失敗は警告に留める。
-            if let Err(e) = client.publish_root_key(&mut conn, now(), now() + 60 * 86400) {
+            if let Err(e) = client.publish_root_key(&mut conn, now(), now() + OBJECT_TTL_SECS) {
                 eprintln!("warning: root key publish failed ({e:?}); discovery by account id may not work");
             }
             // 投稿の検証には端末リストが必要。ノードの現行版を観測して +1 で公開する
@@ -463,7 +466,7 @@ fn main() {
                 .flatten()
                 .map(|l| l.version + 1)
                 .unwrap_or(1);
-            if let Err(e) = client.publish_device_list(&mut conn, dl_version, now(), 60 * 86400, now() + 60 * 86400) {
+            if let Err(e) = client.publish_device_list(&mut conn, dl_version, now(), OBJECT_TTL_SECS, now() + OBJECT_TTL_SECS) {
                 eprintln!("warning: device list publish failed ({e:?}); posts may not verify");
             }
         }
@@ -501,11 +504,11 @@ fn main() {
             // 保存する。逆順だと配布後のクラッシュで同じ連番を別内容で再発行し、
             // フォロワーから分岐として拒否される。
             save_client(path, pass, &client, &entropy);
-            Client::distribute_post(&mut conn, &aid, &dev, seq, &bytes, now() + 60 * 86400)
+            Client::distribute_post(&mut conn, &aid, &dev, seq, &bytes, now() + OBJECT_TTL_SECS)
                 .unwrap_or_else(|e| die(&format!("post distribute failed: {e:?}")));
             println!("post published (seq {seq}) and distributed to node");
             // 発見用のルート鍵の期限も延ばす(付加的な手順なので失敗は警告に留める)。
-            if let Err(e) = client.publish_root_key(&mut conn, now(), now() + 60 * 86400) {
+            if let Err(e) = client.publish_root_key(&mut conn, now(), now() + OBJECT_TTL_SECS) {
                 eprintln!("warning: root key publish failed ({e:?}); discovery by account id may not work");
             }
         }

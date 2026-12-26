@@ -1840,7 +1840,7 @@ fn publish_post_with_impl(
         device,
         seq,
         bytes: post_bytes.clone(),
-        expires: now + 60 * 86400,
+        expires: now + OBJECT_TTL_SECS,
     };
     let (via_tor, direct): (Vec<String>, Vec<String>) =
         nodes.into_iter().partition(|a| routes_via_tor(route, a));
@@ -2016,7 +2016,7 @@ pub(crate) fn flush_pending_posts(state: &AppState) {
                 device: k.device,
                 seq: k.key_seq,
                 bytes: p.bytes.clone(),
-                expires: now + 60 * 86400,
+                expires: now + OBJECT_TTL_SECS,
             };
             let mut placed = distribute_to(state, &direct, &job, route);
             if placed == 0 {

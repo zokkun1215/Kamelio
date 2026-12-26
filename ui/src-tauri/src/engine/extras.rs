@@ -1707,7 +1707,7 @@ pub(crate) fn overwrite_with_marker(
     tomb: Option<(&str, &[u8])>,
     route: NetRoute,
 ) {
-    let expires = now() + 60 * 86400;
+    let expires = now() + OBJECT_TTL_SECS;
     let tomb = tomb.and_then(|(k, b)| {
         let k = social::parse_post_key(k)?;
         Some((kamelio_client::social::post_key(&k.author, &k.device, k.key_seq), b))
@@ -2036,7 +2036,7 @@ pub(crate) fn publish_profile_ext_with(
     if !published {
         return Ok(());
     }
-    let expires = now + 60 * 86400;
+    let expires = now + OBJECT_TTL_SECS;
     let ext_obj = with_same_client(state, gen, |c| {
         let ext = kamelio_core::objects::ProfileExt {
             account: acc,

@@ -4909,7 +4909,7 @@ pub(crate) fn publish_identity_with_expected(
         )
     };
 
-    let expires = now + 60 * 86400;
+    let expires = now + OBJECT_TTL_SECS;
     // 署名済みオブジェクトとメールボックス登録情報をクライアントロック下で 1 回だけ作成し、
     // ネットワーク送信中は client ロックを持たない(他コマンドをブロックせず署名も重複させない)。
     let avatar_ref = (!avatar.is_empty()).then(|| avatar.clone());
@@ -5134,16 +5134,23 @@ pub fn get_publish_status(state: tauri::State<AppState>) -> PublishStatus {
         })
 }
 
-/// 端末リストの署名上の有効期限。ノードの保管期限(60 日)と同じにする。
-/// プロフィール・バンドルもノード上で 60 日で消えるので、これより短くすると
+/// 公開オブジェクト(投稿・削除の印・プロフィール・端末リスト・添付など)をノードに
+/// 要求する保管期限。ノード側の上限 `MAX_OBJECT_TTL_SECS` は 90 日で、
+/// `expires_at - now > MAX_OBJECT_TTL_SECS` の put は拒否されるため、クライアントの
+/// 時計がノードより進んでいても拒否されないよう 1 日の余裕を引いた 89 日を指定する
+/// (利用者から見た保管期間は約 90 日)。
+pub(crate) const OBJECT_TTL_SECS: u64 = 89 * 86400;
+
+/// 端末リストの署名上の有効期限。ノードの保管期限(約 90 日)と同じにする。
+/// プロフィール・バンドルもノード上で約 90 日で消えるので、これより短くすると
 /// 「しばらくアプリを開いていない相手に DM できない」期間が無意味に延びる。
 /// 公開中は 3 日ごとに出し直すので、失効(削除済み端末)の反映もこの周期で進む。
-const DEVICE_LIST_TTL_SECS: u64 = 60 * 86400;
+const DEVICE_LIST_TTL_SECS: u64 = OBJECT_TTL_SECS;
 
-/// 識別情報の再公開間隔。端末リストの署名有効期限・ノードの保管期限(60 日)より
+/// 識別情報の再公開間隔。端末リストの署名有効期限・ノードの保管期限(約 90 日)より
 /// 十分短くし、数日アプリを開かなくても切れないようにする。
 const IDENTITY_REFRESH_SECS: u64 = 3 * 86400;
-/// 自分の投稿の期限延長の間隔(ノードの保管期限 60 日に対して)。
+/// 自分の投稿の期限延長の間隔(ノードの保管期限 約 90 日に対して)。
 const POST_REFRESH_SECS: u64 = 7 * 86400;
 /// 自動再公開の失敗時に、次に試すまでの最短間隔(ポーリングごとの再試行を防ぐ)。
 const REPUBLISH_RETRY_SECS: u64 = 600;
@@ -5532,7 +5539,7 @@ fn refresh_own_posts_impl(
         cursor
     };
     let lowest = top.saturating_sub(MAX_REFRESH_POSTS.saturating_sub(1));
-    let expires = now() + 60 * 86400;
+    let expires = now() + OBJECT_TTL_SECS;
     // 削除した投稿のキー連番(投稿は置き直さない。代わりに削除の印を置き直す — 削除の
     // 時点でつながらなかったノードにも、元の投稿の代わりに印が届くように)。
     let deleted_seqs: std::collections::HashSet<u64> = deleted
@@ -9195,7 +9202,7 @@ fn refresh_bundle_if_consumed(state: &AppState) -> Result<(), String> {
         (gen, nodes, epoch, route)
     };
     let now = now();
-    let expires = now + 60 * 86400;
+    let expires = now + OBJECT_TTL_SECS;
     let (bundle_key, bundle_bytes) = with_same_client(state, gen, |c| {
         let b = c
             .issue_bundle(epoch, now, expires)
@@ -9904,7 +9911,7 @@ fn advance_feed(
                 // 新しいうちに欠落を越えると、遅れて置かれた間の投稿は二度と読めず
                 // (カーソルは戻らない)、反応の端末間収束がそこで永久に失われる。
                 // 新しいうちは欠落を配布途中とみなし、この端末の取り込みをここで止めて
-                // 次回に回す。期限切れ(60 日)や配布断念(7 日)で確実に永久な欠落だけを
+                // 次回に回す。期限切れ(ノードの保管期限)や配布断念(7 日)で確実に永久な欠落だけを
                 // 越える。永久の欠落でも停滞はこの時間で頭打ちになり、他の端末の
                 // 取り込みは止まらない。
                 //
@@ -10739,6 +10746,31 @@ pub fn verification_code_cmd(
 #[cfg(all(test, not(kamelio_web)))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn object_ttl_fits_node_cap_with_clock_skew() {
+        use kamelio_delivery::objects::{ObjectStore, MAX_OBJECT_TTL_SECS};
+        // ノードの上限(90 日)から 1 日以上の余裕があり、端末リストの署名期限も揃っていること。
+        const { assert!(OBJECT_TTL_SECS + 86400 <= MAX_OBJECT_TTL_SECS) }
+        assert_eq!(DEVICE_LIST_TTL_SECS, OBJECT_TTL_SECS);
+        let client_now = 1_800_000_000i64;
+        // ノードの時計が 23 時間遅れていても進んでいても put・put_immutable が受け付けること。
+        for skew in [-3600i64, 0, 3600, 23 * 3600] {
+            let node_now = (client_now + skew) as u64;
+            let expires = (client_now as u64) + OBJECT_TTL_SECS;
+            let mut store = ObjectStore::new();
+            store
+                .put(1, b"k", 1, b"v".to_vec(), expires, node_now)
+                .expect("put should accept OBJECT_TTL_SECS");
+            store
+                .put_immutable(1, b"k", 1, b"v".to_vec(), expires, node_now + 3600)
+                .expect("same-content extension should succeed");
+            let mut fresh = ObjectStore::new();
+            fresh
+                .put_immutable(1, b"k", 1, b"v".to_vec(), expires, node_now)
+                .expect("put_immutable should accept OBJECT_TTL_SECS");
+        }
+    }
 
     fn sample_app_data() -> AppData {
         let mut d = AppData::new();
