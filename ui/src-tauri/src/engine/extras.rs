@@ -548,9 +548,13 @@ pub(crate) fn encode(d: &AppData) -> Vec<(&'static str, Value)> {
             Value::Array(
                 d.group_disappear_secs
                     .iter()
-                    .filter(|(_, ttl)| *ttl > 0)
-                    .map(|(k, ttl)| {
-                        Value::map(vec![("g", Value::text(k.clone())), ("t", Value::Uint(*ttl))])
+                    .filter(|(_, ttl, _)| *ttl > 0)
+                    .map(|(k, ttl, set_at)| {
+                        Value::map(vec![
+                            ("g", Value::text(k.clone())),
+                            ("t", Value::Uint(*ttl)),
+                            ("s", Value::Uint(*set_at)),
+                        ])
                     })
                     .collect(),
             ),
@@ -677,7 +681,9 @@ pub(crate) fn decode(v: &Value, out: &mut AppData) {
                 x.get_uint("t").and_then(allowed_disappear_ttl),
             ) {
                 if ttl > 0 {
-                    out.group_disappear_secs.push((g.to_ascii_lowercase(), ttl));
+                    // 設定時刻の無い旧形式は 0(設定時刻より前の履歴はメッセージ時刻基準のまま)。
+                    let set_at = x.get_uint("s").unwrap_or(0);
+                    out.group_disappear_secs.push((g.to_ascii_lowercase(), ttl, set_at));
                 }
             }
         }
@@ -847,30 +853,38 @@ pub(crate) fn allowed_disappear_ttl(secs: u64) -> Option<u64> {
     }
 }
 
+/// 消えるメッセージの期限計算の基準時刻。タイマー設定より前のメッセージは
+/// 設定時刻から数え、設定後のメッセージは送信(受信)時刻から数える。
+/// 以前はすべてメッセージ時刻(at)基準だったため、タイマーをオンにすると
+/// 過去の履歴が設定直後に遡って消えていた。
+fn disappear_base(at: u64, set_at: u64) -> u64 {
+    at.max(set_at)
+}
+
 pub(crate) fn is_dm_expired(d: &AppData, peer_hex: &str, at: u64, now_ts: u64) -> bool {
-    let Some(ttl) = d
+    let Some((ttl, set_at)) = d
         .dm_disappear_secs
         .iter()
         .find(|(p, ..)| p == peer_hex)
-        .map(|(_, t, _)| *t)
-        .filter(|&t| t > 0)
+        .map(|(_, t, s)| (*t, *s))
+        .filter(|&(t, _)| t > 0)
     else {
         return false;
     };
-    now_ts.saturating_sub(at) >= ttl
+    now_ts.saturating_sub(disappear_base(at, set_at)) >= ttl
 }
 
 pub(crate) fn is_group_msg_expired(d: &AppData, group_hex: &str, at: u64, now_ts: u64) -> bool {
-    let Some(ttl) = d
+    let Some((ttl, set_at)) = d
         .group_disappear_secs
         .iter()
-        .find(|(g, _)| g == group_hex)
-        .map(|(_, t)| *t)
-        .filter(|&t| t > 0)
+        .find(|(g, ..)| g == group_hex)
+        .map(|(_, t, s)| (*t, *s))
+        .filter(|&(t, _)| t > 0)
     else {
         return false;
     };
-    now_ts.saturating_sub(at) >= ttl
+    now_ts.saturating_sub(disappear_base(at, set_at)) >= ttl
 }
 
 pub(crate) fn purge_expired_messages(d: &mut AppData, now_ts: u64) -> bool {
@@ -878,24 +892,24 @@ pub(crate) fn purge_expired_messages(d: &mut AppData, now_ts: u64) -> bool {
     if !d.dm_disappear_secs.is_empty() {
         let rules = d.dm_disappear_secs.clone();
         d.messages.retain(|m| {
-            let ttl = rules
+            let (ttl, set_at) = rules
                 .iter()
                 .find(|(p, ..)| *p == m.peer_hex)
-                .map(|(_, t, _)| *t)
-                .unwrap_or(0);
-            ttl == 0 || now_ts.saturating_sub(m.at) < ttl
+                .map(|(_, t, s)| (*t, *s))
+                .unwrap_or((0, 0));
+            ttl == 0 || now_ts.saturating_sub(disappear_base(m.at, set_at)) < ttl
         });
     }
     let before_gr = d.group_messages.len();
     if !d.group_disappear_secs.is_empty() {
         let rules = d.group_disappear_secs.clone();
         d.group_messages.retain(|m| {
-            let ttl = rules
+            let (ttl, set_at) = rules
                 .iter()
-                .find(|(g, _)| *g == m.group_hex)
-                .map(|(_, t)| *t)
-                .unwrap_or(0);
-            ttl == 0 || now_ts.saturating_sub(m.at) < ttl
+                .find(|(g, ..)| *g == m.group_hex)
+                .map(|(_, t, s)| (*t, *s))
+                .unwrap_or((0, 0));
+            ttl == 0 || now_ts.saturating_sub(disappear_base(m.at, set_at)) < ttl
         });
     }
     // 通知の抜粋(先頭 40 文字)も同じ期限で消す — 本文は消えたのに通知に残っていては
@@ -910,21 +924,21 @@ pub(crate) fn purge_expired_messages(d: &mut AppData, now_ts: u64) -> bool {
             let occurred_at = if n.event_at > 0 { n.event_at } else { n.at };
             if n.kind == "dm" {
                 let peer = n.id.strip_prefix("dm:").unwrap_or("");
-                let ttl = dm_rules
+                let (ttl, set_at) = dm_rules
                     .iter()
                     .find(|(p, ..)| *p == peer)
-                    .map(|(_, t, _)| *t)
-                    .unwrap_or(0);
-                return ttl == 0 || now_ts.saturating_sub(occurred_at) < ttl;
+                    .map(|(_, t, s)| (*t, *s))
+                    .unwrap_or((0, 0));
+                return ttl == 0 || now_ts.saturating_sub(disappear_base(occurred_at, set_at)) < ttl;
             }
             if n.kind == "group_message" {
                 let group = n.id.strip_prefix("gmsg:").unwrap_or("");
-                let ttl = gr_rules
+                let (ttl, set_at) = gr_rules
                     .iter()
-                    .find(|(g, _)| *g == group)
-                    .map(|(_, t)| *t)
-                    .unwrap_or(0);
-                return ttl == 0 || now_ts.saturating_sub(occurred_at) < ttl;
+                    .find(|(g, ..)| *g == group)
+                    .map(|(_, t, s)| (*t, *s))
+                    .unwrap_or((0, 0));
+                return ttl == 0 || now_ts.saturating_sub(disappear_base(occurred_at, set_at)) < ttl;
             }
             true
         });
@@ -1158,8 +1172,8 @@ pub fn get_group_disappear(group_hex: String, state: tauri::State<AppState>) -> 
         .and_then(|d| {
             d.group_disappear_secs
                 .iter()
-                .find(|(g, _)| *g == hex)
-                .map(|(_, t)| *t)
+                .find(|(g, ..)| *g == hex)
+                .map(|(_, t, _)| *t)
         })
         .unwrap_or(0)
 }
@@ -1176,12 +1190,13 @@ pub fn set_group_disappear(
     let ttl = allowed_disappear_ttl(ttl_secs).ok_or("invalid ttl")?;
     let now_ts = now();
     update_for(&state, gen, |d| {
-        d.group_disappear_secs.retain(|(g, _)| *g != hex);
+        d.group_disappear_secs.retain(|(g, ..)| *g != hex);
         if ttl > 0 {
             if d.group_disappear_secs.len() >= MAX_DISAPPEAR_RULES {
                 d.group_disappear_secs.remove(0);
             }
-            d.group_disappear_secs.push((hex.clone(), ttl));
+            // 設定時刻から数える(設定より前のメッセージも設定から指定時間で消える)。
+            d.group_disappear_secs.push((hex.clone(), ttl, now_ts));
         }
         purge_expired_messages(d, now_ts);
     })?;
@@ -2498,6 +2513,101 @@ pub fn suggest_accounts(state: tauri::State<AppState>) -> Result<Vec<UserHit>, S
 #[cfg(all(test, not(kamelio_web)))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disappear_timer_counts_from_setting_time() {
+        let peer = "aa".repeat(32);
+        let group = "bb".repeat(32);
+        let set_at = 1_000u64;
+        let ttl = 86_400u64;
+        let mut d = AppData::new();
+        d.dm_disappear_secs.push((peer.clone(), ttl, set_at));
+        d.group_disappear_secs.push((group.clone(), ttl, set_at));
+        // 設定より前に送られたメッセージ(旧実装では設定直後に消えていた)。
+        d.messages.push(StoredMessage {
+            id: "old-dm".into(),
+            peer_hex: peer.clone(),
+            from_me: false,
+            body: "old".into(),
+            at: 100,
+            atts: Vec::new(),
+            unsent: false,
+        });
+        d.group_messages.push(StoredGroupMessage {
+            id: "old-g".into(),
+            group_hex: group.clone(),
+            sender_hex: peer.clone(),
+            body: "old".into(),
+            at: 100,
+            mid: None,
+            reply: None,
+        });
+        d.notifications.push(Notif {
+            id: format!("dm:{peer}"),
+            kind: "dm".into(),
+            actor_hex: peer.clone(),
+            post_key: String::new(),
+            text: "old".into(),
+            at: 100,
+            event_at: 100,
+        });
+        // 設定後のメッセージは送信時刻から数える。
+        d.messages.push(StoredMessage {
+            id: "new-dm".into(),
+            peer_hex: peer.clone(),
+            from_me: true,
+            body: "new".into(),
+            at: set_at + 1_000,
+            atts: Vec::new(),
+            unsent: false,
+        });
+        d.group_messages.push(StoredGroupMessage {
+            id: "new-g".into(),
+            group_hex: group.clone(),
+            sender_hex: peer.clone(),
+            body: "new".into(),
+            at: set_at + 1_000,
+            mid: None,
+            reply: None,
+        });
+
+        // 設定から指定時間の直前までは、設定前のメッセージも表示上も消えない。
+        let before = set_at + ttl - 1;
+        assert!(!is_dm_expired(&d, &peer, 100, before));
+        assert!(!is_group_msg_expired(&d, &group, 100, before));
+        assert!(!purge_expired_messages(&mut d, before));
+        assert_eq!(d.messages.len(), 2);
+        assert_eq!(d.group_messages.len(), 2);
+        assert_eq!(d.notifications.len(), 1);
+        assert!(is_dm_expired(&d, &peer, 100, set_at + ttl));
+        assert!(is_group_msg_expired(&d, &group, 100, set_at + ttl));
+        // 設定から指定時間が過ぎると古いメッセージと通知の抜粋が消え、設定後のものは残る。
+        assert!(purge_expired_messages(&mut d, set_at + ttl));
+        assert_eq!(d.messages.len(), 1);
+        assert_eq!(d.messages[0].id, "new-dm");
+        assert_eq!(d.group_messages.len(), 1);
+        assert_eq!(d.group_messages[0].id, "new-g");
+        assert!(d.notifications.is_empty());
+        // 設定後のメッセージは送信時刻から指定時間で消える。
+        assert!(!is_dm_expired(&d, &peer, set_at + 1_000, set_at + 1_000 + ttl - 1));
+        assert!(is_dm_expired(&d, &peer, set_at + 1_000, set_at + 1_000 + ttl));
+        assert!(purge_expired_messages(&mut d, set_at + 1_000 + ttl));
+        assert!(d.messages.is_empty());
+        assert!(d.group_messages.is_empty());
+        // 旧 Vault の group_disappear_secs(設定時刻なし)はメッセージ時刻基準のまま。
+        let old = Value::map(vec![(
+            "grdis",
+            Value::Array(vec![Value::map(vec![
+                ("g", Value::text(group.clone())),
+                ("t", Value::Uint(ttl)),
+            ])]),
+        )]);
+        let mut legacy = AppData::new();
+        decode(&old, &mut legacy);
+        assert_eq!(legacy.group_disappear_secs, vec![(group.clone(), ttl, 0)]);
+        assert!(is_group_msg_expired(&legacy, &group, 100, 100 + ttl));
+        assert!(!is_group_msg_expired(&legacy, &group, 100, 100 + ttl - 1));
+    }
 
     #[test]
     fn claim_queue_dedups_bounds_and_roundtrips() {

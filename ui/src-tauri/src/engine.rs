@@ -703,7 +703,7 @@ pub struct AppData {
     /// 採用する(双方向に同じタイマーが効く)。秒の 0 は「オフ」の明示で、項目を
     /// 消すとオフが相手に伝わらないため残す。グループの方はこの端末だけの設定。
     pub dm_disappear_secs: Vec<(String, u64, u64)>,
-    pub group_disappear_secs: Vec<(String, u64)>,
+    pub group_disappear_secs: Vec<(String, u64, u64)>,
     /// リスト(手元だけ。メンバーの投稿も同期する)。
     pub lists: Vec<extras::UserList>,
     /// まだ確かめていない相手からの通知(フォロー・解除・反応)。受信の ack より前に

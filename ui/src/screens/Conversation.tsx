@@ -120,7 +120,11 @@ function RealConversation({ account }: { account: string }) {
     try {
       await setDmDisappear(account, ttl);
       reload();
-      showToast(ttl === 0 ? "消えるメッセージをオフにしました" : "消えるメッセージのタイマーを設定しました(相手と同期されます)");
+      showToast(
+        ttl === 0
+          ? "消えるメッセージをオフにしました"
+          : `消えるメッセージを${disappearLabel(ttl) || `${ttl}秒`}に設定しました（相手と同期され、設定した時点から数えます）`,
+      );
     } catch (e) {
       setDisappearSecs(prev);
       showToast(friendlyError(e));
@@ -294,11 +298,22 @@ function RealConversation({ account }: { account: string }) {
               ブロック
             </button>
           </div>
+          <div style={{ flexBasis: "100%", fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.6 }}>
+            <div>
+              消えるメッセージをオンにすると、この会話のメッセージが指定時間の経過後にこの端末と相手の端末の両方から自動で消去されます。設定は相手の端末にも同期されます。
+            </div>
+            <ul style={{ margin: "4px 0 0", paddingLeft: 18 }}>
+              <li>設定・変更した時点より前のメッセージは、設定・変更した時点から指定時間後に消去されます（設定直後に消えることはありません）。</li>
+              <li>設定・変更した後に送受信したメッセージは、送信から指定時間後に消去されます。</li>
+              <li>設定・変更したことは相手に通知されます（オフにしたときも通知されます）。</li>
+              <li>消去は双方のアプリが自動で行う仕組みです。画面の撮影や転送、改造したアプリによる保存までは防げません。</li>
+            </ul>
+          </div>
         </div>
       )}
       {disappearSecs > 0 && (
-        <div style={{ padding: "6px 16px", borderBottom: "1px solid var(--border)", backgroundColor: "var(--surface)", color: "var(--text-secondary)", fontSize: 12 }}>
-          この会話のメッセージは送信から {disappearLabel(disappearSecs)} 後に双方の端末から自動消去されます（過去のメッセージにも適用されます）。
+        <div style={{ padding: "6px 16px", borderBottom: "1px solid var(--border)", backgroundColor: "var(--surface)", color: "var(--text-secondary)", fontSize: 12, lineHeight: 1.6 }}>
+          消えるメッセージ: {disappearLabel(disappearSecs)}。設定時点より前のメッセージは設定から {disappearLabel(disappearSecs)} 後、設定後のメッセージは送信から {disappearLabel(disappearSecs)} 後に双方の端末から自動消去されます。
         </div>
       )}
       {confirmBlock && (

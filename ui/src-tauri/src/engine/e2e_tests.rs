@@ -4898,7 +4898,7 @@ fn thread_mute_alt_text_and_disappearing_messages_roundtrip() {
     let mut d = AppData::new();
     d.muted_threads.push(root_key.clone());
     d.dm_disappear_secs.push((peer.clone(), 86_400, 500));
-    d.group_disappear_secs.push((group.clone(), 604_800));
+    d.group_disappear_secs.push((group.clone(), 604_800, 500));
     d.messages.push(StoredMessage {
         id: "old".into(),
         peer_hex: peer.clone(),
@@ -4941,7 +4941,7 @@ fn thread_mute_alt_text_and_disappearing_messages_roundtrip() {
     let mut back = app_data_from_cbor(&raw);
     assert_eq!(back.muted_threads, vec![root_key.clone()]);
     assert_eq!(back.dm_disappear_secs, vec![(peer.clone(), 86_400, 500)]);
-    assert_eq!(back.group_disappear_secs, vec![(group.clone(), 604_800)]);
+    assert_eq!(back.group_disappear_secs, vec![(group.clone(), 604_800, 500)]);
 
     // 期限切れメッセージのみ自動消去される。
     assert!(extras::purge_expired_messages(&mut back, 700_100));
@@ -5020,28 +5020,42 @@ fn e2e_dm_disappearing_timer_syncs_to_peer() {
         "タイマーの設定は通知される"
     );
 
-    // B の手元にある古いメッセージは採用時点で消えている(遡って適用)。
-    // 直接仕込んで消去を確かめる(採用は済んでいるので周期の消去で落ちる)。
+    // タイマー設定より前のメッセージは設定直後に遡って消えず、設定時点から
+    // 指定時間が過ぎてから消える(設定後のメッセージは送信時刻から数える)。
+    let set_at_b = b
+        .state
+        .app_data
+        .lock()
+        .unwrap()
+        .dm_disappear_secs
+        .iter()
+        .find(|(p, ..)| *p == a_hex)
+        .map(|(_, _, s)| *s)
+        .unwrap();
     let old_at = now().saturating_sub(90_000);
     with_app_data(&b.state, |d| {
         d.messages.push(StoredMessage {
             id: "oldmsg".into(),
             peer_hex: a_hex.clone(),
             from_me: false,
-            body: "expired".into(),
+            body: "not yet expired".into(),
             at: old_at,
             atts: Vec::new(),
             unsent: false,
         });
     })
     .unwrap();
-    with_app_data(&b.state, |d| {
-        assert!(extras::purge_expired_messages(d, now()));
-    })
-    .unwrap();
+    let purged_early = with_app_data(&b.state, |d| extras::purge_expired_messages(d, set_at_b + 10)).unwrap();
+    assert!(!purged_early, "設定直後は過去のメッセージも残る");
+    assert!(
+        messages(&b).iter().any(|m| m.id == "oldmsg"),
+        "設定から指定時間が過ぎるまでは過去のメッセージが残る"
+    );
+    let purged = with_app_data(&b.state, |d| extras::purge_expired_messages(d, set_at_b + 86_400)).unwrap();
+    assert!(purged);
     assert!(
         !messages(&b).iter().any(|m| m.id == "oldmsg"),
-        "タイマー超過のメッセージは消える"
+        "設定から指定時間が過ぎたメッセージは消える"
     );
 
     // 本文つきの DM でもヒントは届く — B 側の項目を消しても、制御メッセージを

@@ -264,7 +264,11 @@ function GroupConversation({
     try {
       await setGroupDisappear(groupId, ttl);
       refresh();
-      showToast(ttl === 0 ? "消えるメッセージをオフにしました" : "この端末で自動消去するタイマーを設定しました(相手の端末には効きません)");
+      showToast(
+        ttl === 0
+          ? "消えるメッセージをオフにしました"
+          : `消えるメッセージを${disappearLabel(ttl) || `${ttl}秒`}に設定しました（この端末のみ・設定した時点から数えます）`,
+      );
     } catch (e) {
       setDisappearSecs(prev);
       showToast(friendlyError(e));
@@ -422,8 +426,8 @@ function GroupConversation({
         </Button>
       </ScreenHeader>
       {disappearSecs > 0 && (
-        <div style={{ padding: "6px 16px", borderBottom: "1px solid var(--border)", backgroundColor: "var(--surface)", color: "var(--text-secondary)", fontSize: 12 }}>
-          このグループのメッセージは送信から {disappearLabel(disappearSecs)} 後にこの端末から自動消去されます（過去のメッセージにも適用されます）。
+        <div style={{ padding: "6px 16px", borderBottom: "1px solid var(--border)", backgroundColor: "var(--surface)", color: "var(--text-secondary)", fontSize: 12, lineHeight: 1.6 }}>
+          消えるメッセージ: {disappearLabel(disappearSecs)}（この端末のみ）。設定時点より前のメッセージは設定から {disappearLabel(disappearSecs)} 後、設定後のメッセージは送信から {disappearLabel(disappearSecs)} 後にこの端末から自動消去されます。
         </div>
       )}
 
@@ -450,6 +454,16 @@ function GroupConversation({
               <option value={604800}>7 日</option>
               <option value={2592000}>30 日</option>
             </select>
+          </div>
+          <div style={{ color: "var(--text-secondary)", fontSize: 12, lineHeight: 1.6, marginBottom: 10 }}>
+            <div>
+              消えるメッセージをオンにすると、このグループのメッセージが指定時間の経過後にこの端末から自動で消去されます。この設定はこの端末だけに保存され、他のメンバーの端末には同期されません（他の人の画面では消えません）。
+            </div>
+            <ul style={{ margin: "4px 0 0", paddingLeft: 18 }}>
+              <li>設定・変更した時点より前のメッセージは、設定・変更した時点から指定時間後に消去されます（設定直後に消えることはありません）。</li>
+              <li>設定・変更した後に送受信したメッセージは、送信から指定時間後にこの端末で消去されます。</li>
+              <li>対象はこの端末の履歴と通知の抜粋です。グループから退出・解散すると、この端末の履歴も消えます。</li>
+            </ul>
           </div>
           {members.map((m) => (
             <div key={m.account} style={{ display: "flex", alignItems: "center", gap: 12, padding: "6px 0" }}>
