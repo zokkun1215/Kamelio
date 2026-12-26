@@ -820,22 +820,30 @@ function ConnectionDiagnosticsSection() {
           .finally(() => window.clearTimeout(timer));
       }
       // エンジン呼び出しが詰まっても画面が「確認中…」のまま固まらないよう上限を設ける。
-      // Web 版の「再確認」は上位 3 ノードの逐次プローブ(1 ノード最大 14 秒)なので 60 秒以上余裕を持たせる。
-      const diagnostics = new Promise<ConnectionDiagnostics>((resolve, reject) => {
-        const timer = window.setTimeout(
-          () => reject(new Error("connection diagnostics timed out")),
-          probe ? 75_000 : 12_000,
-        );
-        (probe ? retryNodeConnections() : getConnectionDiagnostics()).then(
-          (d) => {
-            window.clearTimeout(timer);
-            resolve(d);
-          },
-          (e) => {
-            window.clearTimeout(timer);
-            reject(e);
-          },
-        );
+      // Web 版は単一 Worker で、設定画面を開いた直後は同期処理と競合しうるため長めに取り、
+      // 失敗時は一度だけ自動で取り直す(接続診断の再確認は上位 3 ノードの逐次プローブ)。
+      const requestDiagnostics = () =>
+        new Promise<ConnectionDiagnostics>((resolve, reject) => {
+          const timer = window.setTimeout(
+            () => reject(new Error("connection diagnostics timed out")),
+            probe ? 75_000 : 45_000,
+          );
+          (probe ? retryNodeConnections() : getConnectionDiagnostics()).then(
+            (d) => {
+              window.clearTimeout(timer);
+              resolve(d);
+            },
+            (e) => {
+              window.clearTimeout(timer);
+              reject(e);
+            },
+          );
+        });
+      const diagnostics = requestDiagnostics().catch(async (first) => {
+        if (!current()) throw first;
+        await new Promise((resolve) => window.setTimeout(resolve, 600));
+        if (!current()) throw first;
+        return requestDiagnostics();
       });
       const [d, ni] = await Promise.all([diagnostics, nodeFetch]);
       if (!current()) return;

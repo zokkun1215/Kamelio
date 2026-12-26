@@ -1726,7 +1726,11 @@ export interface ConnectionDiagnostics {
 }
 
 export async function getConnectionDiagnostics(): Promise<ConnectionDiagnostics> {
-  if (inTauri()) return invoke<ConnectionDiagnostics>("get_connection_diagnostics");
+  if (inTauri()) {
+    // 設定画面を開いた直後はバックグラウンドの同期処理で Worker が混んでいる
+    // ことがあるため、通常コマンドより優先して取得する。
+    return invoke<ConnectionDiagnostics>("get_connection_diagnostics", {}, "high");
+  }
   return {
     nodes: [],
     pending_posts: 0,
