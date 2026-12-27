@@ -540,12 +540,12 @@ pub(crate) fn persist_vault_locked(state: &AppState) -> Result<(), String> {
         let e = state.entropy.lock().map_err(|_| "lock poisoned")?;
         let p = state.password.lock().map_err(|_| "lock poisoned")?;
         let k = state.vault_key.lock().map_err(|_| "lock poisoned")?;
-        match (c.as_ref(), e.as_ref(), p.as_ref()) {
-            (Some(client), Some(entropy), Some(password)) => (
+        match (c.as_ref(), e.as_ref()) {
+            (Some(client), Some(entropy)) => (
                 client
                     .export_state_with_limit(entropy, snapshot_limit)
                     .map_err(|_| "export failed")?,
-                password.clone(),
+                p.clone(),
                 k.clone(),
             ),
             _ => return Err("locked".into()),
@@ -555,6 +555,7 @@ pub(crate) fn persist_vault_locked(state: &AppState) -> Result<(), String> {
     let key = match cached_key {
         Some(k) => k,
         None => {
+            let password = password.ok_or("locked")?;
             let k = derive_vault_key(password.as_bytes())?;
             if let Ok(mut slot) = state.vault_key.lock() {
                 *slot = Some(k.clone());
@@ -650,6 +651,39 @@ fn create_account(state: tauri::State<AppState>) -> Result<Zeroizing<String>, St
 }
 
 
+/// パスワード入力を検証する。自動アンロックで `password` を保持していない場合は、
+/// 入力されたパスワードから導出した `VaultKey` と保持中の鍵を比較する。
+fn verify_password_locked(state: &AppState, password: &[u8]) -> Result<(), String> {
+    let stored_pw = state.password.lock().map_err(|_| "lock poisoned")?;
+    if let Some(stored) = stored_pw.as_ref() {
+        let (a, b) = (stored.as_bytes(), password);
+        let mut diff = (a.len() != b.len()) as u8;
+        for (x, y) in a.iter().zip(b.iter()) {
+            diff |= x ^ y;
+        }
+        return if diff == 0 {
+            Ok(())
+        } else {
+            Err("wrong password".into())
+        };
+    }
+    drop(stored_pw);
+    let current_key = state
+        .vault_key
+        .lock()
+        .map_err(|_| "lock poisoned")?
+        .clone()
+        .ok_or("locked")?;
+    if current_key
+        .verify_password(password)
+        .map_err(|_| "wrong password")?
+    {
+        Ok(())
+    } else {
+        Err("wrong password".into())
+    }
+}
+
 /// パスワードを確かめてから、ロック解除中のアカウントのリカバリーフレーズを作り直す。
 /// フレーズは Vault に保管したエントロピー(フレーズと等価)から再構成する。
 fn phrase_with_password(state: &AppState, password: &str) -> Result<RecoveryPhrase, String> {
@@ -658,17 +692,7 @@ fn phrase_with_password(state: &AppState, password: &str) -> Result<RecoveryPhra
     let _guard = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
     let entropy = state.entropy.lock().map_err(|_| "lock poisoned")?;
     let entropy = entropy.as_ref().ok_or("locked")?;
-    let stored = state.password.lock().map_err(|_| "lock poisoned")?;
-    let stored = stored.as_ref().ok_or("locked")?;
-    // 長さ以外は定数時間で比べる(画面の前の第三者による総当たりの手掛かりを減らす)。
-    let (a, b) = (stored.as_bytes(), password.as_bytes());
-    let mut diff = (a.len() != b.len()) as u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    if diff != 0 {
-        return Err("wrong password".into());
-    }
+    verify_password_locked(state, password.as_bytes())?;
     Ok(RecoveryPhrase::from_entropy(entropy))
 }
 
@@ -916,7 +940,7 @@ fn install_unlocked_locked(
     state: &AppState,
     path: &std::path::Path,
     file: Option<&str>,
-    password: Zeroizing<String>,
+    password: Option<Zeroizing<String>>,
     app_data: engine::AppData,
     client: Client,
     entropy: Zeroizing<[u8; 32]>,
@@ -943,7 +967,7 @@ fn install_unlocked_locked(
     clear_session_caches(state);
     *state.client.lock().map_err(|_| "lock poisoned")? = Some(client);
     *state.entropy.lock().map_err(|_| "lock poisoned")? = Some(entropy);
-    *state.password.lock().map_err(|_| "lock poisoned")? = Some(password);
+    *state.password.lock().map_err(|_| "lock poisoned")? = password;
     *state.vault_key.lock().map_err(|_| "lock poisoned")? = Some(vault_key);
     // アンロック時点で既に Vault に保存されている通知は OS 通知済みとしてマークし、
     // 起動直後の追いつき同期で OS 通知が滝のように連発するのを防ぐ。
@@ -985,6 +1009,28 @@ fn open_and_install_locked(
     let data = platform::read(path).map_err(|_| "vault not found")?;
     let (payload, vault_key) =
         Vault::open_with_key(password.as_bytes(), &data).map_err(|_| "wrong password")?;
+    install_decrypted_locked(
+        state,
+        path,
+        file,
+        Some(password),
+        vault_key,
+        payload,
+        update_active,
+    )
+}
+
+/// 復号済みペイロードからメモリ上の状態へ反映する(パスワード経路と鍵マテリアル経路で共有)。
+#[allow(clippy::too_many_arguments)]
+fn install_decrypted_locked(
+    state: &AppState,
+    path: &std::path::Path,
+    file: Option<&str>,
+    password: Option<Zeroizing<String>>,
+    vault_key: VaultKey,
+    payload: Zeroizing<Vec<u8>>,
+    update_active: bool,
+) -> Result<(), String> {
     let (snapshot, app_data) = engine::unwrap_envelope(&payload)?;
     let entropy = extract_entropy(&snapshot)?;
     let (client, _next_root) = Client::import_state(&snapshot).map_err(|_| "bad snapshot")?;
@@ -1098,7 +1144,7 @@ pub(crate) fn import_vault_backup_core(
         state,
         &path,
         Some(&file),
-        password,
+        Some(password),
         app_data,
         client,
         entropy,
@@ -1119,6 +1165,125 @@ fn unlock(password: String, state: tauri::State<AppState>) -> Result<bool, Strin
     let path = active_vault_path(&state);
     open_and_install_locked(&state, &path, None, password, false)?;
     Ok(true)
+}
+
+/// ブラウザ版の自動解除用に、現在の Vault マスターキーマテリアルとアクティブなファイル名を返す。
+/// 呼び出し側は必ず端末側の非抽出鍵等でラップしてから保存し、平文を残さないこと。
+#[cfg_attr(not(kamelio_web), allow(dead_code))]
+pub(crate) fn export_unlock_wrap_material_core(
+    state: &AppState,
+) -> Result<(String, Zeroizing<Vec<u8>>), String> {
+    ensure_single_instance(state)?;
+    let _guard = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
+    if state.client.lock().map_err(|_| "lock poisoned")?.is_none() {
+        return Err("locked".into());
+    }
+    let key = {
+        let cached = state
+            .vault_key
+            .lock()
+            .map_err(|_| "lock poisoned")?
+            .clone();
+        match cached {
+            Some(k) => k,
+            None => {
+                // `DIR_SYNC_FAILED` 後にまだ再シールしていない場合は、まず Vault を
+                // 書き直してディスク上のヘッダ(salt/params)と鍵を一致させる。
+                persist_vault_locked(state)?;
+                state
+                    .vault_key
+                    .lock()
+                    .map_err(|_| "lock poisoned")?
+                    .clone()
+                    .ok_or("locked")?
+            }
+        }
+    };
+    let file = active_vault_path(state)
+        .file_name()
+        .and_then(|f| f.to_str())
+        .ok_or("vault not found")?
+        .to_string();
+    Ok((file, key.export_material()))
+}
+
+/// アクティブな Vault のファイル名を返す。
+/// `require_unlocked` が true のときはアンロック中のみ返し、ロック中なら空文字を返す。
+/// false のときはロック中でもレジストリに登録済みのアクティブ Vault ファイル名を返す。
+#[cfg_attr(not(kamelio_web), allow(dead_code))]
+pub(crate) fn active_vault_file_core(
+    state: &AppState,
+    require_unlocked: bool,
+) -> Result<String, String> {
+    let _guard = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
+    if require_unlocked && state.client.lock().map_err(|_| "lock poisoned")?.is_none() {
+        return Ok(String::new());
+    }
+    let file = match active_vault_path(state).file_name().and_then(|f| f.to_str()) {
+        Some(f) if !f.is_empty() => f.to_string(),
+        _ => return Ok(String::new()),
+    };
+    if !require_unlocked
+        && !read_registry(&state.vault_dir)
+            .iter()
+            .any(|e| e.file == file)
+    {
+        return Ok(String::new());
+    }
+    Ok(file)
+}
+
+/// ラップを開いたマスターキーマテリアルで指定 Vault をアンロックする(パスワードは保持しない)。
+#[cfg_attr(not(kamelio_web), allow(dead_code))]
+pub(crate) fn unlock_with_vault_key_material_core(
+    state: &AppState,
+    vault_file: &str,
+    material: &[u8],
+    closed_at_ms: u64,
+) -> Result<bool, String> {
+    let material = Zeroizing::new(material.to_vec());
+    let key = VaultKey::from_material(&material).map_err(|_| "unlock failed")?;
+    ensure_single_instance(state)?;
+    let _guard = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
+    let entries = read_registry(&state.vault_dir);
+    if !entries.iter().any(|e| e.file == vault_file) {
+        return Err("unknown account".into());
+    }
+    let path = state.vault_dir.join(vault_file);
+    let data = platform::read(&path).map_err(|_| "vault not found")?;
+    let payload = Vault::open_with_vault_key(&key, &data).map_err(|_| "unlock failed")?;
+    let (_, unlocked_app_data) = engine::unwrap_envelope(&payload)?;
+    let now_ms = now().saturating_mul(1000);
+    if !crate::auto_unlock_within_window(now_ms, closed_at_ms, unlocked_app_data.lock_mins) {
+        return Err("auto unlock expired".into());
+    }
+    install_decrypted_locked(
+        state,
+        &path,
+        Some(vault_file),
+        None,
+        key,
+        payload,
+        true,
+    )?;
+    Ok(true)
+}
+
+/// タブを閉じてから `lock_mins` 分以内か(lock_mins == 0 なら無制限)。
+/// 欠損した閉鎖時刻(0)や大きな未来時刻(NTP 調整を超えた逆行・改ざん)は期限切れ扱いとする。
+#[cfg_attr(not(kamelio_web), allow(dead_code))]
+pub(crate) fn auto_unlock_within_window(now_ms: u64, closed_at_ms: u64, lock_mins: u64) -> bool {
+    const MAX_BACKWARD_SKEW_MS: u64 = 60_000;
+    if lock_mins == 0 {
+        return true;
+    }
+    if closed_at_ms == 0 {
+        return false;
+    }
+    if closed_at_ms > now_ms {
+        return closed_at_ms - now_ms <= MAX_BACKWARD_SKEW_MS;
+    }
+    now_ms - closed_at_ms <= lock_mins.saturating_mul(60_000)
 }
 
 
@@ -1286,18 +1451,7 @@ pub(crate) fn logout_account_core(state: &AppState, password: String) -> Result<
     let password = Zeroizing::new(password);
     ensure_single_instance(state)?;
     let _guard = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
-    {
-        let stored = state.password.lock().map_err(|_| "lock poisoned")?;
-        let stored = stored.as_ref().ok_or("locked")?;
-        let (a, b) = (stored.as_bytes(), password.as_bytes());
-        let mut diff = (a.len() != b.len()) as u8;
-        for (x, y) in a.iter().zip(b.iter()) {
-            diff |= x ^ y;
-        }
-        if diff != 0 {
-            return Err("wrong password".into());
-        }
-    }
+    verify_password_locked(state, password.as_bytes())?;
     let path = active_vault_path(state);
     match platform::remove(&path) {
         Ok(()) => {}
@@ -1357,5 +1511,103 @@ mod tests {
         assert!(!state.operator_cache.lock().unwrap().is_empty());
         clear_session_caches(&state);
         assert!(state.operator_cache.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn auto_unlock_window_rules() {
+        assert!(auto_unlock_within_window(20 * 60_000, 10 * 60_000, 15));
+        assert!(auto_unlock_within_window(25 * 60_000, 10 * 60_000, 15));
+        assert!(!auto_unlock_within_window(25 * 60_000 + 1, 10 * 60_000, 15));
+        assert!(!auto_unlock_within_window(26 * 60_000, 10 * 60_000, 15));
+        // lock_mins == 0 は無制限。
+        assert!(auto_unlock_within_window(999_999_999, 10 * 60_000, 0));
+        assert!(auto_unlock_within_window(999_999_999, 0, 0));
+        // 閉鎖時刻の欠損(0)は fail-closed。
+        assert!(!auto_unlock_within_window(20 * 60_000, 0, 15));
+        // 秒切り捨て・微小な NTP 逆行(<= 60秒)は許容し、大きな未来時刻は拒否する。
+        assert!(auto_unlock_within_window(10 * 60_000, 10 * 60_000 + 999, 15));
+        assert!(auto_unlock_within_window(10 * 60_000, 10 * 60_000 + 60_000, 15));
+        assert!(!auto_unlock_within_window(10 * 60_000, 10 * 60_000 + 60_001, 15));
+    }
+
+    #[test]
+    fn auto_unlock_roundtrip_expiry_verify_and_persist() {
+        let dir = std::env::temp_dir().join(format!(
+            "kamelio-autounlock-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = AppState::new(dir.clone(), dir.join("kamelio-vault.bin"), None);
+        let new = Account::create(now()).unwrap();
+        let expected_phrase = new.recovery_phrase.as_str().to_owned();
+        let entropy = new.recovery_phrase.to_entropy().unwrap();
+        let client = Client::new(new.account, engine::PREKEY_STOCK, engine::PREKEY_STOCK);
+        let mut app_data = engine::AppData::new();
+        app_data.lock_mins = 15;
+        install_new_account(
+            &state,
+            client,
+            entropy,
+            Zeroizing::new("correct-password".to_string()),
+            app_data,
+        )
+        .unwrap();
+
+        let (file, material) = export_unlock_wrap_material_core(&state).unwrap();
+        assert_eq!(active_vault_file_core(&state, true).unwrap(), file);
+        assert_eq!(active_vault_file_core(&state, false).unwrap(), file);
+
+        // DIR_SYNC_FAILED 後の回復経路(vault_key=None, password=Some)でも保存・エクスポート可能。
+        *state.vault_key.lock().unwrap() = None;
+        persist_vault(&state).unwrap();
+        assert!(state.vault_key.lock().unwrap().is_some());
+        let (file2, material2) = export_unlock_wrap_material_core(&state).unwrap();
+        assert_eq!(file2, file);
+        // 再シール後のマテリアルを使用する(salt が更新されているため)。
+        drop(material);
+
+        // ロック後は require_unlocked=true が空を返す。
+        lock_app_core(&state);
+        assert_eq!(active_vault_file_core(&state, true).unwrap(), "");
+        assert_eq!(active_vault_file_core(&state, false).unwrap(), file);
+
+        // 期限切れの closed_at_ms ではアンロックできない。
+        let now_ms = now().saturating_mul(1000);
+        let expired_ms = now_ms.saturating_sub(20 * 60_000);
+        let err = unlock_with_vault_key_material_core(&state, &file, &material2, expired_ms)
+            .unwrap_err();
+        assert_eq!(err, "auto unlock expired");
+        assert!(state.client.lock().unwrap().is_none());
+
+        // 期限内ならアンロックでき、password は None のまま保存・パスワード照合が動く。
+        assert!(
+            unlock_with_vault_key_material_core(&state, &file, &material2, now_ms).unwrap()
+        );
+        assert!(state.password.lock().unwrap().is_none());
+        assert!(state.vault_key.lock().unwrap().is_some());
+        assert!(phrase_with_password(&state, "wrong-password").is_err());
+        let revealed = phrase_with_password(&state, "correct-password").unwrap();
+        assert_eq!(revealed.as_str(), expected_phrase);
+
+        // パスワード非保持のまま再シールしても、その後パスワードで通常どおり開ける。
+        persist_vault(&state).unwrap();
+        lock_app_core(&state);
+        {
+            let _g = state.persist_lock.lock().unwrap();
+            open_and_install_locked(
+                &state,
+                &dir.join(&file),
+                Some(&file),
+                Zeroizing::new("correct-password".to_string()),
+                true,
+            )
+            .unwrap();
+        }
+        assert!(state.client.lock().unwrap().is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

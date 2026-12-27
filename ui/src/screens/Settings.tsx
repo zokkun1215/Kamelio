@@ -13,6 +13,10 @@ import { getMutes, muteAccount, muteThread, setMutedWords,
   getDmOpen,
   getPublishFollows,
   getLockMins,
+  getAutoUnlockStatus,
+  enableAutoUnlock,
+  disableAutoUnlock,
+  supportsAutoUnlock,
   getNotifyBody,
   getNotifyOs,
   getReadReceipts,
@@ -1734,6 +1738,66 @@ export function SettingsScreen() {
       showToast(friendlyError(e));
     }
   };
+  // 自動ログイン(非抽出 CryptoKey でラップした Vault 鍵をこのブラウザに保存)。
+  const sessionEpoch = useUiStore((s) => s.sessionEpoch);
+  const [autoUnlockOn, setAutoUnlockOn] = React.useState(false);
+  const [autoUnlockConfirm, setAutoUnlockConfirm] = React.useState(false);
+  const [autoUnlockBusy, setAutoUnlockBusy] = React.useState(false);
+  const autoUnlockFileRef = React.useRef("");
+  React.useEffect(() => {
+    if (!supportsAutoUnlock()) return;
+    let alive = true;
+    setAutoUnlockConfirm(false);
+    setAutoUnlockOn(false);
+    autoUnlockFileRef.current = "";
+    getAutoUnlockStatus("")
+      .then((s) => {
+        if (!alive) return;
+        autoUnlockFileRef.current = s.vaultFile;
+        setAutoUnlockOn(s.enabled);
+      })
+      .catch((e) => {
+        if (!alive) return;
+        logFailure("getAutoUnlockStatus")(e);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [sessionEpoch]);
+  const changeAutoUnlock = async (next: boolean, confirmed = false) => {
+    if (autoUnlockBusy) return;
+    // トグルから有効化する場合は必ず確認ダイアログを開き、ダイアログの
+    // 「有効にする」ボタン(confirmed=true)からだけ実際に有効化する。
+    if (next && (!confirmed || autoUnlockOn)) {
+      setAutoUnlockConfirm(true);
+      return;
+    }
+    if (!next && !autoUnlockFileRef.current) {
+      // 対象の Vault が不明なまま全アカウントのラップを消さない。
+      setAutoUnlockConfirm(false);
+      showToast("自動ログインの設定を変更できませんでした。画面を更新してもう一度お試しください");
+      return;
+    }
+    setAutoUnlockBusy(true);
+    try {
+      if (next) {
+        const file = await enableAutoUnlock();
+        autoUnlockFileRef.current = file;
+        setAutoUnlockOn(true);
+        showToast("この端末ではパスワードなしでロックを解除します");
+      } else {
+        await disableAutoUnlock(autoUnlockFileRef.current);
+        autoUnlockFileRef.current = "";
+        setAutoUnlockOn(false);
+        showToast("自動ログインをオフにしました");
+      }
+      setAutoUnlockConfirm(false);
+    } catch (e) {
+      showToast(friendlyError(e, "設定を変更できませんでした"));
+    } finally {
+      setAutoUnlockBusy(false);
+    }
+  };
   React.useEffect(() => {
     let alive = true;
     getNodes().then((xs) => alive && setNodesState(xs)).catch(logFailure("getNodes"));
@@ -2625,6 +2689,66 @@ export function SettingsScreen() {
           )}
         </div>
       </Section>
+
+      {supportsAutoUnlock() && (
+        <Section title="自動ログイン">
+          <p style={muted}>
+            この端末のブラウザに保存した鍵(取り出し不可の CryptoKey)で Vault を包んでおき、タブを閉じて開き直したときにパスワードなしでロックを解除します。パスワード自体は保存しません。
+          </p>
+          <div style={{ display: "flex", alignItems: "center", gap: 10, margin: "8px 0" }}>
+            <strong style={{ fontSize: 14 }}>この端末ではパスワード入力を省略する</strong>
+            <Toggle
+              checked={autoUnlockOn}
+              label="この端末でパスワード入力を省略するか"
+              onChange={(next) => void changeAutoUnlock(next)}
+            />
+          </div>
+          {autoUnlockConfirm && !autoUnlockOn && (
+            <div
+              role="alertdialog"
+              aria-label="自動ログインを有効にする確認"
+              style={{
+                marginTop: 8,
+                padding: 14,
+                borderRadius: "var(--radius-card)",
+                backgroundColor: "var(--surface)",
+                fontSize: 13,
+                lineHeight: 1.6,
+              }}
+            >
+              <p style={{ margin: "0 0 8px" }}>
+                有効にすると、このブラウザを使える人はパスワードを知らなくても Vault を開けます。共用端末では有効にしないでください。
+              </p>
+              <p style={{ margin: "0 0 12px", color: "var(--text-secondary)" }}>
+                「今すぐロック」・無操作による自動ロック・ログアウトを行うと保存した鍵は破棄されます。また、タブを閉じてから自動ロック時間以上経過した場合は、再びパスワードが必要になります。ブラウザのサイトデータを削除すると無効になります。
+              </p>
+              <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+                <Button
+                  variant="secondary"
+                  style={{ height: 32 }}
+                  disabled={autoUnlockBusy}
+                  onClick={() => setAutoUnlockConfirm(false)}
+                >
+                  キャンセル
+                </Button>
+                <Button
+                  variant="primary"
+                  style={{ height: 32 }}
+                  disabled={autoUnlockBusy}
+                  onClick={() => void changeAutoUnlock(true, true)}
+                >
+                  {autoUnlockBusy ? "保存しています…" : "有効にする"}
+                </Button>
+              </div>
+            </div>
+          )}
+          {autoUnlockOn && (
+            <p style={{ ...muted, marginTop: 4 }}>
+              この端末で有効です。オフにするかロックすると、保存した解除用の鍵は消去されます。
+            </p>
+          )}
+        </Section>
+      )}
 
       <VerificationSection />
 

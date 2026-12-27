@@ -2,9 +2,9 @@ import React from "react";
 import { Routes, Route, Navigate, useNavigate } from "react-router-dom";
 import { AppLayout } from "./components/AppLayout";
 import { useUiStore } from "./store";
-import { getLockMins, getNotifyOs, getStatus, isInviteLink, lockApp, runtime, takePendingDeepLink } from "./backend";
+import { getAutoUnlockStatus, getLockMins, getNotifyOs, getStatus, initAutoUnlockLifecycle, isInviteLink, lockApp, runtime, supportsAutoUnlock, takePendingDeepLink, unlockWithSavedAutoUnlock } from "./backend";
 import { listenEngineEvent, resetWebAppStorage } from "./transport";
-import { friendlyError, logFailure } from "./format";
+import { friendlyError, logFailure, reportQuiet } from "./format";
 import { clearMediaCache } from "./components/Media";
 import { clearPostCache } from "./components/PostCard";
 import { checkForUpdates, UPDATE_CHECK_INTERVAL_MS, useUpdateStore } from "./updates";
@@ -174,16 +174,45 @@ export default function App() {
   const [resetting, setResetting] = React.useState(false);
 
   // 起動時に Tauri 側の実状態(Vault の存在・ロック状態)と同期する。
+  // Web 版でアクティブな Vault に保存済みの自動解除ラップがある場合は、
+  // パスワード画面の前に一度だけ試す(他アカウントへ勝手に切り替えない)。
   // 取得できなかったときは状態を推測せず、再試行の画面を出す。
+  const autoUnlockTriedRef = React.useRef(false);
+  const loadGenRef = React.useRef(0);
   const load = React.useCallback(() => {
+    const gen = ++loadGenRef.current;
     setPhase("loading");
+    initAutoUnlockLifecycle();
     getStatus()
-      .then((st) => {
+      .then(async (st) => {
+        if (loadGenRef.current !== gen) return;
+        let unlockedNow = st.unlocked;
+        if (
+          !unlockedNow &&
+          st.onboarded &&
+          supportsAutoUnlock() &&
+          !autoUnlockTriedRef.current
+        ) {
+          autoUnlockTriedRef.current = true;
+          try {
+            const saved = await getAutoUnlockStatus("");
+            if (loadGenRef.current !== gen) return;
+            if (saved.enabled && saved.vaultFile) {
+              unlockedNow = (await unlockWithSavedAutoUnlock(saved.vaultFile)).ok;
+            }
+          } catch (e) {
+            // 自動解除に失敗しても通常のパスワード画面へ進む。
+            reportQuiet("autoUnlock", e);
+            unlockedNow = false;
+          }
+        }
+        if (loadGenRef.current !== gen) return;
         setOnboarded(st.onboarded);
-        setUnlocked(st.unlocked);
+        setUnlocked(unlockedNow);
         setPhase("ready");
       })
       .catch((e) => {
+        if (loadGenRef.current !== gen) return;
         const msg = String(e);
         // ブラウザ版の起動失敗(別タブで使用中・保存領域に非対応など)は理由をそのまま出す。
         setLoadError(
@@ -310,6 +339,13 @@ export default function App() {
     // 入力を活動とみなす。passive でスクロールの邪魔をしない。
     const events = ["pointerdown", "pointermove", "keydown", "wheel", "touchstart"] as const;
     events.forEach((e) => document.addEventListener(e, onActivity, { passive: true }));
+    // 非表示中にタイマーが停止していた場合でも、タブへ戻った瞬間に期限切れを検知してロックする。
+    const onVisibility = () => {
+      if (document.visibilityState === "visible" && alive && expired()) {
+        fire();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
     // ロック解除時に 1 回だけ設定を読み、以降は store の lockMins を参照して 15 秒ごとに期限を確認する。
     getLockMins()
       .then((m) => {
@@ -322,6 +358,7 @@ export default function App() {
     return () => {
       alive = false;
       events.forEach((e) => document.removeEventListener(e, onActivity));
+      document.removeEventListener("visibilitychange", onVisibility);
       window.clearInterval(tick);
     };
   }, [onboarded, unlocked, sessionEpoch, spaceActive, addingAccount, setUnlocked, resetSession, setLockMinsState]);

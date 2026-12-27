@@ -7,7 +7,16 @@
 // - 通信: ノードの HTTP 受け口へ同期 XHR(Worker 内では許される)。
 // - コマンドは 1 つずつ順に実行し、応答を返した後に後回しの処理を実行する。
 
-import init, { kamelio_configure_platform, kamelio_decrypt_media, kamelio_has_deferred, kamelio_import_vault_backup, kamelio_invoke, kamelio_run_deferred, kamelio_start, kamelio_take_media, kamelio_take_vault_backup } from "kamelio:wasm";
+import init, { kamelio_active_vault_file, kamelio_configure_platform, kamelio_decrypt_media, kamelio_export_unlock_wrap_material, kamelio_has_deferred, kamelio_import_vault_backup, kamelio_invoke, kamelio_run_deferred, kamelio_start, kamelio_take_media, kamelio_take_vault_backup, kamelio_unlock_with_vault_key } from "kamelio:wasm";
+import {
+  clearAllAutoUnlockRecords,
+  decryptAutoUnlockMaterial,
+  deleteAutoUnlockRecord,
+  enableAutoUnlock,
+  listAutoUnlockVaultFiles,
+  loadAutoUnlockRecord,
+  touchAutoUnlockClosedAt,
+} from "./autoUnlock";
 
 interface SyncHandle {
   getSize(): number;
@@ -248,6 +257,18 @@ function crashed(err: unknown): boolean {
 let deferredTimer: ReturnType<typeof setTimeout> | undefined;
 let initPromise: Promise<void> | null = null;
 let resetting = false;
+/** 自動解除用の IndexedDB 操作(enable/disable/consume/touch)を直列化するチェーン。
+ *  ロック直後の pagehide 等で touch が disable と競合するのを防ぐ。 */
+let autoUnlockChain: Promise<void> = Promise.resolve();
+
+function runAutoUnlockSerialized<T>(fn: () => Promise<T>): Promise<T> {
+  const next = autoUnlockChain.then(fn, fn);
+  autoUnlockChain = next.then(
+    () => undefined,
+    () => undefined,
+  );
+  return next;
+}
 
 function clearDeferredTimer() {
   if (deferredTimer !== undefined) {
@@ -354,6 +375,8 @@ self.onmessage = async (e: MessageEvent) => {
         // 初期化失敗でもハンドル解放へ進む
       }
     }
+    // 進行中の IndexedDB 自動解除操作が接続を閉じるのを少し待ってから応答する。
+    await Promise.race([autoUnlockChain, new Promise<void>((r) => setTimeout(r, 1000))]);
     closeAllHandles();
     post({ type: "reset-done" });
     return;
@@ -402,6 +425,143 @@ self.onmessage = async (e: MessageEvent) => {
     }
     return;
   }
+  // 自動ログイン(非抽出 CryptoKey による Vault 鍵ラップ)の操作。
+  if (m?.type === "auto-unlock-touch") {
+    void runAutoUnlockSerialized(async () => {
+      if (!started || dead || resetting) return;
+      try {
+        const activeFile = kamelio_active_vault_file(true);
+        if (!activeFile) return;
+        await touchAutoUnlockClosedAt(activeFile, Date.now());
+      } catch (err) {
+        crashed(err);
+      }
+    });
+    return;
+  }
+  if (m?.type === "auto-unlock") {
+    clearDeferredTimer();
+    if (dead) {
+      post({ id: m.id, ok: false, error: dead });
+      return;
+    }
+    try {
+      await runAutoUnlockSerialized(async () => {
+        if (dead) {
+          post({ id: m.id, ok: false, error: dead });
+          return;
+        }
+        if (m.op === "enable") {
+          const bytes = kamelio_export_unlock_wrap_material();
+          let vaultFile = "";
+          try {
+            vaultFile = await enableAutoUnlock(bytes, Date.now());
+          } finally {
+            bytes.fill(0);
+          }
+          post({ id: m.id, ok: true, value: { enabled: true, vaultFile } });
+        } else if (m.op === "disable") {
+          if (typeof m.vaultFile === "string" && m.vaultFile) {
+            await deleteAutoUnlockRecord(m.vaultFile);
+          } else {
+            await clearAllAutoUnlockRecords();
+          }
+          post({ id: m.id, ok: true, value: undefined });
+        } else if (m.op === "status") {
+          const requested = typeof m.vaultFile === "string" ? m.vaultFile : "";
+          const targetFile = requested || kamelio_active_vault_file(false);
+          const rec = targetFile ? await loadAutoUnlockRecord(targetFile) : null;
+          const files = await listAutoUnlockVaultFiles();
+          post({
+            id: m.id,
+            ok: true,
+            value: {
+              enabled: rec !== null,
+              vaultFile: targetFile,
+              vaultFiles: files,
+            },
+          });
+        } else if (m.op === "consume") {
+          const vaultFile = typeof m.vaultFile === "string" ? m.vaultFile : "";
+          const rec = vaultFile ? await loadAutoUnlockRecord(vaultFile) : null;
+          if (!rec) {
+            // 破損レコードが残っている場合は掃除しておく。
+            if (vaultFile) {
+              await deleteAutoUnlockRecord(vaultFile).catch(() => {});
+            }
+            post({
+              id: m.id,
+              ok: true,
+              value: { ok: false, reason: "unlock failed", retryable: false },
+            });
+          } else {
+            const decrypted = await decryptAutoUnlockMaterial(rec);
+            if (!decrypted) {
+              await deleteAutoUnlockRecord(rec.vaultFile);
+              post({
+                id: m.id,
+                ok: true,
+                value: { ok: false, reason: "unlock failed", retryable: false },
+              });
+            } else {
+              let ok = false;
+              let failure = { reason: "unlock failed", retryable: false };
+              try {
+                // lock_mins(自動ロック時間)の期限判定は Vault 復号後の AppData から行う。
+                ok = kamelio_unlock_with_vault_key(
+                  rec.vaultFile,
+                  decrypted.material,
+                  rec.lastClosedAt,
+                );
+              } catch (err) {
+                if (err instanceof WebAssembly.RuntimeError) throw err;
+                const reason = String(err);
+                // 一過性の環境エラー(別インスタンス・ロック取得失敗・一時的な読み出し失敗)では
+                // 保存済みラップを消さず、次回起動時に再試行できるようにする。
+                const transient =
+                  reason === "already running" ||
+                  reason === "lock unavailable" ||
+                  reason === "lock poisoned" ||
+                  reason === "vault not found";
+                failure = { reason, retryable: transient };
+              } finally {
+                decrypted.material.fill(0);
+              }
+              if (ok) {
+                await touchAutoUnlockClosedAt(rec.vaultFile, Date.now()).catch(() => {});
+                post({
+                  id: m.id,
+                  ok: true,
+                  value: { ok: true, reason: "", retryable: false },
+                });
+              } else {
+                if (!failure.retryable) {
+                  // 期限切れ・鍵不一致のレコードは破棄して
+                  // 次回以降の復活や誤表示を防ぐ。
+                  await deleteAutoUnlockRecord(rec.vaultFile);
+                }
+                post({
+                  id: m.id,
+                  ok: true,
+                  value: { ok: false, reason: failure.reason, retryable: failure.retryable },
+                });
+              }
+            }
+          }
+        } else {
+          post({ id: m.id, ok: false, error: "unknown auto-unlock op" });
+        }
+      });
+    } catch (err) {
+      if (crashed(err)) {
+        post({ id: m.id, ok: false, error: dead });
+        return;
+      }
+      post({ id: m.id, ok: false, error: String(err) });
+    }
+    scheduleDeferred();
+    return;
+  }
   if (m?.type !== "call") return;
   clearDeferredTimer();
   if (dead) {
@@ -410,6 +570,10 @@ self.onmessage = async (e: MessageEvent) => {
   }
   try {
     hiddenDuringInvocation = typeof m.hidden === "boolean" ? m.hidden : latestHidden;
+    const prevActiveFile =
+      (m.cmd === "switch_account" || m.cmd === "lock_app" || m.cmd === "logout_account") && started
+        ? kamelio_active_vault_file(true)
+        : "";
     let out = "";
     try {
       out = kamelio_invoke(m.cmd, m.args);
@@ -443,6 +607,39 @@ self.onmessage = async (e: MessageEvent) => {
       );
       scheduleDeferred();
       return;
+    }
+    if (m.cmd === "lock_app" || m.cmd === "logout_account") {
+      // ロック・ログアウト時は現在の Vault の自動解除ラップだけを破棄する
+      // (他アカウントのラップは残す)。応答を返す前に削除を確定させる。
+      if (prevActiveFile) {
+        try {
+          await runAutoUnlockSerialized(() => deleteAutoUnlockRecord(prevActiveFile));
+        } catch {
+          // ラップ削除の失敗でロック・ログアウト自体を失敗させない
+          // (メモリ上の鍵は既に破棄され、ログアウトでは Vault も削除済み)。
+        }
+      }
+      post({ id: m.id, ok: true, value });
+      scheduleDeferred();
+      return;
+    }
+    if (m.cmd === "unlock" || m.cmd === "switch_account") {
+      // パスワード解除・アカウント切替に成功したときは、切替元(利用終了)と
+      // 切替先(利用開始)の既存ラップの時刻を最新化し、古い時刻の残留を防ぐ。
+      void runAutoUnlockSerialized(async () => {
+        if (!started || dead || resetting) return;
+        try {
+          const nowMs = Date.now();
+          if (prevActiveFile) await touchAutoUnlockClosedAt(prevActiveFile, nowMs);
+          const activeFile = kamelio_active_vault_file(true);
+          if (activeFile && activeFile !== prevActiveFile) {
+            await touchAutoUnlockClosedAt(activeFile, nowMs);
+          }
+        } catch (err) {
+          // 記録できなくてもアンロック自体は成功している。
+          crashed(err);
+        }
+      });
     }
     post({ id: m.id, ok: true, value });
   } catch (err) {

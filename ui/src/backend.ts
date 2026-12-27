@@ -3,9 +3,9 @@
 // 画面はこのモジュールだけを使い、実機とモックで別の経路を持たない。
 // 秘密情報(パスワード・フレーズ)はすべてここを通り、UI 側の状態には残さない設計。
 
-import { hasEngine, invoke, runtime, webGatewayBase, webImportVaultBackup, type InvokePriority } from "./transport";
+import { hasEngine, invoke, runtime, webAutoUnlock, webGatewayBase, webImportVaultBackup, type InvokePriority } from "./transport";
 import * as mock from "./mock/data";
-import { reportQuiet } from "./format";
+import { logFailure, reportQuiet } from "./format";
 
 export { runtime };
 export type { Runtime } from "./transport";
@@ -31,7 +31,22 @@ export async function getStatus(): Promise<Status> {
 /// パスワードを忘れたときのやり直し。ロック中に限り、この端末の保存データを消去する。
 /// `vaultFile` を指定した場合はそのアカウントの Vault だけを削除する。
 export async function resetDevice(vaultFile?: string): Promise<void> {
+  let targetFile = vaultFile;
+  if (runtime() === "web" && !targetFile) {
+    // reset_device は vaultFile 未指定時、アクティブな Vault だけを削除する。
+    // 自動解除ラップも同じ対象だけを消す(他アカウントのラップは残す)。
+    targetFile = await webAutoUnlock
+      .status("")
+      .then((s) => s.vaultFile || undefined)
+      .catch((e) => {
+        logFailure("autoUnlock.status")(e);
+        return undefined;
+      });
+  }
   if (inTauri()) await invoke("reset_device", { vaultFile: vaultFile ?? null });
+  if (runtime() === "web" && targetFile) {
+    await webAutoUnlock.disable(targetFile).catch(logFailure("autoUnlock.disable"));
+  }
 }
 
 /// 新規アカウント作成。返り値はリカバリーフレーズ(表示専用・保持しない)。
@@ -55,7 +70,57 @@ export async function unlock(password: string): Promise<boolean> {
 }
 
 export async function lockApp(): Promise<void> {
+  // メモリ上の鍵破棄と、現在の Vault の自動解除ラップ削除は Worker 側の
+  // lock_app 処理で行う(他アカウントのラップは残る)。
   if (inTauri()) await invoke("lock_app");
+}
+
+// ---------------------------------------------------------------------------
+// 自動ログイン(Web 版・非抽出 CryptoKey ラップ)
+// ---------------------------------------------------------------------------
+
+/** ブラウザ版で自動解除機能を使える環境か。 */
+export function supportsAutoUnlock(): boolean {
+  return runtime() === "web" && typeof indexedDB !== "undefined" && typeof crypto?.subtle !== "undefined";
+}
+
+/** 指定 Vault(空なら保存中の全ファイル名も返す)の自動解除ラップ状態。 */
+export async function getAutoUnlockStatus(vaultFile = ""): Promise<{ enabled: boolean; vaultFile: string; vaultFiles: string[] }> {
+  if (runtime() !== "web") return { enabled: false, vaultFile: "", vaultFiles: [] };
+  return webAutoUnlock.status(vaultFile);
+}
+
+/** 現在アンロック中の Vault 鍵を非抽出 CryptoKey でラップして保存する。 */
+export async function enableAutoUnlock(): Promise<string> {
+  if (runtime() !== "web") throw "この機能はブラウザ版でのみ使えます";
+  const res = await webAutoUnlock.enable();
+  return res.vaultFile;
+}
+
+/** 自動解除ラップを破棄する(vaultFile 省略で全件)。 */
+export async function disableAutoUnlock(vaultFile?: string): Promise<void> {
+  if (runtime() !== "web") return;
+  await webAutoUnlock.disable(vaultFile);
+}
+
+export interface AutoUnlockResult {
+  ok: boolean;
+  /** 失敗理由(内部コード。friendlyError で利用者向けの文言に変換する)。 */
+  reason: string;
+  /** 一時的な失敗で、保存済みラップを残したか(次回起動時に再試行できる)。 */
+  retryable: boolean;
+}
+
+/** 保存済みラップでパスワードなしにアンロックする。 */
+export async function unlockWithSavedAutoUnlock(vaultFile: string): Promise<AutoUnlockResult> {
+  if (runtime() !== "web") return { ok: false, reason: "unlock failed", retryable: false };
+  // lock_mins の期限判定は Worker 側で Vault 復号後の AppData から行う。
+  return webAutoUnlock.consume(vaultFile);
+}
+
+/** タブを閉じた時刻の記録フックを登録する(起動時に 1 回)。 */
+export function initAutoUnlockLifecycle(): void {
+  if (runtime() === "web") webAutoUnlock.bindLifecycle();
 }
 
 /** 音声スペースの参加状態をネイティブ側へ伝える(トレイ自動ロックの抑止用)。 */
@@ -305,6 +370,7 @@ export async function switchAccount(file: string, password: string): Promise<voi
 /// 現在のアカウントからログアウトし、この端末の Vault を削除する。
 /// 他アカウントが残っていれば true、残っていなければ false を返す。
 export async function logoutAccount(password: string): Promise<boolean> {
+  // ログアウト対象の Vault の自動解除ラップは Worker 側の logout_account 処理で削除する。
   if (inTauri()) return invoke<boolean>("logout_account", { password });
   if (password.length < 8) throw "wrong password";
   return false;

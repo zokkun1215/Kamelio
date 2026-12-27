@@ -4,7 +4,7 @@ import { DesktopDownloadLink } from "../components/DesktopDownload";
 import { PwaInstallHint } from "../components/PwaInstallHint";
 import { Icon } from "../components/Icon";
 import { useUiStore } from "../store";
-import { getStatus, listAccounts, resetDevice, switchAccount, unlock, type AccountInfo } from "../backend";
+import { getAutoUnlockStatus, getStatus, listAccounts, resetDevice, supportsAutoUnlock, switchAccount, unlock, unlockWithSavedAutoUnlock, type AccountInfo } from "../backend";
 import { clearMediaCache } from "../components/Media";
 import { clearPostCache } from "../components/PostCard";
 import { friendlyError, logFailure } from "../format";
@@ -25,20 +25,81 @@ export function UnlockScreen() {
   const [accounts, setAccounts] = React.useState<AccountInfo[]>([]);
   const [selected, setSelected] = React.useState("");
   React.useEffect(() => {
+    let alive = true;
     listAccounts()
       .then((list) => {
+        if (!alive) return;
         setAccounts(list);
-        const active = list.find((a) => a.active);
+        const active = list.find((a) => a.active) ?? list[0];
         if (active) setSelected(active.file);
       })
       .catch(logFailure("listAccounts"));
+    // アプリ起動時の自動解除をスキップしてロック画面に来た場合や、
+    // 別のアカウントを選び直した場合にも使えるよう「自動解除で開く」ボタンを出す。
+    if (supportsAutoUnlock()) {
+      getAutoUnlockStatus("")
+        .then((s) => {
+          if (alive) setAutoUnlockFiles(s.vaultFiles ?? []);
+        })
+        .catch(logFailure("getAutoUnlockStatus"));
+    }
+    return () => {
+      alive = false;
+    };
   }, []);
+  const [autoUnlockFiles, setAutoUnlockFiles] = React.useState<string[]>([]);
+  const [autoBusy, setAutoBusy] = React.useState(false);
+  const canAutoUnlockSelected = Boolean(selected) && autoUnlockFiles.includes(selected);
+
+  const tryAutoUnlock = async () => {
+    if (autoBusy || !selected) return;
+    setAutoBusy(true);
+    setError("");
+    const targetFile = selected;
+    try {
+      const res = await unlockWithSavedAutoUnlock(targetFile);
+      if (res.ok) {
+        clearMediaCache();
+        clearPostCache();
+        resetSession();
+        bumpSessionEpoch();
+        setUnlocked(true);
+        return;
+      }
+      setError(
+        friendlyError(
+          res.reason,
+          "保存された鍵では自動でロックを解除できませんでした。パスワードを入力してください。",
+        ),
+      );
+      // 一時的な失敗では保存済みラップが残っているため、ボタンを出したまま再試行できるようにする。
+      if (!res.retryable) {
+        setAutoUnlockFiles((prev) => prev.filter((f) => f !== targetFile));
+      }
+    } catch (e) {
+      setError(
+        friendlyError(
+          e,
+          "保存された鍵では自動でロックを解除できませんでした。パスワードを入力してください。",
+        ),
+      );
+      setAutoUnlockFiles((prev) => prev.filter((f) => f !== targetFile));
+    } finally {
+      setAutoBusy(false);
+    }
+  };
 
   const reset = async () => {
     setResetting(true);
     setError("");
+    const targetFile = selected || undefined;
     try {
-      await resetDevice(selected || undefined);
+      await resetDevice(targetFile);
+      if (targetFile) {
+        setAutoUnlockFiles((prev) => prev.filter((f) => f !== targetFile));
+      } else {
+        setAutoUnlockFiles([]);
+      }
       const [st, rest] = await Promise.all([getStatus(), listAccounts()]);
       setAccounts(rest);
       const active = rest.find((a) => a.active) ?? rest[0];
@@ -195,6 +256,16 @@ export function UnlockScreen() {
         <Button variant="large" type="submit" disabled={password.length === 0 || busy}>
           {busy ? "確認しています…" : "ロックを解除"}
         </Button>
+        {canAutoUnlockSelected && (
+          <Button
+            variant="secondary"
+            style={{ marginTop: 10 }}
+            disabled={autoBusy || busy}
+            onClick={() => void tryAutoUnlock()}
+          >
+            {autoBusy ? "ロックを解除しています…" : "パスワードなしでロック解除"}
+          </Button>
+        )}
         {error && (
           <div role="alert" style={{ color: "var(--red)", fontSize: 13, marginTop: 12 }}>
             {error}

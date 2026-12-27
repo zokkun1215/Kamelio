@@ -10,6 +10,11 @@ import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 import {
   gatewayBase,
   importVaultBackup,
+  webAutoUnlockBindLifecycle,
+  webAutoUnlockConsume,
+  webAutoUnlockDisable,
+  webAutoUnlockEnable,
+  webAutoUnlockStatus,
   webInvoke,
   webListen,
   resetWebStorage,
@@ -63,6 +68,14 @@ export function webRpcErrorOf(addr: string): { reason: string; at: number } | nu
 export function webImportVaultBackup(bytes: Uint8Array, password: string): Promise<string> {
   return importVaultBackup(bytes, password);
 }
+
+export const webAutoUnlock = {
+  status: webAutoUnlockStatus,
+  enable: webAutoUnlockEnable,
+  disable: webAutoUnlockDisable,
+  consume: webAutoUnlockConsume,
+  bindLifecycle: webAutoUnlockBindLifecycle,
+};
 
 /** エンジンからのイベントを購読する(デスクトップ/Android は Tauri、ブラウザ版は Worker)。 */
 export async function listenEngineEvent<T>(event: string, cb: (payload: T) => void): Promise<() => void> {

@@ -156,6 +156,8 @@ export function friendlyError(e: unknown, fallback = "問題が発生しまし�
     "empty message": "メッセージを入力してください",
     "password required": "パスワードを入力してください",
     "unknown account": "アカウントが見つかりません",
+    "unlock failed": "保存された鍵ではロックを解除できませんでした。パスワードを入力してください",
+    "auto unlock expired": "自動ロックの時間を過ぎたため、パスワードの入力が必要です",
     "storage write failed": "データの保存に失敗しました。空き容量を確認してください",
     "storage truncate failed": "データの保存に失敗しました。空き容量を確認してください",
     "storage init failed": "保存領域の初期化に失敗しました。ブラウザの設定を確認してください",

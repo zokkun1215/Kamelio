@@ -5,6 +5,7 @@
 // 中継口として使う(HTTPS のページから http:// のノードを直接は呼べないため)。
 
 import { classifyGatewayResponse, provisionalGatewayConfig, type GatewayConfig } from "./gateway";
+import { AUTO_UNLOCK_DB_NAME } from "./autoUnlock";
 import { rememberMediaBlobUrl } from "../mediaObjectUrls";
 
 type Pending = { resolve: (v: unknown) => void; reject: (e: unknown) => void };
@@ -23,7 +24,13 @@ export function webRpcStatus(addr: string): WebRpcStatus | null {
 export type InvokePriority = "high" | "normal" | "background";
 type QueuedCall =
   | { kind: "call"; id: number; cmd: string; args: string; priority: InvokePriority }
-  | { kind: "import-vault"; id: number; bytes: ArrayBuffer; password: string };
+  | { kind: "import-vault"; id: number; bytes: ArrayBuffer; password: string }
+  | {
+      kind: "auto-unlock";
+      id: number;
+      op: "enable" | "disable" | "status" | "consume";
+      vaultFile?: string;
+    };
 
 // 単一スレッドの WASM Worker は 1 コマンドずつ同期 XHR で処理するため、
 // 大量の画像取得や定期ポーリングがユーザーの操作(投稿・いいね・画面遷移)の
@@ -219,6 +226,13 @@ function dispatch(next: QueuedCall) {
       { type: "import-vault", id: next.id, bytes: next.bytes, password: next.password },
       [next.bytes],
     );
+  } else if (next.kind === "auto-unlock") {
+    worker.postMessage({
+      type: "auto-unlock",
+      id: next.id,
+      op: next.op,
+      vaultFile: next.vaultFile ?? "",
+    });
   } else {
     worker.postMessage({
       type: "call",
@@ -459,10 +473,13 @@ export async function webInvoke(
   args?: Record<string, unknown>,
   priority?: InvokePriority,
 ): Promise<unknown> {
+  if (cmd === "lock_app") {
+    suppressAutoUnlockTouch = true;
+  }
   start();
   await ready;
   if (fatal) throw fatal;
-  return new Promise((resolve, reject) => {
+  const result = await new Promise((resolve, reject) => {
     seq += 1;
     const id = seq;
     pending.set(id, { resolve, reject });
@@ -500,6 +517,17 @@ export async function webInvoke(
     }
     pumpQueue();
   });
+  if (cmd === "logout_account") {
+    suppressAutoUnlockTouch = true;
+  } else if (
+    (cmd === "unlock" && result === true) ||
+    cmd === "switch_account" ||
+    cmd === "finalize_account" ||
+    cmd === "restore_account"
+  ) {
+    suppressAutoUnlockTouch = false;
+  }
+  return result;
 }
 
 /** ブラウザ版で Vault バックアップを復元する。成功時はアカウント ID を返す。 */
@@ -507,7 +535,7 @@ export async function importVaultBackup(bytes: Uint8Array, password: string): Pr
   start();
   await ready;
   if (!worker || fatal) throw fatal ?? "エンジンを起動できませんでした";
-  return new Promise((resolve, reject) => {
+  const account = await new Promise<string>((resolve, reject) => {
     seq += 1;
     const id = seq;
     pending.set(id, { resolve: resolve as (v: unknown) => void, reject });
@@ -521,6 +549,82 @@ export async function importVaultBackup(bytes: Uint8Array, password: string): Pr
     highQueue.push({ kind: "import-vault", id, bytes: buf, password });
     pumpQueue();
   });
+  suppressAutoUnlockTouch = false;
+  return account;
+}
+
+async function sendAutoUnlock<T>(
+  op: "enable" | "disable" | "status" | "consume",
+  extra: { vaultFile?: string } = {},
+): Promise<T> {
+  start();
+  await ready;
+  if (!worker || fatal) throw fatal ?? "エンジンを起動できませんでした";
+  return new Promise<T>((resolve, reject) => {
+    seq += 1;
+    const id = seq;
+    pending.set(id, { resolve: resolve as (v: unknown) => void, reject });
+    noteForegroundActivity();
+    highQueue.push({ kind: "auto-unlock", id, op, ...extra });
+    pumpQueue();
+  });
+}
+
+export function webAutoUnlockStatus(vaultFile: string): Promise<{ enabled: boolean; vaultFile: string; vaultFiles: string[] }> {
+  return sendAutoUnlock("status", { vaultFile });
+}
+
+export async function webAutoUnlockEnable(): Promise<{ enabled: boolean; vaultFile: string }> {
+  const res = await sendAutoUnlock<{ enabled: boolean; vaultFile: string }>("enable");
+  suppressAutoUnlockTouch = false;
+  return res;
+}
+
+export function webAutoUnlockDisable(vaultFile?: string): Promise<void> {
+  if (!vaultFile) suppressAutoUnlockTouch = true;
+  return sendAutoUnlock("disable", { vaultFile });
+}
+
+export async function webAutoUnlockConsume(
+  vaultFile: string,
+): Promise<{ ok: boolean; reason: string; retryable: boolean }> {
+  const res = await sendAutoUnlock<{ ok: boolean; reason: string; retryable: boolean }>("consume", {
+    vaultFile,
+  });
+  if (res.ok) suppressAutoUnlockTouch = false;
+  return res;
+}
+
+/** タブを離れた・閉じた時刻を Worker 側 IndexedDB に記録するフックを登録する。
+ *  非表示へ移った時点で一度だけ記録し、そのまま背景で閉じられた場合に
+ *  閉鎖時刻が新しい時刻で上書きされないようにする。
+ *  また lock_app / 全件 disable が発行された直後は、再読み込み等の beforeunload が
+ *  キュー内のロック処理より先に閉鎖時刻を上書きしないよう記録を抑止する。 */
+let lifecycleBound = false;
+let suppressAutoUnlockTouch = false;
+export function webAutoUnlockBindLifecycle(): void {
+  if (lifecycleBound || typeof window === "undefined") return;
+  lifecycleBound = true;
+  let touchedWhileHidden = false;
+  const touchOnce = () => {
+    if (!worker || touchedWhileHidden || suppressAutoUnlockTouch) return;
+    touchedWhileHidden = true;
+    worker.postMessage({ type: "auto-unlock-touch" });
+  };
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "hidden") {
+        touchOnce();
+      } else {
+        touchedWhileHidden = false;
+      }
+    });
+  }
+  window.addEventListener("pageshow", () => {
+    touchedWhileHidden = false;
+  });
+  window.addEventListener("pagehide", touchOnce);
+  window.addEventListener("beforeunload", touchOnce);
 }
 
 
@@ -551,6 +655,26 @@ export async function resetWebStorage(): Promise<void> {
     await root.removeEntry("kamelio", { recursive: true });
   } catch {
     // 消せなくても再読み込みは行う(別タブが保持している等。この場合は別タブを閉じる案内が出る)。
+  }
+  try {
+    if (typeof indexedDB !== "undefined") {
+      await new Promise<void>((resolve) => {
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          resolve();
+        };
+        const timer = setTimeout(finish, 2000);
+        const del = indexedDB.deleteDatabase(AUTO_UNLOCK_DB_NAME);
+        del.onsuccess = finish;
+        del.onerror = finish;
+        del.onblocked = finish;
+      });
+    }
+  } catch {
+    // 無くても再読み込みへ進む
   }
   window.location.reload();
 }

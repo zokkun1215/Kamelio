@@ -19,6 +19,18 @@ declare module "kamelio:web-engine" {
   export function webRpcStatus(addr: string): { reason: string; at: number } | null;
   /** ブラウザ版で Vault バックアップを復元する。成功時はアカウント ID を返す。 */
   export function importVaultBackup(bytes: Uint8Array, password: string): Promise<string>;
+  /** この端末での自動解除(非抽出 CryptoKey ラップ)の有効状態。 */
+  export function webAutoUnlockStatus(vaultFile: string): Promise<{ enabled: boolean; vaultFile: string; vaultFiles: string[] }>;
+  /** アンロック中の Vault 鍵を非抽出 CryptoKey でラップして IndexedDB に保存する。 */
+  export function webAutoUnlockEnable(): Promise<{ enabled: boolean; vaultFile: string }>;
+  /** 自動解除用ラップを破棄する(vaultFile 省略で全件)。 */
+  export function webAutoUnlockDisable(vaultFile?: string): Promise<void>;
+  /** 保存済みラップでパスワードなしにアンロックする。できなければ false。 */
+  export function webAutoUnlockConsume(
+    vaultFile: string,
+  ): Promise<{ ok: boolean; reason: string; retryable: boolean }>;
+  /** タブを閉じた時刻を記録するためのフックを登録する。 */
+  export function webAutoUnlockBindLifecycle(): void;
 }
 
 // wasm-bindgen(--target web)が生成する糊(src/web/pkg/kamelio_web.js)。
@@ -37,4 +49,10 @@ declare module "kamelio:wasm" {
   export function kamelio_import_vault_backup(bytes: Uint8Array, password: string): string;
   /** 集め終えた暗号文を参照にもとづいて復号・検証する(純粋な計算。失敗は例外)。 */
   export function kamelio_decrypt_media(r: string, ciphertext: Uint8Array): Uint8Array<ArrayBuffer>;
+  /** 自動解除用ラップのための Vault 鍵マテリアル(必ず暗号化して保存する)。 */
+  export function kamelio_export_unlock_wrap_material(): Uint8Array<ArrayBuffer>;
+  /** アクティブな Vault ファイル名(`requireUnlocked` が true ならアンロック中のみ返す)。 */
+  export function kamelio_active_vault_file(requireUnlocked: boolean): string;
+  /** ラップを開いたマテリアルでパスワードなしに Vault を開く。 */
+  export function kamelio_unlock_with_vault_key(vaultFile: string, material: Uint8Array, closedAtMs: number): boolean;
 }

@@ -266,6 +266,58 @@ pub fn kamelio_import_vault_backup(bytes: &[u8], password: &str) -> Result<Strin
         .map_err(JsValue::from)
 }
 
+/// 自動解除用ラップのために Vault 鍵マテリアルを取り出す(JSON を経由せずバイトで返す)。
+/// 戻り値は vaultFile 長(u16 LE) || vaultFile バイト || マテリアル。
+/// WASM 側のバッファは `Zeroizing` で返却直後にゼロ化する。
+#[wasm_bindgen]
+pub fn kamelio_export_unlock_wrap_material() -> Result<js_sys::Uint8Array, JsValue> {
+    use tauri::Manager;
+    let state = tauri::AppHandle.state::<AppState>();
+    let (file, material) = export_unlock_wrap_material_core(&state).map_err(JsValue::from)?;
+    let fb = file.as_bytes();
+    if fb.len() > u16::MAX as usize {
+        return Err(JsValue::from_str("vault file too long"));
+    }
+    let mut out = zeroize::Zeroizing::new(Vec::with_capacity(2 + fb.len() + material.len()));
+    out.extend_from_slice(&(fb.len() as u16).to_le_bytes());
+    out.extend_from_slice(fb);
+    out.extend_from_slice(&material);
+    Ok(js_sys::Uint8Array::from(out.as_slice()))
+}
+
+/// アクティブな Vault のファイル名を返す。
+/// `require_unlocked` が true のときはアンロック中のみ返し、ロック中なら空文字。
+#[wasm_bindgen]
+pub fn kamelio_active_vault_file(require_unlocked: bool) -> String {
+    use tauri::Manager;
+    let state = tauri::AppHandle.state::<AppState>();
+    active_vault_file_core(&state, require_unlocked).unwrap_or_default()
+}
+
+/// ラップを開いた Vault 鍵マテリアルでアンロックする(使用後は JS 側バッファもゼロ化すること)。
+/// `material` は `js_sys::Uint8Array` で受け取り、WASM ヒープ上に未ゼロ化コピーを作らず
+/// `Zeroizing<[u8; 61]>` へ直接写す。
+/// `closed_at_ms` は JS の `Date.now()`(number / f64)を受け取る(`u64` だと wasm-bindgen が BigInt を要求するため)。
+#[wasm_bindgen]
+pub fn kamelio_unlock_with_vault_key(
+    vault_file: &str,
+    material: &js_sys::Uint8Array,
+    closed_at_ms: f64,
+) -> Result<bool, JsValue> {
+    use tauri::Manager;
+    if !closed_at_ms.is_finite() || closed_at_ms < 0.0 || closed_at_ms > (u64::MAX as f64) {
+        return Err(JsValue::from_str("unlock failed"));
+    }
+    if material.length() != 61 {
+        return Err(JsValue::from_str("unlock failed"));
+    }
+    let mut buf = zeroize::Zeroizing::new([0u8; 61]);
+    material.copy_to(&mut buf[..]);
+    let state = tauri::AppHandle.state::<AppState>();
+    unlock_with_vault_key_material_core(&state, vault_file, &buf[..], closed_at_ms.trunc() as u64)
+        .map_err(JsValue::from)
+}
+
 /// 復号だけを行う純粋な処理: JS がノードの GET 配信(`/obj/<sha256>`)で並列に集めた
 /// 暗号文を、参照にもとづいて復号・検証する。ネットワーク・状態には触れない。
 /// 検証(長さ・チャンク認証・平文ハッシュ・種類の一致)はエンジンの取得経路と同じ。

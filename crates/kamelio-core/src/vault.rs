@@ -75,6 +75,16 @@ impl VaultKey {
         })
     }
 
+    /// 指定したパスワードがこの `VaultKey` のマスター鍵と一致するか定数時間で検証する。
+    pub fn verify_password(&self, password: &[u8]) -> CoreResult<bool> {
+        let candidate = Self::derive_with_salt(password, self.salt, &self.params)?;
+        let mut diff = 0u8;
+        for (x, y) in self.master.iter().zip(candidate.master.iter()) {
+            diff |= x ^ y;
+        }
+        Ok(diff == 0)
+    }
+
     fn enc_key(&self, write_salt: &[u8; WRITE_SALT_LEN]) -> CoreResult<Zeroizing<[u8; 32]>> {
         Ok(derive_key32(
             None,
@@ -83,6 +93,64 @@ impl VaultKey {
             write_salt,
         )?)
     }
+
+    /// 端末側の鍵(非抽出 CryptoKey 等)でラップして保存するための鍵マテリアルを返す。
+    ///
+    /// 形式: version(1B = 1) || m_cost_kib(u32be) || t_cost(u32be) || p_cost(u32be)
+    /// || salt(16B) || master(32B)。平文のマスター鍵を含むため、必ず呼び出し側で
+    /// 暗号化してから永続化し、使用後はバッファをゼロ化すること。
+    pub fn export_material(&self) -> Zeroizing<Vec<u8>> {
+        let mut out = Zeroizing::new(Vec::with_capacity(61));
+        out.push(1);
+        out.extend_from_slice(&self.params.m_cost_kib.to_be_bytes());
+        out.extend_from_slice(&self.params.t_cost.to_be_bytes());
+        out.extend_from_slice(&self.params.p_cost.to_be_bytes());
+        out.extend_from_slice(&self.salt);
+        out.extend_from_slice(&self.master[..]);
+        out
+    }
+
+    /// `export_material` で出力したバイト列から `VaultKey` を復元する。
+    pub fn from_material(material: &[u8]) -> CoreResult<Self> {
+        if material.len() != 61 || material[0] != 1 {
+            return Err(CoreError::VaultFormat);
+        }
+        let be_u32 = |off: usize| {
+            u32::from_be_bytes([material[off], material[off + 1], material[off + 2], material[off + 3]])
+        };
+        let params = Argon2idParams {
+            m_cost_kib: be_u32(1),
+            t_cost: be_u32(5),
+            p_cost: be_u32(9),
+        };
+        if params.m_cost_kib < 1024
+            || params.m_cost_kib > 2 * 1024 * 1024
+            || params.t_cost < 1
+            || params.t_cost > 32
+            || params.p_cost < 1
+            || params.p_cost > 16
+        {
+            return Err(CoreError::VaultFormat);
+        }
+        let mut salt = [0u8; SALT_LEN];
+        salt.copy_from_slice(&material[13..13 + SALT_LEN]);
+        let mut master = Zeroizing::new([0u8; 32]);
+        master.copy_from_slice(&material[29..61]);
+        Ok(Self {
+            master,
+            salt,
+            params,
+        })
+    }
+}
+
+struct ParsedVaultHeader<'a> {
+    header_bytes: &'a [u8],
+    ct: &'a [u8],
+    salt: [u8; SALT_LEN],
+    params: Argon2idParams,
+    write_salt: [u8; WRITE_SALT_LEN],
+    nonce: aead::Nonce,
 }
 
 /// Vault のシール(暗号化)とオープン(復号)。
@@ -161,6 +229,25 @@ impl Vault {
         password: &[u8],
         data: &[u8],
     ) -> CoreResult<(Zeroizing<Vec<u8>>, VaultKey)> {
+        let parsed = Self::parse_header(data)?;
+        let key = VaultKey::derive_with_salt(password, parsed.salt, &parsed.params)?;
+        let pt = Self::decrypt_parsed(&key, &parsed)?;
+        Ok((pt, key))
+    }
+
+    /// 復元済みの `VaultKey` で Vault ファイルを復号する(パスワード不要)。
+    /// パスワードで開ける Vault ファイル形式そのものは変えない。
+    /// ヘッダの KDF パラメータと salt が鍵と一致することも確かめ、不整合な鍵での
+    /// 再シールによるパスワード復号不能を防ぐ。
+    pub fn open_with_vault_key(key: &VaultKey, data: &[u8]) -> CoreResult<Zeroizing<Vec<u8>>> {
+        let parsed = Self::parse_header(data)?;
+        if parsed.salt != key.salt || parsed.params != key.params {
+            return Err(CoreError::VaultAuth);
+        }
+        Self::decrypt_parsed(key, &parsed)
+    }
+
+    fn parse_header(data: &[u8]) -> CoreResult<ParsedVaultHeader<'_>> {
         if data.len() < 12 || &data[..8] != MAGIC {
             return Err(CoreError::VaultFormat);
         }
@@ -208,8 +295,6 @@ impl Vault {
         // 過大なパラメータも拒否する。上限がないと、Vault ファイルを
         // 改ざんできる攻撃者が m_cost を巨大値に書き換え、open 時の
         // Argon2 メモリ確保でプロセスを落とせる(可用性攻撃)。
-        // 上限は RFC 9106 の最大推奨(2 GiB)程度を許容しつつ、
-        // TiB 級の確保を防ぐ値にする。
         if params.m_cost_kib > 2 * 1024 * 1024
             || params.t_cost > 32
             || params.p_cost > 16
@@ -237,15 +322,29 @@ impl Vault {
         let mut nonce = [0u8; aead::NONCE_LEN];
         nonce.copy_from_slice(nonce_bytes);
 
-        let key = VaultKey::derive_with_salt(password, salt, &params)?;
-        let enc_key = key.enc_key(&write_salt)?;
+        Ok(ParsedVaultHeader {
+            header_bytes,
+            ct,
+            salt,
+            params,
+            write_salt,
+            nonce,
+        })
+    }
+
+    fn decrypt_parsed(
+        key: &VaultKey,
+        parsed: &ParsedVaultHeader<'_>,
+    ) -> CoreResult<Zeroizing<Vec<u8>>> {
+        let enc_key = key.enc_key(&parsed.write_salt)?;
         let pt = Zeroizing::new(
-            aead::decrypt(&enc_key, &nonce, header_bytes, ct).map_err(|_| CoreError::VaultAuth)?,
+            aead::decrypt(&enc_key, &parsed.nonce, parsed.header_bytes, parsed.ct)
+                .map_err(|_| CoreError::VaultAuth)?,
         );
         if pt.len() > MAX_PAYLOAD_LEN {
             return Err(CoreError::VaultFormat);
         }
-        Ok((pt, key))
+        Ok(pt)
     }
 }
 
@@ -428,5 +527,42 @@ mod tests {
             Vault::open(b"wrong", &c),
             Err(CoreError::VaultAuth)
         ));
+    }
+
+    #[test]
+    fn vault_key_material_roundtrip_and_open_without_password() {
+        let key = VaultKey::derive(b"password", &fast_params()).unwrap();
+        let data = Vault::seal_with_key(&key, b"wrapped-payload").unwrap();
+        let material = key.export_material();
+        assert_eq!(material.len(), 61);
+        let restored = VaultKey::from_material(&material).unwrap();
+        let pt = Vault::open_with_vault_key(&restored, &data).unwrap();
+        assert_eq!(&pt[..], b"wrapped-payload");
+        assert!(restored.verify_password(b"password").unwrap());
+        assert!(!restored.verify_password(b"wrong-pass").unwrap());
+        // 復元した鍵でシールし直しても、元のパスワードで開ける。
+        let resealed = Vault::seal_with_key(&restored, b"second").unwrap();
+        assert_eq!(&Vault::open(b"password", &resealed).unwrap()[..], b"second");
+        // 壊れたマテリアルや別の鍵では開けない。
+        assert!(VaultKey::from_material(&material[..60]).is_err());
+        let mut bad_ver = material.to_vec();
+        bad_ver[0] = 2;
+        assert!(VaultKey::from_material(&bad_ver).is_err());
+        let mut bad_salt = material.to_vec();
+        bad_salt[13] ^= 0xff;
+        let mismatched = VaultKey::from_material(&bad_salt).unwrap();
+        assert!(matches!(
+            Vault::open_with_vault_key(&mismatched, &data),
+            Err(CoreError::VaultAuth)
+        ));
+        let mut bad_params = material.to_vec();
+        bad_params[1..5].copy_from_slice(&2048u32.to_be_bytes());
+        let mismatched_params = VaultKey::from_material(&bad_params).unwrap();
+        assert!(matches!(
+            Vault::open_with_vault_key(&mismatched_params, &data),
+            Err(CoreError::VaultAuth)
+        ));
+        let other = VaultKey::derive(b"other-pass", &fast_params()).unwrap();
+        assert!(Vault::open_with_vault_key(&other, &data).is_err());
     }
 }
