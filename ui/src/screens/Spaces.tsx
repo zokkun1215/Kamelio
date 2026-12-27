@@ -4,7 +4,7 @@ import { ScreenHeader } from "../components/ScreenHeader";
 import { Button } from "../components/Button";
 import { Icon } from "../components/Icon";
 import { useUiStore } from "../store";
-import { getAccountId, getMyProfile } from "../backend";
+import { getAccountId, getMyProfile, runtime } from "../backend";
 import { friendlyError, fullDateTime, reportQuiet } from "../format";
 import {
   SPACE_MAX_LISTENERS,
@@ -32,7 +32,8 @@ export function SpacesScreen() {
   const me = useUiStore((s) => s.me);
   const refreshMe = useUiStore((s) => s.refreshMe);
   const showToast = useUiStore((s) => s.showToast);
-  const web = isSpaceRuntime();
+  const spaceEnabledRuntime = isSpaceRuntime();
+  const isAndroidApp = runtime() === "android";
   const supported = React.useMemo(() => e2eeBrowserSupported(), []);
   const [config, setConfig] = React.useState<SpaceConfigResponse | null>(null);
   const [configError, setConfigError] = React.useState("");
@@ -53,7 +54,7 @@ export function SpacesScreen() {
   }, []);
 
   React.useEffect(() => {
-    if (!web) return;
+    if (!spaceEnabledRuntime) return;
     void refreshMe();
     let alive = true;
     getSpaceConfig()
@@ -67,12 +68,12 @@ export function SpacesScreen() {
     return () => {
       alive = false;
     };
-  }, [web, refreshMe]);
+  }, [spaceEnabledRuntime, refreshMe]);
 
   const enabled = config?.enabled === true;
 
   React.useEffect(() => {
-    if (!web || !enabled) return;
+    if (!spaceEnabledRuntime || !enabled) return;
     let alive = true;
     const load = () => {
       listPublicSpaces()
@@ -100,7 +101,7 @@ export function SpacesScreen() {
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [web, enabled]);
+  }, [spaceEnabledRuntime, enabled]);
 
   // アカウント切り替え後も sessionStorage には前のアカウントの記録が残るため、
   // 現在のアカウントがホストのルームだけを表示する(他会員の hostKey は使えない)。
@@ -222,14 +223,14 @@ export function SpacesScreen() {
     }
   };
 
-  if (!web) {
+  if (!spaceEnabledRuntime) {
     return (
       <div>
         <ScreenHeader title="音声スペース" />
         <div style={{ padding: 24, color: "var(--text-secondary)", lineHeight: 1.7 }}>
           <p style={{ marginTop: 0 }}>
-            音声スペースは <strong style={{ color: "var(--text-primary)" }}>Web 版だけ</strong> の機能です。
-            Chrome または Edge で kamelio.top を開いてください。
+            音声スペースは <strong style={{ color: "var(--text-primary)" }}>Web 版と Android アプリ版</strong> の機能です。
+            Chrome・Edge で kamelio.top を開くか、Android アプリ版をご利用ください。
           </p>
           <p>
             スピーカーはホストを含めて最大 {SPACE_MAX_SPEAKERS} 人、リスナーは最大 {SPACE_MAX_LISTENERS} 人です。
@@ -244,7 +245,14 @@ export function SpacesScreen() {
 
   return (
     <div>
-      <ScreenHeader title="音声スペース" subtitle="URL で参加できる音声スペース（Web 版）" />
+      <ScreenHeader
+        title="音声スペース"
+        subtitle={
+          isAndroidApp
+            ? "URL で参加できる音声スペース（Android アプリ版）"
+            : "URL で参加できる音声スペース（Web 版）"
+        }
+      />
       <div style={{ padding: "16px 16px 48px", display: "flex", flexDirection: "column", gap: 16 }}>
         <section
           style={{
@@ -261,6 +269,9 @@ export function SpacesScreen() {
           <p style={{ margin: "8px 0 0", color: "var(--text-secondary)", fontSize: 14, lineHeight: 1.7 }}>
             音声とチャットは端末間で暗号化され、サーバーでは内容を読めません。
             挙手しての発言、スペース内チャット、リアクションが使えます。
+            {isAndroidApp
+              ? "Android アプリ版では別アプリに切り替えている間も、音声の視聴とスピーカーのマイク発言を維持できます。"
+              : ""}
             録音・文字起こしには対応していません。
           </p>
           <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 12, fontSize: 12 }}>

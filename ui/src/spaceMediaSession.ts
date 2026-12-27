@@ -112,6 +112,23 @@ export function setSpaceMediaSession(
       // 同上。
     }
   });
+  safeSetActionHandler(ms, "stop", () => {
+    try {
+      handlers.onPause();
+    } catch {
+      // 同上。
+    }
+  });
+  // ライブ音声スペースなのでシーク・トラック移動ボタンは通知に出さない。
+  for (const action of [
+    "seekbackward",
+    "seekforward",
+    "seekto",
+    "previoustrack",
+    "nexttrack",
+  ] as const) {
+    safeSetActionHandler(ms, action, null);
+  }
   return true;
 }
 
@@ -145,4 +162,5 @@ export function clearSpaceMediaSession(env?: SpaceMediaSessionEnv): void {
   }
   safeSetActionHandler(ms, "play", null);
   safeSetActionHandler(ms, "pause", null);
+  safeSetActionHandler(ms, "stop", null);
 }

@@ -78,7 +78,18 @@ import {
   type SpaceRoomView,
   type SpaceRosterResponse,
 } from "../spaces";
-import { screenWakeLockApi, type ScreenWakeLockSentinelLike } from "../spaceBackground";
+import {
+  createBackgroundScheduler,
+  screenWakeLockApi,
+  type ScreenWakeLockSentinelLike,
+} from "../spaceBackground";
+import {
+  prepareAndroidSpaceMicrophone,
+  requestAndroidSpaceNotificationPermission,
+  stopAndroidSpaceService,
+  subscribeAndroidSpaceActions,
+  syncAndroidSpaceService,
+} from "../spaceAndroidBridge";
 import {
   SpaceAudioSession,
   type SpaceAudioParticipant,
@@ -258,6 +269,9 @@ export function SpaceRoomScreen() {
   const [encryptionError, setEncryptionError] = React.useState("");
   const [keyNudge, setKeyNudge] = React.useState(0);
   const [micBusy, setMicBusy] = React.useState(false);
+  const [localMicActive, setLocalMicActive] = React.useState(false);
+  /** prepareAndroidSpaceMicrophone 完了〜マイク公開完了の過渡期に FGS が降格されないよう保護する。 */
+  const [micPreparing, setMicPreparing] = React.useState(false);
   const [cameraBusy, setCameraBusy] = React.useState(false);
   const [cameraFacing, setCameraFacing] = React.useState<SpaceCameraFacing>("user");
   const [noiseMode, setNoiseMode] = React.useState<SpaceNoiseMode>(() => readSpaceNoiseMode());
@@ -297,6 +311,9 @@ export function SpaceRoomScreen() {
   >([]);
 
   const sessionRef = React.useRef<SpaceAudioSession | null>(null);
+  const leaveRoomRef = React.useRef<() => void>(() => {});
+  const localMicActiveRef = React.useRef(false);
+  localMicActiveRef.current = localMicActive;
   const audioPausedRef = React.useRef(false);
   const epochRef = React.useRef(0);
   const keyRef = React.useRef("");
@@ -421,6 +438,8 @@ export function SpaceRoomScreen() {
     setInviteBusy(false);
     setSpeakBusy(false);
     setMicBusy(false);
+    setLocalMicActive(false);
+    setMicPreparing(false);
     setCameraBusy(false);
     setCameraFacing("user");
     setPhase("loading");
@@ -474,7 +493,9 @@ export function SpaceRoomScreen() {
       return;
     }
     if (!isSpaceRuntime()) {
-      setErrorMsg("音声スペースは Web 版でのみ利用できます。ブラウザ版の kamelio を開いてください。");
+      setErrorMsg(
+        "音声スペースは Web 版と Android アプリ版で利用できます。ブラウザ版の kamelio を開くか、Android アプリ版をご利用ください。",
+      );
       setPhase("error");
       return;
     }
@@ -757,6 +778,9 @@ export function SpaceRoomScreen() {
                   : "カメラを再接続できませんでした。もう一度カメラをオンにしてください",
               ),
             );
+          },
+          onLocalMicActiveChange: (active) => {
+            if (alive) setLocalMicActive(active);
           },
         },
       });
@@ -1088,10 +1112,12 @@ export function SpaceRoomScreen() {
   );
 
   // 入室後の状態ポーリング: 終了・キック・鍵の世代更新を受け取る。
+  // モバイルブラウザのバックグラウンドでも間引かれにくい Worker タイマーを使う。
   React.useEffect(() => {
     if (phase !== "in-room" || !roomId || !memberToken) return;
     let alive = true;
-    let timer: number | undefined;
+    const scheduler = createBackgroundScheduler();
+    let cancelTimer: (() => void) | null = null;
 
     const finish = (reason: string) => {
       if (!alive) return;
@@ -1426,14 +1452,17 @@ export function SpaceRoomScreen() {
       if (alive) {
         // keyNudge はエフェクト再始動直後の初回だけ即時確認に使う。
         // 失敗時に短い間隔で連打しないよう、ここからは通常の間隔に戻す。
-        timer = window.setTimeout(() => void tick(), role === "host" ? 2000 : 1500);
+        cancelTimer = scheduler.schedule(() => void tick(), role === "host" ? 2000 : 1500);
       }
     };
 
-    timer = window.setTimeout(() => void tick(), keyNudge > 0 ? 60 : role === "host" ? 800 : 2000);
+    const baseDelayMs = role === "host" ? 800 : 2000;
+    const initialDelayMs = keyNudge > 0 ? 60 : baseDelayMs;
+    cancelTimer = scheduler.schedule(() => void tick(), initialDelayMs);
     return () => {
       alive = false;
-      if (timer !== undefined) window.clearTimeout(timer);
+      cancelTimer?.();
+      scheduler.dispose();
     };
   }, [phase, roomId, memberToken, role, hostKey, keyNudge, showToast, issueShareLink, clearChatHistory]);
 
@@ -1441,7 +1470,8 @@ export function SpaceRoomScreen() {
   React.useEffect(() => {
     if (phase !== "in-room" || role === "host" || !cohost || !memberToken) return;
     let alive = true;
-    let timer: number | undefined;
+    const scheduler = createBackgroundScheduler();
+    let cancelTimer: (() => void) | null = null;
     const tick = async () => {
       try {
         const r = await getSpaceRoster(roomId, memberToken);
@@ -1452,12 +1482,13 @@ export function SpaceRoomScreen() {
       } catch (e) {
         if (alive) reportQuiet("space cohost roster", e, "debug");
       }
-      if (alive) timer = window.setTimeout(() => void tick(), 2000);
+      if (alive) cancelTimer = scheduler.schedule(() => void tick(), 2000);
     };
-    timer = window.setTimeout(() => void tick(), 800);
+    cancelTimer = scheduler.schedule(() => void tick(), 800);
     return () => {
       alive = false;
-      if (timer !== undefined) window.clearTimeout(timer);
+      cancelTimer?.();
+      scheduler.dispose();
     };
   }, [phase, role, cohost, roomId, memberToken]);
 
@@ -1469,7 +1500,8 @@ export function SpaceRoomScreen() {
       return;
     }
     let alive = true;
-    let timer: number | undefined;
+    const scheduler = createBackgroundScheduler();
+    let cancelTimer: (() => void) | null = null;
     const tick = async () => {
       try {
         const r = await listSpaceJoinRequests(roomId, hostKey);
@@ -1483,7 +1515,7 @@ export function SpaceRoomScreen() {
         if (!rosterRef.current) {
           if (alive) {
             setJoinRequests([]);
-            timer = window.setTimeout(() => void tick(), 1000);
+            cancelTimer = scheduler.schedule(() => void tick(), 1000);
           }
           return;
         }
@@ -1521,12 +1553,13 @@ export function SpaceRoomScreen() {
       } catch (e) {
         if (alive) reportQuiet("space join requests", e, "debug");
       }
-      if (alive) timer = window.setTimeout(() => void tick(), 1000);
+      if (alive) cancelTimer = scheduler.schedule(() => void tick(), 1000);
     };
-    timer = window.setTimeout(() => void tick(), 300);
+    cancelTimer = scheduler.schedule(() => void tick(), 300);
     return () => {
       alive = false;
-      if (timer !== undefined) window.clearTimeout(timer);
+      cancelTimer?.();
+      scheduler.dispose();
     };
   }, [phase, role, hostKey, roomId, roomPublic, keyNudge, hasRoster, approveJoinRequestCore]);
 
@@ -1601,11 +1634,61 @@ export function SpaceRoomScreen() {
     if (phase !== "in-room") return;
     setSpaceActive(true);
     void notifySpaceActive(true).catch((e) => reportQuiet("set_space_active", e, "debug"));
+    requestAndroidSpaceNotificationPermission();
     return () => {
       setSpaceActive(false);
+      stopAndroidSpaceService();
       void notifySpaceActive(false).catch((e) => reportQuiet("set_space_active", e, "debug"));
     };
   }, [phase, setSpaceActive]);
+
+  // Android アプリ版: スペース参加中は Foreground Service(MEDIA_PLAYBACK / MICROPHONE)を
+  // 維持し、他アプリ切替や画面オフでも音声受信・マイク発言が止まらないようにする。
+  React.useEffect(() => {
+    if (phase !== "in-room") {
+      stopAndroidSpaceService();
+      return;
+    }
+    syncAndroidSpaceService({
+      active: true,
+      title: room?.title,
+      hostName: room?.hostName,
+      micActive: localMicActive || micPreparing,
+    });
+  }, [phase, room?.title, room?.hostName, localMicActive, micPreparing]);
+
+  // Android 常駐通知の「ミュート」「退出」ボタンからの操作を受け取る。
+  React.useEffect(() => {
+    if (phase !== "in-room") return;
+    return subscribeAndroidSpaceActions({
+      onMute: () => {
+        const s = sessionRef.current;
+        if (!s || !localMicActiveRef.current) return;
+        void s
+          .setMicrophoneEnabled(false)
+          .then(() => showToast("マイクをミュートしました"))
+          .catch((e) => reportQuiet("android notify mute", e, "debug"));
+      },
+      onLeave: () => {
+        leaveRoomRef.current();
+      },
+    });
+  }, [phase, showToast]);
+
+  // Android Chrome 等の自動再生制限で入室直後に止まっていた無音ループ・音声出力を、
+  // 画面上の最初の操作で確実に解除し、別アプリ切替後のバックグラウンド再生を安定させる。
+  React.useEffect(() => {
+    if (phase !== "in-room") return;
+    const onGesture = () => {
+      sessionRef.current?.unlockAudioFromGesture();
+    };
+    document.addEventListener("pointerdown", onGesture, { passive: true });
+    document.addEventListener("keydown", onGesture, { passive: true });
+    return () => {
+      document.removeEventListener("pointerdown", onGesture);
+      document.removeEventListener("keydown", onGesture);
+    };
+  }, [phase]);
 
   React.useEffect(() => {
     if (phase !== "in-room") return;
@@ -1947,6 +2030,7 @@ export function SpaceRoomScreen() {
     }
     finishLeaving(tokenToLeave);
   };
+  leaveRoomRef.current = leaveRoom;
 
   const toggleCamera = async () => {
     const session = sessionRef.current;
@@ -2014,15 +2098,45 @@ export function SpaceRoomScreen() {
     const session = sessionRef.current;
     if (!session || micBusy || noiseBusy || cameraBusy) return;
     const gen = roomGenRef.current;
+    const turningOn = !(local?.micEnabled ?? false);
     setMicBusy(true);
     try {
-      await session.setMicrophoneEnabled(!(local?.micEnabled ?? false));
+      if (turningOn) {
+        // Android アプリ版では、アプリがフォアグラウンドにある間にマイク権限と
+        // MICROPHONE Foreground Service の昇格を済ませてからマイクを取得する。
+        const prepared = await prepareAndroidSpaceMicrophone({
+          title: room?.title,
+          hostName: room?.hostName,
+        });
+        if (roomGenRef.current !== gen) return;
+        if (!prepared) {
+          showToast(
+            "マイクの使用が許可されませんでした。端末のアプリ設定からマイク権限を許可してください",
+          );
+          return;
+        }
+        setMicPreparing(true);
+      }
+      await session.setMicrophoneEnabled(turningOn);
     } catch (e) {
+      if (turningOn && roomGenRef.current === gen) {
+        syncAndroidSpaceService({
+          active: true,
+          title: room?.title,
+          hostName: room?.hostName,
+          micActive: false,
+        });
+      }
       if (roomGenRef.current === gen) {
-        showToast(friendlyError(e, "マイクを使用できませんでした。ブラウザのマイク許可を確認してください"));
+        showToast(
+          friendlyError(e, "マイクを使用できませんでした。マイクの許可設定を確認してください"),
+        );
       }
     } finally {
-      if (roomGenRef.current === gen) setMicBusy(false);
+      if (roomGenRef.current === gen) {
+        setMicPreparing(false);
+        setMicBusy(false);
+      }
     }
   };
 

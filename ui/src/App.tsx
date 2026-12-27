@@ -5,6 +5,7 @@ import { useUiStore } from "./store";
 import { getAutoUnlockStatus, getLockMins, getNotifyOs, getStatus, initAutoUnlockLifecycle, isInviteLink, lockApp, runtime, supportsAutoUnlock, takePendingDeepLink, unlockWithSavedAutoUnlock } from "./backend";
 import { listenEngineEvent, resetWebAppStorage } from "./transport";
 import { friendlyError, logFailure, reportQuiet } from "./format";
+import { stopAndroidSpaceService } from "./spaceAndroidBridge";
 import { clearMediaCache } from "./components/Media";
 import { clearPostCache } from "./components/PostCard";
 import { checkForUpdates, UPDATE_CHECK_INTERVAL_MS, useUpdateStore } from "./updates";
@@ -297,6 +298,15 @@ export default function App() {
       unlisten?.();
     };
   }, [setUnlocked, resetSession]);
+
+  // ロック・アカウント切替時に Android の常駐サービスを確実に止める。
+  const prevSessionEpochRef = React.useRef(sessionEpoch);
+  React.useEffect(() => {
+    if (!unlocked || prevSessionEpochRef.current !== sessionEpoch) {
+      stopAndroidSpaceService();
+    }
+    prevSessionEpochRef.current = sessionEpoch;
+  }, [unlocked, sessionEpoch]);
 
   // 自動ロック(全プラットフォーム): ロック解除中かつ操作しない時間が設定時間続いたら鍵を消す。
   // マウス・キー・タッチの入力を活動とみなし、一定時間なければロックする。

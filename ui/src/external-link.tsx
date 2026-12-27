@@ -1,6 +1,7 @@
 import React from "react";
 import { useScreenNavigate } from "./components/ScreenNavigation";
 import { runtime } from "./transport";
+import { isSpaceRuntime, spaceOrigin } from "./spaces";
 import { spaceRouteFromUrl } from "./spaceLink";
 
 // 外部 URL のリンク化と警告(§利用者要求 2026-12-09)。
@@ -241,8 +242,8 @@ export function LinkifiedText({ text, linkColor }: { text: string; linkColor?: s
               e.stopPropagation();
               const url = s.url as string;
               // 同じ kamelio のスペース共有 URL は外部サイト扱いにせず、そのまま参加画面へ。
-              if (runtime() === "web" && typeof window !== "undefined") {
-                const route = spaceRouteFromUrl(url, window.location.origin);
+              if (isSpaceRuntime() && typeof window !== "undefined") {
+                const route = spaceRouteFromUrl(url, spaceOrigin());
                 if (route) {
                   navigate(route);
                   return;

@@ -186,6 +186,8 @@ export interface SpaceAudioCallbacks {
   onNoiseFallback?: () => void;
   /** バックグラウンド復帰後、OS に止められていたマイク/カメラを再取得できなかった。 */
   onLocalMediaError?: (kind: "mic" | "camera", error: unknown) => void;
+  /** ローカルのマイク公開状態(オン/オフ)が変わった。Android FGS のマイク権限昇格・降格に使う。 */
+  onLocalMicActiveChange?: (active: boolean) => void;
 }
 
 function connectionUiState(state: ConnectionState): SpaceConnectionUiState {
@@ -272,6 +274,10 @@ export class SpaceAudioSession {
   private cameraQueue: Promise<void> = Promise.resolve();
   /** 受信音声が無い間もバックグラウンド再生を維持する極小振幅ループ音声。 */
   private keepAliveAudio: HTMLAudioElement | null = null;
+  private keepAliveCleanup: (() => void) | null = null;
+  private keepAlivePauseRetries = 0;
+  private lastKeepAliveResumeAt = 0;
+  private lastEmittedMicActive = false;
   /** OS に停止されたローカルトラックの復帰待ち状態。 */
   private pendingLocalMediaRecovery = false;
   private localMediaRecoveryTimer: ReturnType<typeof setTimeout> | undefined;
@@ -473,6 +479,10 @@ export class SpaceAudioSession {
       this.localAccount,
       this.localAvatar,
     );
+    if (!this.switching && local.micEnabled !== this.lastEmittedMicActive) {
+      this.lastEmittedMicActive = local.micEnabled;
+      this.callbacks.onLocalMicActiveChange?.(local.micEnabled);
+    }
     // ローカルはトークンで決まる役割・名前を正とする。
     out.push({
       ...local,
@@ -620,7 +630,6 @@ export class SpaceAudioSession {
       "position:fixed;left:-9999px;top:-9999px;width:1px;height:1px;overflow:hidden;opacity:0;pointer-events:none;";
     document.body.appendChild(this.audioRoot);
     const audioRoot = this.audioRoot;
-    this.keepAliveAudio = this.createKeepAliveAudio(audioRoot);
 
     const room = new Room({
       encryption: { keyProvider, worker },
@@ -636,6 +645,8 @@ export class SpaceAudioSession {
       },
     });
     this.room = room;
+    this.clearKeepAlive();
+    this.keepAliveAudio = this.createKeepAliveAudio(audioRoot, room);
     this.registerDataStreamHandlers(room);
 
     room.on(RoomEvent.ConnectionStateChanged, (state) => {
@@ -735,18 +746,33 @@ export class SpaceAudioSession {
               // 再生開始前の pause 失敗は無視(要素は DOM に残して後で再開する)。
             }
           } else {
-            try {
-              // バックグラウンドで購読したトラックも明示的に再生を試みる。
-              void el.play().catch(() => {
+            const tryPlay = (retry: boolean) => {
+              try {
+                // バックグラウンドで購読したトラックも明示的に再生を試みる。
+                void el.play().catch(() => {
+                  if (!this.isActive(room) || this.outputPaused) return;
+                  if (retry) {
+                    setTimeout(() => {
+                      if (
+                        this.isActive(room) &&
+                        !this.outputPaused &&
+                        el.isConnected &&
+                        el.paused
+                      ) {
+                        tryPlay(false);
+                      }
+                    }, 400);
+                    return;
+                  }
+                  this.callbacks.onAudioBlocked(true);
+                });
+              } catch {
                 if (this.isActive(room) && !this.outputPaused) {
                   this.callbacks.onAudioBlocked(true);
                 }
-              });
-            } catch {
-              if (this.isActive(room) && !this.outputPaused) {
-                this.callbacks.onAudioBlocked(true);
               }
-            }
+            };
+            tryPlay(true);
           }
         } catch {
           this.callbacks.onEncryptionError("音声を再生できませんでした");
@@ -800,9 +826,9 @@ export class SpaceAudioSession {
         this.room = null;
         this.keyProvider = null;
         if (this.audioRoot === audioRoot) {
+          this.clearKeepAlive();
           audioRoot.remove();
           this.audioRoot = null;
-          this.keepAliveAudio = null;
         }
         this.clearLocalTrackWatch("mic");
         this.clearLocalTrackWatch("camera");
@@ -876,7 +902,7 @@ export class SpaceAudioSession {
       }
       // 古い切断の待機中に画面離脱・切断されたら再接続を復活させない。
       if (this.disposed || this.opSeq !== op) throw new Error("切断されました");
-      this.keepAliveAudio = null;
+      this.clearKeepAlive();
       this.audioRoot?.remove();
       this.audioRoot = null;
       this.localRole = role;
@@ -918,6 +944,7 @@ export class SpaceAudioSession {
       }
     } finally {
       this.switching = false;
+      if (!this.disposed && this.room) this.emitParticipants();
     }
   }
 
@@ -1484,20 +1511,73 @@ export class SpaceAudioSession {
     });
   }
 
-  private createKeepAliveAudio(root: HTMLDivElement): HTMLAudioElement | null {
+  private clearKeepAlive(): void {
+    const cleanup = this.keepAliveCleanup;
+    this.keepAliveCleanup = null;
+    cleanup?.();
+    this.keepAliveAudio = null;
+    this.keepAlivePauseRetries = 0;
+  }
+
+  private createKeepAliveAudio(root: HTMLDivElement, room: Room): HTMLAudioElement | null {
     try {
       const el = document.createElement("audio");
       el.setAttribute("data-kamelio-space-keepalive", "1");
       el.setAttribute("aria-hidden", "true");
       el.setAttribute("playsinline", "true");
       el.loop = true;
+      el.volume = 1;
       el.preload = "auto";
       el.autoplay = true;
       el.src = backgroundKeepAliveAudioUrl();
+      const onPlaying = () => {
+        this.keepAlivePauseRetries = 0;
+      };
+      const onUnexpectedPause = () => {
+        if (!this.isActive(room) || room.state === ConnectionState.Disconnected || this.outputPaused) {
+          return;
+        }
+        // OS の通話・他アプリのメディア再生で意図的に止められた場合にフォーカスを
+        // 奪い続けないよう自動再開は 1 回までに制限し、以後は画面復帰・操作時に再開する。
+        if (this.keepAlivePauseRetries >= 1) return;
+        const now = Date.now();
+        if (now - this.lastKeepAliveResumeAt < 1000) return;
+        this.lastKeepAliveResumeAt = now;
+        this.keepAlivePauseRetries += 1;
+        this.playKeepAlive();
+      };
+      el.addEventListener("playing", onPlaying);
+      el.addEventListener("pause", onUnexpectedPause);
+      el.addEventListener("ended", onUnexpectedPause);
+      this.keepAliveCleanup = () => {
+        el.removeEventListener("playing", onPlaying);
+        el.removeEventListener("pause", onUnexpectedPause);
+        el.removeEventListener("ended", onUnexpectedPause);
+      };
       root.appendChild(el);
       return el;
     } catch {
       return null;
+    }
+  }
+
+  /**
+   * 画面内のユーザー操作(タップ/クリック/キー入力)から呼ぶ。
+   * 入室直後に自動再生制限で止まっていた無音ループやリモート音声を
+   * 早めに解放し、別アプリへ切り替えたときにバックグラウンド再生が維持されるようにする。
+   */
+  unlockAudioFromGesture(): void {
+    const room = this.room;
+    if (!room || this.disposed) return;
+    if (this.keepAliveAudio?.paused) {
+      this.playKeepAlive();
+    }
+    if (this.outputPaused) return;
+    const hasPausedRemote = this.audioElements().some(
+      (el) => !el.hasAttribute("data-kamelio-space-keepalive") && el.paused,
+    );
+    if (!room.canPlaybackAudio || hasPausedRemote) {
+      void this.ensureAudioPlayback().catch(() => undefined);
     }
   }
 
@@ -1754,9 +1834,13 @@ export class SpaceAudioSession {
         // 切断時の後片付け失敗は無視(鍵・Worker は破棄済み)。
       }
     }
+    this.clearKeepAlive();
     this.audioRoot?.remove();
     this.audioRoot = null;
-    this.keepAliveAudio = null;
+    if (this.lastEmittedMicActive) {
+      this.lastEmittedMicActive = false;
+      this.callbacks.onLocalMicActiveChange?.(false);
+    }
     this.callbacks.onParticipants([]);
     this.callbacks.onAudioBlocked(false);
   }

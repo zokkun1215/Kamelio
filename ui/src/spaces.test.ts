@@ -431,6 +431,50 @@ describe("spaceRotationTargetAccounts", () => {
     expect(targets).not.toContain(host);
   });
 
+  it("normalizes Android space API base URLs and builds https://kamelio.top share links on Android", async () => {
+    const storage = new MemoryStorage();
+    installStorage(storage);
+    Object.defineProperty(globalThis, "localStorage", {
+      value: new MemoryStorage(),
+      configurable: true,
+      writable: true,
+    });
+    Object.defineProperty(globalThis, "window", {
+      value: {
+        __TAURI_INTERNALS__: {},
+        location: { href: "http://tauri.localhost/#/spaces", origin: "http://tauri.localhost" },
+      },
+      configurable: true,
+      writable: true,
+    });
+    Object.defineProperty(globalThis, "navigator", {
+      value: { userAgent: "Mozilla/5.0 (Linux; Android 15; Pixel 10)" },
+      configurable: true,
+      writable: true,
+    });
+    vi.resetModules();
+    const spaces = await import("./spaces");
+    expect(spaces.isSpaceRuntime()).toBe(true);
+    expect(spaces.spaceApiBase()).toBe("https://kamelio.top");
+    expect(spaces.spaceOrigin()).toBe("https://kamelio.top");
+    expect(spaces.spaceInviteLink("room-a", "inv123")).toBe(
+      "https://kamelio.top/#/spaces/room-a?invite=inv123",
+    );
+    expect(spaces.spaceJoinLink("room-a", "a".repeat(48), "b".repeat(64))).toBe(
+      `https://kamelio.top/#/spaces/room-a?link=${"a".repeat(48)}&k=${"b".repeat(64)}`,
+    );
+    expect(spaces.normalizeSpaceApiBase("https://node.example/foo")).toBe("https://node.example");
+    expect(spaces.normalizeSpaceApiBase("http://10.0.2.2:9393/")).toBe("http://10.0.2.2:9393");
+    expect(spaces.normalizeSpaceApiBase("http://evil.example")).toBeNull();
+    expect(spaces.normalizeSpaceApiBase("javascript:alert(1)")).toBeNull();
+    // 後続テストへ影響しないようクリーンアップ
+    Object.defineProperty(globalThis, "window", {
+      value: { location: { href: "https://kamelio.top/#/spaces/old" } },
+      configurable: true,
+      writable: true,
+    });
+  });
+
   it("excludes the kicked account and deduplicates", async () => {
     const spaces = await import("./spaces");
     const acc = "aa".repeat(32);

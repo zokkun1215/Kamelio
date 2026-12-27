@@ -1,6 +1,6 @@
-// 音声スペース(Web版オンリー)の API クライアントとクライアント側ユーティリティ。
+// 音声スペース(Web版・Androidアプリ版)の API クライアントとクライアント側ユーティリティ。
 //
-// ルーム鍵はブラウザで生成し、端末鍵でラップした暗号文だけをノードへ預ける。
+// ルーム鍵はクライアント側で生成し、端末鍵でラップした暗号文だけをノードへ預ける。
 // ノードは LiveKit の参加トークンを発行し、暗号化フレームを中継する SFU は
 // 音声を復号しない。招待リンクにルーム鍵は含めない。
 
@@ -8,6 +8,9 @@ import { invoke, runtime } from "./transport";
 
 export const SPACE_MAX_SPEAKERS = 5;
 export const SPACE_MAX_LISTENERS = 30;
+/** Android アプリ版で既定の接続先となる公式スペースサーバー。 */
+export const DEFAULT_SPACE_API_BASE = "https://kamelio.top";
+const SPACE_API_BASE_STORAGE_KEY = "kamelio.spaces.apiBase.v1";
 
 export type SpaceRole = "host" | "speaker" | "listener";
 
@@ -169,13 +172,66 @@ export class SpaceApiError extends Error {
 
 const SPACE_REQUEST_TIMEOUT_MS = 15_000;
 
+/** スペース API の接続先オリジンを正規化する(HTTPS またはローカル検証用 HTTP のみ許可)。 */
+export function normalizeSpaceApiBase(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const u = new URL(trimmed);
+    const isLocalHttp =
+      u.protocol === "http:" &&
+      (u.hostname === "127.0.0.1" ||
+        u.hostname === "localhost" ||
+        u.hostname === "10.0.2.2");
+    if (u.protocol !== "https:" && !isLocalHttp) return null;
+    return u.origin;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * `/space/*` API のベース URL。
+ * - Web 版: 配信元ノードと同一オリジンの相対パス(`""`)
+ * - Android アプリ版: 既定は `https://kamelio.top`(検証・独自ノード用に上書き可)
+ */
+export function spaceApiBase(): string {
+  if (runtime() !== "android") return "";
+  const env = (import.meta as { env?: Record<string, unknown> }).env;
+  if (env?.DEV === true) {
+    try {
+      const saved = normalizeSpaceApiBase(localStorage.getItem(SPACE_API_BASE_STORAGE_KEY));
+      if (saved) return saved;
+    } catch {
+      // localStorage が読めない場合は既定値へ
+    }
+  }
+  const fromEnv = normalizeSpaceApiBase(
+    typeof env?.VITE_SPACE_API_BASE === "string" ? env.VITE_SPACE_API_BASE : undefined,
+  );
+  return fromEnv ?? DEFAULT_SPACE_API_BASE;
+}
+
+/** スペース共有 URL の照合・生成に使うオリジン。 */
+export function spaceOrigin(): string {
+  const base = spaceApiBase();
+  if (base) return base;
+  if (typeof window !== "undefined" && window.location?.origin) {
+    return window.location.origin;
+  }
+  return DEFAULT_SPACE_API_BASE;
+}
+
 async function spaceRequest<T>(path: string, body?: unknown): Promise<T> {
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), SPACE_REQUEST_TIMEOUT_MS);
+  const base = spaceApiBase();
+  const url = base ? `${base}${path}` : path;
   try {
     let res: Response;
     try {
-      res = await fetch(path, {
+      res = await fetch(url, {
         method: body === undefined ? "GET" : "POST",
         cache: "no-store",
         headers: body === undefined ? undefined : { "Content-Type": "application/json" },
@@ -216,7 +272,8 @@ async function spaceRequest<T>(path: string, body?: unknown): Promise<T> {
 }
 
 export function isSpaceRuntime(): boolean {
-  return runtime() === "web";
+  const rt = runtime();
+  return rt === "web" || rt === "android";
 }
 
 /** Insertable Streams E2EE とマイク/WebRTC が使えるブラウザか。Chrome / Edge 系を想定。 */
@@ -632,6 +689,8 @@ export function roomKeyBytes(hex: string): ArrayBuffer {
 }
 
 function spaceBaseUrl(): string {
+  const base = spaceApiBase();
+  if (base) return `${base}/`;
   return window.location.href.split("#")[0];
 }
 
