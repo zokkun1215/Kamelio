@@ -1,5 +1,5 @@
 import React from "react";
-import { useNavigate } from "react-router-dom";
+import { useScreenNavigate } from "./ScreenNavigation";
 import { LinkifiedText, matchUrlAt } from "../external-link";
 
 // 投稿の本文: #ハッシュタグは検索へ、@メンションはユーザーページへのリンクにする。
@@ -75,7 +75,7 @@ function tokenize(text: string, mentions: { account: string; name: string }[]): 
 }
 
 export function RichText({ text, mentions = [] }: { text: string; mentions?: { account: string; name: string }[] }) {
-  const navigate = useNavigate();
+  const navigate = useScreenNavigate();
   const tokens = React.useMemo(() => tokenize(text, mentions), [text, mentions]);
   // 本文の名前で当たらなかったメンション(読む側の名前で本文の後ろに出す)。
   const unmatched = React.useMemo(

@@ -1,6 +1,6 @@
 import React from "react";
-import { useNavigate } from "react-router-dom";
 import { Avatar } from "./Avatar";
+import { useScreenNavigate } from "./ScreenNavigation";
 import { Button } from "./Button";
 import { Icon } from "./Icon";
 import { isVideoRef, loadMediaUrl, MediaGrid, useInView } from "./Media";
@@ -80,7 +80,7 @@ function ModListShareCard({
   authorName: string;
 }) {
   const target = React.useMemo(() => extractModListAccount(body), [body]);
-  const navigate = useNavigate();
+  const navigate = useScreenNavigate();
   const showToast = useUiStore((s) => s.showToast);
   const bumpFeed = useUiStore((s) => s.bumpFeed);
   const me = useUiStore((s) => s.me);
@@ -538,7 +538,7 @@ function PollView({ post, onChanged }: { post: PostInfo; onChanged?: () => void 
 function EmbeddedPost({ postKey }: { postKey: string }) {
   const { ref, inView } = useInView(hasFreshPost(postKey));
   const p = usePost(postKey, inView);
-  const navigate = useNavigate();
+  const navigate = useScreenNavigate();
   if (p === undefined) {
     return <div ref={ref} className="skeleton" style={{ height: 64, marginTop: 12, borderRadius: "var(--radius-card)" }} />;
   }
@@ -711,7 +711,7 @@ function RepostItem({
 }) {
   const { ref, inView } = useInView(hasFreshPost(post.repost_of));
   const original = usePost(post.repost_of, inView);
-  const navigate = useNavigate();
+  const navigate = useScreenNavigate();
   return (
     <div ref={ref} style={{ borderBottom: "1px solid var(--border)" }}>
       <div
@@ -761,7 +761,7 @@ function PostBody({
   const bumpFeed = useUiStore((s) => s.bumpFeed);
   const me = useUiStore((s) => s.me);
   const refreshMe = useUiStore((s) => s.refreshMe);
-  const navigate = useNavigate();
+  const navigate = useScreenNavigate();
   // 押した直後に反映し、失敗したら該当欄だけ戻す。進行中の楽観更新は親の prop 更新で潰さない。
   const [state, setState] = React.useState(post);
   const stateRef = React.useRef(state);

@@ -5,7 +5,7 @@ import { Avatar } from "../components/Avatar";
 import { Icon } from "../components/Icon";
 import { Button } from "../components/Button";
 import { useUiStore } from "../store";
-import { useNavigate } from "react-router-dom";
+import { useScreenNavigate } from "../components/ScreenNavigation";
 import { useViewportWidth } from "../components/AppLayout";
 import {
   fetchPublicTimeline,
@@ -27,13 +27,24 @@ const RENDER_STEP = 30;
 // kamelio には中央のおすすめアルゴリズムがないため、「フォロー中」はフォロー中の
 // アカウントと自分の署名済み投稿だけを時系列で表示する。「みんな」はつながっている
 // ノードが受け取った、投稿者が掲載を選んだ投稿(ノードごとの一覧)。
-export function HomeScreen() {
+export function HomeScreen({
+  embedded = false,
+  onBackToSpace,
+  spaceTitle,
+}: {
+  /** スペース画面の中に埋め込んで表示する(音声スペースに参加したままタイムラインを見る)。 */
+  embedded?: boolean;
+  /** embedded のとき「スペースに戻る」ボタンから呼ばれる。 */
+  onBackToSpace?: () => void;
+  /** embedded のとき見出しに出すスペース名。 */
+  spaceTitle?: string;
+} = {}) {
   const openCompose = useUiStore((s) => s.openCompose);
   const me = useUiStore((s) => s.me);
   const feedVersion = useUiStore((s) => s.feedVersion);
   const setCachedTimeline = useUiStore((s) => s.setCachedTimeline);
   const setCachedPublic = useUiStore((s) => s.setCachedPublic);
-  const navigate = useNavigate();
+  const navigate = useScreenNavigate();
   const mobile = useViewportWidth() < 688;
   const tab = useUiStore((s) => s.homeTab);
   const setTab = useUiStore((s) => s.setHomeTab);
@@ -366,14 +377,30 @@ export function HomeScreen() {
     return () => obs.disconnect();
   }, [hasHiddenPosts, tab, renderLimit]);
   const myName = me?.name || "あなた";
+  const tabSubtitle = tab === "following" ? "フォロー中の人の新着投稿" : "「みんな」に掲載された投稿";
 
   return (
     <div>
       <ScreenHeader
-        title="ホーム"
-        subtitle={tab === "following" ? "フォロー中の人の新着投稿" : "「みんな」に掲載された投稿"}
+        title={embedded ? "タイムライン" : "ホーム"}
+        subtitle={
+          embedded
+            ? `${spaceTitle || "音声スペース"} に参加中`
+            : tabSubtitle
+        }
         leading={
-          mobile ? (
+          embedded ? (
+            <button
+              type="button"
+              onClick={onBackToSpace}
+              aria-label="スペースに戻る"
+              title="スペースに戻る"
+              className="icon-button"
+              style={{ marginLeft: -8, color: "var(--text-primary)" }}
+            >
+              <Icon name="back" size={20} />
+            </button>
+          ) : mobile ? (
             <button
               onClick={() => navigate("/profile")}
               aria-label="プロフィール"

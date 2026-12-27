@@ -5,6 +5,8 @@ import { Button } from "../components/Button";
 import { Icon } from "../components/Icon";
 import { Avatar } from "../components/Avatar";
 import { useViewportWidth } from "../components/AppLayout";
+import { ScreenNavigationProvider } from "../components/ScreenNavigation";
+import { HomeScreen } from "./Home";
 import { useUiStore } from "../store";
 import { getAccountId, getMyProfile, listContacts, notifySpaceActive, type ContactInfo } from "../backend";
 import { friendlyError, messageTime, reportQuiet } from "../format";
@@ -236,6 +238,8 @@ export function SpaceRoomScreen() {
   const mobile = useViewportWidth() < 688;
 
   const [phase, setPhase] = React.useState<Phase>("loading");
+  // スペース内タイムライン表示。SpaceRoom はマウントしたままにし、音声・接続を維持する。
+  const [showTimeline, setShowTimeline] = React.useState(false);
   const [errorMsg, setErrorMsg] = React.useState("");
   const [endedReason, setEndedReason] = React.useState("スペースは終了しました");
   const [room, setRoom] = React.useState<SpaceRoomView | null>(null);
@@ -380,7 +384,7 @@ export function SpaceRoomScreen() {
   React.useEffect(() => {
     const el = chatListRef.current;
     if (el) el.scrollTop = el.scrollHeight;
-  }, [chatMessages]);
+  }, [chatMessages, showTimeline]);
 
   // 入室(招待リンク / 共有URL / ホスト再入室 / 招待なしの案内)。
   React.useEffect(() => {
@@ -420,6 +424,7 @@ export function SpaceRoomScreen() {
     setCameraBusy(false);
     setCameraFacing("user");
     setPhase("loading");
+    setShowTimeline(false);
     setErrorMsg("");
     setEndedReason("スペースは終了しました");
     setEncryptionError("");
@@ -2487,6 +2492,33 @@ export function SpaceRoomScreen() {
     );
   }
 
+  if (phase === "in-room" && showTimeline) {
+    return (
+      <ScreenNavigationProvider
+        onNavigate={(to, options) => {
+          // タイムラインの投稿やプロフィールを開くと SpaceRoom がアンマウントされて
+          // 退出処理が走る。誤タップでそのまま退出しないよう確認してから遷移する。
+          if (
+            window.confirm(
+              "スペースから退出して移動しますか？\n退出すると、このスペースの音声は聞けなくなります。",
+            )
+          ) {
+            navigate(to, options);
+          }
+        }}
+      >
+        <HomeScreen
+          embedded
+          spaceTitle={room?.title?.trim() || "音声スペース"}
+          onBackToSpace={() => {
+            setShowTimeline(false);
+            window.scrollTo({ top: 0 });
+          }}
+        />
+      </ScreenNavigationProvider>
+    );
+  }
+
   const connecting = phase === "joining" || connection === "connecting";
   const localMicOn = local?.micEnabled ?? false;
   const localCameraOn = !!local?.videoTrack;
@@ -2499,7 +2531,21 @@ export function SpaceRoomScreen() {
       <ScreenHeader
         title={room?.title || "スペース"}
         subtitle={`${displayName || "参加者"} ・ ${roleLabel(role)}${cohost ? " / 共同ホスト" : ""}`}
-      />
+      >
+        {phase === "in-room" && (
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={() => {
+              setShowTimeline(true);
+              window.scrollTo({ top: 0 });
+            }}
+            style={{ flexShrink: 0 }}
+          >
+            タイムライン
+          </Button>
+        )}
+      </ScreenHeader>
       <div style={{ padding: "14px 16px 0", display: "flex", flexDirection: "column", gap: 14 }}>
         {/* 状態バナー */}
         <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center" }}>

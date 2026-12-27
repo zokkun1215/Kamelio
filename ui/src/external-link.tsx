@@ -1,5 +1,5 @@
 import React from "react";
-import { useNavigate } from "react-router-dom";
+import { useScreenNavigate } from "./components/ScreenNavigation";
 import { runtime } from "./transport";
 import { spaceRouteFromUrl } from "./spaceLink";
 
@@ -218,7 +218,7 @@ export function useExternalLinkWarning(): {
 /** テキスト中の URL をクリック可能なリンクにし、クリック時は警告ダイアログを出す。 */
 export function LinkifiedText({ text, linkColor }: { text: string; linkColor?: string }) {
   const { warnExternalLink, externalLinkDialog } = useExternalLinkWarning();
-  const navigate = useNavigate();
+  const navigate = useScreenNavigate();
   const segments = React.useMemo(() => splitUrls(text), [text]);
   return (
     <>
