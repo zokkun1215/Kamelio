@@ -170,7 +170,7 @@ export const useUiStore = create<UiState>((set) => ({
   sessionEpoch: 0,
   bumpSessionEpoch: () => set((s) => ({ sessionEpoch: s.sessionEpoch + 1 })),
 
-  lockMins: 15,
+  lockMins: 0,
   setLockMinsState: (mins) => set({ lockMins: mins }),
   spaceActive: false,
   setSpaceActive: (active) => set({ spaceActive: active }),
@@ -264,7 +264,7 @@ export const useUiStore = create<UiState>((set) => ({
       composeDraftFiles: [],
       addingAccount: false,
       groupChatOpen: false,
-      lockMins: 15,
+      lockMins: 0,
       spaceActive: false,
       homeTab: "following",
       unreadDm: 0,

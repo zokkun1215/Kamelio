@@ -665,7 +665,7 @@ pub struct AppData {
     pub dm_opened: Vec<(String, u64)>,
     /// グループ会話を最後に開いた時刻(group_hex → 時刻。新しく開いたものが後ろ)。
     pub group_opened: Vec<(String, u64)>,
-    /// 自動ロックまでの分数(0=ロックしない。既定 15 分)。操作がない時間が続くとロック。
+    /// 自動ロックまでの分数(0=ロックしない。既定 0 分=ロックしない)。操作がない時間が続くとロック。
     pub lock_mins: u64,
     /// 閉じるボタンで隠した時点で即ロックするか(既定 false)。
     pub lock_on_close: bool,
@@ -872,7 +872,7 @@ impl AppData {
             group_read: Vec::new(),
             dm_opened: Vec::new(),
             group_opened: Vec::new(),
-            lock_mins: 15,
+            lock_mins: 0,
             lock_on_close: false,
             sender_map: Vec::new(),
             deleted_posts: Vec::new(),
@@ -2766,7 +2766,7 @@ pub fn app_data_from_cbor(bytes: &[u8]) -> AppData {
             out.group_read.push((hex_encode(&group), members));
         }
     }
-    out.lock_mins = v.get_uint("lkm").unwrap_or(15).min(43200);
+    out.lock_mins = v.get_uint("lkm").unwrap_or(0).min(43200);
     out.lock_on_close = v.get_uint("lco").unwrap_or(0) != 0;
     if let Some(Value::Array(items)) = v.get("smap") {
         for x in items.iter().take(MAX_SENDER_MAP) {

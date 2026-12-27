@@ -36,7 +36,7 @@ fn schedule_autolock(app: &tauri::AppHandle) {
     use std::sync::atomic::Ordering::SeqCst;
     let mins = {
         let state = app.state::<AppState>();
-        state.app_data.lock().map(|d| d.lock_mins).unwrap_or(15)
+        state.app_data.lock().map(|d| d.lock_mins).unwrap_or(0)
     };
     if mins == 0 {
         return;

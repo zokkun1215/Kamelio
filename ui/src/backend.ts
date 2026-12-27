@@ -861,7 +861,7 @@ export async function setNotifyBody(enabled: boolean): Promise<void> {
 /** 自動ロックまでの分数(0=ロックしない)。 */
 export async function getLockMins(): Promise<number> {
   if (inTauri()) return invoke<number>("get_lock_mins");
-  return 15;
+  return 0;
 }
 
 export async function setLockMins(mins: number): Promise<void> {

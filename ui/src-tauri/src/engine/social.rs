@@ -6422,7 +6422,7 @@ pub fn set_notify_body(enabled: bool, state: tauri::State<AppState>) -> Result<(
 /// 自動ロックまでの分数(0=ロックしない)。
 #[tauri::command(async)]
 pub fn get_lock_mins(state: tauri::State<AppState>) -> u64 {
-    state.app_data.lock().map(|d| d.lock_mins).unwrap_or(15)
+    state.app_data.lock().map(|d| d.lock_mins).unwrap_or(0)
 }
 
 /// 自動ロックまでの分数を変える(操作がない時間が設定時間続くとロック)。
