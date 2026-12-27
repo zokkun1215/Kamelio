@@ -250,7 +250,7 @@ export function ListScreen() {
               <>
                 <span style={{ fontSize: 13 }}>削除しますか？</span>
                 <Button variant="secondary" style={{ height: 32, fontSize: 13 }} onClick={() => setConfirmDelete(false)}>
-                  やめる
+                  キャンセル
                 </Button>
                 <Button variant="danger" style={{ height: 32, fontSize: 13 }} disabled={busy} onClick={() => void remove()}>
                   削除
@@ -315,7 +315,7 @@ export function ListScreen() {
       ) : posts.length === 0 ? (
         <div className="empty-state">
           <strong>まだ投稿がありません</strong>
-          メンバーの投稿は、次のタイムラインの同期で届きます。
+          メンバーの投稿は次のタイムライン同期で届きます。
         </div>
       ) : (
         posts.map((p) => <PostCard key={p.key} post={p} onChanged={load} />)

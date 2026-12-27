@@ -489,7 +489,7 @@ export function SpaceRoomScreen() {
       }
       const account = await getAccountId();
       if (!alive) return;
-      if (!account) throw new Error("アカウントを読み込めませんでした。ログインし直してください");
+      if (!account) throw new Error("アカウントを読み込めませんでした。サインインし直してください");
       myAccountRef.current = account;
       const profile = await getMyProfile().catch(() => null);
       if (!alive) return;
@@ -640,7 +640,7 @@ export function SpaceRoomScreen() {
           viaLinkRef.current = true;
           memberTokenRef.current = join.memberToken;
           if (!join.linkEnvelope) {
-            throw new Error("共有URLの準備ができていません。ホストに新しいURLを確認してください");
+            throw new Error("参加 URL の準備ができていません。ホストに新しい URL を確認してください");
           }
           keyHex = await openRoomKeyForLink(
             roomId,
@@ -771,7 +771,7 @@ export function SpaceRoomScreen() {
         if (alive) {
           await session.disconnect().catch(() => undefined);
           sessionRef.current = null;
-          throw new Error(`音声ルームに接続できませんでした: ${friendlyError(e, "接続に失敗しました")}`);
+          throw new Error(`音声スペースに接続できませんでした: ${friendlyError(e, "接続に失敗しました")}`);
         }
         return;
       } finally {
@@ -886,7 +886,7 @@ export function SpaceRoomScreen() {
         // 既存メンバーのリクエストはサーバーが受付時に拒否する(受付後にメンバーに
         // なった競合分もここで除外する)。既存メンバーの再接続は元の招待/共有 URL へ。
         setJoinRequests((cur) => cur.filter((x) => x.account !== req.account));
-        if (!auto) showToast("この相手はすでにメンバーです(再接続は元の招待または共有URLから)");
+        if (!auto) showToast("この相手はすでにメンバーです（再接続は元の招待または参加 URL から）");
         return "skipped";
       }
       if (approveJoinRequestInflightRef.current.has(req.requestId)) return "skipped";
@@ -1737,7 +1737,7 @@ export function SpaceRoomScreen() {
     const account = inviteAccount.trim().toLowerCase();
     const name = inviteName.trim();
     if (!/^[0-9a-f]{64}$/.test(account)) {
-      setInviteError("招待する相手のアカウント ID(64 桁の 16 進)を入力してください");
+      setInviteError("招待する相手のアカウント ID（64 桁の 16 進数）を入力してください");
       return;
     }
     if (!name) {
@@ -1783,9 +1783,9 @@ export function SpaceRoomScreen() {
     const gen = roomGenRef.current;
     const epochNow = epochRef.current;
     if (!epochNow) return;
-    const label = joined ? `${name} を退出させますか?` : `${name} への招待を取り消しますか?`;
+    const label = joined ? `${name} さんを退出させますか？` : `${name} さんへの招待を取り消しますか？`;
     const ok = window.confirm(
-      `${label}\n残っている参加者は、そのままスペースに参加できます。`,
+      `${label}\n残っている参加者はそのままスペースに参加できます。`,
     );
     if (!ok || roomGenRef.current !== gen) return;
     setActionBusy(`remove:${account}`);
@@ -1819,7 +1819,7 @@ export function SpaceRoomScreen() {
         }
       }
       if (roomGenRef.current !== gen) return;
-      showToast(joined ? `${name} を退出させました` : `${name} への招待を取り消しました`);
+      showToast(joined ? `${name} さんを退出させました` : `${name} さんへの招待を取り消しました`);
       await refreshRoster(gen);
       if (roomGenRef.current !== gen) return;
       // 退出・取り消しはアカウント単位の拒否なので、相手が参加URLを知っていれば
@@ -1828,7 +1828,7 @@ export function SpaceRoomScreen() {
       // その場で作り直せるようにする。
       if (fresh.link) {
         const reissue = window.confirm(
-          `${joined ? "退出させたアカウント" : "招待を取り消したアカウント"}は、同じ参加URLからは入れなくなります。\nただし、参加URLを知っている人は別のアカウントで参加できます。\n\n完全に入れないようにするには、参加URLを作り直してください。参加中の人はそのまま続けられます。\n\n参加URLを今すぐ作り直しますか?`,
+          `${joined ? "退出させたアカウント" : "招待を取り消したアカウント"}は、同じ参加URLからは入れなくなります。\nただし、参加URLを知っている人は別のアカウントで参加できます。\n\n完全に入れないようにするには、参加URLを作り直してください。参加中の人はそのまま続けられます。\n\n参加 URL を今すぐ作り直しますか？`,
         );
         if (!reissue || roomGenRef.current !== gen) return;
         setShareLinkBusy(true);
@@ -1860,7 +1860,7 @@ export function SpaceRoomScreen() {
   const endRoomNow = async () => {
     if (!hostKey || actionBusy) return;
     const gen = roomGenRef.current;
-    const ok = window.confirm("スペースを終了しますか?\n参加者全員の接続が切れ、このスペースには入れなくなります。");
+    const ok = window.confirm("スペースを終了しますか？\n参加者全員の接続が切れ、このスペースには入れなくなります。");
     if (!ok || roomGenRef.current !== gen) return;
     setActionBusy("end");
     try {
@@ -1950,7 +1950,7 @@ export function SpaceRoomScreen() {
     const turningOn = !local?.videoTrack;
     if (turningOn) {
       const ok = window.confirm(
-        "カメラをオンにしますか?\nカメラの映像は、接続中のスペース参加者に共有されます。",
+        "カメラをオンにしますか？\nカメラの映像は接続中のスペース参加者に共有されます。",
       );
       if (!ok || roomGenRef.current !== gen) return;
     }
@@ -1978,7 +1978,7 @@ export function SpaceRoomScreen() {
     const gen = roomGenRef.current;
     if (local?.videoTrack) {
       const ok = window.confirm(
-        `${next === "environment" ? "外カメラ" : "内カメラ"}に切り替えますか?\nカメラの映像は、接続中のスペース参加者に共有されます。`,
+        `${next === "environment" ? "外カメラ" : "内カメラ"}に切り替えますか？\nカメラの映像は接続中のスペース参加者に共有されます。`,
       );
       if (!ok || roomGenRef.current !== gen) return;
     }
@@ -2082,7 +2082,7 @@ export function SpaceRoomScreen() {
     try {
       const link = await issueShareLink(false);
       if (roomGenRef.current !== gen) return;
-      if (!link) throw new Error("共有URLを発行できませんでした");
+      if (!link) throw new Error("参加 URL を発行できませんでした");
       setShareLink(link);
       const copied = await copyText(link);
       if (roomGenRef.current !== gen) return;
@@ -2100,14 +2100,14 @@ export function SpaceRoomScreen() {
     if (!hostKey || shareLinkBusy || actionBusy) return;
     const gen = roomGenRef.current;
     const ok = window.confirm(
-      "参加URLを作り直しますか?\nこれまでに共有したURLは使えなくなります。参加中の人はそのまま続けられます。",
+      "参加 URL を作り直しますか？\nこれまでに共有した URL は使えなくなります。参加中の人はそのまま続けられます。",
     );
     if (!ok || roomGenRef.current !== gen) return;
     setShareLinkBusy(true);
     try {
       const link = await issueShareLink(true);
       if (roomGenRef.current !== gen) return;
-      if (!link) throw new Error("共有URLを発行できませんでした");
+      if (!link) throw new Error("参加 URL を発行できませんでした");
       setShareLink(link);
       const copied = await copyText(link);
       if (roomGenRef.current !== gen) return;
@@ -2203,7 +2203,7 @@ export function SpaceRoomScreen() {
     if (!memberToken || roleSwitching || roleSwitchingRef.current) return;
     const gen = roomGenRef.current;
     const token = memberToken;
-    const ok = window.confirm("リスナーに戻りますか?\nマイクはオフになり、発言できなくなります。");
+    const ok = window.confirm("リスナーに戻りますか？\nマイクはオフになり、発言できなくなります。");
     if (!ok || roomGenRef.current !== gen) return;
     roleSwitchingRef.current = true;
     setRoleSwitching(true);
@@ -2286,7 +2286,7 @@ export function SpaceRoomScreen() {
       if (roomGenRef.current !== gen) return;
       showToast(
         enabled
-          ? `${name} さんに共同ホスト権限を付与しました`
+          ? `${name} さんに共同共同ホスト権限を付与しました`
           : `${name} さんの共同ホスト権限を取り消しました`,
       );
     } catch (e) {
@@ -2427,7 +2427,7 @@ export function SpaceRoomScreen() {
   if (phase === "prejoin") {
     return (
       <div>
-        <ScreenHeader title={room?.title || "スペース"} subtitle="URL参加できる音声スペース" />
+        <ScreenHeader title={room?.title || "スペース"} subtitle="URL で参加できる音声スペース" />
         <div style={{ padding: 16, display: "flex", flexDirection: "column", gap: 14 }}>
           <div style={cardBox}>
             <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 800, fontSize: 18 }}>
@@ -2444,14 +2444,14 @@ export function SpaceRoomScreen() {
             ) : (
               <>
                 <p style={{ margin: "12px 0 0", color: "var(--text-secondary)", lineHeight: 1.7 }}>
-                  このスペースに参加するには、ホストから届いた招待リンクか共有された参加URLを、
-                  サインインした状態で開いてください。参加URLからはリスナーとして参加できます。
+                  このスペースに参加するには、ホストから届いた招待リンクか共有された参加 URL を
+                  サインインした状態で開いてください。参加 URL からはリスナーとして参加できます。
                 </p>
                 <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 12 }}>
                   <span style={pill}>参加 URL でリスナー参加</span>
-                  <span style={pill}>招待リンクで話者参加</span>
+                  <span style={pill}>招待リンクでスピーカー参加</span>
                   <span style={pill}>挙手・チャット・リアクション</span>
-                  <span style={pill}>話者 最大 5 人 / リスナー 最大 30 人</span>
+                  <span style={pill}>スピーカー 最大 5 人 / リスナー 最大 30 人</span>
                 </div>
               </>
             )}
@@ -2637,7 +2637,7 @@ export function SpaceRoomScreen() {
                   )}
                 </div>
                 <div style={{ marginTop: 6, fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.6 }}>
-                  URL を知っている人は、サインイン後にリスナーとして参加できます。
+                  URL を知っている人はサインイン後にリスナーとして参加できます。
                   URL を共有した範囲の人は音声・映像を受け取れるため、共有先にご注意ください。
                 </div>
               </>
@@ -3083,7 +3083,7 @@ export function SpaceRoomScreen() {
             </div>
             <p style={{ margin: "8px 0 0", fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.7 }}>
               {isHost
-                ? "招待リンクは、招待したアカウントでサインインしているときだけ使えます。"
+                ? "招待リンクは招待したアカウントでサインインしているときだけ使えます。"
                 : "共同ホストとして、話者の承認・ミュート・役割変更を行えます(招待・退出・終了はホストのみ)。"}
             </p>
 
@@ -3287,8 +3287,8 @@ export function SpaceRoomScreen() {
                               {busyCohost
                                 ? "変更中…"
                                 : m.cohost
-                                  ? "ホスト権限を取り消す"
-                                  : "ホスト権限を付与"}
+                                  ? "共同ホスト権限を取り消す"
+                                  : "共同ホスト権限を付与"}
                             </Button>
                           )}
                           {isHost && (
@@ -3366,7 +3366,7 @@ export function SpaceRoomScreen() {
           <p style={{ margin: 0, fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.7 }}>
             {isSpeaker
               ? "スピーカーとして参加中です。「ミュート解除して発言」を押すとマイクの音声が配信されます。"
-              : "リスナーとして参加中です。発言するには挙手してホストの承認が必要です。チャットも送信できます。"}
+              : "リスナーとして参加中です。発言するには挙手してホストに承認してもらう必要があります。チャットも送信できます。"}
             録音・文字起こしは行いません。
           </p>
         )}
@@ -3553,8 +3553,8 @@ export function SpaceRoomScreen() {
               ? "終了中…"
               : isHost
                 ? hostLeavesAlone
-                  ? "退出(ルームを終了)"
-                  : "退出(ルームは継続)"
+                  ? "退出（スペースを終了）"
+                  : "退出（スペースは継続）"
                 : "退出"}
           </Button>
         </div>

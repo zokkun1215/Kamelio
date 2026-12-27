@@ -293,7 +293,7 @@ export function recoveryPhraseFileBody(phrase: string): string {
     "",
     "このファイルはアカウントを復元する唯一の手段です。",
     "安全な場所に保管し、他人と共有しないでください。",
-    "紙に書き写して保管することを推奨します。",
+    "紙に書き写して保管することをおすすめします。",
     "",
     phrase,
     "",

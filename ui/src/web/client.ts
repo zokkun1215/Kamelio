@@ -437,7 +437,11 @@ function start() {
     pumpQueue();
   };
   worker.onerror = (e) => {
-    fail(`エンジンを起動できませんでした: ${e.message || "unknown error"}`);
+    fail(
+      e.message
+        ? `エンジンを起動できませんでした: ${e.message}`
+        : "エンジンを起動できませんでした。ページを再読み込みしてください",
+    );
   };
   // 保存領域を勝手に消されないよう、ブラウザに永続化を求める(断られても動く)。
   try {

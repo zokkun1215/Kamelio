@@ -114,7 +114,7 @@ export function SpacesScreen() {
       const account = (await getAccountId()) || me?.account || "";
       if (!mountedRef.current) return;
       if (!/^[0-9a-f]{64}$/.test(account)) {
-        throw new Error("アカウント情報を読み込めませんでした。ログインし直してください");
+        throw new Error("アカウント情報を読み込めませんでした。サインインし直してください");
       }
       const profile = await getMyProfile().catch(() => null);
       if (!mountedRef.current) return;
@@ -232,8 +232,8 @@ export function SpacesScreen() {
             Chrome または Edge で kamelio.top を開いてください。
           </p>
           <p>
-            話者はホストを含めて最大 {SPACE_MAX_SPEAKERS} 人、リスナーは最大 {SPACE_MAX_LISTENERS} 人です。
-            参加URLからリスナーとして参加でき、話者は招待リンクか挙手の承認で参加します。音声とチャットは暗号化されます。
+            スピーカーはホストを含めて最大 {SPACE_MAX_SPEAKERS} 人、リスナーは最大 {SPACE_MAX_LISTENERS} 人です。
+            参加 URL からリスナーとして参加でき、スピーカーは招待リンクか挙手の承認で参加します。音声とチャットは暗号化されます。
           </p>
         </div>
       </div>
@@ -244,7 +244,7 @@ export function SpacesScreen() {
 
   return (
     <div>
-      <ScreenHeader title="音声スペース" subtitle="URLで参加できる音声スペース(Web版)" />
+      <ScreenHeader title="音声スペース" subtitle="URL で参加できる音声スペース（Web 版）" />
       <div style={{ padding: "16px 16px 48px", display: "flex", flexDirection: "column", gap: 16 }}>
         <section
           style={{
@@ -260,13 +260,13 @@ export function SpacesScreen() {
           </div>
           <p style={{ margin: "8px 0 0", color: "var(--text-secondary)", fontSize: 14, lineHeight: 1.7 }}>
             音声とチャットは端末間で暗号化され、サーバーでは内容を読めません。
-            挙手して話す、スペース内チャット、リアクションが使えます。
+            挙手しての発言、スペース内チャット、リアクションが使えます。
             録音・文字起こしには対応していません。
           </p>
           <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 12, fontSize: 12 }}>
-            <Pill>話者 最大 {SPACE_MAX_SPEAKERS} 人(ホスト含む)</Pill>
+            <Pill>スピーカー 最大 {SPACE_MAX_SPEAKERS} 人（ホスト含む）</Pill>
             <Pill>リスナー 最大 {SPACE_MAX_LISTENERS} 人</Pill>
-            <Pill>共有 URL でリスナー参加</Pill>
+            <Pill>参加 URL でリスナー参加</Pill>
             <Pill>招待リンクでスピーカーを招待</Pill>
             <Pill>スペース内チャット・リアクション</Pill>
             <Pill>録音なし</Pill>
@@ -304,7 +304,7 @@ export function SpacesScreen() {
               {creating ? "準備中…" : "スペースを開始"}
             </Button>
             <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
-              ホストとして発言でき、招待リンクの発行や参加者の退出を行えます。
+              ホストとして発言でき、招待リンクの発行や参加者を退出させる操作を行えます。
             </span>
           </div>
           {formError && (
@@ -442,11 +442,11 @@ export function SpacesScreen() {
         <section style={{ fontSize: 13, color: "var(--text-secondary)", lineHeight: 1.8 }}>
           <h2 style={{ fontSize: 15, color: "var(--text-primary)", margin: "0 0 6px" }}>使い方</h2>
           <ol style={{ margin: 0, paddingLeft: 20 }}>
-            <li>スペースを開始すると、ホストが入室して参加URLが自動で発行されます。</li>
-            <li>参加URLを共有すると、URLを知っている人はサインイン後にリスナーとして参加できます。</li>
-            <li>話者として招きたい相手には「招待を発行」から招待リンクを発行できます。</li>
-            <li>リスナーは「挙手して話す」からホストに承認されるとスピーカーになれます(最大 5 人・ホスト含む)。</li>
-            <li>退出させた相手は、そのスペースに参加できなくなります。ただし参加URLを知っている人は別のアカウントで参加できるため、完全に締め出すには参加URLも作り直してください。</li>
+            <li>スペースを開始すると、ホストが入室して参加 URL が自動で発行されます。</li>
+            <li>参加 URL を共有すると、URL を知っている人はサインイン後にリスナーとして参加できます。</li>
+            <li>スピーカーとして招きたい相手には「招待を発行」から招待リンクを発行できます。</li>
+            <li>リスナーは「挙手して話す」で挙手し、ホストに承認されるとスピーカーになれます（最大 5 人・ホスト含む）。</li>
+            <li>退出させた相手は、そのスペースに参加できなくなります。ただし参加 URL を知っている人は別のアカウントで参加できるため、完全に締め出すには参加 URL も作り直してください。</li>
             <li>ほかの参加者が退出しても、自分が残っている間はスペースは終了しません。自分以外に人がいない状態で退出ボタンを押すと、スペースを終了します。</li>
           </ol>
         </section>

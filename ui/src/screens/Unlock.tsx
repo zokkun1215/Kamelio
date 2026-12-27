@@ -82,7 +82,7 @@ export function UnlockScreen() {
       setAutoUnlockFiles((prev) => prev.filter((f) => f !== targetFile));
       setAutoUnlockPending("");
     } catch (e) {
-      setError(friendlyError(e, "自動ログインをオフにできませんでした"));
+      setError(friendlyError(e, "パスワード入力の省略をオフにできませんでした"));
     } finally {
       setAutoUnlockBusy(false);
     }
@@ -97,7 +97,7 @@ export function UnlockScreen() {
       return { enabled: true, error: "" };
     } catch (e) {
       logFailure("enableAutoUnlock")(e);
-      return { enabled: false, error: friendlyError(e, "自動ログインを有効にできませんでした") };
+      return { enabled: false, error: friendlyError(e, "パスワード入力の省略を有効にできませんでした") };
     }
   };
 
@@ -337,7 +337,7 @@ export function UnlockScreen() {
               </span>
               <Toggle
                 checked={autoUnlockChecked}
-                label="この端末でパスワード入力を省略するか"
+                label="この端末ではパスワード入力を省略する"
                 disabled={!selected || busy || autoBusy || resetting}
                 busy={autoUnlockBusy}
                 onChange={(next) => void changeAutoUnlock(next)}

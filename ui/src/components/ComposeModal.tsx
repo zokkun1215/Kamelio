@@ -33,7 +33,7 @@ function QuotedPost({ post }: { post: PostInfo }) {
         <span style={{ color: "var(--text-secondary)", flexShrink: 0 }}>· {reltime(post.at)}</span>
       </div>
       <div style={{ fontSize: 15, lineHeight: 1.55, whiteSpace: "pre-wrap", overflowWrap: "anywhere", marginTop: 4, maxHeight: 120, overflow: "hidden" }}>
-        {post.body || (post.atts.length > 0 ? "(添付)" : "")}
+        {post.body || (post.atts.length > 0 ? "（添付）" : "")}
       </div>
     </div>
   );
@@ -69,7 +69,7 @@ function MentionPicker({ onPick, onClose, exclude }: { onPick: (u: UserHit) => v
           aria-label="メンションする相手を探す"
           value={q}
           onChange={(e) => setQ(e.target.value)}
-          placeholder="名前で探す(連絡先・フォロワー)"
+          placeholder="名前で探す（連絡先・フォロワー）"
           style={{ flex: 1, background: "none", border: "none", outline: "none", color: "var(--text-primary)", fontSize: 15, minWidth: 0 }}
         />
         <button type="button" aria-label="閉じる" onClick={onClose} style={{ background: "none", border: "none", color: "var(--text-secondary)", cursor: "pointer", display: "flex" }}>
@@ -400,7 +400,7 @@ export function ComposeModal() {
                 <span style={{ color: "var(--text-secondary)" }}> · {reltime(replyTo.at)}</span>
               </div>
               <div style={{ fontSize: 15, lineHeight: 1.55, whiteSpace: "pre-wrap", overflowWrap: "anywhere", color: "var(--text-primary)" }}>
-                {replyTo.body || (replyTo.atts.length > 0 ? "(添付)" : "")}
+                {replyTo.body || (replyTo.atts.length > 0 ? "（添付）" : "")}
               </div>
               <div style={{ color: "var(--text-secondary)", fontSize: 14, marginTop: 8 }}>
                 返信先: <span style={{ color: "var(--blue)" }}>{replyTo.author_name} さん</span>
@@ -512,7 +512,7 @@ export function ComposeModal() {
                           {!src.startsWith("data:video/") && (
                             <button
                               type="button"
-                              aria-label={`画像 ${j + 1} の代替テキスト(ALT)を編集`}
+                              aria-label={`画像 ${j + 1} の説明（ALT）を編集`}
                               disabled={!!posting}
                               onClick={() => setEditingAlt((cur) => (cur === j ? null : j))}
                               style={{
@@ -544,7 +544,7 @@ export function ComposeModal() {
                         <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
                           <input
                             autoFocus
-                            aria-label={`画像 ${editingAlt + 1} の説明 (ALT)`}
+                            aria-label={`画像 ${editingAlt + 1} の説明（ALT）`}
                             value={mediaAlts[editingAlt] ?? ""}
                             disabled={!!posting}
                             onChange={(e) => {
@@ -638,7 +638,7 @@ export function ComposeModal() {
                 複数選択可
               </label>
             </div>
-            {!pollValid && <div role="alert" style={{ color: "var(--yellow)", fontSize: 13, marginTop: 6 }}>選択肢は重複のない 2〜4 件を入力してください(各 50 文字まで)</div>}
+            {!pollValid && <div role="alert" style={{ color: "var(--yellow)", fontSize: 13, marginTop: 6 }}>選択肢は重複のない 2〜4 件を入力してください（各 50 文字まで）</div>}
           </div>
         )}
         <div style={{ display: "flex", alignItems: "center", gap: 6, color: "var(--blue)", fontSize: 13, fontWeight: 700, padding: "8px 0 0 52px" }}>
@@ -678,7 +678,7 @@ export function ComposeModal() {
             <button
               type="button"
               aria-label="画像を添付"
-              title="画像を添付(貼り付け可)"
+              title="画像を添付（貼り付け可）"
               disabled={media.length >= MAX_MEDIA || !!posting}
               onClick={() => fileRef.current?.click()}
               className="nav-item"

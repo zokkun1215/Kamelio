@@ -125,7 +125,7 @@ function describe(n: NotifInfo): React.ReactNode {
     case "mention":
       return who ? <>{who}があなたをメンションしました</> : <>あなたへのメンションがあります</>;
     case "group_invite":
-      return who ? <>{who}があなたをグループに招待しました</> : <>グループへの招待が届いています(未確認の相手)</>;
+      return who ? <>{who}があなたをグループに招待しました</> : <>グループへの招待が届いています（未確認の相手）</>;
     case "dm":
       return who ? (
         <>{who}からメッセージが届いています{n.text ? `：「${n.text}」` : ""}</>
@@ -135,10 +135,10 @@ function describe(n: NotifInfo): React.ReactNode {
     case "dm_disappear": {
       const label = n.text === "86400" ? "24 時間" : n.text === "604800" ? "7 日" : n.text === "2592000" ? "30 日" : "";
       if (who) {
-        const what = n.text === "0" ? "オフにしました" : label ? `${label}で自動消去に設定しました` : "変更しました";
+        const what = n.text === "0" ? "オフにしました" : label ? ` ${label} に設定しました` : "変更しました";
         return <>{who}が消えるメッセージのタイマーを{what}</>;
       }
-      const what = n.text === "0" ? "オフになりました" : label ? `${label}で自動消去に設定されました` : "変更されました";
+      const what = n.text === "0" ? "オフになりました" : label ? ` ${label} に設定されました` : "変更されました";
       return <>消えるメッセージのタイマーが{what}</>;
     }
     case "group_message":
@@ -150,7 +150,7 @@ function describe(n: NotifInfo): React.ReactNode {
     case "group_removed":
       return <>グループ {n.text.slice(0, 8)} のメンバーから外れました</>;
     case "device_linked":
-      return <>新しい端末をリンクしました({n.text.slice(0, 8)})</>;
+      return <>新しい端末をリンクしました（{n.text.slice(0, 8)}）</>;
     case "device_revoked":
       return <>端末 {n.text.slice(0, 8)} のリンクを解除しました</>;
     default:

@@ -70,7 +70,7 @@ export function FollowsScreen() {
           ) : (
             <>
               <strong>まだ誰もフォローしていません</strong>
-              「みんなの投稿」や招待リンクから相手を見つけてフォローできます。
+              「みんな」や招待リンクから相手を見つけてフォローできます。
             </>
           )}
         </div>
@@ -91,7 +91,7 @@ export function FollowsScreen() {
               </div>
               <div className="truncate" style={{ color: "var(--text-secondary)", fontSize: 14 }}>
                 @{shortId(u.account)}
-                {tab === "followers" && u.following ? " · 相互フォロー" : ""}
+                {tab === "followers" && u.following ? "・相互フォロー" : ""}
               </div>
             </div>
           </button>

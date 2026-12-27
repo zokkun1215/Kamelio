@@ -451,14 +451,14 @@ export function QrCameraScanner({
   React.useEffect(() => {
     const Ctor = getBarcodeDetectorCtor();
     if (!Ctor || !navigator.mediaDevices?.getUserMedia) {
-      onErrorRef.current("この環境ではカメラからの QR 読み取りに対応していません");
+      onErrorRef.current("この環境ではカメラからの QR コード読み取りに対応していません");
       return;
     }
     let detector: BarcodeDetectorLike;
     try {
       detector = new Ctor({ formats: ["qr_code"] });
     } catch {
-      onErrorRef.current("この環境ではカメラからの QR 読み取りに対応していません");
+      onErrorRef.current("この環境ではカメラからの QR コード読み取りに対応していません");
       return;
     }
     let alive = true;

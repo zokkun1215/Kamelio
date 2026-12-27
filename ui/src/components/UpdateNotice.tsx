@@ -197,8 +197,8 @@ export function UpdateNotice() {
               <>
                 <p style={{ color: "var(--text-secondary)", fontSize: 13, margin: "0 0 12px" }}>
                   {desktop
-                    ? "お使いのインストール形式（Flatpak / macOS など）ではアプリ内からの自動差し替えに対応していません。ダウンロードページから新しいバージョンを入手して更新してください。"
-                    : "Android 版はアプリの中から自動ではインストールされません。ブラウザでダウンロードページを開き、新しいアプリ（APK）をダウンロードしてインストールしてください。"}
+                    ? "お使いのインストール形式（Flatpak / macOS など）ではアプリ内からの自動更新に対応していません。ダウンロードページから新しいバージョンを入手して更新してください。"
+                    : "Android 版はアプリ内からの自動インストールに対応していません。ブラウザでダウンロードページを開き、新しいアプリ（APK）をダウンロードしてインストールしてください。"}
                 </p>
                 <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
                   <Button variant="secondary" onClick={() => {

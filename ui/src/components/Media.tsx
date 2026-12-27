@@ -495,7 +495,7 @@ function MediaTile({ refStr, alt, height, moderate }: { refStr: string; alt?: st
       <button
         ref={ref}
         type="button"
-        aria-label={alt ? `画像を拡大 (${alt})` : "画像を拡大"}
+        aria-label={alt ? `画像を拡大（${alt}）` : "画像を拡大"}
         disabled={!readyUrl}
         onClick={(e) => {
           e.stopPropagation();
@@ -528,8 +528,8 @@ function MediaTile({ refStr, alt, height, moderate }: { refStr: string; alt?: st
         <>
           <button
             type="button"
-            aria-label={showAlt ? "画像の説明(ALT)を閉じる" : "画像の説明(ALT)を表示"}
-            title={showAlt ? "画像の説明(ALT)を閉じる" : "画像の説明(ALT)を表示"}
+            aria-label={showAlt ? "画像の説明（ALT）を閉じる" : "画像の説明（ALT）を表示"}
+            title={showAlt ? "画像の説明（ALT）を閉じる" : "画像の説明（ALT）を表示"}
             aria-expanded={showAlt}
             onClick={(e) => {
               e.stopPropagation();
@@ -566,7 +566,7 @@ function MediaTile({ refStr, alt, height, moderate }: { refStr: string; alt?: st
               }}
             >
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, marginBottom: 4 }}>
-                <span style={{ fontSize: 11, fontWeight: 700, opacity: 0.75 }}>画像の説明 (ALT)</span>
+                <span style={{ fontSize: 11, fontWeight: 700, opacity: 0.75 }}>画像の説明（ALT）</span>
                 <button
                   type="button"
                   aria-label="画像の説明を閉じる"

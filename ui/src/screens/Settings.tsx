@@ -135,8 +135,8 @@ const COMM_MODES: { id: CommModeOption; label: string; desc: string }[] = [
   },
   {
     id: "relay",
-    label: "リレー(推奨)",
-    desc: "通信に短いランダムの遅延(最大 0.5 秒)をかけ、あなたの操作と通信のタイミングを観測者が結びつけにくくします。少し遅くなります。",
+    label: "リレー（推奨）",
+    desc: "通信に短いランダムな遅延（最大 0.5 秒）をかけ、あなたの操作と通信のタイミングを観測者が結びつけにくくします。少し遅くなります。",
   },
 ];
 
@@ -311,7 +311,7 @@ function ModerationSettings() {
         releaseImageSafetySession();
       }
       bumpFeed();
-      showToast("表示ポリシーを保存しました");
+      showToast("表示設定を保存しました");
     } catch (e) {
       setPolicy(prev);
       showToast(friendlyError(e));
@@ -332,9 +332,9 @@ function ModerationSettings() {
       <strong style={{ fontSize: 15 }}>表示設定（この端末）</strong>
       <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 8, marginTop: 8, marginBottom: 14 }}>
         <label style={{ fontSize: 13, color: "var(--text-secondary)" }}>
-          折りたたむ報告の件数
+          折りたたむ報告の人数
           <select
-            aria-label="折りたたむ報告の件数"
+            aria-label="折りたたむ報告の人数"
             disabled={policyBusy}
             value={policy.account_threshold}
             onChange={(e) => void savePolicy({ ...policy, account_threshold: Number(e.target.value) })}
@@ -370,7 +370,7 @@ function ModerationSettings() {
           <span>
             不適切な画像を AI で自動判定
             <span style={{ display: "block", fontSize: 12, color: "var(--text-secondary)" }}>
-              既定ではオフです。オンにすると端末内の AI が性的・グロテスクな画像を見つけ、上の表示設定に従って扱います
+              既定ではオフです。オンにすると端末内の AI が性的・グロテスクな画像を見つけ、上の表示設定に従って扱います。
             </span>
           </span>
           <Toggle
@@ -416,7 +416,7 @@ function ModerationSettings() {
           <span>
             類似画像の自動遮断（画像指紋）
             <span style={{ display: "block", fontSize: 12, color: "var(--text-secondary)" }}>
-              自分・購読中の共有ブロックリストに登録された画像と似ている画像を自動遮断します
+              自分の共有ブロックリストや購読中のリストに登録された画像と似ている画像を自動遮断します
             </span>
           </span>
           <Toggle
@@ -479,7 +479,7 @@ function ModerationSettings() {
         </div>
       </div>
       <div style={{ ...muted, marginTop: 4 }}>
-        登録 {own?.targets.length ?? 0} 件{own?.pending_publish ? " · 公開処理中" : ""}{own && own.published_seq < own.seq ? " · 未公開の変更あり" : ""}
+        登録 {own?.targets.length ?? 0} 件{own?.pending_publish ? "・公開処理中" : ""}{own && own.published_seq < own.seq ? "・未公開の変更あり" : ""}
       </div>
       <details style={{ marginTop: 8 }}>
         <summary style={{ fontSize: 13, color: "var(--text-secondary)", cursor: "pointer" }}>
@@ -499,7 +499,7 @@ function ModerationSettings() {
         <div style={{ marginTop: 8, padding: 10, border: "1px solid var(--border)", borderRadius: "var(--radius-card)" }}>
           <div style={{ fontSize: 14, fontWeight: 700 }}>公開リストに追加しますか？</div>
           <div style={{ ...muted, marginTop: 4 }}>
-            追加・削除の記録はあなたの署名つきで公開され、誰が追加したか誰でも確認できます。
+            追加・削除の記録はあなたの署名付きで公開され、誰が追加したか誰でも確認できます。
           </div>
           <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 8 }}>
             <button type="button" disabled={busy} onClick={() => setConfirmAdd(false)} style={{ background: "none", border: "1px solid var(--border)", color: "var(--text-primary)", borderRadius: "var(--radius-pill)", padding: "6px 14px", cursor: "pointer" }}>キャンセル</button>
@@ -527,7 +527,7 @@ function ModerationSettings() {
         ))}
       </div>
 
-      <strong style={{ display: "block", fontSize: 15, marginTop: 18 }}>使用中の共有ブロックリスト</strong>
+      <strong style={{ display: "block", fontSize: 15, marginTop: 18 }}>購読中の共有ブロックリスト</strong>
       <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 8 }}>
         <input
           aria-label="購読するアカウント ID または共有リンク"
@@ -600,7 +600,7 @@ function ModerationSettings() {
             <div key={`${f.target_kind}:${f.target_hex}`} style={{ display: "flex", alignItems: "center", gap: 8, padding: "7px 0", borderBottom: "1px solid var(--border)" }}>
               <div style={{ flex: 1, minWidth: 0 }}>
                 <div style={{ fontSize: 13, fontWeight: 700 }}>
-                  {f.target_kind === "account" ? "アカウント" : "投稿"} · {categoryName(f.category)}
+                  {f.target_kind === "account" ? "アカウント" : "投稿"}・{categoryName(f.category)}
                 </div>
                 <div className="truncate" style={{ fontSize: 12, color: "var(--text-secondary)", fontFamily: f.target_name ? "inherit" : "ui-monospace, Consolas, monospace" }}>
                   {f.target_name ? `${f.target_name} (${f.target_hex.slice(0, 8)}…)` : f.target_hex}
@@ -1091,8 +1091,8 @@ function ConnectionDiagnosticsSection({ active = true }: { active?: boolean }) {
               : "未送信のデータはありません"}
           </div>
           <div style={{ fontSize: 12, color: "var(--text-secondary)", marginBottom: 8 }}>
-            最終身元公開: {diag.last_identity_publish ? fullDateTime(diag.last_identity_publish) : "未実行"}・
-            最終投稿延長: {diag.last_post_refresh ? fullDateTime(diag.last_post_refresh) : "未実行"}
+            最終プロフィール公開: {diag.last_identity_publish ? fullDateTime(diag.last_identity_publish) : "未実行"}・
+            最終投稿の期限延長: {diag.last_post_refresh ? fullDateTime(diag.last_post_refresh) : "未実行"}
           </div>
           {diag.nodes.length === 0 ? (
             <p style={{ ...muted, margin: 0 }}>ノードが設定されていません。</p>
@@ -1140,7 +1140,7 @@ function ConnectionDiagnosticsSection({ active = true }: { active?: boolean }) {
                     {n.rtt_ms != null ? `応答 ${n.rtt_ms}ms` : "応答時間 未計測"}
                     {n.last_ok > 0 ? `・最終成功 ${ago(n.last_ok)}` : ""}
                     {n.fails > 0 ? `・失敗 ${n.fails} 回${n.hung ? "（応答なし）" : ""}` : ""}
-                    {n.backoff_remaining_secs > 0 ? `・再接続まで約 ${Math.ceil(n.backoff_remaining_secs / 60) || 1} 分の間隔待ち` : ""}
+                    {n.backoff_remaining_secs > 0 ? `・再接続まで約 ${Math.ceil(n.backoff_remaining_secs / 60) || 1} 分待ち` : ""}
                     {n.last_ok > 0 && n.last_fail > n.last_ok ? `・最終失敗 ${ago(n.last_fail)}` : ""}
                   </div>
                   {(() => {
@@ -1216,7 +1216,7 @@ function WebStorageSection() {
   const restore = async () => {
     if (!file || !password || busy) return;
     if (file.size < 12 || file.size > 24 * 1024 * 1024) {
-      showToast("バックアップファイルの大きさが正しくありません（最大 24 MB）");
+      showToast("バックアップファイルのサイズが正しくありません（最大 24 MB）");
       return;
     }
     setBusy(true);
@@ -1732,7 +1732,7 @@ export function SettingsScreen() {
     setLockMinsStore(mins);
     try {
       await setLockMins(mins);
-      showToast(mins === 0 ? "自動ロックしません" : "自動ロックの時間を変えました");
+      showToast(mins === 0 ? "自動ロックしません" : "自動ロックの時間を変更しました");
     } catch (e) {
       setLockMinsStore(prev);
       showToast(friendlyError(e));
@@ -2134,7 +2134,7 @@ export function SettingsScreen() {
                 void setAutostart(next)
                   .then((actual) => {
                     setAutostartState(actual);
-                    showToast(actual ? "OS 起動時の自動起動を有効にしました" : "OS 起動時の自動起動をオフにしました");
+                    showToast(actual ? "OS 起動時の自動起動を有効にしました" : "OS 起動時の自動起動を無効にしました");
                   })
                   .catch((e) => showToast(friendlyError(e)))
                   .finally(() => setAutostartBusy(false));
@@ -2147,7 +2147,7 @@ export function SettingsScreen() {
       {(runtime() === "desktop" || runtime() === "android") && (
         <Section title="アプリの更新">
           <p style={muted}>
-            現在のバージョン: {currentVersion ?? "確認しています…"}
+            現在のバージョン: {currentVersion ?? "確認中…"}
           </p>
           {updateState.version ? (
             <p style={{ ...muted, color: "var(--text-primary)" }}>
@@ -2160,7 +2160,7 @@ export function SettingsScreen() {
                     : updateState.phase === "downloading"
                       ? "バックグラウンドでダウンロードしています。"
                       : updateState.error === "tor blocked"
-                        ? "Tor 接続中のため自動ダウンロードを停止しています。Tor 接続をオフして再度確認するか、ダウンロードページから入手してください。"
+                        ? "Tor 接続中のため自動ダウンロードを停止しています。Tor 接続をオフにして再度確認するか、ダウンロードページから入手してください。"
                         : updateState.error === "download failed"
                           ? "ダウンロードに失敗しました。再試行するか、ダウンロードページから入手してください。"
                           : "バックグラウンドで準備しています。"
@@ -2339,7 +2339,7 @@ export function SettingsScreen() {
             </Button>
           </div>
           <p style={muted}>
-            中央の一覧はなく、この端末がプロフィールとノードを実際に確かめて稼働を確認できたものだけを表示します。
+            中央の一覧はなく、プロフィールとノードの稼働をこの端末で実際に確認できたものだけを表示します。
           </p>
           {operatorDirectory.length === 0 ? (
             <p style={muted}>
@@ -2467,7 +2467,7 @@ export function SettingsScreen() {
         )}
         <p style={{ ...muted, marginTop: 20 }}>
           このアプリをノードにする機能は廃止されました。ノードを運用するには、別ソフトの
-          kamelio-node CLI を使ってサーバーで立ててください。
+          kamelio-node CLI をサーバー上で運用してください。
         </p>
       </Section>
 
@@ -2477,8 +2477,8 @@ export function SettingsScreen() {
       <Section title="公開プロフィール">
         <p style={muted}>
           表示名・自己紹介・アイコンを公開すると、あなたのアカウント ID を知る相手が、ノード経由であなたを
-          見つけてメッセージを送れるようになります。配送先(メールボックス)も公開されます。
-          公開した情報は、アプリを開いている間に自動で更新されます。
+          見つけてメッセージを送れるようになります。配送先（メールボックス）も公開されます。
+          公開した情報はアプリを開いている間に自動で更新されます。
         </p>
         {needsRepublish && (
           <p role="alert" style={{ ...muted, color: "var(--red)" }}>
@@ -2516,9 +2516,9 @@ export function SettingsScreen() {
             />
           </div>
           <p style={muted}>
-            オンにすると、これからの投稿と返信が、ホームの「みんな」のタブで、あなたをフォローしていない人にも
-            表示されます(いいね・リポストは載りません)。切り替えはこれからの投稿にだけ効き、すでに載った
-            投稿は期限(約 90 日)まで残ります。オフにしても、アカウント ID を知っている人は投稿を読めます。
+            オンにすると、これからの投稿と返信がホームの「みんな」タブに表示され、あなたをフォローしていない人にも
+            見えるようになります（いいね・リポストは載りません）。切り替えはこれからの投稿にだけ効き、すでに載った
+            投稿は期限（約 90 日）まで残ります。オフにしても、アカウント ID を知っている人は投稿を読めます。
           </p>
         </div>
         <div style={{ marginTop: 20, borderTop: "1px solid var(--border)", paddingTop: 16 }}>
@@ -2670,7 +2670,7 @@ export function SettingsScreen() {
             </select>
           </div>
           <p style={muted}>
-            設定した時間、マウス・キーボード・タッチ操作がない場合に自動でロックします。操作を続けている間はロックされません。音声スペースへの参加中は、バックグラウンド再生を続けるため自動ロックされません(スペースを退出すると再び計時が始まります)。
+            設定した時間、マウス・キーボード・タッチ操作がない場合に自動でロックします。操作を続けている間はロックされません。音声スペースへの参加中は、バックグラウンド再生を続けるため自動ロックされません（スペースを退出すると再び時間の計測が始まります）。
           </p>
           {runtime() === "desktop" && (
             <>
@@ -2683,7 +2683,7 @@ export function SettingsScreen() {
                 />
               </div>
               <p style={muted}>
-                オンにすると、ウィンドウを閉じた時点ですぐにロックします(自動ロックの時間を待ちません)。タスクトレイでのノード運用はロック中も続きます。
+                オンにすると、ウィンドウを閉じた時点ですぐにロックします（自動ロックの時間を待ちません）。
               </p>
             </>
           )}
@@ -2693,7 +2693,7 @@ export function SettingsScreen() {
       {supportsAutoUnlock() && (
         <Section title="自動ログイン">
           <p style={muted}>
-            この端末のブラウザに保存した鍵(取り出し不可の CryptoKey)で Vault を包んでおき、タブを閉じて開き直したときにパスワードなしでロックを解除します。パスワード自体は保存しません。
+            この端末のブラウザに保存した鍵（取り出し不可の CryptoKey）で Vault を保護しておき、タブを閉じて開き直したときにパスワードなしでロックを解除します。パスワード自体は保存しません。
           </p>
           <div style={{ display: "flex", alignItems: "center", gap: 10, margin: "8px 0" }}>
             <strong style={{ fontSize: 14 }}>この端末ではパスワード入力を省略する</strong>
@@ -2737,7 +2737,7 @@ export function SettingsScreen() {
                   disabled={autoUnlockBusy}
                   onClick={() => void changeAutoUnlock(true, true)}
                 >
-                  {autoUnlockBusy ? "保存しています…" : "有効にする"}
+                  {autoUnlockBusy ? "保存中…" : "有効にする"}
                 </Button>
               </div>
             </div>
@@ -3295,7 +3295,7 @@ function DevicesSection() {
       </p>
       {view?.revoked && (
         <p role="alert" style={{ ...muted, color: "var(--red)" }}>
-          この端末は、同じアカウントの別の端末から解除されました。投稿・送信・公開はできません。
+          この端末は同じアカウントの別の端末からリンクを解除されました。投稿・送信・公開はできません。
         </p>
       )}
       {(view?.devices ?? []).map((d) => {
@@ -3311,12 +3311,12 @@ function DevicesSection() {
                     <span style={{ color: "var(--green)", fontSize: 12, fontWeight: 600 }}>この端末</span>
                   )}
                   {d.pending_transfer ? (
-                    <span style={{ color: "var(--text-secondary)", fontSize: 12, fontWeight: 400 }}>· 転送の再送待ち</span>
+                    <span style={{ color: "var(--text-secondary)", fontSize: 12, fontWeight: 400 }}>・転送の再送待ち</span>
                   ) : null}
                 </div>
                 <div style={{ color: "var(--text-secondary)", fontSize: 12, fontFamily: "ui-monospace, Consolas, monospace" }}>
                   {d.device.slice(0, 16)}
-                  {d.added > 0 ? ` · ${shortDate(d.added)}から` : ""}
+                  {d.added > 0 ? `・${shortDate(d.added)}から` : ""}
                 </div>
               </div>
               <div style={{ display: "flex", alignItems: "center", gap: 10, flexShrink: 0 }}>

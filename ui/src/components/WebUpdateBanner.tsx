@@ -103,9 +103,9 @@ export function WebUpdateBanner() {
         <Icon name="refresh" size={20} />
       </span>
       <div style={{ flex: 1, minWidth: 0 }}>
-        <div style={{ fontWeight: 700, fontSize: 14 }}>新しい版が配信されています</div>
+        <div style={{ fontWeight: 700, fontSize: 14 }}>新しいバージョンが配信されています</div>
         <div style={{ color: "var(--text-secondary)", fontSize: 13 }}>
-          再読み込みすると最新の版に切り替わります(ロック画面に戻ります)
+          再読み込みすると最新バージョンに切り替わります（ロック画面に戻ります）
         </div>
       </div>
       <Button

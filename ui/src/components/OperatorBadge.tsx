@@ -251,7 +251,7 @@ export function OperatorBadge({
   fontSize = 11,
   style,
   className,
-  title = "ノード運営者(公開ノードの運営と本人確認が一致したアカウント)",
+  title = "ノード運営者（公開ノードの運営者として本人確認済みのアカウント）",
 }: {
   account?: string | null;
   verified?: boolean;

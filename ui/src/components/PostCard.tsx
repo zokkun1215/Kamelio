@@ -111,7 +111,7 @@ function ModListShareCard({
         await unsubscribeModList(target);
         setModListSubLocal(target, false);
         invalidateAutoModerationCache();
-        showToast("共有ブロックリストの使用を解除しました");
+        showToast("共有ブロックリストを解除しました");
       } else {
         await subscribeModList(target);
         setModListSubLocal(target, true);
@@ -576,7 +576,7 @@ function EmbeddedPost({ postKey }: { postKey: string }) {
         <div style={{ color: "var(--text-secondary)", fontSize: 14, marginTop: 4 }}>
           {p.moderation.kind === "cw"
             ? `閲覧注意${p.moderation.text ? `: ${p.moderation.text}` : ""}`
-            : `信頼するアカウントがフラグを付けています(${p.moderation.count} 件: ${p.moderation.categories.map((n) => ({ 1: "スパム", 2: "違法", 3: "センシティブな内容", 4: "ハラスメント", 5: "その他" })[n] ?? "その他").join("・")})`}
+            : `信頼するアカウントが報告しています（${p.moderation.count} 件: ${p.moderation.categories.map((n) => ({ 1: "スパム", 2: "違法", 3: "センシティブな内容", 4: "ハラスメント", 5: "その他" })[n] ?? "その他").join("・")}）`}
           。開いて確認できます
         </div>
       ) : (
@@ -731,7 +731,7 @@ function RepostItem({
         <div className="skeleton" style={{ height: 72, margin: "8px 16px 12px" }} />
       ) : original === null ? (
         <div style={{ padding: "8px 16px 12px 60px", color: "var(--text-secondary)", fontSize: 14 }}>
-          元の投稿を表示できません(削除されたか、期限切れか、ノードに見つかりません)
+          元の投稿を表示できません（削除・期限切れ、またはノードに見つかりません）
         </div>
       ) : (
         <PostBody post={original} onChanged={onChanged} onUpdated={onUpdated} borderless />
@@ -889,7 +889,7 @@ function PostBody({
                     if (!changed) {
                       showToast("この画像はすでに共有ブロックリストに登録済みです");
                     } else if (skipped > 0) {
-                      showToast(`画像を ${hashes.length} 件、共有ブロックリストに追加しました（${skipped} 件除外）`);
+                      showToast(`画像 ${hashes.length} 件を共有ブロックリストに追加しました（${skipped} 件除外）`);
                     } else {
                       showToast("画像を自分の共有ブロックリストに追加しました");
                     }
@@ -1042,7 +1042,7 @@ function PostBody({
             : "投稿の本文をコピーしました",
         );
       } else if (result.imagesIncluded < result.imagesRequested) {
-        showToast("投稿の本文と画像をコピーしました(一部の画像は読み込めませんでした)");
+        showToast("投稿の本文と画像をコピーしました（一部の画像は読み込めませんでした）");
       } else {
         showToast("投稿の本文と画像をコピーしました");
       }
@@ -1170,7 +1170,7 @@ function PostBody({
             <select aria-label="報告の種類" value={flagCategory} disabled={flagBusy} onChange={(e) => setFlagCategory(Number(e.target.value))} style={{ width: "100%", marginTop: 8, padding: 8, background: "var(--black)", color: "var(--text-primary)", border: "1px solid var(--border)", borderRadius: "var(--radius-control)" }}>
               {[1, 2, 3, 4, 5].map((n) => <option key={n} value={n}>{categoryName(n)}</option>)}
             </select>
-            <textarea aria-label="報告のコメント(任意)" value={flagComment} disabled={flagBusy} onChange={(e) => setFlagComment(e.target.value.slice(0, 140))} placeholder="コメント（任意・140 文字まで）" rows={2} style={{ width: "100%", boxSizing: "border-box", marginTop: 8, padding: 8, background: "none", color: "var(--text-primary)", border: "1px solid var(--border)", borderRadius: "var(--radius-control)", resize: "none", fontFamily: "inherit" }} />
+            <textarea aria-label="報告のコメント（任意）" value={flagComment} disabled={flagBusy} onChange={(e) => setFlagComment(e.target.value.slice(0, 140))} placeholder="コメント（任意・140 文字まで）" rows={2} style={{ width: "100%", boxSizing: "border-box", marginTop: 8, padding: 8, background: "none", color: "var(--text-primary)", border: "1px solid var(--border)", borderRadius: "var(--radius-control)", resize: "none", fontFamily: "inherit" }} />
             <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 8 }}>
               <Button type="button" variant="secondary" size="sm" disabled={flagBusy} onClick={() => setFlagging(false)}>
                 キャンセル

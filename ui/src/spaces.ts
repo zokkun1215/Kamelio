@@ -523,7 +523,7 @@ export async function sealRoomKeyForAccount(
 ): Promise<SpaceKeyEnvelope[]> {
   const json = await invoke<string>("space_seal_room_key", { roomId, epoch, keyHex, accountHex });
   const parsed: unknown = JSON.parse(json);
-  if (!Array.isArray(parsed)) throw new Error("鍵ラップの形式が不正です");
+  if (!Array.isArray(parsed)) throw new Error("ルーム鍵データの形式が正しくありません");
   return parsed as SpaceKeyEnvelope[];
 }
 
@@ -556,7 +556,7 @@ export async function sealRoomKeyForLink(
     linkSecretHex,
   });
   const parsed: unknown = JSON.parse(json);
-  if (!parsed || typeof parsed !== "object") throw new Error("鍵ラップの形式が不正です");
+  if (!parsed || typeof parsed !== "object") throw new Error("ルーム鍵データの形式が正しくありません");
   return parsed as SpaceLinkEnvelope;
 }
 
@@ -625,7 +625,7 @@ export function reuseOrGenerateLinkSecret(existing: string | undefined): string 
 }
 
 export function roomKeyBytes(hex: string): ArrayBuffer {
-  if (!/^[0-9a-f]{64}$/i.test(hex)) throw new Error("ルーム鍵の形式が不正です");
+  if (!/^[0-9a-f]{64}$/i.test(hex)) throw new Error("ルーム鍵の形式が正しくありません");
   const out = new Uint8Array(32);
   for (let i = 0; i < 32; i++) out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
   return out.buffer;

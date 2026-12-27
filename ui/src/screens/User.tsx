@@ -260,7 +260,7 @@ export function UserScreen() {
       await publishModFlag("account", user.account, flagCategory, flagComment.trim());
       setFlagging(false);
       setFlagComment("");
-      showToast("アカウントにフラグを公開しました");
+      showToast("このアカウントの報告を公開しました");
     } catch (e) {
       showToast(friendlyError(e));
     } finally {
@@ -336,7 +336,7 @@ export function UserScreen() {
       } else {
         await unfollowAccount(target);
         setUser((u) => (u && u.account === target ? { ...u, following: false } : u));
-        showToast("フォローを外しました(連絡先には残ります)");
+        showToast("フォローを外しました（連絡先には残ります）");
       }
       bumpFeed();
       void refreshMe();
@@ -571,7 +571,7 @@ export function UserScreen() {
         {!user.found && (
           <p role="alert" style={{ color: "var(--text-secondary)", fontSize: 13, margin: "12px 0 0" }}>
             接続できるノードにこのアカウントの公開情報が見つかりません。相手がまだ公開していないか、
-            別のノードを使っています(招待リンクを使うと見つかることがあります)。
+            別のノードを使っています（招待リンクを使うと見つかることがあります）。
           </p>
         )}
         <div style={{ display: "flex", gap: 12, margin: "12px 0", alignItems: "center", flexWrap: "wrap" }}>
@@ -607,7 +607,7 @@ export function UserScreen() {
                   onClick={() => void toggleModSubscribe()}
                 >
                   {modSubscribed
-                    ? `共有ブロックリスト使用中${user.mod_list_count ? ` (${user.mod_list_count}件)` : ""}`
+                    ? `共有ブロックリスト使用中${user.mod_list_count ? `（${user.mod_list_count} 件）` : ""}`
                     : "この人の共有ブロックリストを使う"}
                 </button>
                 <button
@@ -654,7 +654,7 @@ export function UserScreen() {
             <select aria-label="報告の種類" value={flagCategory} disabled={modBusy} onChange={(e) => setFlagCategory(Number(e.target.value))} style={{ width: "100%", marginTop: 8, padding: 8, background: "var(--black)", color: "var(--text-primary)", border: "1px solid var(--border)", borderRadius: "var(--radius-control)" }}>
               {[1, 2, 3, 4, 5].map((n) => <option key={n} value={n}>{categoryName(n)}</option>)}
             </select>
-            <textarea aria-label="報告のコメント(任意)" value={flagComment} disabled={modBusy} onChange={(e) => setFlagComment(e.target.value.slice(0, 140))} placeholder="コメント（任意・140 文字まで）" rows={2} style={{ width: "100%", boxSizing: "border-box", marginTop: 8, padding: 8, background: "none", color: "var(--text-primary)", border: "1px solid var(--border)", borderRadius: "var(--radius-control)", resize: "none", fontFamily: "inherit" }} />
+            <textarea aria-label="報告のコメント（任意）" value={flagComment} disabled={modBusy} onChange={(e) => setFlagComment(e.target.value.slice(0, 140))} placeholder="コメント（任意・140 文字まで）" rows={2} style={{ width: "100%", boxSizing: "border-box", marginTop: 8, padding: 8, background: "none", color: "var(--text-primary)", border: "1px solid var(--border)", borderRadius: "var(--radius-control)", resize: "none", fontFamily: "inherit" }} />
             <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 8 }}>
               <Button variant="secondary" size="sm" disabled={modBusy} onClick={() => setFlagging(false)}>キャンセル</Button>
               <Button size="sm" disabled={modBusy} onClick={() => void sendAccountFlag()}>{modBusy ? "送信中…" : "公開する"}</Button>
@@ -743,7 +743,7 @@ export function UserScreen() {
               {tab === "posts" ? (
                 <>
                   <strong>投稿はまだありません</strong>
-                  {user.found ? "まだ公開された投稿がありません。" : ""}
+                  {user.found ? "公開された投稿がありません。" : ""}
                 </>
               ) : (
                 <>

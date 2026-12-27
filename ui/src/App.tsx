@@ -124,7 +124,7 @@ async function showOsNotifications(items: OsNotification[]): Promise<void> {
         id: "digest",
         kind: "digest",
         title: "新しい通知",
-        body: `${fresh.length} 件の新しい通知があります`,
+        body: `${fresh.length} 件届いています`,
         at: Math.floor(nowMs / 1000),
         path: "/notifications",
       },

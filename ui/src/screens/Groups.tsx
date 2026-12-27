@@ -150,7 +150,7 @@ export function GroupsScreen() {
               </div>
               {!inv.verified && (
                 <div role="alert" style={{ color: "var(--red)", fontSize: 12, marginTop: 4, lineHeight: 1.5, fontWeight: 600 }}>
-                  なりすましの可能性があります(送信者の本人確認が完了していません)。心当たりがない場合は必ず断ってください。
+                  なりすましの可能性があります（送信者の本人確認が完了していません）。心当たりがない場合は必ず断ってください。
                 </div>
               )}
             </div>
@@ -173,7 +173,7 @@ export function GroupsScreen() {
       {groups.length === 0 && invites.length === 0 && (
         <div className="empty-state">
           <strong>参加中のグループはありません</strong>
-          「新しいグループ」で作るか、招待を待ってください(最大 32 人)。
+          「新しいグループ」で作るか、招待を待ってください（最大 32 人）。
         </div>
       )}
       {groups.map((g) => (
@@ -197,7 +197,7 @@ export function GroupsScreen() {
             </div>
             <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
               <span className="truncate" style={{ flex: 1, color: "var(--text-secondary)", fontSize: 14 }}>
-                {g.members}人{g.is_creator ? " · あなたが作成" : ""}
+                {g.members} 人{g.is_creator ? " · あなたが作成" : ""}
                 {g.last_body ? ` · ${g.last_body}` : ""}
               </span>
               {g.unread && (
@@ -462,7 +462,7 @@ function GroupConversation({
             <ul style={{ margin: "4px 0 0", paddingLeft: 18 }}>
               <li>設定・変更した時点より前のメッセージは、設定・変更した時点から指定時間後に消去されます（設定直後に消えることはありません）。</li>
               <li>設定・変更した後に送受信したメッセージは、送信から指定時間後にこの端末で消去されます。</li>
-              <li>対象はこの端末の履歴と通知の抜粋です。グループから退出・解散すると、この端末の履歴も消えます。</li>
+              <li>対象はこの端末の履歴と通知の抜粋です。グループから退出するか解散すると、この端末の履歴も消えます。</li>
             </ul>
           </div>
           {members.map((m) => (
@@ -501,7 +501,7 @@ function GroupConversation({
                     : "退出すると、このグループの履歴はこの端末から消えます。よろしいですか？"}
                 </span>
                 <Button variant="secondary" style={{ height: 32, fontSize: 13 }} onClick={() => setConfirmLeave(false)}>
-                  やめる
+                  キャンセル
                 </Button>
                 <Button variant="danger" style={{ height: 32, fontSize: 13 }} disabled={busy} onClick={() => void leave()}>
                   {isCreator ? "解散する" : "退出する"}

@@ -181,7 +181,7 @@ export function ProfileScreen() {
         )}
         {me?.device_revoked && (
           <p role="alert" className="notice notice-danger">
-            この端末は、同じアカウントの別の端末から解除されました。投稿・送信・公開はできません。
+            この端末は同じアカウントの別の端末からリンクを解除されました。投稿・送信・公開はできません。
           </p>
         )}
 

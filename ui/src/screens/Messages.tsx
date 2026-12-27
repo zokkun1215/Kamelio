@@ -57,7 +57,7 @@ export function MessagesScreen() {
     setBusy(true);
     try {
       await addContact(candidate);
-      showToast("連絡先に追加しました(フォローも始まります)");
+      showToast("連絡先に追加しました（フォローも始まります）");
       setAccountInput("");
       setAdding(false);
       bumpFeed();

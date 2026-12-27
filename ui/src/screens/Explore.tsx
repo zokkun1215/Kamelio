@@ -115,8 +115,8 @@ export function ExploreScreen() {
           />
         </div>
         <p style={{ color: "var(--text-secondary)", fontSize: 13, margin: "8px 4px 0", lineHeight: 1.55 }}>
-          中央の検索サーバーはありません。手元の投稿・連絡先と、接続中のノードの「みんなの投稿」から探します。
-          相手のアカウント ID や招待リンクを貼り付けると、その人を直接開けます。
+          中央の検索サーバーはありません。手元の投稿・連絡先と、接続中のノードの「みんな」から探します。
+          相手のアカウント ID や招待リンクを貼り付けると、その人のページを直接開けます。
         </p>
       </div>
 
@@ -160,7 +160,7 @@ export function ExploreScreen() {
                 </div>
                 <div className="truncate" style={{ color: "var(--text-secondary)", fontSize: 14 }}>
                   @{shortId(u.account)}
-                  {u.following ? " · フォロー中" : ""}
+                  {u.following ? "・フォロー中" : ""}
                 </div>
               </div>
             </button>
@@ -190,7 +190,7 @@ export function ExploreScreen() {
           {asksNode(query) && !target && (
             <section>
               <h2 style={{ fontSize: 15, fontWeight: 700, margin: 0, padding: "12px 16px 4px", color: "var(--text-secondary)", borderBottom: "1px solid var(--border)" }}>
-                みんなの投稿から
+                「みんな」から
               </h2>
               {pub === null ? (
                 <div style={{ padding: 16 }}>
@@ -198,11 +198,11 @@ export function ExploreScreen() {
                 </div>
               ) : pub.error ? (
                 <p role="alert" style={{ color: "var(--text-secondary)", fontSize: 13, padding: "8px 16px" }} title={pub.error}>
-                  「みんなの投稿」を検索できませんでした。
+                  「みんな」を検索できませんでした。
                 </p>
               ) : !pub.supported ? (
                 <p style={{ color: "var(--text-secondary)", fontSize: 13, padding: "8px 16px" }}>
-                  つながっているノードは「みんなの投稿」の検索に対応していません。
+                  接続中のノードは「みんな」の検索に対応していません。
                 </p>
               ) : publicOnly.length === 0 ? (
                 <p style={{ color: "var(--text-secondary)", fontSize: 13, padding: "8px 16px" }}>見つかりませんでした。</p>

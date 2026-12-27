@@ -749,7 +749,7 @@ export class SpaceAudioSession {
             }
           }
         } catch {
-          this.callbacks.onEncryptionError("音声トラックを再生できませんでした");
+          this.callbacks.onEncryptionError("音声を再生できませんでした");
         }
       }
       this.emitParticipants();
@@ -946,10 +946,10 @@ export class SpaceAudioSession {
     const room = this.room;
     if (!room) throw new Error("接続していません");
     if (room.state !== ConnectionState.Connected) {
-      throw new Error(`接続が完了してから${what}してください`);
+      throw new Error("接続が完了してからもう一度お試しください");
     }
     if (!room.isE2EEEnabled) {
-      throw new Error(`E2EE が有効になるまで${what}を送信できません`);
+      throw new Error(`E2EE が有効になるまで${what}はできません`);
     }
     return room;
   }
@@ -970,7 +970,7 @@ export class SpaceAudioSession {
       compress: false,
     });
     if (info.encryptionType !== Encryption_Type.GCM) {
-      throw new Error("E2EE が有効なチャットのみ送信できます");
+      throw new Error("E2EE が有効なときのみチャットを送信できます");
     }
     if (!this.isActive(room)) return;
     if (!this.markStreamSeen(this.localIdentity, info.id)) return;
@@ -1002,7 +1002,7 @@ export class SpaceAudioSession {
       compress: false,
     });
     if (info.encryptionType !== Encryption_Type.GCM) {
-      throw new Error("E2EE が有効なリアクションのみ送信できます");
+      throw new Error("E2EE が有効なときのみリアクションを送信できます");
     }
     if (!this.isActive(room)) return;
     if (!this.markStreamSeen(this.localIdentity, info.id)) return;
@@ -1037,7 +1037,7 @@ export class SpaceAudioSession {
       compress: false,
     });
     if (info.encryptionType !== Encryption_Type.GCM) {
-      throw new Error("E2EE が有効な制御メッセージのみ送信できます");
+      throw new Error("E2EE が有効なときのみミュート操作ができます");
     }
   }
 
@@ -1362,7 +1362,7 @@ export class SpaceAudioSession {
    */
   async setCameraFacing(facing: SpaceCameraFacing): Promise<SpaceCameraFacing> {
     if (facing !== "user" && facing !== "environment") {
-      throw new Error("カメラの向きが不正です");
+      throw new Error("カメラの向きが正しくありません");
     }
     const room = this.room;
     if (!room) throw new Error("接続していません");

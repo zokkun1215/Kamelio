@@ -228,7 +228,7 @@ function describe(err: unknown): string {
 async function openStorage() {
   const storage = navigator.storage as StorageManager | undefined;
   if (!storage?.getDirectory) {
-    throw new Error("このブラウザは保存領域(OPFS)に対応していません。最新の Chrome・Edge・Firefox・Safari で開いてください");
+    throw new Error("このブラウザは保存領域（OPFS）に対応していません。最新の Chrome・Edge・Firefox・Safari で開いてください");
   }
   const root = await storage.getDirectory();
   const dir = await root.getDirectoryHandle("kamelio", { create: true });
@@ -237,7 +237,7 @@ async function openStorage() {
     const fh = await dir.getFileHandle(name, { create: true });
     const create = (fh as unknown as { createSyncAccessHandle?: () => Promise<SyncHandle> }).createSyncAccessHandle;
     if (!create) {
-      throw new Error("このブラウザは保存領域への同期書き込みに対応していません");
+      throw new Error("このブラウザは保存領域への同期書き込みに対応していません。最新の Chrome・Edge・Firefox・Safari で開いてください");
     }
     out.push(await create.call(fh));
   }

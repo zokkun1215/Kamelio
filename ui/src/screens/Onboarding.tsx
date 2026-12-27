@@ -156,7 +156,7 @@ export function OnboardingScreen() {
   const restoreFromBackup = async () => {
     if (!backupFile || !backupPassword || backupBusy) return;
     if (backupFile.size < 12 || backupFile.size > 24 * 1024 * 1024) {
-      setBackupError("バックアップファイルの大きさが正しくありません（最大 24 MB）");
+      setBackupError("バックアップファイルのサイズが正しくありません（最大 24 MB）");
       return;
     }
     setBackupBusy(true);
@@ -561,7 +561,7 @@ export function OnboardingScreen() {
             <BackButton onClick={() => go("welcome")} />
             <h2 style={heading}>リカバリーフレーズを控える</h2>
             <p style={lead}>
-              この {WORD_COUNT} 語が、アカウントを復元する唯一の手段です。
+              この {WORD_COUNT} 語がアカウントを復元する唯一の手段です。
               <strong style={{ color: "var(--text-primary)" }}>紙に書き写し、安全な場所に保管してください。</strong>
               スクリーンショットやクラウドへの保存は避けてください。
             </p>
@@ -862,7 +862,7 @@ export function OnboardingScreen() {
           >
             <BackButton onClick={() => go("welcome")} />
             <h2 style={heading}>アカウントの復元</h2>
-            <p style={lead}>控えておいた {WORD_COUNT} 語のリカバリーフレーズを、スペースで区切って入力してください。</p>
+            <p style={lead}>控えておいた {WORD_COUNT} 語のリカバリーフレーズをスペースで区切って入力してください。</p>
             <textarea
               rows={4}
               aria-label="リカバリーフレーズ"

@@ -123,14 +123,14 @@ function RealConversation({ account }: { account: string }) {
       showToast(
         ttl === 0
           ? "消えるメッセージをオフにしました"
-          : `消えるメッセージを${disappearLabel(ttl) || `${ttl}秒`}に設定しました（相手と同期され、設定した時点から数えます）`,
+          : `消えるメッセージを ${disappearLabel(ttl) || `${ttl} 秒`} に設定しました（相手と同期され、設定した時点から数えます）`,
       );
     } catch (e) {
       setDisappearSecs(prev);
       showToast(friendlyError(e));
     }
   };
-  const disappearLabel = (s: number) => (s === 86400 ? "24時間" : s === 604800 ? "7日" : s === 2592000 ? "30日" : "");
+  const disappearLabel = (s: number) => (s === 86400 ? "24 時間" : s === 604800 ? "7 日" : s === 2592000 ? "30 日" : "");
 
   // 初回と新着通知(dmVersion: AppLayout の単一ポーラーが更新)で会話を読み直す。
   React.useEffect(() => {
@@ -425,7 +425,7 @@ function RealConversation({ account }: { account: string }) {
         <button
           type="button"
           aria-label="画像を添付"
-          title="画像を添付(暗号化して送ります)"
+          title="画像を添付（暗号化して送ります）"
           disabled={images.length >= MAX_IMAGES || sending}
           onClick={() => fileRef.current?.click()}
           style={{ background: "none", border: "none", color: "var(--blue)", cursor: "pointer", padding: 6, display: "flex" }}
@@ -502,7 +502,7 @@ export function VerifyDialog({
               検証済みの記録を取り消す
             </Button>
           ) : (
-            <Button onClick={() => onMark(true)}>すべて一致した(検証済みとして記録)</Button>
+            <Button onClick={() => onMark(true)}>すべて一致した（検証済みとして記録）</Button>
           )}
           <Button variant="secondary" onClick={onClose}>
             閉じる
