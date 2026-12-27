@@ -3,8 +3,9 @@ import { Button } from "../components/Button";
 import { DesktopDownloadLink } from "../components/DesktopDownload";
 import { PwaInstallHint } from "../components/PwaInstallHint";
 import { Icon } from "../components/Icon";
+import { Toggle } from "../components/Toggle";
 import { useUiStore } from "../store";
-import { getAutoUnlockStatus, getStatus, listAccounts, resetDevice, supportsAutoUnlock, switchAccount, unlock, unlockWithSavedAutoUnlock, type AccountInfo } from "../backend";
+import { disableAutoUnlock, enableAutoUnlock, getAutoUnlockStatus, getStatus, listAccounts, resetDevice, supportsAutoUnlock, switchAccount, unlock, unlockWithSavedAutoUnlock, type AccountInfo } from "../backend";
 import { clearMediaCache } from "../components/Media";
 import { clearPostCache } from "../components/PostCard";
 import { friendlyError, logFailure } from "../format";
@@ -15,6 +16,7 @@ export function UnlockScreen() {
   const setOnboarded = useUiStore((s) => s.setOnboarded);
   const resetSession = useUiStore((s) => s.resetSession);
   const bumpSessionEpoch = useUiStore((s) => s.bumpSessionEpoch);
+  const showToast = useUiStore((s) => s.showToast);
   const [password, setPassword] = React.useState("");
   const [error, setError] = React.useState("");
   const [busy, setBusy] = React.useState(false);
@@ -49,7 +51,63 @@ export function UnlockScreen() {
   }, []);
   const [autoUnlockFiles, setAutoUnlockFiles] = React.useState<string[]>([]);
   const [autoBusy, setAutoBusy] = React.useState(false);
-  const canAutoUnlockSelected = Boolean(selected) && autoUnlockFiles.includes(selected);
+  // パスワードでロック解除するときに自動ログインを有効にしたいアカウントのファイル名。
+  // 実際の保存はパスワード解除に成功してから行う(ロック中は Vault 鍵を取り出せないため)。
+  const [autoUnlockPending, setAutoUnlockPending] = React.useState("");
+  const [autoUnlockBusy, setAutoUnlockBusy] = React.useState(false);
+  // 選択中のアカウントを変えたら、前のアカウントへの保留中の選択は持ち越さない。
+  React.useEffect(() => {
+    setAutoUnlockPending("");
+  }, [selected]);
+  const savedAutoUnlock = Boolean(selected) && autoUnlockFiles.includes(selected);
+  const autoUnlockChecked = savedAutoUnlock || (Boolean(selected) && autoUnlockPending === selected);
+  const canAutoUnlockSelected = savedAutoUnlock;
+
+  const changeAutoUnlock = async (next: boolean) => {
+    if (autoUnlockBusy || autoBusy || busy || resetting || !selected) return;
+    setError("");
+    if (next) {
+      // 有効化はパスワードでのロック解除に成功したときに行う。
+      setAutoUnlockPending(selected);
+      return;
+    }
+    if (!savedAutoUnlock) {
+      setAutoUnlockPending("");
+      return;
+    }
+    const targetFile = selected;
+    setAutoUnlockBusy(true);
+    try {
+      await disableAutoUnlock(targetFile);
+      setAutoUnlockFiles((prev) => prev.filter((f) => f !== targetFile));
+      setAutoUnlockPending("");
+    } catch (e) {
+      setError(friendlyError(e, "自動ログインをオフにできませんでした"));
+    } finally {
+      setAutoUnlockBusy(false);
+    }
+  };
+
+  const enableAutoUnlockAfterPassword = async (
+    wantEnable: boolean,
+  ): Promise<{ enabled: boolean; error: string }> => {
+    if (!wantEnable) return { enabled: false, error: "" };
+    try {
+      await enableAutoUnlock();
+      return { enabled: true, error: "" };
+    } catch (e) {
+      logFailure("enableAutoUnlock")(e);
+      return { enabled: false, error: friendlyError(e, "自動ログインを有効にできませんでした") };
+    }
+  };
+
+  const notifyAutoUnlockOutcome = (outcome: { enabled: boolean; error: string }) => {
+    if (outcome.enabled) {
+      showToast("この端末ではパスワードなしでロックを解除します");
+    } else if (outcome.error) {
+      showToast(outcome.error);
+    }
+  };
 
   const tryAutoUnlock = async () => {
     if (autoBusy || !selected) return;
@@ -114,7 +172,7 @@ export function UnlockScreen() {
   };
 
   const submit = async () => {
-    if (!password || busy) return;
+    if (!password || busy || autoUnlockBusy) return;
     setBusy(true);
     setError("");
     try {
@@ -122,19 +180,27 @@ export function UnlockScreen() {
       // 確かめてから入れ替わる)。Worker/ページを壊さずキャッシュを消して遷移する。
       const target = accounts.find((a) => a.file === selected);
       if (target && !target.active) {
+        const wantEnable =
+          autoUnlockPending === target.file && !autoUnlockFiles.includes(target.file);
         await switchAccount(target.file, password);
         setPassword("");
+        const autoOutcome = await enableAutoUnlockAfterPassword(wantEnable);
         clearMediaCache();
         clearPostCache();
         resetSession();
         bumpSessionEpoch();
         setUnlocked(true);
+        notifyAutoUnlockOutcome(autoOutcome);
         return;
       }
+      const wantEnable =
+        selected !== "" && autoUnlockPending === selected && !autoUnlockFiles.includes(selected);
       const ok = await unlock(password);
       setPassword("");
       if (ok) {
+        const autoOutcome = await enableAutoUnlockAfterPassword(wantEnable);
         setUnlocked(true);
+        notifyAutoUnlockOutcome(autoOutcome);
       } else {
         setError("パスワードが違います");
       }
@@ -186,7 +252,10 @@ export function UnlockScreen() {
                   <button
                     type="button"
                     key={a.file}
-                    onClick={() => setSelected(a.file)}
+                    onClick={() => {
+                      setSelected(a.file);
+                      setError("");
+                    }}
                     aria-pressed={on}
                     style={{
                       display: "flex",
@@ -251,16 +320,55 @@ export function UnlockScreen() {
           value={password}
           onChange={(e) => setPassword(e.target.value)}
           placeholder="パスワード"
-          style={{ marginBottom: 16 }}
+          style={{ marginBottom: supportsAutoUnlock() ? 12 : 16 }}
         />
-        <Button variant="large" type="submit" disabled={password.length === 0 || busy}>
+        {supportsAutoUnlock() && (
+          <div style={{ textAlign: "left", marginBottom: 16 }}>
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 10,
+              }}
+            >
+              <span style={{ fontSize: 14, fontWeight: 600, color: "var(--text-primary)" }}>
+                この端末ではパスワード入力を省略する
+              </span>
+              <Toggle
+                checked={autoUnlockChecked}
+                label="この端末でパスワード入力を省略するか"
+                disabled={!selected || busy || autoBusy || resetting}
+                busy={autoUnlockBusy}
+                onChange={(next) => void changeAutoUnlock(next)}
+              />
+            </div>
+            <p
+              style={{
+                color: "var(--text-secondary)",
+                fontSize: 12,
+                margin: "6px 0 0",
+                lineHeight: 1.5,
+              }}
+            >
+              {autoUnlockChecked && !savedAutoUnlock
+                ? "パスワードでロックを解除すると、この端末で有効になります。"
+                : "パスワード自体は保存しません。共用の端末では有効にしないでください。手動ロック・ログアウト・自動ロックの時間経過で保存した鍵は破棄されます。"}
+            </p>
+          </div>
+        )}
+        <Button
+          variant="large"
+          type="submit"
+          disabled={password.length === 0 || busy || autoUnlockBusy}
+        >
           {busy ? "確認しています…" : "ロックを解除"}
         </Button>
         {canAutoUnlockSelected && (
           <Button
             variant="secondary"
             style={{ marginTop: 10 }}
-            disabled={autoBusy || busy}
+            disabled={autoBusy || busy || autoUnlockBusy}
             onClick={() => void tryAutoUnlock()}
           >
             {autoBusy ? "ロックを解除しています…" : "パスワードなしでロック解除"}
@@ -315,7 +423,13 @@ export function UnlockScreen() {
               <Button variant="secondary" style={{ height: 32 }} onClick={() => setResetOpen(false)}>
                 キャンセル
               </Button>
-              <Button variant="danger" style={{ height: 32 }} disabled={resetting || busy} onClick={reset}>
+              <Button
+                variant="danger"
+                style={{ height: 32 }}
+                disabled={resetting || busy || autoUnlockBusy}
+                onClick={reset}
+              >
+
                 {resetting ? "消去しています…" : "消去して復元に進む"}
               </Button>
             </div>
