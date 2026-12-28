@@ -234,16 +234,20 @@ function validateVersions() {
 }
 
 async function checkRemoteVersion(version) {
+  // 公開中の latest.json を取得・解析できないまま公開すると、ダウングレードや
+  // 更新情報の上書きを起こし得る。HTTP 404(初回公開)だけを「まだない」と扱う。
   try {
     const res = await fetch(`${updateBaseUrl}latest.json`, { signal: AbortSignal.timeout(15000), cache: "no-store" });
-    if (!res.ok) {
+    if (res.status === 404) {
       console.log(`公開中の latest.json: まだありません(HTTP ${res.status})`);
       return;
     }
+    if (!res.ok) {
+      fail(`公開中の latest.json を取得できません(HTTP ${res.status})`);
+    }
     const remote = await res.json();
     if (typeof remote.version !== "string") {
-      console.log("公開中の latest.json: 形式を読めませんでした。続行しますが内容を確認してください");
-      return;
+      fail("公開中の latest.json の version を読めませんでした");
     }
     console.log(`公開中: ${remote.version} → 今回: ${version}`);
     if (compareSemver(version, remote.version) <= 0) {
@@ -251,7 +255,7 @@ async function checkRemoteVersion(version) {
     }
   } catch (e) {
     if (e.message?.startsWith("今回の")) throw e;
-    console.log(`公開中の latest.json を確認できません(${e.message})。初回またはサーバー設定前なら問題ありません`);
+    fail(`公開中の latest.json を確認できません(${e.message})。初回公開でファイルが無い(404)場合以外は中止します`);
   }
 }
 

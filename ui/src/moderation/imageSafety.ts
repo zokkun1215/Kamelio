@@ -261,6 +261,9 @@ const workerPending = new Map<number, { resolve: (v: unknown) => void; reject: (
 const MODEL_IDLE_UNLOAD_MS = 2 * 60_000;
 let modelIdleTimer: ReturnType<typeof setTimeout> | undefined;
 let activeModelOperations = 0;
+/// ロック・画面破棄のたびに進める世代。解放後に待機中の判定が Worker/モデルを
+/// 作り直さないようにする。
+let safetyReleaseEpoch = 0;
 
 function clearModelIdleTimer() {
   if (modelIdleTimer !== undefined) {
@@ -316,6 +319,7 @@ function endModelOperation() {
 
 /** ロック・画面破棄時に ONNX のセッション・Worker を直ちに解放する。 */
 export function releaseImageSafetySession(): void {
+  safetyReleaseEpoch += 1;
   clearModelIdleTimer();
   disposeSafetyWorker();
   releaseDirectModelSession();
@@ -368,12 +372,16 @@ function yieldToMain(): Promise<void> {
 }
 
 async function classifyImageElement(img: HTMLImageElement): Promise<SafetyScores> {
+  const releaseEpoch = safetyReleaseEpoch;
   await yieldToMain();
+  if (releaseEpoch !== safetyReleaseEpoch) return { nsfl: 0, nsfw: 0, sfw: 1 };
   const inputData = imageToModelTensor(img);
+  if (releaseEpoch !== safetyReleaseEpoch) return { nsfl: 0, nsfw: 0, sfw: 1 };
   const w = getSafetyWorker();
   if (w) {
     let result: SafetyScores = { nsfl: 0, nsfw: 0, sfw: 1 };
     const run = inferQueue.then(async () => {
+      if (releaseEpoch !== safetyReleaseEpoch) return;
       const modelUrl = modelAssetUrl();
       result = await callSafetyWorker<SafetyScores>(
         { type: "classify", modelUrl, inputData },
@@ -388,6 +396,7 @@ async function classifyImageElement(img: HTMLImageElement): Promise<SafetyScores
   try {
     let result: SafetyScores = { nsfl: 0, nsfw: 0, sfw: 1 };
     const run = inferQueue.then(async () => {
+      if (releaseEpoch !== safetyReleaseEpoch) return;
       const { ort, session } = await getSession();
       const inputName = session.inputNames[0] ?? "image";
       const tensor = new ort.Tensor("float32", inputData, [1, 3, MODEL_INPUT_SIZE, MODEL_INPUT_SIZE]);

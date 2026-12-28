@@ -535,9 +535,11 @@ self.onmessage = async (e: MessageEvent) => {
                   value: { ok: true, reason: "", retryable: false },
                 });
               } else {
-                if (!failure.retryable) {
-                  // 期限切れ・鍵不一致のレコードは破棄して
-                  // 次回以降の復活や誤表示を防ぐ。
+                // 期限切れは設定 (自動ロック時間) による一時的な拒否で、ラップ自体は
+                // 壊れていない。パスワード解除後に touch で closed_at が更新されれば
+                // 再び使えるよう残す(消すと利用者が毎回トグルを入れ直す必要がある)。
+                // 鍵不一致・不明アカウントのレコードだけ破棄する。
+                if (!failure.retryable && failure.reason !== "auto unlock expired") {
                   await deleteAutoUnlockRecord(rec.vaultFile);
                 }
                 post({

@@ -62,20 +62,41 @@ fn die(msg: &str) -> ! {
     std::process::exit(1)
 }
 
+/// Vault ファイルのプロセス間排他ロック。
+///
+/// Vault の読み出し〜暗号化・保存は read-modify-write なので、複数プロセスが
+/// 同じ Vault を並行して読み書きすると同じラチェット位置から同一のメッセージ鍵・
+/// AEAD ノンスを使い回し、書き戻しで片方の前進が失われる。プロセス内だけでなく
+/// OS のファイルロックでコマンド実行中ずっと排他する。
+struct VaultLock {
+    _file: std::fs::File,
+}
+
+fn lock_vault(path: &str) -> VaultLock {
+    let lock_path = format!("{path}.lock");
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .unwrap_or_else(|_| die("vault: cannot open lock file"));
+    file.lock().unwrap_or_else(|_| die("vault: cannot lock"));
+    VaultLock { _file: file }
+}
+
 fn load_client(path: &str, password: &str) -> (Client, zeroize::Zeroizing<[u8; 32]>) {
     let data = std::fs::read(path).unwrap_or_else(|_| die("vault: cannot read file"));
     let opened = Vault::open(password.as_bytes(), &data)
         .unwrap_or_else(|_| die("vault: wrong password or corrupted"));
     // entropy はスナップショット内に含まれる(再保存のために取り出す)。
     // 値ツリー・取り出した値ともに秘密なのでゼロ化つきで保持する。
-    let v = zeroize::Zeroizing::new(
-        kamelio_cbor::decode_with_limits(
-            &opened,
-            kamelio_client::snapshot::MAX_SNAPSHOT_LEN,
-            kamelio_cbor::DEFAULT_MAX_DEPTH,
-        )
-        .unwrap_or_else(|_| die("vault: bad snapshot")),
-    );
+    let v = kamelio_cbor::decode_secret_with_limits(
+        &opened,
+        kamelio_client::snapshot::MAX_SNAPSHOT_LEN,
+        kamelio_cbor::DEFAULT_MAX_DEPTH,
+    )
+    .unwrap_or_else(|_| die("vault: bad snapshot"));
     let entropy_bytes = v.get_bytes("entropy").unwrap_or_else(|| die("vault: no entropy"));
     if entropy_bytes.len() != 32 {
         die("vault: bad entropy");
@@ -251,6 +272,7 @@ fn main() {
         "init" => {
             require_args(&args, 4, "init <vault> <pass>");
             let (path, pass) = (&args[2], &args[3]);
+            let _vault_lock = lock_vault(path);
             let new = Account::create(now()).unwrap();
             let phrase = new.recovery_phrase.as_str().to_string();
             let entropy = new.recovery_phrase.to_entropy().unwrap();
@@ -263,6 +285,7 @@ fn main() {
         }
         "id" => {
             require_args(&args, 4, "id <vault> <pass>");
+            let _vault_lock = lock_vault(&args[2]);
             let (client, _) = load_client(&args[2], &args[3]);
             println!("account:  {}", hex(&client.account().account_id()));
             println!("root-vk:  {}", hex(&client.account().root().verifying_key().to_bytes()));
@@ -272,6 +295,7 @@ fn main() {
         "card" => {
             require_args(&args, 6, "card <vault> <pass> <node-addr> <out>");
             let (path, pass, addr, out) = (&args[2], &args[3], &args[4], &args[5]);
+            let _vault_lock = lock_vault(path);
             let (client, _) = load_client(path, pass);
             let master = client.account().device().mailbox_master();
             let mbox = mailbox_id_for(master, addr.as_bytes()).to_vec();
@@ -294,6 +318,7 @@ fn main() {
         }
         "register" => {
             require_args(&args, 5, "register <vault> <pass> <node-addr>");
+            let _vault_lock = lock_vault(&args[2]);
             let (client, _) = load_client(&args[2], &args[3]);
             let master = client.account().device().mailbox_master();
             let node = args[4].as_bytes();
@@ -316,6 +341,7 @@ fn main() {
         "send" => {
             require_args(&args, 6, "send <vault> <pass> <card-file> <text>");
             let (path, pass, card_path, text) = (&args[2], &args[3], &args[4], &args[5]);
+            let _vault_lock = lock_vault(path);
             let (mut client, entropy) = load_client(path, pass);
             let card_bytes = std::fs::read(card_path).unwrap_or_else(|_| die("card: cannot read"));
             let card = kamelio_cbor::decode(&card_bytes).unwrap_or_else(|_| die("card: invalid"));
@@ -357,6 +383,7 @@ fn main() {
         "fetch" => {
             require_args(&args, 5, "fetch <vault> <pass> <node-addr>");
             let (path, pass, addr) = (&args[2], &args[3], &args[4]);
+            let _vault_lock = lock_vault(path);
             let (mut client, entropy) = load_client(path, pass);
             let node = addr.as_bytes();
             let mbox = mailbox_id_for(client.account().device().mailbox_master(), node).to_vec();
@@ -437,6 +464,7 @@ fn main() {
         "profile" => {
             require_args(&args, 7, "profile <vault> <pass> <node> <name> <bio>");
             let (path, pass, addr, name, bio) = (&args[2], &args[3], &args[4], &args[5], &args[6]);
+            let _vault_lock = lock_vault(path);
             let (mut client, entropy) = load_client(path, pass);
             let mut conn = connect_node(addr);
             let aid = client.account().account_id();
@@ -491,6 +519,7 @@ fn main() {
         "post" => {
             require_args(&args, 6, "post <vault> <pass> <node> <text>");
             let (path, pass, addr, text) = (&args[2], &args[3], &args[4], &args[5]);
+            let _vault_lock = lock_vault(path);
             let (mut client, entropy) = load_client(path, pass);
             let mut conn = connect_node(addr);
             let aid = client.account().account_id();
@@ -607,6 +636,29 @@ mod tests {
             let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn vault_lock_is_exclusive_across_handles() {
+        let dir = std::env::temp_dir().join(format!(
+            "kamelio-cli-lock-test-{}",
+            hex(&kamelio_crypto::rng::random_bytes::<8>())
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("vault.bin");
+        let p = path.to_str().unwrap();
+        let lock_path = format!("{p}.lock");
+        let first = lock_vault(p);
+        let probe = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        assert!(probe.try_lock().is_err(), "second handle must not acquire lock");
+        drop(first);
+        assert!(probe.try_lock().is_ok(), "lock must be released on drop");
+        drop(probe);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

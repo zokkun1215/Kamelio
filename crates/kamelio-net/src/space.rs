@@ -372,8 +372,21 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 fn hash_host_key(host_key: &str) -> Option<[u8; 32]> {
+    // 長さを先に確かめ、巨大な文字列の小文字化コピーをロック下で作らない。
+    if host_key.len() != 64 {
+        return None;
+    }
     let bytes = hex_decode(&host_key.to_ascii_lowercase(), 32)?;
     Some(kamelio_crypto::hash::sha256(&bytes))
+}
+
+/// アカウント ID フィールドを正規化する。長さが 64 でなければ空文字を返し、
+/// 巨大な入力の小文字化コピーを認証ロック下で作らない。
+fn norm_account_value(value: Option<&Value>) -> String {
+    match value.and_then(Value::as_str) {
+        Some(s) if s.len() == 64 => s.to_ascii_lowercase(),
+        _ => String::new(),
+    }
 }
 
 fn clean_text(value: &str, max_chars: usize) -> String {
@@ -731,8 +744,12 @@ fn issue_livekit_token(
     avatar: &str,
     cohost: bool,
     now: u64,
+    room_expires_at: u64,
 ) -> Result<String, String> {
-    let exp = now.saturating_add(config.token_ttl_secs.max(60));
+    // ルーム終了・期限切れ後まで有効なトークンを残さない(ルームの寿命で頭打ち)。
+    let exp = now
+        .saturating_add(config.token_ttl_secs.max(60))
+        .min(room_expires_at);
     let can_publish = role == "host" || role == "speaker";
     // アバター参照は他の参加者がプロフィール取得を待たずに表示できるよう
     // LiveKit の participant metadata に載せる(公開プロフィールの参照)。
@@ -977,11 +994,7 @@ fn create_room(service: &SpaceService, body: &[u8], now: u64) -> SpaceReply {
             "スペースのタイトルを入力してください",
         );
     }
-    let host_account = req
-        .get("hostAccount")
-        .and_then(Value::as_str)
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
+    let host_account = norm_account_value(req.get("hostAccount"));
     if !valid_account(&host_account) {
         return SpaceReply::error(
             400,
@@ -1050,6 +1063,14 @@ fn create_room(service: &SpaceService, body: &[u8], now: u64) -> SpaceReply {
             "このアカウントで同時に作成できるスペースの上限に達しています",
         );
     }
+    if !service.allow_room_create(now) {
+        return SpaceReply::error(
+            429,
+            "Too Many Requests",
+            "room_rate_limited",
+            "スペースの作成が集中しています。しばらくしてから再試行してください",
+        );
+    }
     if rooms.len() >= MAX_ROOMS {
         // 終了済みルームは状態確認のため残すが、満杯時は最も古い終了済みルームを
         // 空けて新しいルームを作れるようにする(終了済みルームで枠を塞がない)。
@@ -1071,14 +1092,6 @@ fn create_room(service: &SpaceService, body: &[u8], now: u64) -> SpaceReply {
                 );
             }
         }
-    }
-    if !service.allow_room_create(now) {
-        return SpaceReply::error(
-            429,
-            "Too Many Requests",
-            "room_rate_limited",
-            "スペースの作成が集中しています。しばらくしてから再試行してください",
-        );
     }
     rooms.insert(id.clone(), room);
     SpaceReply::json(
@@ -1219,11 +1232,7 @@ fn create_join_request(service: &SpaceService, id: &str, body: &[u8], now: u64) 
         Ok(v) => v.unwrap_or_default(),
         Err(e) => return SpaceReply::error(400, "Bad Request", "bad_avatar", e),
     };
-    let account = req
-        .get("account")
-        .and_then(Value::as_str)
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
+    let account = norm_account_value(req.get("account"));
     if !valid_account(&account) {
         return SpaceReply::error(
             400,
@@ -1654,11 +1663,7 @@ fn create_invite(service: &SpaceService, id: &str, body: &[u8], now: u64) -> Spa
     if !room.active {
         return SpaceReply::error(410, "Gone", "room_ended", "このスペースは終了しています");
     }
-    let account = req
-        .get("account")
-        .and_then(Value::as_str)
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
+    let account = norm_account_value(req.get("account"));
     if !valid_account(&account) {
         return SpaceReply::error(
             400,
@@ -1877,11 +1882,7 @@ fn cancel_invite(service: &SpaceService, id: &str, body: &[u8], now: u64) -> Spa
     if !room.active {
         return SpaceReply::error(410, "Gone", "room_ended", "このスペースは終了しています");
     }
-    let account = req
-        .get("account")
-        .and_then(Value::as_str)
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
+    let account = norm_account_value(req.get("account"));
     let invite_token = req
         .get("inviteToken")
         .and_then(Value::as_str)
@@ -1921,6 +1922,7 @@ fn issue_member_token(
         &member.avatar,
         member.cohost,
         now,
+        room.expires_at,
     )?;
     let envelopes = if member.role == "host" || member.via_link {
         Vec::new()
@@ -1984,11 +1986,7 @@ fn join_with_invite(service: &SpaceService, id: &str, body: &[u8], now: u64) -> 
         return SpaceReply::error(410, "Gone", "room_ended", "このスペースは終了しています");
     }
     let invite_token = req.get("invite").and_then(Value::as_str).unwrap_or("");
-    let account = req
-        .get("account")
-        .and_then(Value::as_str)
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
+    let account = norm_account_value(req.get("account"));
     let Some(invite) = room.invite_by_token(invite_token).cloned() else {
         return SpaceReply::error(403, "Forbidden", "invite_invalid", "招待リンクが無効です");
     };
@@ -2024,6 +2022,8 @@ fn join_with_invite(service: &SpaceService, id: &str, body: &[u8], now: u64) -> 
         if let Some(avatar) = avatar {
             m.avatar = avatar;
         }
+        // 再発行された招待の表示名に合わせる。
+        m.name = invite.name.clone();
         // 再接続は同じ memberId/identity のままメンバートークンだけローテーションする
         // (旧タブの後片付け `/leave` が新しい接続の席を消さないため)。
         room.members.remove(&m.token);
@@ -2248,11 +2248,7 @@ fn join_with_link(service: &SpaceService, id: &str, body: &[u8], now: u64) -> Sp
             "参加URLが無効です。ホストに新しいURLを確認してください",
         );
     }
-    let account = req
-        .get("account")
-        .and_then(Value::as_str)
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
+    let account = norm_account_value(req.get("account"));
     if !valid_account(&account) {
         return SpaceReply::error(400, "Bad Request", "bad_account", "アカウント ID が不正です");
     }
@@ -3217,7 +3213,11 @@ fn rotate_key(service: &SpaceService, id: &str, body: &[u8], now: u64) -> SpaceR
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
     {
-        let acc = acc.to_ascii_lowercase();
+        let acc = if acc.len() == 64 {
+            acc.to_ascii_lowercase()
+        } else {
+            String::new()
+        };
         if acc == room.host_account {
             return SpaceReply::error(
                 400,
@@ -3542,6 +3542,7 @@ mod tests {
             "",
             false,
             1000,
+            4600,
         )
         .unwrap();
         let parts: Vec<&str> = token.split('.').collect();
@@ -3566,7 +3567,7 @@ mod tests {
         assert_eq!(kamelio_core::space::b64u_decode(parts[2]).unwrap(), sig);
 
         let host =
-            issue_livekit_token(&s.config, "room1", "h_1", "H", "host", "[1u8; 32]", "", false, 1000)
+            issue_livekit_token(&s.config, "room1", "h_1", "H", "host", "[1u8; 32]", "", false, 1000, 4600)
                 .unwrap();
         let hp: Value = serde_json::from_slice(
             &kamelio_core::space::b64u_decode(host.split('.').nth(1).unwrap()).unwrap(),

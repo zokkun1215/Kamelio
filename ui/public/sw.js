@@ -248,7 +248,9 @@ self.addEventListener("fetch", (event) => {
         .then((res) => {
           if (res.ok) {
             const copy = res.clone();
-            void caches.open(CACHE_NAME).then((c) => c.put(req, copy));
+            event.waitUntil(
+              caches.open(CACHE_NAME).then((c) => c.put(req, copy)).catch(() => undefined),
+            );
           }
           return res;
         })
@@ -277,7 +279,7 @@ self.addEventListener("fetch", (event) => {
             fetch(req).then((res) => {
               if (res.ok) {
                 const copy = res.clone();
-                void cache.put(req, copy);
+                event.waitUntil(cache.put(req, copy).catch(() => undefined));
               }
               return res;
             }),
@@ -295,7 +297,7 @@ self.addEventListener("fetch", (event) => {
             fetch(req).then((res) => {
               if (res.ok) {
                 const copy = res.clone();
-                void cache.put(req, copy);
+                event.waitUntil(cache.put(req, copy).catch(() => undefined));
               }
               return res;
             }),

@@ -244,6 +244,10 @@ struct Decoder<'a> {
     input: &'a [u8],
     pos: usize,
     max_depth: usize,
+    /// 値ノード(スカラー・配列要素・マップのキー/値)の残り予算。
+    /// 入力 1 バイトあたり 1/8 ノードを基準に置き、平坦な大量要素配列で
+    /// メモリを何十倍にも増幅させられないようにする。
+    remaining_nodes: usize,
 }
 
 /// 再帰デコードの途中でエラーになったとき、完了済みの子要素をゼロ化するガード。
@@ -300,7 +304,16 @@ impl<'a> Decoder<'a> {
             input,
             pos: 0,
             max_depth,
+            remaining_nodes: (input.len() / 8).max(1024),
         })
+    }
+
+    fn take_node(&mut self) -> Result<(), CborError> {
+        if self.remaining_nodes == 0 {
+            return Err(CborError::SizeLimit);
+        }
+        self.remaining_nodes -= 1;
+        Ok(())
     }
 
     fn byte(&mut self) -> Result<u8, CborError> {
@@ -366,6 +379,7 @@ impl<'a> Decoder<'a> {
         if depth > self.max_depth {
             return Err(CborError::DepthLimit);
         }
+        self.take_node()?;
         // simple 値は head とは別処理なので先読みする。
         let ib = *self.input.get(self.pos).ok_or(CborError::UnexpectedEof)?;
         let major = ib >> 5;
@@ -420,6 +434,7 @@ impl<'a> Decoder<'a> {
                 let mut prev_key: Option<Vec<u8>> = None;
                 for _ in 0..len {
                     // キーはテキストのみ。raw bytes を保存して canonical order を検査する。
+                    self.take_node()?;
                     let key_start = self.pos;
                     let kib = *self.input.get(self.pos).ok_or(CborError::UnexpectedEof)?;
                     if kib >> 5 != 3 {
@@ -629,6 +644,20 @@ mod tests {
     fn size_limit_enforced() {
         let big = vec![0u8; 5 * 1024 * 1024];
         assert_eq!(decode(&big), Err(CborError::SizeLimit));
+    }
+
+    #[test]
+    fn node_budget_rejects_flat_array_amplification() {
+        // 1 バイト/要素の平坦配列で Value ツリーのメモリを増幅させられない。
+        let bytes = encode(&Value::Array(vec![Value::Uint(0); 100_000])).unwrap();
+        assert!(bytes.len() > 100_000);
+        assert!(matches!(
+            decode(&bytes),
+            Err(CborError::SizeLimit)
+        ));
+        // 通常の小さな値は予算内で読める。
+        let small = encode(&Value::Array(vec![Value::Uint(0); 16])).unwrap();
+        assert!(decode(&small).is_ok());
     }
 
     #[test]

@@ -1277,8 +1277,12 @@ export async function withNodeCounts(posts: PostInfo[]): Promise<PostInfo[]> {
   const fresh = counts.filter((c) => (keyCountVersion.get(c.key) ?? 0) === (startVersions.get(c.key) ?? 0));
   if (fresh.length === 0) return applyCachedNodeCounts(posts);
   const by = rememberNodeCounts(fresh);
+  const now = Date.now();
   return posts.map((p) => {
-    const c = by.get(p.key) ?? nodeCountsCache.get(p.key)?.c;
+    const cached = nodeCountsCache.get(p.key);
+    const c =
+      by.get(p.key) ??
+      (cached && now - cached.at <= NODE_COUNTS_TTL_MS ? cached.c : undefined);
     if (!c) return p;
     return {
       ...p,

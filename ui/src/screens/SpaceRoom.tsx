@@ -314,6 +314,9 @@ export function SpaceRoomScreen() {
   const leaveRoomRef = React.useRef<() => void>(() => {});
   const localMicActiveRef = React.useRef(false);
   localMicActiveRef.current = localMicActive;
+  const micPreparingRef = React.useRef(false);
+  micPreparingRef.current = micPreparing;
+  const micMuteRequestedRef = React.useRef(false);
   const audioPausedRef = React.useRef(false);
   const epochRef = React.useRef(0);
   const keyRef = React.useRef("");
@@ -799,7 +802,7 @@ export function SpaceRoomScreen() {
       } catch (e) {
         if (alive) {
           await session.disconnect().catch(() => undefined);
-          sessionRef.current = null;
+          if (sessionRef.current === session) sessionRef.current = null;
           throw new Error(`音声スペースに接続できませんでした: ${friendlyError(e, "接続に失敗しました")}`);
         }
         return;
@@ -916,6 +919,17 @@ export function SpaceRoomScreen() {
         // なった競合分もここで除外する)。既存メンバーの再接続は元の招待/共有 URL へ。
         setJoinRequests((cur) => cur.filter((x) => x.account !== req.account));
         if (!auto) showToast("この相手はすでにメンバーです（再接続は元の招待または参加 URL から）");
+        return "skipped";
+      }
+      if (currentRoster.invites.some((i) => i.account === req.account)) {
+        // 未参加の既存招待(スピーカー招待など)を公開参加リクエストの承認で
+        // リスナー招待に上書きしない(元の招待リンクと役割を保持する)。
+        setJoinRequests((cur) => cur.filter((x) => x.account !== req.account));
+        if (!auto) {
+          showToast(
+            "この相手には既存の招待があります。既存の招待リンクを使うか、招待を取り消してから承認してください",
+          );
+        }
         return "skipped";
       }
       if (approveJoinRequestInflightRef.current.has(req.requestId)) return "skipped";
@@ -1136,6 +1150,8 @@ export function SpaceRoomScreen() {
       roleSwitchingRef.current = false;
       setSpeakRequested(false);
       clearChatHistory();
+      // 終了検知で画面を閉じる場合も、ホスト記録(hostKey を含む)を残さない。
+      forgetHostedSpace(roomId);
       const s = sessionRef.current;
       sessionRef.current = null;
       if (s) void s.disconnect();
@@ -1361,6 +1377,7 @@ export function SpaceRoomScreen() {
               } catch (e) {
                 reportQuiet("space role switch", e, "warn");
                 if (alive) {
+                  setLocalMicActive(false);
                   setEncryptionError(
                     `役割の切り替えに失敗しました。少し待って自動で再試行します: ${friendlyError(e)}`,
                   );
@@ -1522,7 +1539,10 @@ export function SpaceRoomScreen() {
         // 既存メンバー(話者・共同ホスト等)のリクエストはサーバーが受付時に拒否する。
         // 受付後にメンバーになった競合分は即座に拒否して依頼者を待たせない。
         // (既存メンバーの招待トークンをアカウント ID だけで自動承認で漏らさない)。
-        const existingAccounts = new Set(rosterRef.current.members.map((m) => m.account));
+        const existingAccounts = new Set([
+          ...rosterRef.current.members.map((m) => m.account),
+          ...rosterRef.current.invites.map((i) => i.account),
+        ]);
         for (const req of r.requests.filter((q) => existingAccounts.has(q.account))) {
           void resolveSpaceJoinRequest(roomId, {
             hostKey,
@@ -1663,17 +1683,42 @@ export function SpaceRoomScreen() {
     return subscribeAndroidSpaceActions({
       onMute: () => {
         const s = sessionRef.current;
-        if (!s || !localMicActiveRef.current) return;
+        if (!s) return;
+        if (!localMicActiveRef.current) {
+          if (micPreparingRef.current) {
+            // マイク取得の準備中に押された場合、待機中の有効化を中止する。
+            micMuteRequestedRef.current = true;
+            void s
+              .setMicrophoneEnabled(false)
+              .catch((e) => reportQuiet("android notify mute", e, "debug"));
+            syncAndroidSpaceService({
+              active: true,
+              title: room?.title,
+              hostName: room?.hostName,
+              micActive: false,
+            });
+            showToast("マイクをミュートしました");
+          }
+          return;
+        }
         void s
           .setMicrophoneEnabled(false)
-          .then(() => showToast("マイクをミュートしました"))
+          .then(() => {
+            syncAndroidSpaceService({
+              active: true,
+              title: room?.title,
+              hostName: room?.hostName,
+              micActive: false,
+            });
+            showToast("マイクをミュートしました");
+          })
           .catch((e) => reportQuiet("android notify mute", e, "debug"));
       },
       onLeave: () => {
         leaveRoomRef.current();
       },
     });
-  }, [phase, showToast]);
+  }, [phase, showToast, room?.title, room?.hostName]);
 
   // Android Chrome 等の自動再生制限で入室直後に止まっていた無音ループ・音声出力を、
   // 画面上の最初の操作で確実に解除し、別アプリ切替後のバックグラウンド再生を安定させる。
@@ -1801,7 +1846,8 @@ export function SpaceRoomScreen() {
   const localIdentity = local?.identity ?? "";
   const draftLen = countGraphemes(chatDraft.trim());
   const chatOverLimit = draftLen > SPACE_CHAT_MAX_GRAPHEMES;
-  const canChat = phase === "in-room" && connection === "connected" && e2eeEnabled;
+  const canChat =
+    phase === "in-room" && connection === "connected" && e2eeEnabled && !encryptionError;
   const speakRequests = roster?.speakRequests ?? [];
   const requestedIdentities = new Set(speakRequests.map((r) => r.identity));
   const canReaction = canChat && !roleSwitching;
@@ -2102,6 +2148,7 @@ export function SpaceRoomScreen() {
     setMicBusy(true);
     try {
       if (turningOn) {
+        micMuteRequestedRef.current = false;
         // Android アプリ版では、アプリがフォアグラウンドにある間にマイク権限と
         // MICROPHONE Foreground Service の昇格を済ませてからマイクを取得する。
         const prepared = await prepareAndroidSpaceMicrophone({
@@ -2113,6 +2160,18 @@ export function SpaceRoomScreen() {
           showToast(
             "マイクの使用が許可されませんでした。端末のアプリ設定からマイク権限を許可してください",
           );
+          return;
+        }
+        if (micMuteRequestedRef.current) {
+          // 権限確認・FGS 昇格の待ちの間に通知のミュートが押された。
+          setLocalMicActive(false);
+          syncAndroidSpaceService({
+            active: true,
+            title: room?.title,
+            hostName: room?.hostName,
+            micActive: false,
+          });
+          showToast("マイクをミュートしました");
           return;
         }
         setMicPreparing(true);
@@ -2405,7 +2464,7 @@ export function SpaceRoomScreen() {
       if (roomGenRef.current !== gen) return;
       showToast(
         enabled
-          ? `${name} さんに共同共同ホスト権限を付与しました`
+          ? `${name} さんに共同ホスト権限を付与しました`
           : `${name} さんの共同ホスト権限を取り消しました`,
       );
     } catch (e) {
@@ -3598,14 +3657,14 @@ export function SpaceRoomScreen() {
             <>
               <Button
                 variant={localMicOn ? "secondary" : "primary"}
-                disabled={micBusy || cameraBusy || noiseBusy || roleSwitching || connection !== "connected" || !e2eeEnabled || !!encryptionError}
+                disabled={micBusy || cameraBusy || noiseBusy || roleSwitching || connection !== "connected" || !e2eeEnabled || (!localMicOn && !!encryptionError)}
                 onClick={() => void toggleMic()}
               >
                 {micBusy ? "マイク準備中…" : localMicOn ? "マイクをミュート" : "ミュート解除して発言"}
               </Button>
               <Button
                 variant={localCameraOn ? "secondary" : "primary"}
-                disabled={cameraBusy || micBusy || noiseBusy || roleSwitching || connection !== "connected" || !e2eeEnabled || !!encryptionError}
+                disabled={cameraBusy || micBusy || noiseBusy || roleSwitching || connection !== "connected" || !e2eeEnabled || (!localCameraOn && !!encryptionError)}
                 onClick={() => void toggleCamera()}
               >
                 {cameraBusy ? "カメラ準備中…" : localCameraOn ? "カメラをオフ" : "カメラをオン"}

@@ -37,8 +37,7 @@ ProtectControlGroups=yes
 RestrictSUIDSGID=yes
 LockPersonality=yes
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
-ReadWritePaths=/var/lib/kamelio
-ReadOnlyPaths=/etc/kamelio
+ReadWritePaths=/var/lib/kamelio /etc/kamelio
 LimitNOFILE=65536
 # 保管上限(エンベロープ 1 GiB + オブジェクト 256 MiB)に余裕を持たせた上限。
 MemoryMax=3G

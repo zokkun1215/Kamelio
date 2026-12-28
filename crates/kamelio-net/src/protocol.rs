@@ -539,7 +539,11 @@ impl Request {
     }
 
     pub fn decode(bytes: &[u8]) -> CoreResult<Self> {
-        let v = zeroize::Zeroizing::new(kamelio_cbor::decode(bytes)?);
+        let v = kamelio_cbor::decode_secret_with_limits(
+            bytes,
+            kamelio_cbor::DEFAULT_MAX_SIZE,
+            kamelio_cbor::DEFAULT_MAX_DEPTH,
+        )?;
         let op = v.get_text("op").ok_or_else(err)?;
         let mbox = v.get_bytes("mbox").map(|b| b.to_vec());
         match op {
@@ -592,10 +596,14 @@ impl Request {
                 proof: b32(&v, "proof")?,
             }),
             "ack" | "delete" => {
-                let ids = v
+                let ids_arr = v
                     .get("ids")
                     .and_then(|x| x.as_array())
-                    .ok_or_else(err)?
+                    .ok_or_else(err)?;
+                if ids_arr.len() > kamelio_delivery::node::MAX_IDS_PER_REQUEST {
+                    return Err(err());
+                }
+                let ids = ids_arr
                     .iter()
                     .map(|i| {
                         let b = i.as_bytes().ok_or_else(err)?;
@@ -633,10 +641,14 @@ impl Request {
                 start: v.get_bytes("start").map(|s| s.to_vec()),
             }),
             "announce_nodes" => {
-                let addrs = v
+                let addrs_arr = v
                     .get("addrs")
                     .and_then(|x| x.as_array())
-                    .ok_or_else(err)?
+                    .ok_or_else(err)?;
+                if addrs_arr.len() > kamelio_delivery::node::MAX_ANNOUNCE_BATCH {
+                    return Err(err());
+                }
+                let addrs = addrs_arr
                     .iter()
                     .map(|a| a.as_text().map(str::to_owned).ok_or_else(err))
                     .collect::<CoreResult<Vec<_>>>()?;
@@ -661,20 +673,28 @@ impl Request {
                 Ok(Request::SearchRecent { query, before })
             }
             "reaction_counts" => {
-                let keys = v
+                let keys_arr = v
                     .get("keys")
                     .and_then(|x| x.as_array())
-                    .ok_or_else(err)?
+                    .ok_or_else(err)?;
+                if keys_arr.len() > kamelio_delivery::reactions::MAX_QUERY_KEYS * 4 {
+                    return Err(err());
+                }
+                let keys = keys_arr
                     .iter()
                     .map(|k| k.as_bytes().map(<[u8]>::to_vec).ok_or_else(err))
                     .collect::<CoreResult<Vec<_>>>()?;
                 Ok(Request::ReactionCounts { keys })
             }
             "get_objects" => {
-                let keys = v
+                let keys_arr = v
                     .get("keys")
                     .and_then(|x| x.as_array())
-                    .ok_or_else(err)?
+                    .ok_or_else(err)?;
+                if keys_arr.len() > MAX_BATCH_KEYS {
+                    return Err(err());
+                }
+                let keys = keys_arr
                     .iter()
                     .map(|k| k.as_bytes().map(<[u8]>::to_vec).ok_or_else(err))
                     .collect::<CoreResult<Vec<_>>>()?;
@@ -684,10 +704,14 @@ impl Request {
                 })
             }
             "list_objects_multi" => {
-                let items = v
+                let items_arr = v
                     .get("items")
                     .and_then(|x| x.as_array())
-                    .ok_or_else(err)?
+                    .ok_or_else(err)?;
+                if items_arr.len() > MAX_MULTI_PREFIXES {
+                    return Err(err());
+                }
+                let items = items_arr
                     .iter()
                     .map(|item| {
                         let prefix = item.get_bytes("prefix").ok_or_else(err)?.to_vec();
@@ -821,7 +845,11 @@ impl Response {
     }
 
     pub fn decode(bytes: &[u8]) -> CoreResult<Self> {
-        let v = zeroize::Zeroizing::new(kamelio_cbor::decode(bytes)?);
+        let v = kamelio_cbor::decode_secret_with_limits(
+            bytes,
+            kamelio_cbor::DEFAULT_MAX_SIZE,
+            kamelio_cbor::DEFAULT_MAX_DEPTH,
+        )?;
         if v.get_uint("ok") != Some(1) {
             return Ok(Response::Error(
                 v.get_text("err").unwrap_or("unknown").to_string(),
@@ -845,6 +873,9 @@ impl Response {
             }
         }
         if let Some(envs) = v.get("envs").and_then(|x| x.as_array()) {
+            if envs.len() > kamelio_delivery::node::MAX_ENVELOPES_PER_MAILBOX {
+                return Err(err());
+            }
             let mut out = Vec::new();
             for e in envs {
                 out.push((
@@ -867,6 +898,9 @@ impl Response {
             });
         }
         if let Some(keys) = v.get("keys").and_then(|x| x.as_array()) {
+            if keys.len() > 4096 {
+                return Err(err());
+            }
             let mut out = Vec::new();
             for item in keys {
                 out.push((
@@ -877,6 +911,9 @@ impl Response {
             return Ok(Response::Keys { keys: out });
         }
         if let Some(addrs) = v.get("addrs").and_then(|x| x.as_array()) {
+            if addrs.len() > 2048 {
+                return Err(err());
+            }
             let mut out = Vec::new();
             for a in addrs {
                 out.push(a.as_text().ok_or_else(err)?.to_owned());
@@ -884,6 +921,9 @@ impl Response {
             return Ok(Response::Nodes { addrs: out });
         }
         if let Some(items) = v.get("items").and_then(|x| x.as_array()) {
+            if items.len() > MAX_BATCH_KEYS {
+                return Err(err());
+            }
             let mut out = Vec::new();
             for item in items {
                 out.push((
@@ -895,9 +935,15 @@ impl Response {
             return Ok(Response::Objects { items: out });
         }
         if let Some(multi) = v.get("multi").and_then(|x| x.as_array()) {
+            if multi.len() > MAX_MULTI_PREFIXES {
+                return Err(err());
+            }
             let mut results = Vec::new();
             for keys in multi {
                 let arr = keys.as_array().ok_or_else(err)?;
+                if arr.len() > MAX_MULTI_PER_PREFIX {
+                    return Err(err());
+                }
                 let mut out = Vec::new();
                 for item in arr {
                     out.push((

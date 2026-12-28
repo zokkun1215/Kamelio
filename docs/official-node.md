@@ -47,6 +47,7 @@ sudo install -m755 target/release/kamelio-node /usr/local/bin/
 
 # 2. 専用ユーザーとユニット
 sudo useradd -r -s /usr/sbin/nologin kamelio || true
+sudo install -d -m 0700 -o kamelio -g kamelio /var/lib/kamelio
 sudo tee /etc/systemd/system/kamelio-node.service <<EOF
 [Unit]
 Description=kamelio mailbox node

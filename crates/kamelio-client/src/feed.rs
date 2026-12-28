@@ -102,6 +102,10 @@ struct DeviceStream {
     last_committed_hash: Option<[u8; 32]>,
     seen: HashSet<[u8; 32]>,
     seen_order: VecDeque<[u8; 32]>,
+    /// 以前に Buffered として保留し、別投稿の接続で内部確定した投稿のハッシュ。
+    /// 呼び出し側が同じ投稿を改めて verify したとき、最初の 1 回だけ Valid を返す。
+    promoted: HashSet<[u8; 32]>,
+    promoted_order: VecDeque<[u8; 32]>,
     /// 連鎖未接続の保留投稿。(seq, previous_hash, post_hash)
     pending: Vec<(u64, [u8; 32], [u8; 32])>,
 }
@@ -123,6 +127,19 @@ impl DeviceStream {
                 }
             }
             self.seen_order.push_back(h);
+        }
+    }
+
+    fn record_promoted(&mut self, h: [u8; 32]) {
+        if self.promoted.insert(h) {
+            while self.promoted.len() > MAX_PENDING_PER_DEVICE {
+                if let Some(old) = self.promoted_order.pop_front() {
+                    self.promoted.remove(&old);
+                } else {
+                    break;
+                }
+            }
+            self.promoted_order.push_back(h);
         }
     }
 }
@@ -191,9 +208,15 @@ impl FeedVerifier {
         let hash = post_hash(&envelope);
         let stream = self.devices.entry(post.device_id).or_default();
 
-        if stream.seen.contains(&hash)
-            || stream.pending.iter().any(|(_, _, h)| *h == hash)
-        {
+        if stream.seen.contains(&hash) {
+            // Buffered で保留した後に連鎖が繋がって確定した投稿は、呼び出し側へ
+            // 改めて提示された時点で Valid として返す(見落とし防止)。2 回目以降は重複。
+            if stream.promoted.remove(&hash) {
+                return PostVerdict::Valid;
+            }
+            return PostVerdict::Duplicate;
+        }
+        if stream.pending.iter().any(|(_, _, h)| *h == hash) {
             return PostVerdict::Duplicate;
         }
         if post.device_sequence < stream.next_seq {
@@ -231,6 +254,10 @@ impl FeedVerifier {
             stream.pending.retain(|(seq, _, _)| *seq >= stream.next_seq);
             if h == hash {
                 connected = true;
+            } else {
+                // 入力とは別に、以前 Buffered だった投稿が接続で確定した。
+                // 呼び出し側がその投稿を改めて verify すれば Valid を返せるよう覚えておく。
+                stream.record_promoted(h);
             }
         }
         // 重複投稿の再評価: 直近の確定分と一致する場合も Valid とみなす。
@@ -369,6 +396,10 @@ mod tests {
         // 古い p0 の再送は重複または巻き戻しとして検出(§19.3)。
         let v = verifier.verify(&p0, &dk.verifying_key(), 2000);
         assert!(matches!(v, PostVerdict::Duplicate | PostVerdict::Invalid(_)));
+        // 保留されていた p2 は、p1 の検証で内部確定した後でも、改めて渡すと
+        // 最初の 1 回は Valid として回収できる(2 回目以降は重複)。
+        assert_eq!(verifier.verify(&p2, &dk.verifying_key(), 2000), PostVerdict::Valid);
+        assert_eq!(verifier.verify(&p2, &dk.verifying_key(), 2000), PostVerdict::Duplicate);
     }
 
     #[test]

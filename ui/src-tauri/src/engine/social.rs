@@ -3200,6 +3200,7 @@ pub(crate) fn fetch_user_core(state: &AppState, account: String) -> Result<UserV
     let mut ext: Option<kamelio_core::objects::ProfileExt> = None;
     let mut fetched: Vec<CachedPost> = Vec::new();
     let mut delete_refs: Vec<String> = Vec::new();
+    let mut delete_refs_seen: HashSet<String> = HashSet::new();
     if !nodes.is_empty() && !blocked {
         let mut conns = NodeConns::new(state, &nodes, route);
         // プロフィールと拡張(ルート鍵で検証)。答えたノード 3 つまでから、それぞれ版の新しい方を
@@ -3339,7 +3340,9 @@ pub(crate) fn fetch_user_core(state: &AppState, account: String) -> Result<UserV
                         // 反応だけの投稿(削除の dl: を含む)は一覧に出さないが、
                         // 著者の削除参照は集計に効かせる。
                         for t in p.refs.iter().filter_map(|r| r.strip_prefix(REF_DELETE)) {
-                            if t.split('.').next() == Some(hex.as_str()) {
+                            if t.split('.').next() == Some(hex.as_str())
+                                && delete_refs_seen.insert(t.to_string())
+                            {
                                 delete_refs.push(t.to_string());
                             }
                         }

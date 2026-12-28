@@ -88,7 +88,12 @@ async function desktopNotifyAllowed(): Promise<boolean> {
       return (await n.requestPermission()) === "granted";
     });
   }
-  return desktopNotifyPermission;
+  const ok = await desktopNotifyPermission;
+  if (!ok) {
+    // 拒否・一時失敗を恒久キャッシュせず、後から許可された場合に再確認する。
+    desktopNotifyPermission = null;
+  }
+  return ok;
 }
 
 const OS_NOTIF_BURST_WINDOW_MS = 15_000;
@@ -199,7 +204,12 @@ export default function App() {
             const saved = await getAutoUnlockStatus("");
             if (loadGenRef.current !== gen) return;
             if (saved.enabled && saved.vaultFile) {
-              unlockedNow = (await unlockWithSavedAutoUnlock(saved.vaultFile)).ok;
+              const res = await unlockWithSavedAutoUnlock(saved.vaultFile);
+              unlockedNow = res.ok;
+              if (!res.ok) {
+                // 自動ロック時間切れ・要因不明でパスワード画面へ進む場合に備え理由を残す。
+                reportQuiet("autoUnlock", new Error(res.reason || "unlock failed"), "debug");
+              }
             }
           } catch (e) {
             // 自動解除に失敗しても通常のパスワード画面へ進む。
@@ -313,7 +323,7 @@ export default function App() {
   // オンボーディング中・ロック中は動かさない(作成中の pending を消さないため)。
   // 音声スペース参加中はバックグラウンド再生を続けるため自動ロックを止め、退出後に計時をやり直す。
   React.useEffect(() => {
-    if (runtime() === "mock" || !onboarded || !unlocked || spaceActive || addingAccount) return;
+    if (phase !== "ready" || runtime() === "mock" || !onboarded || !unlocked || spaceActive || addingAccount) return;
     let alive = true;
     let lastActivity = Date.now();
     let firing = false;
@@ -371,13 +381,13 @@ export default function App() {
       document.removeEventListener("visibilitychange", onVisibility);
       window.clearInterval(tick);
     };
-  }, [onboarded, unlocked, sessionEpoch, spaceActive, addingAccount, setUnlocked, resetSession, setLockMinsState]);
+  }, [phase, onboarded, unlocked, sessionEpoch, spaceActive, addingAccount, setUnlocked, resetSession, setLockMinsState]);
 
   React.useEffect(() => {
     if (runtime() !== "desktop" && runtime() !== "android") return;
     // ロック中は Tor 設定を読めないため、更新確認はロック解除後に始める
     // (Tor 接続中のアカウントで起動直後に直接通信して IP が漏れるのを防ぐ)。
-    if (!unlocked) return;
+    if (phase !== "ready" || !unlocked) return;
     // アカウント切り替え(sessionEpoch 更新)でも更新状態がリセットされるため、
     // effect を張り直して即座に確認する。
     const last = useUpdateStore.getState().lastCheckedAt ?? 0;
@@ -399,7 +409,7 @@ export default function App() {
       document.removeEventListener("visibilitychange", onWake);
       window.removeEventListener("online", onWake);
     };
-  }, [unlocked, sessionEpoch]);
+  }, [phase, unlocked, sessionEpoch]);
 
   // ウィンドウタイトル(ブラウザタブ・OS タスクバー)に未読件数を反映する。
   React.useEffect(() => {
@@ -415,7 +425,7 @@ export default function App() {
 
   // 外部から開かれた `kamelio://` ディープリンクを適切な画面へルーティングする。
   React.useEffect(() => {
-    if (runtime() !== "desktop" || !onboarded || !unlocked) return;
+    if (phase !== "ready" || runtime() !== "desktop" || !onboarded || !unlocked) return;
     const handleDeepLink = (raw: string) => {
       const trimmed = raw.trim();
       if (!trimmed) return;
@@ -459,11 +469,11 @@ export default function App() {
       cancelled = true;
       unlisten?.();
     };
-  }, [onboarded, unlocked, sessionEpoch, navigate]);
+  }, [phase, onboarded, unlocked, sessionEpoch, navigate]);
 
   // エンジンが集めた新着通知を OS 通知にする(App で 1 箇所)。
   React.useEffect(() => {
-    if (runtime() === "mock" || !onboarded || !unlocked) return;
+    if (phase !== "ready" || runtime() === "mock" || !onboarded || !unlocked) return;
     let cancelled = false;
     let unlisten: (() => void) | undefined;
     listenEngineEvent<OsNotification[]>("os_notifications", (items) => {
@@ -478,12 +488,12 @@ export default function App() {
       cancelled = true;
       unlisten?.();
     };
-  }, [onboarded, unlocked, sessionEpoch]);
+  }, [phase, onboarded, unlocked, sessionEpoch]);
 
   // ブラウザの通知許可は利用者の操作の中でしか求められないため、
   // 通知が有効なら最初の入力のタイミングで 1 回だけ求める。
   React.useEffect(() => {
-    if (runtime() !== "web" || !onboarded || !unlocked || !("Notification" in window)) return;
+    if (phase !== "ready" || runtime() !== "web" || !onboarded || !unlocked || !("Notification" in window)) return;
     let enabled = false;
     const ask = () => {
       if (!enabled || Notification.permission !== "default") return;
@@ -505,7 +515,7 @@ export default function App() {
       window.removeEventListener("pointerdown", ask);
       window.removeEventListener("keydown", ask);
     };
-  }, [onboarded, unlocked, sessionEpoch]);
+  }, [phase, onboarded, unlocked, sessionEpoch]);
 
   if (phase === "loading") {
     return (

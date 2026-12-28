@@ -77,7 +77,10 @@ pub fn now_secs() -> u64 {
 
 /// 経過時間を測るための時刻(ミリ秒。`std::time::Instant` は wasm32 で使えない)。
 pub fn monotonic_ms() -> u64 {
-    js_sys::Date::now().max(0.0) as u64
+    web_sys::window()
+        .and_then(|w| w.performance())
+        .map(|p| p.now().max(0.0) as u64)
+        .unwrap_or_else(|| js_sys::Date::now().max(0.0) as u64)
 }
 
 // ---------------------------------------------------------------------------
@@ -165,7 +168,9 @@ fn replay(data: &[u8], files: &mut BTreeMap<String, Vec<u8>>) -> Replay {
     }
     // wasm32 の usize は 32 ビットなので、足し算は桁あふれさせない。
     let record_end = end.saturating_add(4).saturating_add(len).saturating_add(CHECK_LEN);
-    if record_end < data.len() {
+    // 完全な長さに届いているのに検査値が合わない記録も、壊れた記録として断る。
+    // 末尾だからと切り詰めると直前の Vault 状態へ巻き戻り(ラチェット・ノンス再使用)。
+    if record_end <= data.len() {
         Replay::Damaged
     } else {
         Replay::End(end)
@@ -643,7 +648,7 @@ mod tests {
         r[last] ^= 1;
         bad.extend_from_slice(&r);
         let mut files = BTreeMap::new();
-        assert_eq!(replay(&bad, &mut files), Replay::End(HEADER_LEN as usize));
+        assert_eq!(replay(&bad, &mut files), Replay::Damaged);
         assert!(files.is_empty());
         // 壊れた記録の後ろに続きがある = 途中の破損: 切り詰めずに断る(巻き戻り防止)。
         bad.extend_from_slice(&record(OP_PUT, "/z", b"newer"));

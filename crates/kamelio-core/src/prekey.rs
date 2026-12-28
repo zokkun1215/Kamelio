@@ -13,7 +13,7 @@ use crate::error::{CoreError, CoreResult};
 use crate::hybrid::{HybridSignature, HybridSigningKey, HybridVerifyingKey};
 use crate::keys::DeviceId;
 use crate::labels;
-use kamelio_crypto::mlkem::MlKemDecapsulationKey;
+use kamelio_crypto::mlkem::{MlKemDecapsulationKey, EK_LEN};
 use kamelio_crypto::x25519::{X25519PublicKey, X25519StaticSecret};
 use zeroize::Zeroizing;
 
@@ -562,7 +562,11 @@ impl PrekeyBundle {
                 }
                 let id = u32::try_from(item.get_uint("id").ok_or_else(err)?)
                     .map_err(|_| err())?;
-                Ok((id, item.get_bytes("ek").ok_or_else(err)?.to_vec()))
+                let ek = item.get_bytes("ek").ok_or_else(err)?;
+                if ek.len() != EK_LEN {
+                    return Err(err());
+                }
+                Ok((id, ek.to_vec()))
             })
             .collect::<CoreResult<Vec<_>>>()?;
         let spk_id =
@@ -580,7 +584,13 @@ impl PrekeyBundle {
                 v.get_bytes("spk_sig").ok_or_else(err)?,
             )?,
             pqspk_id,
-            pqspk_encapsulation: v.get_bytes("pqspk").ok_or_else(err)?.to_vec(),
+            pqspk_encapsulation: {
+                let ek = v.get_bytes("pqspk").ok_or_else(err)?;
+                if ek.len() != EK_LEN {
+                    return Err(err());
+                }
+                ek.to_vec()
+            },
             pqspk_signature: HybridSignature::from_bytes(
                 v.get_bytes("pqspk_sig").ok_or_else(err)?,
             )?,

@@ -1921,6 +1921,27 @@ pub(crate) fn publish_profile_ext_with(
         return Err("ノードから現在のプロフィールを取得できませんでした".into());
     }
     let now = now();
+    // 失敗時に profile_ext_dirty を戻す(版が進んでいなければ)。
+    fn restore_dirty(state: &AppState, gen: u64, version: u64) {
+        let _ = (|| -> Result<(), String> {
+            let _publishing = state.publish_lock.lock().map_err(|_| "lock poisoned")?;
+            let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
+            if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
+                return Ok(());
+            }
+            let marked = with_app_data(state, |d| {
+                if d.profile_ext_version > version {
+                    return false;
+                }
+                d.profile_ext_dirty = true;
+                true
+            })?;
+            if marked {
+                crate::persist_vault_locked(state)?;
+            }
+            Ok(())
+        })();
+    }
     let (version, header, pinned, pub_following, pub_followers, op_nodes) = {
         let _publishing = state.publish_lock.lock().map_err(|_| "lock poisoned")?;
         let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
@@ -1928,7 +1949,8 @@ pub(crate) fn publish_profile_ext_with(
             return Err("account switched".into());
         }
         let self_hex = hex_encode(&acc);
-        let r = with_app_data(state, |d| {
+        let (r, touched) = with_app_data(state, |d| {
+            let mut touched = false;
             let seen_version = seen.as_ref().map_or(0, |s| s.version);
             if let Some(s) = seen.as_ref().filter(|s| s.version > d.profile_ext_version) {
                 let (h, p) = sanitize_ext(&self_hex, &s.header_ref, &s.pinned);
@@ -1941,13 +1963,20 @@ pub(crate) fn publish_profile_ext_with(
                 d.publish_following = s.following.is_some();
                 d.publish_followers = s.followers.is_some();
                 d.operator_nodes = sanitize_operator_nodes(&s.operator_nodes);
+                touched = true;
             }
             // 外す対象が手元でもノード上の最新の版でも固定されていなければ、変えるものは
             // 無い(出し直さない)。手元は削除の時点で先に外していることがある。
             let mut unchanged = false;
             match &update {
-                Some(ExtChange::Header(h)) => d.profile_header = h.clone(),
-                Some(ExtChange::Pinned(p)) => d.pinned_post = p.clone(),
+                Some(ExtChange::Header(h)) => {
+                    d.profile_header = h.clone();
+                    touched = true;
+                }
+                Some(ExtChange::Pinned(p)) => {
+                    d.pinned_post = p.clone();
+                    touched = true;
+                }
                 Some(ExtChange::Unpin(k)) => {
                     // 照合は同一性で(連番の違う表記で固定・削除されても外れるように)。
                     let kid = social::identity_of_post_key(k);
@@ -1958,6 +1987,7 @@ pub(crate) fn publish_profile_ext_with(
                     });
                     if social::identity_of_post_key(&d.pinned_post) == kid {
                         d.pinned_post.clear();
+                        touched = true;
                     } else if !on_node {
                         unchanged = true;
                     }
@@ -1968,17 +1998,20 @@ pub(crate) fn publish_profile_ext_with(
                 }) => {
                     d.publish_following = *following;
                     d.publish_followers = *followers;
+                    touched = true;
                 }
                 Some(ExtChange::RefreshFollows) if !d.publish_following && !d.publish_followers => {
                     unchanged = true;
                 }
                 Some(ExtChange::OperatorNodes(addrs)) => {
                     d.operator_nodes = addrs.clone();
+                    touched = true;
                 }
                 Some(ExtChange::RefreshFollows) | None => {}
             }
             if !d.profile_header.is_empty() {
                 media::remember_own_attachments(d, std::slice::from_ref(&d.profile_header.clone()));
+                touched = true;
             }
             // まだ何も出していない(し、出すものも無い)なら公開しない。
             if unchanged
@@ -1992,9 +2025,12 @@ pub(crate) fn publish_profile_ext_with(
             {
                 // 再公開の必要が無い(非公開のまま等)ので、保留の印は解く。
                 if matches!(update, None | Some(ExtChange::RefreshFollows)) {
+                    if d.profile_ext_dirty {
+                        touched = true;
+                    }
                     d.profile_ext_dirty = false;
                 }
-                return None;
+                return (None, touched);
             }
             d.profile_ext_version = now.max(d.profile_ext_version.max(seen_version).saturating_add(1));
             // この版を公開する。通信に失敗したら下で印を戻す(次の自動再公開でやり直す)。
@@ -2019,16 +2055,26 @@ pub(crate) fn publish_profile_ext_with(
                         .map(|f| f.account_hex.as_str()),
                 )
             });
-            Some((
-                d.profile_ext_version,
-                d.profile_header.clone(),
-                d.pinned_post.clone(),
-                following_ids,
-                followers_ids,
-                d.operator_nodes.clone(),
-            ))
+            (
+                Some((
+                    d.profile_ext_version,
+                    d.profile_header.clone(),
+                    d.pinned_post.clone(),
+                    following_ids,
+                    followers_ids,
+                    d.operator_nodes.clone(),
+                )),
+                true,
+            )
         })?;
-        let Some(r) = r else { return Ok(()) };
+        let Some(r) = r else {
+            // 早期 return でも、他端末の拡張取り込み・公開設定・dirty の変化を
+            // ディスクに残す(残さないと再起動後に古い設定で再公開して巻き戻る)。
+            if touched {
+                crate::persist_vault_locked(state)?;
+            }
+            return Ok(());
+        };
         crate::persist_vault_locked(state)?;
         r
     };
@@ -2037,7 +2083,7 @@ pub(crate) fn publish_profile_ext_with(
         return Ok(());
     }
     let expires = now + OBJECT_TTL_SECS;
-    let ext_obj = with_same_client(state, gen, |c| {
+    let ext_obj = match with_same_client(state, gen, |c| {
         let ext = kamelio_core::objects::ProfileExt {
             account: acc,
             version,
@@ -2051,8 +2097,14 @@ pub(crate) fn publish_profile_ext_with(
         };
         kamelio_core::objects::SignedObject::sign(ext, c.account().root().signing_key())
             .and_then(|s| s.encode_envelope())
-            .map_err(|_| "publish failed".to_string())
-    })?;
+                .map_err(|_| "publish failed".to_string())
+    }) {
+        Ok(v) => v,
+        Err(e) => {
+            restore_dirty(state, gen, version);
+            return Err(e);
+        }
+    };
     let put = move |state: &AppState, nodes: &[String]| -> usize {
         let mut ok = 0usize;
         for addr in nodes {
@@ -2093,24 +2145,7 @@ pub(crate) fn publish_profile_ext_with(
     if ok == 0 {
         // 公開できなかったので再公開の印を戻す(新しい版が既に別の公開で進んでいれば
         // そちらが現在の内容を出しているので触らない)。
-        let _ = (|| -> Result<(), String> {
-            let _publishing = state.publish_lock.lock().map_err(|_| "lock poisoned")?;
-            let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
-            if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
-                return Ok(());
-            }
-            let marked = with_app_data(state, |d| {
-                if d.profile_ext_version > version {
-                    return false;
-                }
-                d.profile_ext_dirty = true;
-                true
-            })?;
-            if marked {
-                crate::persist_vault_locked(state)?;
-            }
-            Ok(())
-        })();
+        restore_dirty(state, gen, version);
         return Err("どのノードにも公開できませんでした".into());
     }
     Ok(())

@@ -629,7 +629,12 @@ fn discover_nodes_run(state: &AppState, now: u64) {
         // 出さない(利用者の私的なノードを全ノードに配らない)。
         let mut announce: Vec<String> = builtin_seeds();
         for a in &d.discovered_nodes {
-            if rank(&d, a).0 == 0 && !announce.contains(a) && !is_own_node(a, &own) {
+            if rank(&d, a).0 == 0
+                && !announce.contains(a)
+                && !is_own_node(a, &own)
+                && !is_onion_node_addr(a)
+                && kamelio_delivery::routable_discovered_addr(a)
+            {
                 announce.push(a.clone());
             }
         }

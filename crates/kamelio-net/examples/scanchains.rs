@@ -14,7 +14,49 @@ fn main() {
         .nth(1)
         .unwrap_or_else(|| "168.138.222.165:9393".into());
     let mut c = kamelio_net::NodeClient::connect(&addr).expect("connect");
-    let keys = c.list_objects(4, &[]).unwrap_or_default();
+    // 1 ページ 512 件の上限に達している限り開始キーを進めて最後まで列挙する。
+    let mut keys = Vec::new();
+    let mut start: Option<Vec<u8>> = None;
+    let mut list_complete = false;
+    let mut pages = 0usize;
+    loop {
+        let page = match c.list_objects_from(4, &[], start.as_deref()) {
+            Ok(page) => page,
+            Err(e) => {
+                eprintln!("! 一覧の取得に失敗: {e:?}(走査は不完全です)");
+                break;
+            }
+        };
+        let received = page.len();
+        let Some(last) = page.iter().map(|(k, _)| k).max().cloned() else {
+            list_complete = true;
+            break;
+        };
+        if let Some(s) = start.as_deref() {
+            // 開始キー未満は古いノードが start を無視して返した分。
+            keys.extend(page.into_iter().filter(|(k, _)| k.as_slice() >= s));
+        } else {
+            keys.extend(page);
+        }
+        pages += 1;
+        if received < 512 {
+            list_complete = true;
+            break;
+        }
+        if pages >= 200 {
+            eprintln!("! 一覧が大きすぎるため 102400 件で打ち切りました(走査は不完全です)");
+            break;
+        }
+        let mut next = last;
+        next.push(0);
+        if start.as_deref().is_some_and(|s| next.as_slice() <= s) {
+            eprintln!("! 一覧のページングが前進しません(走査は不完全です)");
+            break;
+        }
+        start = Some(next);
+    }
+    keys.sort_by(|a, b| a.0.cmp(&b.0));
+    keys.dedup_by(|a, b| a.0 == b.0);
     println!("== 投稿キー総数 {}", keys.len());
 
     // 著者+端末でグループ化。キー連番で並べる。
@@ -41,6 +83,7 @@ fn main() {
         let label = format!("著者 {}… 端末 {}", hex(&author[..8]), hex(&device));
         let mut posts: Vec<(u64, PublicPost, [u8; 32])> = Vec::new();
         let mut bad_keys = Vec::new();
+        let mut fetch_errors = 0usize;
         for (key_seq, k) in &entries {
             match c.get_object(4, k) {
                 Ok(Some((_, b))) => match SignedObject::<PublicPost>::decode_envelope(&b) {
@@ -51,12 +94,18 @@ fn main() {
                     Err(e) => bad_keys.push(format!("キー {key_seq}: デコード不能 {e:?}")),
                 },
                 Ok(None) => bad_keys.push(format!("キー {key_seq}: 一覧にあるが取得できない")),
-                Err(e) => bad_keys.push(format!("キー {key_seq}: 取得エラー {e:?}")),
+                Err(e) => {
+                    fetch_errors += 1;
+                    bad_keys.push(format!("キー {key_seq}: 取得エラー {e:?}"));
+                }
             }
         }
         println!("\n== {label} (キー {} 件)", entries.len());
         for b in &bad_keys {
             println!("  [ごみ] {b}");
+        }
+        if fetch_errors > 0 {
+            println!("  ! 取得エラー {fetch_errors} 件を含むためこの端末の連鎖検査は不完全です");
         }
         // 連番で並べて連鎖検査
         let mut by_seq: Vec<(u64, u64, PublicPost, [u8; 32])> = posts
@@ -103,5 +152,9 @@ fn main() {
             }
         }
     }
-    println!("\n== 走査完了");
+    if list_complete {
+        println!("\n== 走査完了");
+    } else {
+        println!("\n== 走査不完全(上の警告を確認してください)");
+    }
 }

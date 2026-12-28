@@ -116,7 +116,13 @@ impl Client {
     ) -> ClientResult<Zeroizing<Vec<u8>>> {
         let pending_value: Vec<Value> = self
             .pending_entries()
-            .map(|(t, b)| Value::map(vec![("t", Value::Uint(*t)), ("b", Value::bytes(b.clone()))]))
+            .map(|p| {
+                Value::map(vec![
+                    ("t", Value::Uint(p.held_at)),
+                    ("b", Value::bytes(p.blob.clone())),
+                    ("s", Value::Uint(p.speculative as u64)),
+                ])
+            })
             .collect();
         // 途中でエラーになっても、構築済みのセッション状態(秘密)をゼロ化する。
         let mut sessions: Zeroizing<Vec<Value>> = Zeroizing::new(Vec::new());
@@ -316,11 +322,13 @@ impl Client {
         // 値ツリーは秘密鍵素材を含むため、破棄時にゼロ化する。
         // スナップショットは Vault の上限まで大きくなりうるので、CBOR の既定上限
         // (4 MiB)ではなくスナップショット上限で読む(書けたものは必ず読める)。
-        let v = Zeroizing::new(kamelio_cbor::decode_with_limits(
+        // decode_secret_with_limits は先に Zeroizing で包んでから末尾バイトを検査するため、
+        // TrailingBytes で失敗した場合も秘密を含む値ツリーがゼロ化される。
+        let v = kamelio_cbor::decode_secret_with_limits(
             bytes,
             MAX_SNAPSHOT_LEN,
             kamelio_cbor::DEFAULT_MAX_DEPTH,
-        )?);
+        )?;
         if v.get_uint("v") != Some(1) {
             return Err(ClientError::Core(err()));
         }
@@ -335,13 +343,21 @@ impl Client {
         let device_cbor = v
             .get_bytes("device_keys")
             .ok_or_else(|| ClientError::Core(err()))?;
-        let device_value = Zeroizing::new(kamelio_cbor::decode(device_cbor)?);
+        let device_value = kamelio_cbor::decode_secret_with_limits(
+            device_cbor,
+            device_cbor.len().max(1024),
+            kamelio_cbor::DEFAULT_MAX_DEPTH,
+        )?;
         let device = DeviceKeys::from_secret_cbor(&device_value)?;
         let created_at = v.get_uint("created_at").ok_or_else(|| ClientError::Core(err()))?;
         let (account, next_root) = Account::from_parts(&seeds, device, created_at)?;
 
         let prekeys_cbor = v.get_bytes("prekeys").ok_or_else(|| ClientError::Core(err()))?;
-        let prekeys_value = Zeroizing::new(kamelio_cbor::decode(prekeys_cbor)?);
+        let prekeys_value = kamelio_cbor::decode_secret_with_limits(
+            prekeys_cbor,
+            prekeys_cbor.len().max(1024),
+            kamelio_cbor::DEFAULT_MAX_DEPTH,
+        )?;
         let prekeys = PrekeySecrets::from_secret_cbor(&prekeys_value)?;
 
         let id32 = |key: &str| -> ClientResult<u32> {
@@ -363,7 +379,7 @@ impl Client {
         // 値自体は公開操作の記録で秘密ではないが、版と累積 add/del は送信前状態の
         // 唯一の保管先なので永続化する。
         if let Some(bytes) = v.get_bytes("own_mod_list") {
-            let mv = kamelio_cbor::decode_with_limits(
+            let mv = kamelio_cbor::decode_secret_with_limits(
                 bytes,
                 bytes.len().max(1024),
                 kamelio_cbor::DEFAULT_MAX_DEPTH,
@@ -488,14 +504,18 @@ impl Client {
             }
             for item in arr {
                 // 新形式は {t: 保持時刻, b: blob}。旧形式は blob のみ(時刻は未記録 = 0)。
-                let (t, blob) = match item {
-                    Value::Bytes(b) => (0, b.as_slice()),
+                let (t, blob, stored_speculative) = match item {
+                    Value::Bytes(b) => (0, b.as_slice(), None),
                     _ => (
                         item.get_uint("t").ok_or_else(|| ClientError::Core(err()))?,
                         item.get_bytes("b").ok_or_else(|| ClientError::Core(err()))?,
+                        item.get_uint("s").map(|s| s != 0),
                     ),
                 };
-                client.restore_pending(t, blob)?;
+                // 旧形式(分類なし)は既知チェーン判定で再分類する。
+                let speculative = stored_speculative
+                    .unwrap_or_else(|| client.is_speculative_pending(blob));
+                client.restore_pending(t, blob, speculative)?;
             }
         }
 

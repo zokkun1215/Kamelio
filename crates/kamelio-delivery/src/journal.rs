@@ -477,7 +477,7 @@ fn replay(path: &Path, node: &mut MailboxNode, now: u64) -> std::io::Result<Repl
 }
 
 /// 生きている状態を一時ファイルに書き、原子的に置き換える。
-fn write_compacted(path: &Path, node: &MailboxNode) -> std::io::Result<u64> {
+fn write_compacted(path: &Path, node: &MailboxNode, now: u64) -> std::io::Result<u64> {
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -502,7 +502,7 @@ fn write_compacted(path: &Path, node: &MailboxNode) -> std::io::Result<u64> {
         // ゼロ化つきの自前バッファにまとめて書く。
         let mut chunk: zeroize::Zeroizing<Vec<u8>> =
             zeroize::Zeroizing::new(Vec::with_capacity(WRITE_CHUNK));
-        node.for_each_live_record(|rec| {
+        node.for_each_live_record(now, |rec| {
             let fr = frame(rec)?;
             chunk.extend_from_slice(&fr);
             total += fr.len() as u64;
@@ -625,9 +625,6 @@ impl Journal {
     /// 壊れた断片を残さない(残すと、後続のレコードが再生時にすべて失われる)。
     /// 切り詰めにも失敗したら、次の機会に全体を書き直す。
     pub(crate) fn append(&mut self, rec: &Record<'_>) -> std::io::Result<()> {
-        if self.needs_rewrite {
-            return Err(std::io::Error::other("journal needs rewrite"));
-        }
         let fr = frame(rec)?;
         if self.file.is_none() {
             // 圧縮後の開き直しに失敗していた。もう一度だけ試す。
@@ -637,10 +634,12 @@ impl Journal {
                     self.set_file(Some(f));
                 }
                 Err(e) => {
-                    self.needs_rewrite = true;
                     return Err(e);
                 }
             }
+        }
+        if self.needs_rewrite {
+            return Err(std::io::Error::other("journal needs rewrite"));
         }
         let Some(f) = self.file.as_mut() else {
             return Err(std::io::Error::other("journal closed"));
@@ -684,11 +683,11 @@ impl Journal {
     /// 生きている状態だけで書き直す。置き換え前に旧ファイルを閉じる(Windows で
     /// 開いたままのファイルは置き換えられないことがあるため)。開き直しに失敗したら
     /// 次の追記で再試行する。
-    pub(crate) fn compact(&mut self, node: &MailboxNode) -> std::io::Result<()> {
+    pub(crate) fn compact(&mut self, node: &MailboxNode, now: u64) -> std::io::Result<()> {
         // 閉じる前に未同期分を書き出しておく(書き直しに失敗した場合に備える)。
         self.sync.flush();
         self.set_file(None);
-        let result = write_compacted(&self.path, node);
+        let result = write_compacted(&self.path, node, now);
         match open_append(&self.path) {
             Ok(f) => {
                 self.bytes = match &result {
@@ -699,7 +698,11 @@ impl Journal {
                 self.needs_rewrite = result.is_err() && self.needs_rewrite;
             }
             Err(e) => {
-                self.needs_rewrite = true;
+                // 書き直し自体が成功して on-disk が正本なら、開き直しだけの失敗で
+                // needs_rewrite を立てない(次の append で再オープンできる)。
+                if result.is_ok() {
+                    self.needs_rewrite = false;
+                }
                 self.last_failed_compaction = Some(std::time::Instant::now());
                 return Err(e);
             }
@@ -742,7 +745,7 @@ pub fn open_node(path: &Path, now: u64) -> std::io::Result<MailboxNode> {
     }
     node.purge_expired_now(now);
     node.objects.purge_expired_now(now);
-    let bytes = write_compacted(path, &node)?;
+    let bytes = write_compacted(path, &node, now)?;
     let file = open_append(path)?;
     node.attach_journal(Journal::new(file, path.to_path_buf(), bytes));
     Ok(node)

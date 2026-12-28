@@ -665,7 +665,8 @@ const MAX_NODE_INFO_RESPONSE: usize = 64 * 1024;
 /// (組み込み Tor クライアント経由の運営者確認用)。
 ///
 /// HTTP/1.0 で Connection: close を送り、応答は `MAX_NODE_INFO_RESPONSE` まで読む。
-/// タイムアウトはストリーム側(呼び出し側)が持つ。未信頼入力(ノードの応答)なので panic しない。
+/// 読み取りループ全体に 2 秒の期限を置き、ストリーム側の 1 回の読み出し期限と
+/// 併せて低速応答での無期限ハングを防ぐ。未信頼入力(ノードの応答)なので panic しない。
 pub fn fetch_node_info_over_stream<S: Read + Write>(
     mut stream: S,
     host: &str,
@@ -679,6 +680,7 @@ pub fn fetch_node_info_over_stream<S: Read + Write>(
         return None;
     }
     let req = format!("GET /kamelio-node.json HTTP/1.0\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+    let deadline = Instant::now() + Duration::from_secs(2);
     stream.write_all(req.as_bytes()).ok()?;
     stream.flush().ok()?;
     let mut buf = Vec::with_capacity(1024);
@@ -687,6 +689,9 @@ pub fn fetch_node_info_over_stream<S: Read + Write>(
     let mut expected_total: Option<usize> = None;
     let mut interrupted = 0u8;
     while buf.len() < MAX_NODE_INFO_RESPONSE {
+        if Instant::now() >= deadline {
+            break;
+        }
         if let Some(total) = expected_total {
             if buf.len() >= total {
                 break;
@@ -1163,6 +1168,16 @@ impl TargetPool {
         }
     }
 
+    /// 期限切れのアイドル接続を閉じる。
+    fn purge_expired(&self) {
+        let now = Instant::now();
+        let mut inner = self.mu.lock().unwrap_or_else(|e| e.into_inner());
+        inner.idle.retain(|c| {
+            now.saturating_duration_since(c.last_used) < POOL_IDLE_TTL
+                && now.saturating_duration_since(c.opened_at) < POOL_CONN_MAX_AGE
+        });
+    }
+
     /// 同時接続枠(または空きアイドル接続)を確保する。枠が満杯なら最大 POOL_SLOT_WAIT だけ待つ。
     /// ロックは TCP connect の間は手放す。
     fn acquire(self: &Arc<Self>) -> Result<PoolLease, ForwardError> {
@@ -1224,33 +1239,45 @@ impl TargetPool {
     }
 }
 
-fn target_pool(sa: SocketAddr) -> Arc<TargetPool> {
+fn target_pool(sa: SocketAddr) -> Result<Arc<TargetPool>, ForwardError> {
     let map = FORWARD_POOLS.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
     let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(p) = guard.get(&sa) {
-        return Arc::clone(p);
+        return Ok(Arc::clone(p));
+    }
+    // 使われないまま残った期限切れのアイドル接続をここで解放する。
+    for p in guard.values() {
+        p.purge_expired();
     }
     if guard.len() >= POOL_MAX_TARGETS {
         // 開放中の接続を抱えないプールから、最後に使ってから時間が経ったものを捨てる。
         // 捨てても使用中のリースがあれば Arc で残り、最後のリース解放時に閉じる。
         let mut oldest: Option<(SocketAddr, Instant)> = None;
         for (k, p) in guard.iter() {
-            let inner = p.mu.lock().unwrap_or_else(|e| e.into_inner());
+            let mut inner = p.mu.lock().unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            inner.idle.retain(|c| {
+                now.saturating_duration_since(c.last_used) < POOL_IDLE_TTL
+                    && now.saturating_duration_since(c.opened_at) < POOL_CONN_MAX_AGE
+            });
             if inner.active != 0 {
                 continue;
             }
-            let t = inner.last_used.unwrap_or_else(Instant::now);
+            let t = inner.last_used.unwrap_or(now);
             if oldest.is_none_or(|(_, ot)| t < ot) {
                 oldest = Some((*k, t));
             }
         }
         if let Some((k, _)) = oldest {
             guard.remove(&k);
+        } else {
+            // 全てのプールが使用中なら新規プールを作らず上限を守る(呼び出し側は Busy)。
+            return Err(ForwardError::Busy);
         }
     }
     let pool = Arc::new(TargetPool::new(sa));
     guard.insert(sa, Arc::clone(&pool));
-    pool
+    Ok(pool)
 }
 
 enum ForwardAttempt {
@@ -1312,7 +1339,7 @@ fn forward(to: &str, frame: &[u8], opts: &HttpOptions) -> Result<Vec<u8>, Forwar
     let Some(sa) = forward_target(to, opts) else {
         return Err(ForwardError::Denied);
     };
-    let pool = target_pool(sa);
+    let pool = target_pool(sa)?;
     let mut lease = pool.acquire()?;
     match lease.exchange(frame) {
         ForwardAttempt::Ok(p) => {
@@ -1693,7 +1720,7 @@ mod tests {
     fn forward_pool_limits_active_and_reports_busy() {
         use std::sync::atomic::Ordering;
         let (addr, _accepted, stop) = spawn_mock_node(false);
-        let pool = target_pool(addr.parse().unwrap());
+        let pool = target_pool(addr.parse().unwrap()).unwrap();
         let mut leases = Vec::new();
         for _ in 0..POOL_MAX_ACTIVE {
             leases.push(pool.acquire_timeout(Duration::from_millis(50)).unwrap());

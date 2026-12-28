@@ -1168,12 +1168,12 @@ impl MailboxNode {
                             }
                         }
                     }
-                    self.maybe_compact();
+                    self.maybe_compact(now);
                     return Err(DeliveryError::PersistFailed);
                 }
             }
         }
-        self.maybe_compact();
+        self.maybe_compact(now);
         Ok(())
     }
 
@@ -1216,7 +1216,7 @@ impl MailboxNode {
                 };
             }
         }
-        self.maybe_compact();
+        self.maybe_compact(now);
         Ok(id)
     }
 
@@ -1231,7 +1231,7 @@ impl MailboxNode {
         now: u64,
     ) -> DeliveryResult<usize> {
         let n = self.ack_mem(mailbox_id, envelope_ids, challenge, expiry, proof, now)?;
-        self.journal_remove(mailbox_id, envelope_ids, n);
+        self.journal_remove(mailbox_id, envelope_ids, n, now);
         Ok(n)
     }
 
@@ -1246,7 +1246,7 @@ impl MailboxNode {
         now: u64,
     ) -> DeliveryResult<usize> {
         let n = self.delete_mem(mailbox_id, envelope_ids, challenge, expiry, proof, now)?;
-        self.journal_remove(mailbox_id, envelope_ids, n);
+        self.journal_remove(mailbox_id, envelope_ids, n, now);
         Ok(n)
     }
 
@@ -1308,7 +1308,7 @@ impl MailboxNode {
                 // (再起動で削除の索引から外れても、著者が印を延長できるように)。更新前の
                 // ノードが受け付けていた版 1 の印は正規のものとは限らない(誰でも置けた)ので、
                 // 著者の削除を確かめ直すまで延長させない。
-                Some((v, true, _)) if v >= DELETED_MARKER_VERSION => version = v,
+                Some((v, true, e)) if v >= DELETED_MARKER_VERSION && e > now => version = v,
                 _ => {
                     if !self.reactions.author_deleted(key) {
                         return Err(DeliveryError::ProofInvalid);
@@ -1399,11 +1399,11 @@ impl MailboxNode {
                 }),
             };
         }
-        self.maybe_compact();
+        self.maybe_compact(now);
         Ok(())
     }
 
-    fn journal_remove(&mut self, mailbox_id: &[u8], ids: &[[u8; 32]], removed: usize) {
+    fn journal_remove(&mut self, mailbox_id: &[u8], ids: &[[u8; 32]], removed: usize, now: u64) {
         if removed == 0 {
             return;
         }
@@ -1413,11 +1413,11 @@ impl MailboxNode {
                 ids,
             });
         }
-        self.maybe_compact();
+        self.maybe_compact(now);
     }
 
     /// ジャーナルが生きているデータに比べて大きくなりすぎたら書き直す。
-    fn maybe_compact(&mut self) {
+    fn maybe_compact(&mut self, now: u64) {
         let live = self.total_bytes.saturating_add(self.objects.total_bytes());
         if !self
             .journal
@@ -1427,7 +1427,7 @@ impl MailboxNode {
             return;
         }
         if let Some(mut j) = self.journal.take() {
-            let _ = j.compact(self);
+            let _ = j.compact(self, now);
             self.journal = Some(j);
         }
     }
@@ -1438,7 +1438,7 @@ impl MailboxNode {
             .journal
             .take()
             .ok_or_else(|| std::io::Error::other("no journal"))?;
-        let r = j.compact(self);
+        let r = j.compact(self, 0);
         self.journal = Some(j);
         r
     }
@@ -1520,11 +1520,11 @@ impl MailboxNode {
             // 隔離状態を書けなかった。このままクラッシュ・再起動すると配信/非配信が
             // 食い違うので、肥大の条件を待たずに生きている状態だけで書き直す。
             if let Some(mut j) = self.journal.take() {
-                let _ = j.compact(self);
+                let _ = j.compact(self, now);
                 self.journal = Some(j);
             }
         } else {
-            self.maybe_compact();
+            self.maybe_compact(now);
         }
         restored_posts
     }
@@ -1724,22 +1724,23 @@ impl MailboxNode {
         {
             self.backlog_rejected.remove(&author);
         }
-        let rejected = self.backlog_rejected.get(&author).map(|(_, s)| s);
+        let rejected = self.backlog_rejected.get(&author).map(|(_, s)| s.clone());
+        let denied_prefixes = self.denied_prefixes.clone();
+        // 版 1・拒否なし・拒否済みなしを走査の上限適用前に絞り込む。そうしないと
+        // 偽装オブジェクトが上位キーを埋めただけで正当な投稿が走査から漏れる。
         let scanned: Vec<(Vec<u8>, Vec<u8>)> = self
             .objects
-            .last_with_prefix(crate::recent::kinds::POST, &author, SCAN_LIMIT, now)
-            .into_iter()
-            // 版 1 の投稿だけ(「みんなの投稿」・反応の数は版 1 だけを扱う。版の上がった投稿で
-            // 著者の枠と検証を使わない)。
-            .filter(|(k, _)| {
-                !self.is_denied(k)
-                    && !rejected.is_some_and(|s| s.contains(k))
-                    && self
-                        .objects
-                        .stored(crate::recent::kinds::POST, k)
-                        .is_some_and(|s| s.version == 1)
-            })
-            .collect();
+            .last_with_prefix_where(
+                crate::recent::kinds::POST,
+                &author,
+                SCAN_LIMIT,
+                now,
+                |k, o| {
+                    o.version == 1
+                        && !denied_prefixes.iter().any(|p| k.starts_with(p))
+                        && !rejected.as_ref().is_some_and(|s| s.contains(k))
+                },
+            );
         let mut cands: Vec<(u64, Vec<u8>, Vec<u8>)> = scanned
             .iter()
             .filter_map(|(k, p)| listed_candidate(k, p).map(|(_, at)| (at, k.clone(), p.clone())))
@@ -2175,12 +2176,16 @@ impl MailboxNode {
     /// 現在の生きている状態を、ジャーナルのレコード列として書き出す(圧縮用)。
     pub(crate) fn for_each_live_record(
         &self,
+        now: u64,
         mut f: impl FnMut(&crate::journal::Record<'_>) -> std::io::Result<()>,
     ) -> std::io::Result<()> {
         use crate::journal::Record;
         for (id, m) in &self.mailboxes {
             f(&Record::Mailbox { id, caps: &m.caps })?;
             for e in &m.envelopes {
+                if e.expires_at <= now {
+                    continue;
+                }
                 f(&Record::Envelope {
                     mailbox: id,
                     blob: &e.blob,
@@ -2190,6 +2195,9 @@ impl MailboxNode {
             }
         }
         for ((kind, key), o) in self.objects.iter() {
+            if o.expires_at <= now {
+                continue;
+            }
             // 圧縮時点の生存状態は上限内なので、再生時に捨てる必要はない(at = 0)。
             f(&Record::Object {
                 kind: *kind,
@@ -2242,6 +2250,9 @@ impl MailboxNode {
         if blob.len() > MAX_BLOB_LEN {
             return;
         }
+        if expires_at <= deposited_at {
+            return;
+        }
         let Some(m) = self.mailboxes.get_mut(mailbox_id) else {
             return;
         };
@@ -2291,6 +2302,9 @@ impl MailboxNode {
         deposited_at: u64,
         expires_at: u64,
     ) {
+        if expires_at <= deposited_at {
+            return;
+        }
         if let Some(e) = self
             .mailboxes
             .get_mut(mailbox_id)

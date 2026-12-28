@@ -312,7 +312,10 @@ pub(crate) fn revoke_device_core(state: &AppState, device: String) -> Result<(),
             };
             let mut max_ex = 0u64;
             if let Some(seqs) = conns.list_seqs(&prefix, 0, 4) {
-                for &k in seqs.iter().rev().take(8) {
+                // 未認証 put で公開情報の端末・連番にごみを置かれると、上位 8 件だけを
+                // 見る固定窓は全部ごみになり得る。列挙できた範囲を新しい順に辿り、
+                // 署名検証で連番対応が確かめられた最新の投稿を見つける。
+                for &k in seqs.iter().rev() {
                     let key = kamelio_client::social::post_key(&self_account, &dev_id, k);
                     if let Ok(Some(obj)) = conns.fetch_post(&key, &check) {
                         if key_matches(k, &obj.payload) {
@@ -406,7 +409,9 @@ pub(crate) fn revoke_device_core(state: &AppState, device: String) -> Result<(),
 // ---------------------------------------------------------------------------
 
 const LINK_PREFIX: &str = "kamelio://link?";
-const RDV_MAGIC: &[u8; 8] = b"KMLRDV01";
+const RDV_MAGIC: &[u8; 8] = b"KMLRDV02";
+/// ランデブー暗号文の先頭に置くランダムノンス長。
+const RDV_NONCE_LEN: usize = 12;
 /// リンクの手続きの有効時間。過ぎたら最初からやり直す。
 const LINK_TTL_SECS: u64 = 30 * 60;
 /// 転送するアプリデータの 1 チャンク上限(1 通 1 MiB のメールボックス制限に余裕を持って収める)。
@@ -517,31 +522,46 @@ fn rdv_take(state: &AppState, node: &str, master: &[u8; 32], route: NetRoute) ->
     Ok(out)
 }
 
-/// ランデブーの 1 通を暗号化する。鍵は (秘密, 方向, 番号) から導くので、同じ番号で
-/// 別の内容を封じないこと(再送は同じバイト列を送り直す)。ノンスは鍵の一意性に頼る。
+/// ランデブーの 1 通を暗号化する。鍵は (秘密, 方向, 番号) から導くが、再試行や同じ
+/// リンクコードの再利用で同じ鍵・同じノンスにならないよう、メッセージごとに
+/// ランダムな 12 バイトのノンスを生成してヘッダと鍵導出・AEAD に束縛する。
 fn rdv_seal(k: &[u8; 16], dir: &str, counter: u32, pt: &[u8]) -> Result<Vec<u8>, String> {
-    let ctx = [dir.as_bytes(), &counter.to_be_bytes()].concat();
-    let key = kamelio_crypto::hkdf::derive_key32(None, k, "kamelio-link-rendezvous-v1", &ctx)
+    let nonce = kamelio_crypto::rng::random_bytes::<RDV_NONCE_LEN>();
+    let ctx = [dir.as_bytes(), &counter.to_be_bytes(), &nonce[..]].concat();
+    let key = kamelio_crypto::hkdf::derive_key32(None, k, "kamelio-link-rendezvous-v2", &ctx)
         .map_err(|_| "kdf failed".to_string())?;
-    let header = [&RDV_MAGIC[..], dir.as_bytes(), &counter.to_be_bytes()].concat();
-    let ct = kamelio_crypto::aead::encrypt(&key, &[0u8; 12], &header, pt)
+    let header = [
+        &RDV_MAGIC[..],
+        dir.as_bytes(),
+        &counter.to_be_bytes(),
+        &nonce[..],
+    ]
+    .concat();
+    let ct = kamelio_crypto::aead::encrypt(&key, &nonce, &header, pt)
         .map_err(|_| "seal failed".to_string())?;
     Ok([header, ct].concat())
 }
 
 fn rdv_open(k: &[u8; 16], dir: &str, blob: &[u8]) -> Option<(u32, Zeroizing<Vec<u8>>)> {
-    let hl = RDV_MAGIC.len() + dir.len() + 4;
+    let hl = RDV_MAGIC.len() + dir.len() + 4 + RDV_NONCE_LEN;
     if blob.len() < hl || &blob[..8] != RDV_MAGIC || &blob[8..8 + dir.len()] != dir.as_bytes() {
         return None;
     }
-    let counter = u32::from_be_bytes(blob[hl - 4..hl].try_into().ok()?);
+    let counter_start = 8 + dir.len();
+    let counter = u32::from_be_bytes(
+        blob[counter_start..counter_start + 4].try_into().ok()?,
+    );
     if counter > MAX_TRANSFER_CHUNKS as u32 {
         return None;
     }
-    let ctx = [dir.as_bytes(), &counter.to_be_bytes()].concat();
+    let nonce_start = counter_start + 4;
+    let nonce_bytes = &blob[nonce_start..nonce_start + RDV_NONCE_LEN];
+    let mut nonce = [0u8; RDV_NONCE_LEN];
+    nonce.copy_from_slice(nonce_bytes);
+    let ctx = [dir.as_bytes(), &counter.to_be_bytes(), nonce_bytes].concat();
     let key =
-        kamelio_crypto::hkdf::derive_key32(None, k, "kamelio-link-rendezvous-v1", &ctx).ok()?;
-    let pt = kamelio_crypto::aead::decrypt(&key, &[0u8; 12], &blob[..hl], &blob[hl..]).ok()?;
+        kamelio_crypto::hkdf::derive_key32(None, k, "kamelio-link-rendezvous-v2", &ctx).ok()?;
+    let pt = kamelio_crypto::aead::decrypt(&key, &nonce, &blob[..hl], &blob[hl..]).ok()?;
     Some((counter, Zeroizing::new(pt)))
 }
 
@@ -971,6 +991,9 @@ pub(crate) fn link_join_finish_core(state: &AppState, password: String) -> Resul
             }
             full
         };
+        if app_raw.is_empty() {
+            return Err("bad link".into());
+        }
         let mut app = app_data_from_cbor(&app_raw);
         app.this_device_label = js.label.clone();
         let mut client = kamelio_client::Client::new(account, PREKEY_STOCK, PREKEY_STOCK);
@@ -1051,6 +1074,33 @@ pub(crate) fn link_accept_start_core(state: &AppState, code: String) -> Result<(
     if !kamelio_delivery::routable_discovered_addr(&node) && !link_nodes(state).contains(&node) {
         return Err("bad link code".into());
     }
+    let mj = rdv_master(&k, "j")?;
+    let current_gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
+    let existing_hello = {
+        let g = state.link_accept.lock().map_err(|_| "lock poisoned")?;
+        g.as_ref().and_then(|a| {
+            (a.gen == current_gen
+                && a.k[..] == k[..]
+                && a.node == node
+                && !a.done
+                && now().saturating_sub(a.started) <= LINK_TTL_SECS)
+                .then(|| a.hello_blob.clone())
+        })
+    };
+    if let Some(blob) = existing_hello {
+        // 同じリンクコードでの再開始は、進行中の挨拶をそのまま送り直す。
+        // 新しい一時鍵で封じ直すと検証コードが食い違い、同じ鍵/番号で別内容を
+        // 暗号化することにもなる。
+        rdv_deposit(state, &node, &mj, &blob, route)?;
+        if let Ok(mut g) = state.link_accept.lock() {
+            if let Some(a) = g.as_mut() {
+                a.hello_sent_at = now();
+            }
+        }
+        return Ok(());
+    }
+    // 前回の中断で残った封筒(古い挨拶など)が次の試行で先に読まれないよう掃除する。
+    let _ = rdv_take(state, &node, &mj, route);
     // 世代・失効・端末数・挨拶の材料は persist_lock の下でまとめて確定する。
     let (gen, acceptor, hello_blob, mj) = {
         let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
@@ -1092,7 +1142,6 @@ pub(crate) fn link_accept_start_core(state: &AppState, code: String) -> Result<(
             .map_err(|_| "encode failed".to_string())
         })?;
         let hello_blob = rdv_seal(&k, "a2j", 0, &hello)?;
-        let mj = rdv_master(&k, "j")?;
         (gen, acceptor, hello_blob, mj)
     };
     rdv_deposit(state, &node, &mj, &hello_blob, route)?;
@@ -1252,7 +1301,10 @@ pub(crate) fn link_accept_poll_core(state: &AppState) -> Result<LinkStatus, Stri
 
 /// 転送するアプリデータ(連絡先・ノード・プロフィール・設定・ミュート・リスト・ブロック・最近の DM など)。
 /// ラチェット状態は含めない(§18.6)。
-fn transfer_app_data(d: &AppData, this_device: OwnDevice) -> Zeroizing<Vec<u8>> {
+fn transfer_app_data(
+    d: &AppData,
+    this_device: OwnDevice,
+) -> Result<Zeroizing<Vec<u8>>, String> {
     let mut t = AppData::new();
     t.nodes = d.nodes.clone();
     t.discovered_nodes = d.discovered_nodes.clone();
@@ -1332,7 +1384,7 @@ fn transfer_app_data(d: &AppData, this_device: OwnDevice) -> Zeroizing<Vec<u8>> 
     loop {
         let bytes = app_data_to_cbor(&t);
         if bytes.len() <= MAX_TRANSFER_APP_BYTES {
-            return bytes;
+            return Ok(bytes);
         }
         if !t.inbound_deleted_speculative.is_empty() {
             // 投機的な記録は最も犠牲にできる(学び直せる・そもそも不確か)。
@@ -1371,9 +1423,11 @@ fn transfer_app_data(d: &AppData, this_device: OwnDevice) -> Zeroizing<Vec<u8>> 
             t.group_opened.clear();
             let bytes = app_data_to_cbor(&t);
             return if bytes.len() <= MAX_TRANSFER_APP_BYTES {
-                bytes
+                Ok(bytes)
             } else {
-                Zeroizing::new(Vec::new())
+                // 上限に収まらなかったことを黙って空データとして送ると、
+                // 新しい端末が連絡先・設定・プロフィールを失ったままリンク完了になる。
+                Err("転送するアプリデータが上限を超えています".into())
             };
         }
     }
@@ -1472,7 +1526,7 @@ pub(crate) fn link_accept_confirm_core_with(
                 transfer_app_data(
                     &d,
                     own_of_with_label(&this_device, this_device.added_epoch, d.this_device_label.clone()),
-                )
+                )?
             };
             let chunks: Vec<&[u8]> = if app_bytes.is_empty() {
                 vec![&[]]
@@ -1973,7 +2027,8 @@ mod tests {
             own_of(&this_dev, 104),
         ];
 
-        let bytes = transfer_app_data(&d, own_of_with_label(&this_dev, 500, d.this_device_label.clone()));
+        let bytes = transfer_app_data(&d, own_of_with_label(&this_dev, 500, d.this_device_label.clone()))
+            .expect("transfer fits");
         let decoded = app_data_from_cbor(&bytes);
 
         assert_eq!(decoded.pinned_post, valid_pin);

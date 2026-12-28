@@ -31,20 +31,64 @@ fn main() {
     let addr = args.next().unwrap_or_else(|| "168.138.222.165:9393".into());
     let limit: usize = args.next().and_then(|s| s.parse().ok()).unwrap_or(30);
     let mut c = kamelio_net::NodeClient::connect(&addr).expect("connect");
-    let keys = c.list_recent(None).unwrap_or_default();
+    // 「みんなの投稿」は新しい順のページを before で辿る。表示件数まで集める。
+    let mut keys = Vec::new();
+    let mut before: Option<(u64, Vec<u8>)> = None;
+    let mut list_error = None;
+    loop {
+        let page = match c.list_recent(before.clone()) {
+            Ok(page) => page,
+            Err(e) => {
+                list_error = Some(e);
+                break;
+            }
+        };
+        if page.is_empty() {
+            break;
+        }
+        let last = page.last().cloned().expect("non-empty");
+        let page_len = page.len();
+        let progressed = before.as_ref().is_none_or(|(_, k)| last.0 < *k);
+        keys.extend(page);
+        if keys.len() >= limit || page_len < 50 {
+            break;
+        }
+        if !progressed {
+            eprintln!("! 一覧のページングが前進しません(取得は不完全です)");
+            break;
+        }
+        before = Some((last.1, last.0));
+        if keys.len() > 1000 {
+            eprintln!("! 一覧が大きすぎるため 1000 件で打ち切りました(取得は不完全です)");
+            break;
+        }
+    }
+    if let Some(e) = list_error {
+        eprintln!("! みんなの投稿の取得に失敗: {e:?}(取得は不完全です)");
+    }
     println!("== みんなの投稿 {} 件", keys.len());
     let mut posts: Vec<(u64, PublicPost)> = Vec::new();
     for (k, _) in &keys {
-        if let Ok(Some((_v, b))) = c.get_object(objkind::POST, k) {
-            if let Ok(p) = SignedObject::<PublicPost>::decode_envelope(&b) {
-                posts.push((p.payload.created_at, p.payload));
+        match c.get_object(objkind::POST, k) {
+            Ok(Some((_v, b))) => match SignedObject::<PublicPost>::decode_envelope(&b) {
+                Ok(p) => posts.push((p.payload.created_at, p.payload)),
+                Err(_) => eprintln!("! 投稿をデコードできません: {}…", hex(&k[..k.len().min(12)])),
+            },
+            Ok(None) => eprintln!("! 一覧にある投稿を取得できません: {}…", hex(&k[..k.len().min(12)])),
+            Err(e) => {
+                eprintln!("! 投稿の取得エラー: {e:?}(取得は不完全です)");
+                break;
             }
         }
     }
     posts.sort_by_key(|p| std::cmp::Reverse(p.0));
     for (t, p) in posts.iter().take(limit) {
-        let text: String = p.content.chars().take(300).collect();
-        let text = text.replace('\n', " / ");
+        let text: String = p
+            .content
+            .chars()
+            .take(300)
+            .map(|c| if c == '\n' { '/' } else if c.is_control() { '?' } else { c })
+            .collect();
         println!(
             "[{}] {}… dev {} seq{} vis={} cw={:?}\n  {}",
             utc(*t),

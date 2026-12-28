@@ -294,6 +294,11 @@ export function UserScreen() {
     setConfirmBlock(false);
     setListing(false);
     setConnectFeedback(null);
+    setFlagging(false);
+    setFlagComment("");
+    setFlagCategory(1);
+    setModSubscribed(false);
+    setInOwnModList(false);
     return load();
   }, [load]);
   const shownPosts = React.useMemo(
@@ -360,14 +365,12 @@ export function UserScreen() {
         showToast("ブロックしました。この相手のメッセージと投稿は表示されません");
       }
       setConfirmBlock(false);
-      let matched = false;
       setUser((u) => {
         if (!u || u.account !== target) return u;
-        matched = true;
         return { ...u, blocked: nextBlocked };
       });
       bumpFeed();
-      if (!nextBlocked && matched) load();
+      if (!nextBlocked) load();
     } catch (e) {
       showToast(friendlyError(e));
     }

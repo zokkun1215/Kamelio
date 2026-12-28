@@ -12,13 +12,32 @@ fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
+fn safe_text(s: &str, max_chars: usize) -> String {
+    s.chars()
+        .take(max_chars)
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect()
+}
+
+fn parse_account_hex(s: &str) -> Vec<u8> {
+    if s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        eprintln!("error: アカウント ID は 64 桁の 16 進で指定してください");
+        std::process::exit(2);
+    }
+    (0..32)
+        .map(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).expect("validated hex"))
+        .collect()
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let addr = args.next().unwrap_or_else(|| "127.0.0.1:9393".into());
-    let acc_hex = args.next().unwrap_or_default();
-    let acc: Vec<u8> = (0..acc_hex.len() / 2)
-        .filter_map(|i| u8::from_str_radix(&acc_hex[i * 2..i * 2 + 2], 16).ok())
-        .collect();
+    let Some(acc_hex) = args.next() else {
+        eprintln!("usage: inspectposts <host:port> <64桁hexアカウントID> [手元の検証ノード]");
+        std::process::exit(2);
+    };
+    let acc_hex = acc_hex.to_ascii_lowercase();
+    let acc = parse_account_hex(&acc_hex);
     let mut c = kamelio_net::NodeClient::connect(&addr).expect("connect");
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -63,6 +82,10 @@ fn main() {
     let keys = c.list_objects(4, &acc).unwrap_or_default();
     // 3 つ目の引数があれば、同じ中身を手元のノードに置いて、そこでの掲載を確かめる。
     if let Some(local) = args.next() {
+        if local == addr {
+            eprintln!("error: 検証先に調べるノード自身は指定できません(読み取り専用ツールが書き込みます)");
+            std::process::exit(2);
+        }
         let mut l = kamelio_net::NodeClient::connect(&local).expect("local");
         let exp = now + 86400;
         if let Some((v, b)) = &root {
@@ -87,7 +110,9 @@ fn main() {
             println!("  {}: 取得できない", hex(&k[32..]));
             continue;
         };
-        let seq = u64::from_be_bytes(k[48..56].try_into().unwrap());
+        let mut seq_bytes = [0u8; 8];
+        seq_bytes.copy_from_slice(&k[48..56]);
+        let seq = u64::from_be_bytes(seq_bytes);
         let listed = match (&root, &devs) {
             (Some((_, r)), Some((_, d))) => {
                 kamelio_delivery::recent::verify_listed(&k, &b, r, d, now).is_some()
@@ -103,7 +128,7 @@ fn main() {
                 p.payload.visibility,
                 if listed { "OK" } else { "NG" },
                 p.payload.attachment_refs.iter().map(|r| r.chars().take(12).collect::<String>()).collect::<Vec<_>>(),
-                p.payload.content.chars().take(20).collect::<String>(),
+                safe_text(&p.payload.content, 20),
             ),
             Err(e) => println!("  連番 {seq}: 読めない({e:?})"),
         }

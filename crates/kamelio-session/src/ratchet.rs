@@ -27,6 +27,10 @@ pub const MAX_SKIP: u32 = 512;
 pub const MAX_SKIPPED_KEYS: usize = 2048;
 /// 重複判定用に覚えておく過去の受信チェーンの数。
 pub const MAX_PREV_DHRS: usize = 16;
+/// 保留に入れる前に既知チェーン宛ての真正性を確認できる前進数の上限。
+/// MAX_SKIP を超えた先行メッセージは復号せずに保留するが、この範囲なら
+/// チェーンを派生して AEAD タグだけ確認できる(最大 2*MAX_SKIP+1 ステップ)。
+pub const MAX_PENDING_VERIFY_SKIP: u32 = MAX_SKIP * 2;
 
 /// メッセージヘッダー(公開情報)。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -384,15 +388,97 @@ impl Ratchet {
         }
     }
 
-    /// メッセージのヘッダーのラチェット公開鍵が、このセッションで既知
-    /// (現在の受信チェーン、またはスキップ鍵を持つ過去のチェーン)か。
-    /// DH 計算なしで判定できる(保留の再試行候補の絞り込み用)。
+    /// メッセージがこのセッションの既知の保留候補か(現在の受信チェーンの
+    /// 検証可能範囲、または完全一致するスキップ済み鍵)。DH 計算なしで判定する。
+    ///
+    /// 平文ヘッダーは未認証なので、これは保留の容量区分に使う補助判定にすぎない。
+    /// AEAD の真正性確認は `probe_known_chain_message` で行う。
     pub fn knows_message_chain(&self, bytes: &[u8]) -> bool {
         let Some(header) = peek_message_header(bytes) else {
             return false;
         };
-        self.dhr == Some(header.dh)
-            || self.skipped.keys().any(|(d, _)| *d == header.dh)
+        if self.skipped.contains_key(&(header.dh, header.n)) {
+            return true;
+        }
+        if self.dhr != Some(header.dh) || header.n < self.nr {
+            return false;
+        }
+        header.n - self.nr <= MAX_PENDING_VERIFY_SKIP
+    }
+
+    /// 状態を変えずに、既知チェーン宛てのメッセージの AEAD 真正性を確認する。
+    ///
+    /// - `Some(true)`: 既知チェーン宛てで認証成功(本物)
+    /// - `Some(false)`: 既知チェーン宛てだが認証失敗(偽造・破損)
+    /// - `None`: 既知チェーン宛てではない、または前進数が検証範囲
+    ///   (`MAX_PENDING_VERIFY_SKIP`) を超えるため確認不能
+    ///
+    /// 保留バッファを未認証の偽装メッセージで埋めさせないための判定。
+    /// スキップ鍵が完全一致する場合はその鍵で、現在の受信チェーンの場合は
+    /// 次のメッセージ鍵までチェーンを派生してタグを確かめる。状態は進めない。
+    pub fn probe_known_chain_message(&self, bytes: &[u8]) -> Option<bool> {
+        self.probe_known_chain_message_with_budget(bytes, MAX_PENDING_VERIFY_SKIP + 1)
+            .0
+    }
+
+    /// `probe_known_chain_message` の作業量予算つき版。
+    /// 返り値は (判定, 実際に消費したチェーンステップ数)。判定が `None` で
+    /// 予算不足や検証範囲外なら消費は 0、検証を試みた偽造は消費を返す。
+    pub fn probe_known_chain_message_with_budget(
+        &self,
+        bytes: &[u8],
+        max_steps: u32,
+    ) -> (Option<bool>, u32) {
+        // peek で失敗した場合はノード消費なし。
+        let Some(header) = peek_message_header(bytes) else {
+            return (None, 0);
+        };
+        let exact_skipped = self.skipped.contains_key(&(header.dh, header.n));
+        if !exact_skipped {
+            if self.dhr != Some(header.dh) || self.ckr.is_none() {
+                return (None, 0);
+            }
+            if header.n < self.nr {
+                return (Some(false), 0);
+            }
+            if header.n - self.nr > MAX_PENDING_VERIFY_SKIP {
+                return (None, 0);
+            }
+            if header.n - self.nr + 1 > max_steps {
+                return (None, 0);
+            }
+        }
+        let Ok((header_bytes, ct)) = decode_message(bytes) else {
+            return (None, 0);
+        };
+        if exact_skipped {
+            let Some(mk) = self.skipped.get(&(header.dh, header.n)) else {
+                return (None, 0);
+            };
+            return (Some(decrypt_with_mk(mk, &header_bytes, &ct).is_ok()), 1);
+        }
+        let Some(ckr) = self.ckr.as_ref() else {
+            return (None, 0);
+        };
+        let ahead = header.n - self.nr;
+        let steps = ahead.saturating_add(1);
+        let mut chain = ckr.clone();
+        for step in 0..=ahead {
+            let Ok((next, mk_input)) = ratchet_chain_step(&chain, &self.context) else {
+                return (None, 0);
+            };
+            if step == ahead {
+                let Ok(mk) = expand_message_key_input(&mk_input) else {
+                    return (None, 0);
+                };
+                return (
+                    Some(decrypt_with_mk(&mk, &header_bytes, &ct).is_ok()),
+                    steps,
+                );
+            }
+            chain = next;
+        }
+        (None, 0)
     }
 
     /// 既に処理済み(または二度と復号できない)メッセージの重複か。
@@ -687,7 +773,11 @@ impl Ratchet {
     /// エクスポートされた状態から復元する。
     pub fn import(bytes: &[u8]) -> SessionResult<Ratchet> {
         let err = || SessionError::MalformedMessage("ratchet state");
-        let v = Zeroizing::new(kamelio_cbor::decode(bytes)?);
+        let v = kamelio_cbor::decode_secret_with_limits(
+            bytes,
+            kamelio_cbor::DEFAULT_MAX_SIZE,
+            kamelio_cbor::DEFAULT_MAX_DEPTH,
+        )?;
         if v.get_uint("v") != Some(1) {
             return Err(err());
         }

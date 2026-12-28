@@ -173,6 +173,21 @@ impl Session {
         self.ratchet.knows_message_chain(bytes)
     }
 
+    /// 状態を変えずに既知チェーン宛てメッセージの AEAD 真正性を確認する。
+    /// `Some(true)`=本物、`Some(false)`=偽造・破損、`None`=既知チェーン宛てでないか検証範囲外。
+    pub fn probe_known_chain_message(&self, bytes: &[u8]) -> Option<bool> {
+        self.ratchet.probe_known_chain_message(bytes)
+    }
+
+    /// 状態を変えずに既知チェーン宛てメッセージの AEAD 真正性を確認する(作業量予算つき)。
+    pub fn probe_known_chain_message_with_budget(
+        &self,
+        bytes: &[u8],
+        max_steps: u32,
+    ) -> (Option<bool>, u32) {
+        self.ratchet.probe_known_chain_message_with_budget(bytes, max_steps)
+    }
+
     /// ラチェット付きメッセージとして形式が正しいか(復号はしない)。
     pub fn is_well_formed_message(bytes: &[u8]) -> bool {
         crate::ratchet::message_is_well_formed(bytes)

@@ -205,9 +205,17 @@ impl DistributionMessage {
                 "distribution",
             ))
         };
-        let outer = Zeroizing::new(kamelio_cbor::decode(bytes)?);
+        let outer = kamelio_cbor::decode_secret_with_limits(
+            bytes,
+            kamelio_cbor::DEFAULT_MAX_SIZE,
+            kamelio_cbor::DEFAULT_MAX_DEPTH,
+        )?;
         let body = outer.get_bytes("body").ok_or_else(err)?;
-        let v = Zeroizing::new(kamelio_cbor::decode(body)?);
+        let v = kamelio_cbor::decode_secret_with_limits(
+            body,
+            body.len().max(1024),
+            kamelio_cbor::DEFAULT_MAX_DEPTH,
+        )?;
         let mut group_id = [0u8; 32];
         let g = v.get_bytes("group").ok_or_else(err)?;
         if g.len() != 32 {
@@ -228,14 +236,22 @@ impl DistributionMessage {
                 "distribution",
             ))
         };
-        let outer = Zeroizing::new(kamelio_cbor::decode(bytes)?);
+        let outer = kamelio_cbor::decode_secret_with_limits(
+            bytes,
+            kamelio_cbor::DEFAULT_MAX_SIZE,
+            kamelio_cbor::DEFAULT_MAX_DEPTH,
+        )?;
         let body = outer.get_bytes("body").ok_or_else(err)?;
         let sig_bytes = outer.get_bytes("sig").ok_or_else(err)?;
         let sig = HybridSignature::from_bytes(sig_bytes).map_err(GroupError::Core)?;
         sender_vk
             .verify(LABEL_DISTRIBUTION, body, &sig)
             .map_err(|_| GroupError::InvalidSignature)?;
-        let v = Zeroizing::new(kamelio_cbor::decode(body)?);
+        let v = kamelio_cbor::decode_secret_with_limits(
+            body,
+            body.len().max(1024),
+            kamelio_cbor::DEFAULT_MAX_DEPTH,
+        )?;
         if v.get_uint("v") != Some(1) {
             return Err(err());
         }
@@ -879,7 +895,11 @@ impl GroupSession {
                 "group session export",
             ))
         };
-        let v = Zeroizing::new(kamelio_cbor::decode(bytes)?);
+        let v = kamelio_cbor::decode_secret_with_limits(
+            bytes,
+            bytes.len().max(1024),
+            kamelio_cbor::DEFAULT_MAX_DEPTH,
+        )?;
         if v.get_uint("v") != Some(1) {
             return Err(err());
         }

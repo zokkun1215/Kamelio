@@ -6,7 +6,7 @@
 //! 更新を防ぐ。チェック・ダウンロード・インストールの各段階で毎回確かめる。
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tauri::Emitter;
 use tauri_plugin_updater::{Update, UpdaterExt};
@@ -209,9 +209,21 @@ pub(crate) async fn download(app: &tauri::AppHandle, state: &AppState) -> Result
     };
     let app_chunk = app.clone();
     let app_finish = app.clone();
+    /// 更新インストーラーの現実的な上限。これを超える応答は署名検証前に破棄する。
+    const MAX_UPDATE_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
+    let downloaded = Arc::new(AtomicU64::new(0));
+    let too_large = Arc::new(AtomicBool::new(false));
+    let downloaded_cb = Arc::clone(&downloaded);
+    let too_large_cb = Arc::clone(&too_large);
     let mut started = false;
     let mut download_fut = Box::pin(update.download(
         move |chunk_length, content_length| {
+            let total = downloaded_cb
+                .fetch_add(chunk_length as u64, Ordering::SeqCst)
+                .saturating_add(chunk_length as u64);
+            if total > MAX_UPDATE_DOWNLOAD_BYTES {
+                too_large_cb.store(true, Ordering::SeqCst);
+            }
             if !started {
                 started = true;
                 let _ = app_chunk.emit(
@@ -228,9 +240,16 @@ pub(crate) async fn download(app: &tauri::AppHandle, state: &AppState) -> Result
             let _ = app_finish.emit("update-download-progress", UpdateDownloadEvent::Finished);
         },
     ));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15 * 60);
     let bytes = loop {
         if slot().generation.load(Ordering::SeqCst) != gen {
             return Err("update cancelled".into());
+        }
+        if too_large.load(Ordering::SeqCst) {
+            return Err("update download exceeds size limit".into());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err("update download timed out".into());
         }
         match tokio::time::timeout(Duration::from_millis(25), download_fut.as_mut()).await {
             Ok(res) => break res.map_err(|e| format!("update download: {e}"))?,

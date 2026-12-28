@@ -13,6 +13,13 @@
 > などに残る Tor・Arti・オニオンモードの記述は当時の設計記録です。現在の実装は
 > clearnet の TCP(ブラウザ版は HTTPS 配信プロキシ)のみで、通信モードは
 > Standard / Relay の 2 つです。
+>
+> 2026-12 追記: 本書の技術構成の記述(Flutter/Botan/SQLite/MLS/Triple Ratchet 等を
+> 挙げた §11・§12・§24・§26/§27 など)は初期設計時の比較・記録であり、現行実装は
+> React + Tauri(ブラウザ版は WebAssembly) の UI、Rust クレート(kamelio-cbor/crypto/
+> core/session/group/delivery/client/net/node)、暗号化 CBOR の Vault(Web は OPFS)、
+> KIKA + Double Ratchet、Sender Keys(ADR 0004)です。現行の仕様・不変条件は
+> `AGENTS.md` と `docs/spec/` を参照してください。
 
 ---
 
@@ -1799,4 +1806,3 @@ kamelioは、単に既存SNSの機能を分散化するだけではありませ�
 11. [Botan - Public Key Cryptography](https://botan.randombit.net/handbook/api_ref/pubkey.html)
 12. [Apple - Background Notifications](https://developer.apple.com/documentation/usernotifications/pushing-background-updates-to-your-app)
 13. [OWASP Mobile Application Security Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Mobile_Application_Security_Cheat_Sheet.html)
-

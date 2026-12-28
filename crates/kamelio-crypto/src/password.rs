@@ -43,6 +43,14 @@ impl Default for Argon2idParams {
 
 impl Argon2idParams {
     fn to_params(self) -> CryptoResult<Params> {
+        // 未信頼の保存パラメータ由来でも KDF 実行前に異常値を拒否する
+        // (Vault 側の検証と二重に上限を掛ける)。
+        if !(1024..=2 * 1024 * 1024).contains(&self.m_cost_kib)
+            || !(1..=32).contains(&self.t_cost)
+            || !(1..=16).contains(&self.p_cost)
+        {
+            return Err(CryptoError::PasswordKdf);
+        }
         Params::new(self.m_cost_kib, self.t_cost, self.p_cost, None)
             .map_err(|_| CryptoError::PasswordKdf)
     }

@@ -624,7 +624,9 @@ fn prefetch_mod_flags(
                     if report.transport_broken {
                         conns.mark_failed(i);
                     }
-                    if !report.objects.is_empty() || answered == 0 {
+                    // 空応答(全キーが skip_keys で除外された場合を含む)も「このノードが
+                    // 答えた」として数える。数えないと最大 16 ノードへ毎回問い合わせる。
+                    if !report.transport_broken {
                         answered += 1;
                     }
                     for key in report.invalid_object_keys {
@@ -1121,7 +1123,7 @@ fn prefetch_listings(
                 // このバッチに入らなかった分は残しておく。
                 let mut next: Vec<(usize, Vec<u8>, usize)> =
                     pending.iter().skip(batch.len()).cloned().collect();
-                for ((idx, _start, pages), keys) in batch.iter().zip(results.iter()) {
+                for ((idx, start, pages), keys) in batch.iter().zip(results.iter()) {
                     let dq = &devs[*idx];
                     let entry = merged
                         .entry((dq.author_hex.clone(), dq.device_hex.clone()))
@@ -1147,8 +1149,12 @@ fn prefetch_listings(
                         .saturating_mul(LIST_PAGE / MAX_MULTI_PER_PREFIX);
                     if keys.len() >= MAX_MULTI_PER_PREFIX && pages + 1 < max_pages {
                         if let Some(mut last) = last_raw {
-                            last.push(0);
-                            next.push((*idx, last, pages + 1));
+                            // start を無視するノードが同じページを返し続ける場合は止める
+                            // (開始キーが前進していないなら次ページは無いものとして扱う)。
+                            if last.as_slice() >= start.as_slice() {
+                                last.push(0);
+                                next.push((*idx, last, pages + 1));
+                            }
                         }
                     }
                 }
@@ -1197,6 +1203,10 @@ fn prefetch_listings(
                         }
                     }
                     if !full {
+                        break;
+                    }
+                    // 古いノードが start を無視して同じページを返し続けても前進しない。
+                    if last_raw < start_key {
                         break;
                     }
                     start_key = last_raw;

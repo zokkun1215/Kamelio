@@ -215,11 +215,14 @@ pub(crate) fn upload_media_core(state: &AppState, data: String) -> Result<String
     objects.push((index_hash, &index));
 
     let own = own_node_addrs(state);
-    let nodes = state
+    let (revoked, nodes) = state
         .app_data
         .lock()
         .map_err(|_| "lock poisoned")
-        .map(|d| effective_nodes(&d, &own))?;
+        .map(|d| (d.device_revoked, effective_nodes(&d, &own)))?;
+    if revoked {
+        return Err("device revoked".into());
+    }
     if nodes.is_empty() {
         return Err("no nodes configured".into());
     }

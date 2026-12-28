@@ -40,7 +40,7 @@
   "v": 1,              ; エンベロープ形式バージョン
   "suite": 1,          ; 暗号スイート ID
   "signer": bytes(32), ; 署名者の key_id
-  "sig": bytes,        ; ハイブリッド署名(ed25519 64B || ml-dsa 2420B)
+  "sig": bytes,        ; ハイブリッド署名(ed25519 64B || ml-dsa-65 3309B = 3373B)
   "body": {...}        ; ペイロード固有の本体
 }
 ```
@@ -83,8 +83,8 @@
 { "v": 1, "kika": bytes(kika_msg), "inner": bytes(最初のラチェット付きメッセージ) }
 ```
 
-KIKA メッセージ: `{ v, ik_a, ek_a, spk_id, pqspk_id, pqspk_ct(1568B),
-[opk_id], [pqopk_id], [pqopk_ct] }`。
+KIKA メッセージ(v2): `{ v: 2, ik_a, ek_a, spk_id, pqspk_id, pqspk_ct(1568B),
+[opk_id], [pqopk_id], [pqopk_ct], sender_vk, sender_sig }`。v1 は拒否する。
 
 ## Vault ファイル形式
 

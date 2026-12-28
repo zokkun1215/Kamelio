@@ -52,7 +52,7 @@ params_digest = SHA-256("kamelio-mailbox-proof-params-v2" || 0x00 ||
 | 鍵上書き(Register) | `register-overwrite` | **旧** delete | 新 read ‖ 新 ack ‖ 新 delete |
 
 - `challenge` はノードが発行する使い捨て値。ノードは発行時に保存せず、
-  `nonce(16) || HMAC(ノード鍵, nonce || expiry)[..16]` で自己検証する
+  `nonce(16) || HMAC(ノード鍵, "kamelio-node-challenge-v1" || 0x00 || nonce || expiry(64be))[..16]` で自己検証する
   (大量発行で正規の未使用チャレンジが失効しない)。使い捨てはメールボックス
   ごとの使用済み記録で強制し、記録は証明の検証に成功したときだけ追加する
   (第三者が記録を押し流して捕獲済みの証明を再利用できない)

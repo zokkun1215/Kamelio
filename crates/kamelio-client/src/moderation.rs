@@ -930,7 +930,9 @@ pub fn fetch_mod_flag_objects_limited_report<S: Read + Write>(
                 || key.len() != MOD_FLAG_KEY_LEN
                 || !key.starts_with(account)
             {
-                invalid_node_keys.insert(key);
+                // 未要求・形状不正のキーは後で一致する問い合わせが無いので
+                // ノード別の負キャッシュに積まない(応答に任意長のキーを並べて
+                // 呼び出し側のキャッシュを膨らませない)。
                 continue;
             }
             // 内容アドレスに合わない bytes は、そのノードの応答が不正なだけで、

@@ -293,8 +293,14 @@ export function useScreenedImage(
 }
 
 export function useMedia(ref?: string | null): { url: string | null; failed: boolean } {
-  const [state, setState] = React.useState<{ url: string | null; failed: boolean }>(() => ({
-    url: ref ? (cache.get(ref)?.url ?? null) : null,
+  const key = ref ?? null;
+  const [state, setState] = React.useState<{
+    ref: string | null;
+    url: string | null;
+    failed: boolean;
+  }>(() => ({
+    ref: key,
+    url: key ? (cache.get(key)?.url ?? null) : null,
     failed: false,
   }));
   // 表示中の参照をピンして、LRU 退避で使用中の object URL を revoke しないようにする。
@@ -305,28 +311,33 @@ export function useMedia(ref?: string | null): { url: string | null; failed: boo
   }, [ref]);
   React.useEffect(() => {
     if (!ref) {
-      setState({ url: null, failed: false });
+      setState({ ref: null, url: null, failed: false });
       return;
     }
     let alive = true;
     const hit = cache.get(ref);
     if (hit) {
       touchCacheEntry(ref);
-      setState({ url: hit.url, failed: false });
+      setState({ ref, url: hit.url, failed: false });
       return;
     }
-    setState({ url: null, failed: false });
+    setState({ ref, url: null, failed: false });
     load(ref)
-      .then((url) => alive && setState({ url, failed: false }))
+      .then((url) => alive && setState({ ref, url, failed: false }))
       .catch((e) => {
         reportQuiet("getMedia", e);
-        if (alive) setState({ url: null, failed: true });
+        if (alive) setState({ ref, url: null, failed: true });
       });
     return () => {
       alive = false;
     };
   }, [ref]);
-  return state;
+  // ref が切り替わった描画では、前の ref の URL を返さない(画像モデレーションが
+  // 別画像の判定をキャッシュするのを防ぐ)。effect 完了後に新しい URL を返す。
+  if (state.ref !== key) {
+    return { url: null, failed: false };
+  }
+  return { url: state.url, failed: state.failed };
 }
 
 function Lightbox({ url, alt, onClose }: { url: string; alt?: string; onClose: () => void }) {

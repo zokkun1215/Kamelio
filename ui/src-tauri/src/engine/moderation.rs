@@ -327,7 +327,6 @@ pub(crate) fn sync_own_mod_list(state: &AppState) -> Result<bool, String> {
     let (gen, nodes, account, root_vk, local_seq, route) = {
         let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
         let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
-        let d = state.app_data.lock().map_err(|_| "lock poisoned")?;
         let (account, root_vk, local_seq) = with_same_client(state, gen, |c| {
             Ok((
                 c.account().account_id(),
@@ -335,6 +334,8 @@ pub(crate) fn sync_own_mod_list(state: &AppState) -> Result<bool, String> {
                 c.own_mod_list().seq,
             ))
         })?;
+        // ロック順序: client → app_data(app_data を保持したまま client を取らない)。
+        let d = state.app_data.lock().map_err(|_| "lock poisoned")?;
         (
             gen,
             effective_nodes(&d, &own),
@@ -927,29 +928,28 @@ pub fn subscribe_mod_list(
 ) -> Result<(), String> {
     let account_hex = account_hex.trim().to_ascii_lowercase();
     hex_to_account(&account_hex).ok_or("bad account")?;
-    {
-        let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
-        let added = with_app_data(&state, |d| {
+    let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
+    let added = update_app_data_for_gen(&state, gen, |d| {
             if d.mod_list_subscriptions.contains(&account_hex) {
-                return Ok(false);
+                return Ok((false, false));
             }
             if d.mod_list_subscriptions.len() >= MAX_MOD_SUBSCRIPTIONS {
                 return Err("mod list subscription capacity".to_string());
             }
             d.mod_list_subscriptions.push(account_hex.clone());
-            Ok(true)
-        })??;
-        if !added {
-            return Ok(());
-        }
-        crate::persist_vault_locked(&state)?;
+            Ok((true, true))
+        })?;
+    if !added {
+        return Ok(());
     }
     // 追加直後に同期を試す(結果はバックグラウンドで反映される)。
     let app = app.clone();
     crate::platform::spawn("kamelio-modlist-sync", move || {
         use tauri::Manager;
         let state = app.state::<AppState>();
-        let _ = sync_subscribed_mod_lists(&state);
+        if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) == gen {
+            let _ = sync_subscribed_mod_lists(&state);
+        }
     });
     Ok(())
 }
@@ -957,16 +957,13 @@ pub fn subscribe_mod_list(
 #[tauri::command(async)]
 pub fn unsubscribe_mod_list(account_hex: String, state: tauri::State<AppState>) -> Result<(), String> {
     let account_hex = account_hex.trim().to_ascii_lowercase();
-    let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
-    let changed = with_app_data(&state, |d| {
+    let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
+    update_app_data_for_gen(&state, gen, |d| {
         let before = d.mod_list_subscriptions.len() + d.mod_list_states.len();
         d.mod_list_subscriptions.retain(|a| a != &account_hex);
         d.mod_list_states.retain(|l| l.account_hex != account_hex);
-        before != d.mod_list_subscriptions.len() + d.mod_list_states.len()
+        Ok(((), before != d.mod_list_subscriptions.len() + d.mod_list_states.len()))
     })?;
-    if changed {
-        crate::persist_vault_locked(&state)?;
-    }
     Ok(())
 }
 
@@ -1158,4 +1155,3 @@ pub(crate) fn sync_subscribed_mod_lists_maybe(state: &AppState) {
     LAST.store(now, std::sync::atomic::Ordering::Relaxed);
     let _ = sync_subscribed_mod_lists(state);
 }
-

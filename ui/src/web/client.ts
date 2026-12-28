@@ -600,8 +600,8 @@ export async function webAutoUnlockConsume(
 }
 
 /** タブを離れた・閉じた時刻を Worker 側 IndexedDB に記録するフックを登録する。
- *  非表示へ移った時点で一度だけ記録し、そのまま背景で閉じられた場合に
- *  閉鎖時刻が新しい時刻で上書きされないようにする。
+ *  非表示へ移った時点で一度記録し、非表示のまま閉じられた場合は pagehide /
+ *  beforeunload で実際に閉じた時点へ更新する(Android のタブ切り替え・終了対策)。
  *  また lock_app / 全件 disable が発行された直後は、再読み込み等の beforeunload が
  *  キュー内のロック処理より先に閉鎖時刻を上書きしないよう記録を抑止する。 */
 let lifecycleBound = false;
@@ -610,15 +610,19 @@ export function webAutoUnlockBindLifecycle(): void {
   if (lifecycleBound || typeof window === "undefined") return;
   lifecycleBound = true;
   let touchedWhileHidden = false;
-  const touchOnce = () => {
-    if (!worker || touchedWhileHidden || suppressAutoUnlockTouch) return;
-    touchedWhileHidden = true;
+  const postTouch = () => {
+    if (!worker || suppressAutoUnlockTouch) return;
     worker.postMessage({ type: "auto-unlock-touch" });
+  };
+  const touchHidden = () => {
+    if (touchedWhileHidden) return;
+    touchedWhileHidden = true;
+    postTouch();
   };
   if (typeof document !== "undefined") {
     document.addEventListener("visibilitychange", () => {
       if (document.visibilityState === "hidden") {
-        touchOnce();
+        touchHidden();
       } else {
         touchedWhileHidden = false;
       }
@@ -627,8 +631,12 @@ export function webAutoUnlockBindLifecycle(): void {
   window.addEventListener("pageshow", () => {
     touchedWhileHidden = false;
   });
-  window.addEventListener("pagehide", touchOnce);
-  window.addEventListener("beforeunload", touchOnce);
+  // 非表示のまま閉じられる場合(Android 等)は、実際に閉じた時点で closed_at を
+  // 更新する。隠れたときの時刻のままだと、長時間バックグラウンドに置いた後に
+  // 閉じただけで自動ロック時間を超過した扱いになる。
+  const touchOnUnload = () => postTouch();
+  window.addEventListener("pagehide", touchOnUnload);
+  window.addEventListener("beforeunload", touchOnUnload);
 }
 
 

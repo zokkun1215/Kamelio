@@ -98,8 +98,8 @@ impl Client {
     pub fn leave_group(&mut self, group: &[u8; 32]) -> bool {
         match self.groups.remove(group) {
             Some(gs) => {
-                let owner = self.unassociated_groups.remove(group).unwrap_or(gs.creator);
-                self.add_left_group_tombstone(*group, owner, gs.epoch);
+                self.unassociated_groups.remove(group);
+                self.add_left_group_tombstone(*group, gs.creator, gs.epoch);
                 true
             }
             None => false,
@@ -597,8 +597,8 @@ impl Client {
                     // (グループ数上限の枠を解放する)。墓標を残し、追放前の
                     // 配布が遅れて届いても再参加させない。
                     if let Some(gs) = self.groups.remove(&gid) {
-                        let owner = self.unassociated_groups.remove(&gid).unwrap_or(gs.creator);
-                        self.add_group_tombstone(gid, owner, gs.epoch);
+                        self.unassociated_groups.remove(&gid);
+                        self.add_group_tombstone(gid, gs.creator, gs.epoch);
                     }
                     GroupEvent::Removed { group_id: gid }
                 }

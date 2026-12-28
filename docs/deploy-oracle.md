@@ -65,7 +65,7 @@ sudo bash deploy/setup-ubuntu.sh 203.0.113.10
   - 配信拒否リスト(`--deny-list /etc/kamelio/deny-list.txt`)
   - 新規登録の計算証明(`--register-pow 20`。偽登録で上限を埋める攻撃のコストを
     上げる。この機能より古いアプリは登録できないので、旧版の利用者がいる場合は外す)
-  - 権限の最小化(書き込みは `/var/lib/kamelio` のみ)
+  - 権限の最小化(書き込みは `/var/lib/kamelio` と管理用の `/etc/kamelio` のみ)
 - iptables の許可と保存
 
 ## 4. 動作確認

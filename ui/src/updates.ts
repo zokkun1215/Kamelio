@@ -138,11 +138,18 @@ function manifestUpdate(manifest: UpdateManifest): { version: string; notes: str
 let inflight: Promise<UpdateCheckResult> | null = null;
 let downloading = false;
 let sessionGeneration = 0;
+let manifestAbort: AbortController | null = null;
+
+function abortManifestFetch(): void {
+  manifestAbort?.abort();
+  manifestAbort = null;
+}
 
 // ロック・アカウント切り替えでは Rust 側の保持中更新情報も破棄されるため、
 // 画面側の更新状態もセッションに合わせて破棄する(古い ready 表示を残さない)。
 onSessionReset(() => {
   sessionGeneration += 1;
+  abortManifestFetch();
   inflight = null;
   downloading = false;
   useUpdateStore.setState({ ...initialUpdateState });
@@ -155,6 +162,7 @@ function sessionChanged(gen: number): boolean {
 /** Tor 接続を切り替えたときに、Rust 側の保留更新の破棄へ画面状態を同期させる。 */
 export function resetUpdatesAfterTorChange(): void {
   sessionGeneration += 1;
+  abortManifestFetch();
   inflight = null;
   downloading = false;
   useUpdateStore.setState({ ...initialUpdateState });
@@ -265,34 +273,43 @@ async function startDesktopDownload(expectedGen = sessionGeneration): Promise<vo
 async function checkManifestFallback(includeAndroidUrl: boolean, gen: number): Promise<UpdateCheckResult> {
   if (runtime() === "desktop" && (await desktopTorEnabled())) return skipUpdateForTor(gen);
   if (sessionChanged(gen)) return "locked";
-  const [{ getVersion }, response] = await Promise.all([
-    import("@tauri-apps/api/app"),
-    fetch(UPDATE_MANIFEST_URL, { cache: "no-store", signal: AbortSignal.timeout(15000) }),
-  ]);
-  if (sessionChanged(gen)) return "locked";
-  if (!response.ok) throw new Error(`HTTP ${response.status}`);
-  const manifest = (await response.json()) as UpdateManifest;
-  const remote = manifestUpdate(manifest);
-  if (!remote) throw new Error("invalid update manifest");
-  const current = await getVersion();
-  if (sessionChanged(gen)) return "locked";
-  // 取得中に Tor 接続やロック・アカウント切り替えが起きていたら、結果を画面に出さない。
-  if (runtime() === "desktop" && (await desktopTorEnabled())) return skipUpdateForTor(gen);
-  if (sessionChanged(gen)) return "locked";
-  if (compareSemver(remote.version, current) <= 0) {
-    useUpdateStore.setState({ ...initialUpdateState, lastResult: "latest", lastCheckedAt: Date.now() });
-    return "latest";
+  // 直接 HTTPS の取得は Tor 有効化・ロックで中断できるよう AbortController を持つ。
+  const ctl = new AbortController();
+  manifestAbort = ctl;
+  const timeoutId = setTimeout(() => ctl.abort(), 15000);
+  try {
+    const [{ getVersion }, response] = await Promise.all([
+      import("@tauri-apps/api/app"),
+      fetch(UPDATE_MANIFEST_URL, { cache: "no-store", signal: ctl.signal }),
+    ]);
+    if (sessionChanged(gen)) return "locked";
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const manifest = (await response.json()) as UpdateManifest;
+    const remote = manifestUpdate(manifest);
+    if (!remote) throw new Error("invalid update manifest");
+    const current = await getVersion();
+    if (sessionChanged(gen)) return "locked";
+    // 取得中に Tor 接続やロック・アカウント切り替えが起きていたら、結果を画面に出さない。
+    if (runtime() === "desktop" && (await desktopTorEnabled())) return skipUpdateForTor(gen);
+    if (sessionChanged(gen)) return "locked";
+    if (compareSemver(remote.version, current) <= 0) {
+      useUpdateStore.setState({ ...initialUpdateState, lastResult: "latest", lastCheckedAt: Date.now() });
+      return "latest";
+    }
+    useUpdateStore.setState({
+      ...initialUpdateState,
+      phase: "available",
+      version: remote.version,
+      notes: remote.notes,
+      date: remote.date,
+      androidUrl: includeAndroidUrl ? remote.androidUrl : null,
+      manualOnly: true,
+    });
+    return "update";
+  } finally {
+    clearTimeout(timeoutId);
+    if (manifestAbort === ctl) manifestAbort = null;
   }
-  useUpdateStore.setState({
-    ...initialUpdateState,
-    phase: "available",
-    version: remote.version,
-    notes: remote.notes,
-    date: remote.date,
-    androidUrl: includeAndroidUrl ? remote.androidUrl : null,
-    manualOnly: true,
-  });
-  return "update";
 }
 
 async function canAutoInstallDesktop(): Promise<boolean> {

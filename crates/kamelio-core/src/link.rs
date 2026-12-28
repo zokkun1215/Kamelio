@@ -350,6 +350,9 @@ impl LinkTransfer {
         if root_vk.key_id() != *account || new_device_pq.len() != kamelio_crypto::mlkem::EK_LEN {
             return Err(malformed());
         }
+        // ML-KEM 公開鍵としての妥当性(係数範囲)も確かめる。
+        kamelio_crypto::mlkem::MlKemEncapsulationKey::from_bytes(&new_device_pq)
+            .map_err(|_| malformed())?;
         let link = DeviceLink {
             account: *account,
             new_device_id: qr.device_id,

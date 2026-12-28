@@ -18,7 +18,7 @@ HTTPS で公開する手順です。初回の構築は [deploy-oracle.md](deploy
 ```sh
 sudo systemctl stop kamelio-node
 sudo tar czf ~/kamelio-backup-$(date +%F).tgz -C /var/lib kamelio
-chmod 600 ~/kamelio-backup-*.tgz
+sudo chmod 600 ~/kamelio-backup-*.tgz
 sudo systemctl start kamelio-node
 ```
 

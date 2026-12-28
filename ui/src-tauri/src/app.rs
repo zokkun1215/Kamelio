@@ -523,6 +523,8 @@ pub(crate) fn persist_vault_locked(state: &AppState) -> Result<(), String> {
     if state.client.lock().map_err(|_| "lock poisoned")?.is_none() {
         return Err("locked".into());
     }
+    // ポイズン時に空の app_data で Vault を上書きして設定・履歴を失わないよう、
+    // 他のロックと同じく失敗として伝播させる。
     let app_bytes = state
         .app_data
         .lock()
@@ -531,7 +533,7 @@ pub(crate) fn persist_vault_locked(state: &AppState) -> Result<(), String> {
             // (書けない・読めない Vault に陥らないように)。エンコード結果も再利用する。
             engine::enforce_cbor_budget(&mut d)
         })
-        .unwrap_or_default();
+        .map_err(|_| "lock poisoned")?;
     let snapshot_limit = kamelio_core::vault::MAX_PAYLOAD_LEN
         .saturating_sub(app_bytes.len())
         .saturating_sub(4096);
@@ -597,14 +599,12 @@ fn seal_and_write(
 fn extract_entropy(snapshot: &[u8]) -> Result<Zeroizing<[u8; 32]>, String> {
     // スナップショットは Vault 上限(16 MiB)まで大きくなりうるので、CBOR の
     // 既定上限(4 MiB)ではなくスナップショット上限で読む。値ツリーはゼロ化する。
-    let v = Zeroizing::new(
-        kamelio_cbor::decode_with_limits(
-            snapshot,
-            kamelio_client::snapshot::MAX_SNAPSHOT_LEN,
-            kamelio_cbor::DEFAULT_MAX_DEPTH,
-        )
-        .map_err(|_| "bad snapshot cbor")?,
-    );
+    let v = kamelio_cbor::decode_secret_with_limits(
+        snapshot,
+        kamelio_client::snapshot::MAX_SNAPSHOT_LEN,
+        kamelio_cbor::DEFAULT_MAX_DEPTH,
+    )
+    .map_err(|_| "bad snapshot cbor")?;
     let b = v.get_bytes("entropy").ok_or("no entropy")?;
     if b.len() != 32 {
         return Err("bad entropy len".into());
@@ -1607,6 +1607,54 @@ mod tests {
             .unwrap();
         }
         assert!(state.client.lock().unwrap().is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persist_vault_fails_on_poisoned_app_data_instead_of_writing_empty() {
+        let dir = std::env::temp_dir().join(format!(
+            "kamelio-poison-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = AppState::new(dir.clone(), dir.join("kamelio-vault.bin"), None);
+        let new = Account::create(now()).unwrap();
+        let entropy = new.recovery_phrase.to_entropy().unwrap();
+        let client = Client::new(new.account, engine::PREKEY_STOCK, engine::PREKEY_STOCK);
+        let mut app_data = engine::AppData::new();
+        app_data.lock_mins = 15;
+        install_new_account(
+            &state,
+            client,
+            entropy,
+            Zeroizing::new("correct-password".to_string()),
+            app_data,
+        )
+        .unwrap();
+        persist_vault(&state).unwrap();
+        let vault_path = active_vault_path(&state);
+        let before = std::fs::read(&vault_path).unwrap();
+
+        // app_data の Mutex を poison する(保持したままパニック)。
+        std::thread::scope(|s| {
+            let handle = s.spawn(|| {
+                let _guard = state.app_data.lock().unwrap();
+                panic!("intentional poison for test");
+            });
+            // パニックは join で回収する(scope 抜けで伝播させない)。
+            let _ = handle.join();
+        });
+        assert!(state.app_data.lock().is_err());
+
+        // ポイズン後は空データの上書きではなくエラーになる。Vault は変わらない。
+        let err = persist_vault(&state).unwrap_err();
+        assert_eq!(err, "lock poisoned");
+        let after = std::fs::read(&vault_path).unwrap();
+        assert_eq!(before, after);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

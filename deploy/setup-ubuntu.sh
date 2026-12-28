@@ -61,13 +61,16 @@ install -m 0755 "$REPO_DIR/target/release/kamelio-node" /usr/local/bin/kamelio-n
 echo "== 3. 専用ユーザーとディレクトリ"
 id kamelio >/dev/null 2>&1 || useradd --system --home-dir /var/lib/kamelio --shell /usr/sbin/nologin kamelio
 install -d -m 0700 -o kamelio -g kamelio /var/lib/kamelio
-install -d -m 0755 /etc/kamelio
+install -d -m 0750 -o kamelio -g kamelio /etc/kamelio
 [[ -f /etc/kamelio/deny-list.txt ]] || cat > /etc/kamelio/deny-list.txt <<'EOF'
 # 配信を拒否する公開物(運用方針に基づく削除要請への対応)。
 # 1 行に アカウント ID(64 桁 16 進)= そのアカウントの公開物すべて、
 #        または 投稿キー(112 桁 16 進)= 投稿 1 件。'#' 以降はコメント。
 # 保存すると 1 分以内にノードへ反映される(再起動は不要)。
 EOF
+# 管理画面から拒否リストを書き換えられるよう所有者をノードのユーザーにする。
+chown kamelio:kamelio /etc/kamelio/deny-list.txt
+chmod 0640 /etc/kamelio/deny-list.txt
 
 echo "== 4. systemd ユニット"
 SEED_ARGS=""

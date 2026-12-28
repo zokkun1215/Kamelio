@@ -140,6 +140,35 @@ const COMM_MODES: { id: CommModeOption; label: string; desc: string }[] = [
   },
 ];
 
+/** ノードは IP リテラル:ポート のみ(ホスト名・不正文字列を保存させない)。 */
+function validNodeAddrInput(value: string): boolean {
+  if (value.length < 5 || value.length > 320) return false;
+  let host = "";
+  let portStr = "";
+  if (value.startsWith("[")) {
+    const end = value.indexOf("]");
+    if (end <= 1) return false;
+    host = value.slice(1, end);
+    const rest = value.slice(end + 1);
+    if (!rest.startsWith(":")) return false;
+    portStr = rest.slice(1);
+    if (!/^[0-9a-fA-F:]+$/.test(host) || !host.includes(":")) return false;
+  } else {
+    const i = value.lastIndexOf(":");
+    if (i <= 0) return false;
+    host = value.slice(0, i);
+    portStr = value.slice(i + 1);
+    const parts = host.split(".");
+    if (parts.length !== 4) return false;
+    for (const part of parts) {
+      if (!/^\d{1,3}$/.test(part) || Number(part) > 255) return false;
+    }
+  }
+  if (!/^\d{1,5}$/.test(portStr)) return false;
+  const port = Number(portStr);
+  return port >= 1 && port <= 65535;
+}
+
 function Section({
   title,
   children,
@@ -1440,11 +1469,17 @@ export function SettingsScreen() {
   // フォロー中・フォロワー一覧の公開(既定でオン。公開プロフィールを出しているときだけ実際に公開される)。
   const [publishFollows, setPublishFollowsState] = React.useState({ following: false, followers: false });
   const [publishFollowsBusy, setPublishFollowsBusy] = React.useState(false);
+  const [publishFollowsReady, setPublishFollowsReady] = React.useState(false);
   React.useEffect(() => {
-    getPublishFollows().then(setPublishFollowsState).catch(logFailure("getPublishFollows"));
+    getPublishFollows()
+      .then((v) => {
+        setPublishFollowsState(v);
+        setPublishFollowsReady(true);
+      })
+      .catch(logFailure("getPublishFollows"));
   }, []);
   const togglePublishFollows = async (patch: { following?: boolean; followers?: boolean }) => {
-    if (publishFollowsBusy) return;
+    if (!publishFollowsReady || publishFollowsBusy) return;
     const prev = publishFollows;
     const next = { ...prev, ...patch };
     setPublishFollowsState(next);
@@ -1556,11 +1591,15 @@ export function SettingsScreen() {
     setOperatorStatus(null);
     getOperatorNodes()
       .then((v) => {
-        if (alive) setOperatorNodesState(v ?? []);
+        if (alive) {
+          setOperatorNodesState(v ?? []);
+          setOperatorNodesReady(true);
+        }
       })
-      .catch(logFailure("getOperatorNodes"))
-      .finally(() => {
-        if (alive) setOperatorNodesReady(true);
+      .catch((e) => {
+        // 取得できていない空配列を基準に保存すると既存の登録を消すため、
+        // 失敗時は編集を有効にしない。
+        logFailure("getOperatorNodes")(e);
       });
     return () => {
       alive = false;
@@ -1830,6 +1869,7 @@ export function SettingsScreen() {
   };
 
   const saveNodes = async (next: string[]) => {
+    if (nodeBusy) return;
     setNodeBusy(true);
     try {
       await setNodes(next);
@@ -1838,17 +1878,27 @@ export function SettingsScreen() {
     } catch (e) {
       // 一部失敗でも保存はされている。内容を表示する。
       showToast(friendlyError(e));
-      setNodesState(next);
+      // 実際に保存された内容(バックエンドの検証・永続化結果)を取り直す。
+      try {
+        setNodesState(await getNodes());
+      } catch {
+        // 取得もできなければ次回の再読込に任せる。
+      }
     } finally {
       setNodeBusy(false);
     }
   };
 
   const addNode = () => {
+    if (nodeBusy) return;
     const v = nodeInput.trim();
     if (!v || nodes.includes(v) || nodes.length >= 8) return;
     if (/\.onion(:\d+)?$/i.test(v)) {
       showToast("オニオン(.onion)ノードは廃止されました。クリアネットのノードを追加してください");
+      return;
+    }
+    if (!validNodeAddrInput(v)) {
+      showToast("ノードは IP アドレス:ポート の形式で入力してください（例: 168.138.222.165:9393）");
       return;
     }
     setNodeInput("");
@@ -2098,7 +2148,11 @@ export function SettingsScreen() {
                   placeholder="パスワード"
                   value={switchPassword}
                   onChange={(e) => setSwitchPassword(e.target.value)}
-                  onKeyDown={(e) => e.key === "Enter" && void doSwitch()}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && !e.nativeEvent.isComposing && e.keyCode !== 229) {
+                      void doSwitch();
+                    }
+                  }}
                   style={{ flex: 1, minWidth: 0 }}
                 />
                 <Button variant="secondary" disabled={switchBusy || !switchPassword} onClick={() => void doSwitch()}>
@@ -2517,7 +2571,7 @@ export function SettingsScreen() {
           </div>
           <p style={muted}>
             オンにすると、これからの投稿と返信がホームの「みんな」タブに表示され、あなたをフォローしていない人にも
-            見えるようになります（いいね・リポストは載りません）。切り替えはこれからの投稿にだけ効き、すでに載った
+            見えるようになります（いいねは載らず、リポストはこの設定がオンのとき通常の投稿と同様に載ります）。切り替えはこれからの投稿にだけ効き、すでに載った
             投稿は期限（約 90 日）まで残ります。オフにしても、アカウント ID を知っている人は投稿を読めます。
           </p>
         </div>
@@ -2542,6 +2596,7 @@ export function SettingsScreen() {
             <Toggle
               checked={publishFollows.following}
               busy={publishFollowsBusy}
+              disabled={!publishFollowsReady}
               label="フォロー中一覧を公開するかの切り替え"
               onChange={(next) => void togglePublishFollows({ following: next })}
             />
@@ -2558,6 +2613,7 @@ export function SettingsScreen() {
             <Toggle
               checked={publishFollows.followers}
               busy={publishFollowsBusy}
+              disabled={!publishFollowsReady}
               label="フォロワー一覧を公開するかの切り替え"
               onChange={(next) => void togglePublishFollows({ followers: next })}
             />
@@ -3011,25 +3067,35 @@ function VerificationSection() {
   const showToast = useUiStore((s) => s.showToast);
   const [contacts, setContacts] = React.useState<ContactInfo[]>([]);
   const [target, setTarget] = React.useState("");
-  const [codes, setCodes] = React.useState<string[] | null>(null);
+  const [verification, setVerification] = React.useState<{
+    account: string;
+    codes: string[];
+  } | null>(null);
   const reload = React.useCallback(() => {
     listContacts().then(setContacts).catch(logFailure("listContacts"));
   }, []);
   React.useEffect(reload, [reload]);
-  const contact = contacts.find((c) => c.account === target);
+  const contact = contacts.find((c) => c.account === verification?.account);
   const show = async () => {
     if (!target) return;
+    const account = target;
     try {
-      setCodes(await verificationCode(target));
+      const codes = await verificationCode(account);
+      if (target !== account) return;
+      // コード表示時点の連絡先に束縛し、表示後に選択が変わっても別アカウントを
+      // 検証済みにしない。
+      setVerification({ account, codes });
     } catch (e) {
       showToast(friendlyError(e));
     }
   };
   const mark = async (v: boolean) => {
+    const account = verification?.account;
+    if (!account) return;
     try {
-      await setContactVerified(target, v);
+      await setContactVerified(account, v);
       showToast(v ? "相互検証済みとして記録しました" : "検証済みの記録を取り消しました");
-      setCodes(null);
+      setVerification(null);
       reload();
     } catch (e) {
       showToast(friendlyError(e));
@@ -3046,7 +3112,7 @@ function VerificationSection() {
         <p style={muted}>連絡先がまだありません。</p>
       ) : (
         <div style={{ display: "flex", gap: 8 }}>
-          <select aria-label="検証する連絡先" className="text-input" value={target} onChange={(e) => setTarget(e.target.value)} style={{ flex: 1, minWidth: 0, fontSize: 15, padding: 8 }}>
+          <select aria-label="検証する連絡先" className="text-input" value={target} onChange={(e) => { setTarget(e.target.value); setVerification(null); }} style={{ flex: 1, minWidth: 0, fontSize: 15, padding: 8 }}>
             <option value="">連絡先を選ぶ…</option>
             {contacts.map((c) => (
               <option key={c.account} value={c.account}>
@@ -3060,7 +3126,7 @@ function VerificationSection() {
           </Button>
         </div>
       )}
-      {codes && <VerifyDialog codes={codes} verified={!!contact?.verified} onClose={() => setCodes(null)} onMark={(v) => void mark(v)} />}
+      {verification && <VerifyDialog codes={verification.codes} verified={!!contact?.verified} onClose={() => setVerification(null)} onMark={(v) => void mark(v)} />}
     </Section>
   );
 }
@@ -3212,7 +3278,7 @@ function DevicesSection() {
     }
   };
 
-  const confirm = async () => {
+const confirm = async () => {
     if (busy) return;
     setBusy(true);
     try {
@@ -3223,6 +3289,14 @@ function DevicesSection() {
       void refreshMe();
     } catch (e) {
       showToast(friendlyError(e));
+      const raw = e instanceof Error ? e.message : String(e);
+      if (raw.includes("link transfer deposit failed")) {
+        // 端末登録と自動再送待ちは Vault にコミット済み。サーバ側の取り消しは
+        // 呼ばず(自動再送を消さない)、画面だけ閉じて端末一覧を更新する。
+        cancel(false);
+        reload();
+        void refreshMe();
+      }
     } finally {
       setBusy(false);
     }
@@ -3562,8 +3636,12 @@ function RecoverySection({ active }: { active: boolean }) {
   const [password, setPassword] = React.useState("");
   const [phrase, setPhrase] = React.useState<string | null>(null);
   const [busy, setBusy] = React.useState(false);
+  const revealGenRef = React.useRef(0);
+  const activeRef = React.useRef(active);
+  activeRef.current = active;
 
   const hide = React.useCallback(() => {
+    revealGenRef.current += 1;
     setPhrase(null);
     setPassword("");
   }, []);
@@ -3595,9 +3673,18 @@ function RecoverySection({ active }: { active: boolean }) {
 
   const reveal = async () => {
     if (!password || busy) return;
+    const gen = ++revealGenRef.current;
     setBusy(true);
     try {
       const next = await revealRecoveryPhrase(password);
+      // 表示待ちの間に隠す・タブ離脱・画面非表示・アンマウントが起きたら出さない。
+      if (
+        revealGenRef.current !== gen ||
+        !activeRef.current ||
+        document.visibilityState === "hidden"
+      ) {
+        return;
+      }
       // 表示後も保存操作で同じパスワードを使えるよう、ここでは消さない
       // (「隠す」や自動消去でまとめて破棄する)。
       setPhrase(next);
@@ -3671,7 +3758,11 @@ function RecoverySection({ active }: { active: boolean }) {
             autoComplete="current-password"
             value={password}
             onChange={(e) => setPassword(e.target.value)}
-            onKeyDown={(e) => e.key === "Enter" && void reveal()}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.nativeEvent.isComposing && e.keyCode !== 229) {
+                void reveal();
+              }
+            }}
             style={{ flex: 1, minWidth: 0, fontSize: 15, padding: 10 }}
           />
           <Button variant="secondary" disabled={busy || !password} onClick={() => void reveal()}>

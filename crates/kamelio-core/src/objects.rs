@@ -441,6 +441,10 @@ pub const POLL_MIN_OPTIONS: usize = 2;
 pub const POLL_MAX_OPTIONS: usize = 4;
 /// 投票の選択肢 1 件の最大文字数(Unicode 文字数)。
 pub const POLL_OPTION_MAX_CHARS: usize = 50;
+/// 1 投稿に載せられる添付・参照の最大数(アプリの MAX_REFS と一致)。
+pub const MAX_POST_REFS: usize = 16;
+/// プロフィールの配送先一覧の最大数(端末数・配送先数の想定上限)。
+pub const MAX_PROFILE_DESTINATIONS: usize = 32;
 /// 投票を作成時刻から最長どれだけ先まで開けるか(秒)。
 pub const POLL_MAX_DURATION_SECS: u64 = 14 * 24 * 60 * 60;
 
@@ -501,11 +505,19 @@ fn decode_poll_value(v: &Value, created_at: u64) -> Option<Poll> {
     if v.as_map().map(|m| m.len()) != Some(3) {
         return None;
     }
-    let options = v
-        .get("options")?
-        .as_array()?
+    let option_values = v.get("options")?.as_array()?;
+    // 件数検査を文字列化より前に置き、未信頼 CBOR の大量要素で String を
+    // 確保させない(制約違反は raw のまま extra_fields に残る)。
+    if option_values.is_empty() || option_values.len() > POLL_MAX_OPTIONS {
+        return None;
+    }
+    let options = option_values
         .iter()
-        .map(|o| o.as_text().map(str::to_string))
+        .map(|o| {
+            o.as_text()
+                .filter(|s| s.chars().count() <= POLL_OPTION_MAX_CHARS)
+                .map(str::to_string)
+        })
         .collect::<Option<Vec<_>>>()?;
     let end = v.get_uint("end")?;
     let multi = match v.get("multi") {
@@ -672,17 +684,22 @@ impl SignedPayload for PublicPost {
                 .get_text("content")
                 .ok_or(CoreError::MalformedObject("post content"))?
                 .to_string(),
-            attachment_refs: v
-                .get("attachments")
-                .and_then(|a| a.as_array())
-                .ok_or(CoreError::MalformedObject("post attachments"))?
-                .iter()
-                .map(|r| {
-                    r.as_text()
-                        .map(|s| s.to_string())
-                        .ok_or(CoreError::MalformedObject("post attachment ref"))
-                })
-                .collect::<CoreResult<Vec<_>>>()?,
+            attachment_refs: {
+                let refs = v
+                    .get("attachments")
+                    .and_then(|a| a.as_array())
+                    .ok_or(CoreError::MalformedObject("post attachments"))?;
+                if refs.len() > MAX_POST_REFS {
+                    return Err(CoreError::MalformedObject("post attachments capacity"));
+                }
+                refs.iter()
+                    .map(|r| {
+                        r.as_text()
+                            .map(|s| s.to_string())
+                            .ok_or(CoreError::MalformedObject("post attachment ref"))
+                    })
+                    .collect::<CoreResult<Vec<_>>>()?
+            },
             revision: v
                 .get_uint("revision")
                 .ok_or(CoreError::MalformedObject("post revision"))?,
@@ -1161,10 +1178,14 @@ impl SignedPayload for Profile {
         }
         let mut account = [0u8; 32];
         account.copy_from_slice(acc);
-        let destinations = v
+        let destination_values = v
             .get("destinations")
             .and_then(|d| d.as_array())
-            .ok_or_else(err)?
+            .ok_or_else(err)?;
+        if destination_values.len() > MAX_PROFILE_DESTINATIONS {
+            return Err(err());
+        }
+        let destinations = destination_values
             .iter()
             .map(|d| {
                 if d.as_map().map(|m| m.len()) != Some(3) {
@@ -1174,11 +1195,18 @@ impl SignedPayload for Profile {
                 if dev.len() != 16 {
                     return Err(err());
                 }
+                let node = d.get_bytes("node").ok_or_else(err)?;
+                let mbox = d.get_bytes("mbox").ok_or_else(err)?;
+                // ノードアドレス・メールボックス ID の異常長で接続処理を
+                // 膨らませない(通常の IPv6 表現・64B 上限に十分な余裕)。
+                if node.is_empty() || node.len() > 256 || mbox.is_empty() || mbox.len() > 64 {
+                    return Err(err());
+                }
                 let mut device_id = [0u8; 16];
                 device_id.copy_from_slice(dev);
                 Ok(Destination {
-                    node_id: d.get_bytes("node").ok_or_else(err)?.to_vec(),
-                    mailbox_id: d.get_bytes("mbox").ok_or_else(err)?.to_vec(),
+                    node_id: node.to_vec(),
+                    mailbox_id: mbox.to_vec(),
                     device_id,
                 })
             })

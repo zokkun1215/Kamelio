@@ -135,14 +135,27 @@ impl ObjectStore {
     }
 
     /// 接頭辞に一致する期限内の 1 件ずつを、キーの大きい順に最大 `limit` 件(キー, 中身)。
-    pub(crate) fn last_with_prefix(&self, kind: u64, prefix: &[u8], limit: usize, now: u64) -> Vec<(Vec<u8>, Vec<u8>)> {
-        // 接頭辞のあとに 0xFF を十分並べた値を上端にする(キーの長さは有限)。
+    /// フィルタを `take(limit)` より前に適用するため、
+    /// 偽装オブジェクトが上位キーを埋めても正当なオブジェクトが走査から漏れない。
+    pub(crate) fn last_with_prefix_where(
+        &self,
+        kind: u64,
+        prefix: &[u8],
+        limit: usize,
+        now: u64,
+        mut keep: impl FnMut(&[u8], &StoredObject) -> bool,
+    ) -> Vec<(Vec<u8>, Vec<u8>)> {
         let mut upper = prefix.to_vec();
         upper.extend_from_slice(&[0xFF; 64]);
         self.objects
             .range((kind, prefix.to_vec())..=(kind, upper))
             .rev()
-            .filter(|((_, k), o)| k.starts_with(prefix) && o.expires_at > now && !o.quarantined)
+            .filter(|((_, k), o)| {
+                k.starts_with(prefix)
+                    && o.expires_at > now
+                    && !o.quarantined
+                    && keep(k, o)
+            })
             .take(limit)
             .map(|((_, k), o)| (k.clone(), o.object.clone()))
             .collect()
@@ -168,6 +181,11 @@ impl ObjectStore {
         at: u64,
     ) {
         if object.len() > MAX_OBJECT_LEN || key.len() > MAX_OBJECT_KEY_LEN {
+            return;
+        }
+        // 圧縮書き出し(at=0)以外のレコードは、実行時に受理できたはずの TTL 上限を
+        // 再生時にも適用する(壊れた・改ざんしたジャーナルの期限を無期限にしない)。
+        if at > 0 && (expires_at <= at || expires_at - at > MAX_OBJECT_TTL_SECS) {
             return;
         }
         let k = (kind, key.to_vec());

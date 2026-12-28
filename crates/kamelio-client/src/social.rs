@@ -910,8 +910,22 @@ impl Client {
             verifier.update_device_list(list);
             // sequence 順に並べて連鎖検証。
             let mut parsed: Vec<(u64, SignedObject<PublicPost>)> = Vec::new();
-            for (_, _, bytes) in posts {
+            for (key, _, bytes) in posts {
+                // キー = account(32) || device(16) || seq_be(8) の対応を署名検証前に
+                // 確かめ、悪意あるノードが正当な投稿を別キーへ再掲するのを防ぐ。
+                if key.len() != 56 || key[..32] != account {
+                    continue;
+                }
                 if let Ok(obj) = SignedObject::<PublicPost>::decode_envelope(&bytes) {
+                    let key_dev: [u8; 16] = key[32..48].try_into().unwrap_or([0; 16]);
+                    let key_seq =
+                        u64::from_be_bytes(key[48..56].try_into().unwrap_or([0; 8]));
+                    if key_dev != obj.payload.device_id
+                        || !(key_seq == obj.payload.device_sequence
+                            || key_seq == obj.payload.device_sequence.saturating_add(1))
+                    {
+                        continue;
+                    }
                     parsed.push((obj.payload.device_sequence, obj));
                 }
             }
@@ -933,4 +947,3 @@ impl Client {
         out
     }
 }
-

@@ -2062,6 +2062,9 @@ pub fn app_data_to_cbor(d: &AppData) -> zeroize::Zeroizing<Vec<u8>> {
         ("nos", Value::Uint(d.notify_os as u64)),
         ("nbd", Value::Uint(d.notify_body as u64)),
         ("lkm", Value::Uint(d.lock_mins)),
+        // 自動ロックの既定値変更(15 分 → ロックしない)後の形式であることを示す。
+        // 旧 Vault の lkm=15 は明示設定と区別できないため、読み込み時に一度だけ 0 へ移行する。
+        ("lk2", Value::Uint(1)),
         ("lco", Value::Uint(d.lock_on_close as u64)),
         (
             "smap",
@@ -2767,6 +2770,12 @@ pub fn app_data_from_cbor(bytes: &[u8]) -> AppData {
         }
     }
     out.lock_mins = v.get_uint("lkm").unwrap_or(0).min(43200);
+    // 旧版の既定(15 分)は明示操作と区別できない。新形式の印が無い Vault では
+    // 15 分を既定値とみなして「ロックしない」へ一度だけ移行する(新形式で明示的に
+    // 選ばれた 15 分は lk2 があるためそのまま維持される)。
+    if v.get("lk2").is_none() && out.lock_mins == 15 {
+        out.lock_mins = 0;
+    }
     out.lock_on_close = v.get_uint("lco").unwrap_or(0) != 0;
     if let Some(Value::Array(items)) = v.get("smap") {
         for x in items.iter().take(MAX_SENDER_MAP) {
@@ -4529,6 +4538,13 @@ pub fn set_nodes(nodes: Vec<String>, state: tauri::State<AppState>) -> Result<()
         .take(MAX_NODES)
         .collect();
     reject_onion_nodes(&nodes)?;
+    // ノードは clearnet の IP リテラル:ポート のみ。ホスト名・不正文字列を
+    // そのまま保存して配送先や接続試行へ混入させない。
+    for n in &nodes {
+        if NodeAddr::parse(n).is_err() {
+            return Err(format!("ノードのアドレス形式が正しくありません: {n}"));
+        }
+    }
     // メールボックス登録はクライアントの読み取りだけでできる。登録値はロック下で
     // 導き、ネットワーク処理はロックを手放してから行う(受信・送信を止めない)。
     let (gen, route, regs) = {
@@ -6053,10 +6069,21 @@ fn discover_peer_devices(
                     ikx_public: X25519PublicKey::from_bytes(entry.ikx_public),
                     bundle,
                 };
+                // 相手プロフィールの配送先は未検証の node:port を含むため、自分が
+                // 設定・発見済みのノードか公開ルーティング可能な IP リテラルだけを
+                // 接続先に使う(任意の内部 IP への接続・スキャンを防ぐ)。
                 let dests: Vec<Destination> = profile
                     .destinations
                     .iter()
                     .filter(|d| d.device_id == entry.device_id)
+                    .filter(|d| {
+                        let Ok(addr) = std::str::from_utf8(&d.node_id) else {
+                            return false;
+                        };
+                        nodes.iter().any(|n| n == addr)
+                            || kamelio_delivery::routable_discovered_addr(addr)
+                    })
+                    .take(MAX_DESTINATIONS)
                     .cloned()
                     .collect();
                 out.push(PeerJob {
@@ -6796,9 +6823,12 @@ fn send_group_envelope_with_gen(
     accounts.sort();
     accounts.dedup();
     let mut jobs: Vec<PeerJob> = Vec::new();
+    let mut discovery_failed = 0usize;
     for acc in &accounts {
         if let Ok(found) = discover_peer_devices(state, &nodes, acc, now, route) {
             jobs.extend(found);
+        } else {
+            discovery_failed += 1;
         }
     }
 
@@ -6873,11 +6903,11 @@ fn send_group_envelope_with_gen(
     if jobs.is_empty() {
         return Err("メッセージは保存しましたが、メンバーの端末が見つかりませんでした".into());
     }
-    if wrap_failed == 0 && delivery_failed == 0 {
+    if wrap_failed == 0 && delivery_failed == 0 && discovery_failed == 0 {
         return Ok(());
     }
     let detail = format!(
-        "暗号化失敗 {wrap_failed} 件・配送失敗 {delivery_failed} 件・送信済み {delivered_jobs} 件"
+        "未発見 {discovery_failed} 件・暗号化失敗 {wrap_failed} 件・配送失敗 {delivery_failed} 件・送信済み {delivered_jobs} 件"
     );
     if delivered_jobs == 0 {
         return Err(format!(
@@ -10009,6 +10039,8 @@ fn advance_feed(
 /// ノードごとの接続(必要になったときに張り、失敗したらその回は使わない)。
 pub(crate) struct NodeConns<'a> {
     state: &'a AppState,
+    /// 操作開始時のアカウント世代。健康記録を切替後の別 Vault に書かない。
+    gen: u64,
     addrs: &'a [String],
     /// この回の接続経路(操作開始時のスナップショット)。
     route: NetRoute,
@@ -10040,6 +10072,7 @@ impl<'a> NodeConns<'a> {
     fn new(state: &'a AppState, addrs: &'a [String], route: NetRoute) -> Self {
         NodeConns {
             state,
+            gen: state.session_gen.load(std::sync::atomic::Ordering::SeqCst),
             addrs,
             route,
             conns: addrs.iter().map(|_| None).collect(),
@@ -10069,7 +10102,8 @@ impl<'a> NodeConns<'a> {
             return None;
         }
         if self.conns[i].is_none() {
-            match connect_node(self.state, &self.addrs[i], self.route) {
+            // 健康記録は下の mark_answered / mark_error が世代確認つきで行う。
+            match connect_node_with_health(self.state, &self.addrs[i], self.route, false, false) {
                 Ok(c) => self.conns[i] = Some(c),
                 Err(_) => {
                     self.dead[i] = true;
@@ -10104,7 +10138,9 @@ impl<'a> NodeConns<'a> {
             None => Some(nodes::Event::NoAnswer),
         };
         if let (Some(ev), Some(addr)) = (ev, self.addrs.get(i)) {
-            nodes::record(self.state, addr, ev);
+            if self.state.session_gen.load(std::sync::atomic::Ordering::SeqCst) == self.gen {
+                nodes::record(self.state, addr, ev);
+            }
         }
     }
 
@@ -10118,7 +10154,9 @@ impl<'a> NodeConns<'a> {
         }
         self.answered[i] = true;
         if let Some(addr) = self.addrs.get(i) {
-            nodes::record(self.state, addr, nodes::Event::Answered);
+            if self.state.session_gen.load(std::sync::atomic::Ordering::SeqCst) == self.gen {
+                nodes::record(self.state, addr, nodes::Event::Answered);
+            }
         }
     }
 
@@ -11592,6 +11630,29 @@ mod tests {
         assert!(app_data_from_cbor(&on).mod_image_safety_enabled);
         let off = kamelio_cbor::encode(&Value::map(vec![("mis2", Value::Uint(0))])).unwrap();
         assert!(!app_data_from_cbor(&off).mod_image_safety_enabled);
+    }
+
+    #[test]
+    fn legacy_lock_mins_default_15_migrates_to_off() {
+        use kamelio_cbor::Value;
+        // 旧版の既定 15 分は lk2 が無ければ「ロックしない」へ移行する。
+        let legacy15 = kamelio_cbor::encode(&Value::map(vec![("lkm", Value::Uint(15))])).unwrap();
+        assert_eq!(app_data_from_cbor(&legacy15).lock_mins, 0);
+        // 旧版で明示的に選んだ 15 以外の値は維持する。
+        let legacy30 = kamelio_cbor::encode(&Value::map(vec![("lkm", Value::Uint(30))])).unwrap();
+        assert_eq!(app_data_from_cbor(&legacy30).lock_mins, 30);
+        // 新形式で明示的に選んだ 15 分は維持する。
+        let explicit15 = kamelio_cbor::encode(&Value::map(vec![
+            ("lkm", Value::Uint(15)),
+            ("lk2", Value::Uint(1)),
+        ]))
+        .unwrap();
+        assert_eq!(app_data_from_cbor(&explicit15).lock_mins, 15);
+        // 新形式で保存したデータの往復では 15 分がそのまま残る。
+        let mut d = AppData::new();
+        assert_eq!(d.lock_mins, 0);
+        d.lock_mins = 15;
+        assert_eq!(app_data_from_cbor(&app_data_to_cbor(&d)).lock_mins, 15);
     }
 
     #[test]

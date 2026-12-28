@@ -119,7 +119,11 @@ impl MessageContent {
 
     pub fn decode(bytes: &[u8]) -> CoreResult<Self> {
         let err = || CoreError::MalformedObject("message content");
-        let v = zeroize::Zeroizing::new(kamelio_cbor::decode(bytes)?);
+        let v = kamelio_cbor::decode_secret_with_limits(
+            bytes,
+            kamelio_cbor::DEFAULT_MAX_SIZE,
+            kamelio_cbor::DEFAULT_MAX_DEPTH,
+        )?;
         if v.get_uint("v") != Some(1) {
             return Err(err());
         }

@@ -194,8 +194,8 @@ cargo audit                               # 依存変更時(install: cargo insta
   再預け入れ・再公開は期限などのメタ情報だけを記録する。起動時と肥大時
   (生存データ×2+64 MiB 超、最短 10 分間隔)に生存状態だけで書き直す。追記に失敗
   したら断片を切り詰め、次の機会に全体を書き直す。先頭マジックの無いファイルは
-  上書きせず拒否し、途中で壊れたジャーナルは `*.corrupt-*` に退避してから書き直す。CLI ノードは `--state <path>`、アプリ埋め込みノードは
-  Vault と同じディレクトリの `node-journal.bin`(停止・再開をまたいでノードを使い回す)
+  上書きせず拒否し、途中で壊れたジャーナルは `*.corrupt-*` に退避してから書き直す。CLI ノードは `--state <path>`
+  (アプリ埋め込みノードは廃止済み)
 - **チャレンジ MAC 鍵と使用済みチャレンジ記録は保存しない**。鍵は起動ごとに新規生成
   なので再起動前の証明はすべて無効(リプレイ不可)。鍵を保存して記録を周期保存すると
   最後の保存以降の消費記録がクラッシュで失われ、かえってリプレイ窓ができる
@@ -293,7 +293,7 @@ cargo audit                               # 依存変更時(install: cargo insta
   **やり直しのカーソル(未起点・位置 0・最奥からの探索)はマージで必ず採る** —
   位置の比較だけだとやり直しが常に負けて Vault に残らず、分岐の手前で永久に
   止まる(`cursor_supersedes`、リグレッションは同名の単体テスト)
-  キャッシュ(400 件・本文 1 MiB)は、期限内の端末リストから外れた端末の投稿と
+  キャッシュ(800 件・本文 2 MiB)は、期限内の端末リストから外れた端末の投稿と
   同期位置を消す(期限切れのリストでは消さない — 相手が不在なだけのことが多い)。
   投稿時刻は「現在 + 5 分」で頭打ちにする。
   **以前の実装は投稿ごとに新しい FeedVerifier を作っていたため、連番 0 以外の投稿が
@@ -350,9 +350,9 @@ cargo audit                               # 依存変更時(install: cargo insta
 - **端末リンク**: リンクコード `kamelio://link?n=<ノード>&k=<16 バイト>` から 2 つの一時
   メールボックスを導き、挨拶(a→j)・端末情報(j→a)を交換して `kamelio_core::link` の
   検証コードを両画面で照合し、一致を確かめた既存端末だけが承認・フレーズのエントロピー・
-  アプリデータ(1 MiB 未満)を送る。**ランデブーの鍵は (k, 方向, 番号) で決まりノンスは 0
-  固定なので、同じ番号で別の内容を封じないこと**(再送は保存した同じバイト列。転送も
-  `transfer_blob` を使い回す)
+  アプリデータ(1 MiB 未満)を送る。**ランデブーの鍵は (k, 方向, 番号, ランダム nonce) で導出し、
+  メッセージごとに新しい nonce を使う(同じ番号・同じ鍵で別の内容を封じない。再送は保存した
+  同じバイト列。転送も `transfer_blob` を使い回す)**
   - 検証コードが束縛するのは署名鍵(検証鍵)だけで、端末の暗号鍵(ikx/pq)は入らない。
     そのため新しい端末は仕上げで **DeviceLink の ikx/pq が自分のものと一致することを必ず
     確かめる**(2026-12 の敵対的レビューで追加)。無いとランデブーを制した中間者が暗号鍵
@@ -647,8 +647,10 @@ social.rs。匿名性のため、誰が誰をフォロー/ミュート/リスト
 - 自分の ModList の更新は `prepare_mod_list_update` → export_state → Vault 永続化 →
   `distribute_mod_list`。変更はバックグラウンドで公開し、失敗しても定期の
   `prepare_mod_list_renewal` が現状態全体を載せた新版で追いつかせる。ModFlag は
-  不変でクライアント状態を進めないが、公開操作なので同じく永続化してから put する
-- 埋め込みノードへの deny 適用は自分のノードだけ。account は従来どおりキー接頭辞、
+  不変でクライアント状態を進めない。少なくとも 1 ノードへの put が成功してから
+  `own_mod_flags` を更新して Vault へ永続化する(put 前に先に消すと、失敗時に撤回を
+  再試行できずノード上にフラグが残るため)
+- ノード CLI の `--deny-list` と管理画面の拒否適用は運用者のノード限定。account はキー接頭辞、
   post は post_id の別名空間で照合する(`post_id` は投稿者が任意に選べるので、
   32 バイトの生値をアカウント ID の接頭辞に混ぜてはいけない。混ぜると投稿 1 件の
   deny が他人のアカウント deny に化ける)。既知の設計判断として仕様にも明記した。
@@ -1241,8 +1243,8 @@ advance_profile_version、端末リストは Vault 内で単調増加管理す�
   `ui/src-tauri/src/platform.rs`、ブラウザ版は `ui/src-web/src/platform.rs`(同じ名前・型)。
   `std::time::Instant` は wasm32 で panic するので、コアクレートは `web_time::Instant`
 - ブラウザ版だけの分岐は `#[cfg(kamelio_web)]`(src-web の build.rs が立てる。wasm32 か
-  どうかではない)。ノードホスティング(`engine/hosting.rs`)はネイティブのみで、ブラウザ版は
-  engine.rs の代替(`supported: false`)。engine のテストは `cfg(all(test, not(kamelio_web)))`
+  どうかではない)。アプリ埋め込みノードと `engine/hosting.rs` は廃止済み。engine のテストは
+  `cfg(all(test, not(kamelio_web)))`
 - engine の子モジュールは `#[path = "engine/x.rs"]` で明示する(`#[path]` で取り込まれた
   ファイルは子モジュールの探索位置が変わる)
 - `spawn` はブラウザ版では後回しのキュー(コマンドの応答後に `kamelio_run_deferred` が実行)。
@@ -1332,7 +1334,7 @@ advance_profile_version、端末リストは Vault 内で単調増加管理す�
 
 ## トレイ常駐・自動ロック・Tor ステータス
 
-- **閉じるボタンは終了ではなくトレイに隠す**(デスクトップのみ。ノードのホスティングを維持するため)。
+- **閉じるボタンは終了ではなくトレイに隠す**(デスクトップのみ。バックグラウンド維持とすぐ戻れるようにするため)。
   lib.rs の `on_window_event` で CloseRequested を intercept(`WebviewWindow` には
   on_close_requested が無い。tauri.conf.json 由来の窓はビルダを使えない)。終了はトレイメニュー
   「終了」(app.exit)。2 重起動は tauri-plugin-single-instance で既存の窓を開き直す
@@ -1480,10 +1482,10 @@ advance_profile_version、端末リストは Vault 内で単調増加管理す�
   `with_same_client(state, gen, ...)` で世代を照合(切り替わっていたら捨てる。
   ack していないので戻ったとき再取得できる)。復号適用は persist_lock 下で一括
 - **device list / root key キャッシュ**: root key はアカウント ID=SHA-256(鍵)の
-  自己証明で不変なので恒久キャッシュ可。device list は TTL 30 秒・256 件。
+  自己証明で不変なので恒久キャッシュ可。device list は TTL 300 秒・256 件。
   巻き戻しゲート(accept_device_list_gate)はキャッシュ投入前に必ず通す。
   `require_device` がキャッシュになければ新規端末の可能性があるため取り直す。
-  失効の反映は最大 30 秒遅れる(ポーリング間隔以下で受容)
+  失効の反映は最大 300 秒遅れる(5 分間は解除済み端末が有効扱いになることを受容)
 - **onion の遅延回避は廃止で不要になった**: .onion ノードは実効ノードから除外され、
   接続経路も無い。通信モードは Standard / Relay のみ(Relay の遅延は従来どおり)
 - **web worker**: コマンドごとの同期 run_deferred を 50ms のデバウンス化、
@@ -2148,6 +2150,14 @@ release.mjs の公開確認が失敗する場合は、ファイルのアップ�
   (RUSTSEC-2026-0649/0650/0659。片方だけ更新しないこと)
 - zbus/zvariant 系の unmaintained 警告は tauri-plugin-single-instance の推移的依存
   (Linux の D-Bus 経由のみで Windows/Android には入らない)。修正版なしのため受容
+- zbus の RUSTSEC-2026-0724(未知ヘッダフィールドで D-Bus 接続が読み取り停止)は、
+  zbus 6.x 系(notify-rust 経由)は 6.9.0 へ更新して解消済み。zbus 5.x 系は
+  tauri-plugin-opener/single-instance/notification が最新版でも zbus ^5 を要求し、
+  5.x には修正版が出ていないため受容(2026-12-28)。影響は Linux デスクトップ版だけで、
+  同一セッションバス上の悪意あるローカルプロセスが通知・single-instance・opener を
+  止められる範囲に留まり、鍵・Vault・通信の秘匿性には及ばない。上流のプラグインが
+  zbus 6.9+ へ移行し次第更新する。なお serde 1.0.229/serde_core/serde_derive は
+  yanked だったため ui/src-tauri 側を 1.0.230 へ更新済み(2026-12-28)
 
 ## 音声スペースのタブ内チャット履歴とノイズキャンセル(2026-12-21)
 
