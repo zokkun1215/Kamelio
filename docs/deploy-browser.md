@@ -141,6 +141,14 @@ Caddy は証明書の取得と更新を自動で行います。
 sudo apt install -y caddy
 sudo tee /etc/caddy/Caddyfile >/dev/null <<'EOF'
 kamelio.example.com {
+    redir /updates /updates/ 308
+    handle_path /updates/* {
+        root * /opt/kamelio/updates
+        file_server
+        header Access-Control-Allow-Origin "*"
+        header /latest.json Cache-Control "no-store"
+    }
+
     reverse_proxy 127.0.0.1:9393 {
         # ノードは HTTP の待機接続を 30 秒で閉じる。Caddy の既定 (2 分) のまま
         # 接続をプールすると、待機後の POST /rpc が古い接続への書き込みで 502 に
@@ -153,6 +161,11 @@ kamelio.example.com {
 EOF
 sudo systemctl reload caddy
 ```
+
+`/updates/` はデスクトップ版の自動更新マニフェスト(`latest.json`)とインストーラを配る
+ための設定で、公式ノードの `npm run release` が `/opt/kamelio/updates` を更新します
+(配らないノードではブロックを消しても構いません)。音声スペースを有効にする場合は、
+[spaces.md](spaces.md) の手順で `/lk` のリバースプロキシ設定も追加してください。
 
 > **Caddy はノードと同じマシンに置くこと。** 送信元ごとの同時接続の上限(16)は、
 > 同じマシン(ループバック)からの接続には適用されません。別のマシンに置くと、
@@ -167,8 +180,12 @@ curl https://kamelio.example.com/kamelio-node.json
 次のように返れば正しく設定できています。
 
 ```json
-{"kamelio":1,"gateway":true,"isolated":false,"advertise":"168.138.222.165:9393"}
+{"kamelio":1,"gateway":true,"isolated":false,"objget":true,"advertise":"168.138.222.165:9393","registerPow":20}
 ```
+
+`objget` は添付ファイルの GET 配信、`registerPow` は登録 PoW のビット数です。
+`operator`(運営者アカウント ID)と `operatorInfo`(ノード個別情報)は設定されている
+ノードだけに付きます。
 
 最後に、ブラウザで `https://kamelio.example.com/` を開き、アカウントを作れることを
 確かめます。

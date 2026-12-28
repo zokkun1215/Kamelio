@@ -200,16 +200,24 @@ cargo run -p kamelio-net --example checknode -- 168.138.222.165:9393
 ```
 応答: OK(ピア 1 件)
 みんなの投稿: 対応(0 件)
+みんなの投稿の検索: 対応(0 件)
+反応の数: 対応(0 件)
+GET 配信(/obj/): 対応
 ```
 
-`みんなの投稿: 未対応(古い版です…)` と出たら、古い版のままです(下の「うまくいかないとき」へ)。
+どれかが `未対応(古い版です)` と出たら、古い版のままです(下の「うまくいかないとき」へ)。
+`checknode` は未対応の項目があると終了コード 1 で終わります。
 
 ブラウザ版を公開している場合は、配信の設定も確かめます。
 
 ```sh
 curl http://168.138.222.165:9393/kamelio-node.json
-# {"kamelio":1,"gateway":true,"isolated":false,"advertise":"168.138.222.165:9393"}
+# {"kamelio":1,"gateway":true,"isolated":false,"objget":true,"advertise":"168.138.222.165:9393","registerPow":20}
 ```
+
+`objget` は添付ファイルの GET 配信、`registerPow` は登録 PoW のビット数です。
+`operator`(運営者アカウント ID)と `operatorInfo`(ノード個別情報)は設定されている
+ノードだけに付きます。
 
 ---
 
@@ -220,7 +228,7 @@ curl http://168.138.222.165:9393/kamelio-node.json
 | ノード・プロトコル(`crates/` 以下) | この文書の手順(ビルドと再起動) |
 | ブラウザ版の画面・エンジン(`ui/` 以下) | [deploy-browser.md](deploy-browser.md) の B-3(手元でビルドして送る。再起動は不要) |
 | 両方 | 両方 |
-| アプリ(デスクトップ・Android)だけ | サーバーの作業は不要 |
+| アプリ(デスクトップ・Android)だけ | ノードの再デプロイ・再起動は不要。デスクトップ版の配布物は `npm run release` がサーバーの `/opt/kamelio/updates` へアップロードする(配信設定は [deploy-browser.md](deploy-browser.md) の B-5 を参照) |
 
 ノードの再起動で、預かっているメッセージや公開物は消えません(`--state` のジャーナルから
 復元されます)。「みんなの投稿」の一覧も、起動時に保管中の投稿から作り直されます。

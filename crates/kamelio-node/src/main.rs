@@ -25,6 +25,12 @@
 //!                          内容を `/kamelio-node.json` の `operatorInfo` に載せる
 //!   --admin addr           ローカル管理 GUI(モデレーション・ノード個別情報)。
 //!                          ループバックアドレスのみ(例: 127.0.0.1:9494)。遠隔からは SSH 転送で使う
+//!   --space-ws-url url     音声スペース(LiveKit)の公開 WebSocket URL(wss://...)
+//!   --space-api-key key    LiveKit の API キー
+//!   --space-api-secret secret  LiveKit の API シークレット
+//!                          (3 つを同時に指定したときだけ音声スペースが有効になる)
+//!   --version, -V          バージョンを表示して終了
+//!   --verify-minisig <file> <sig-file> [--pubkey key]  署名を検証して終了
 //!
 //! ノードは暗号文の保管と受け渡しだけを行い、平文・通信相手・
 //! アカウント情報を知らない(§1 の設計思想)。

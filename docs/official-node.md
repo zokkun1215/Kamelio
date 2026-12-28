@@ -11,7 +11,7 @@
 |---|---|
 | clearnet | `168.138.222.165:9393` |
 | 環境 | Oracle Cloud(Always Free)— [deploy-oracle.md](deploy-oracle.md) の手順で構築 |
-| 有効な機能 | `--state` 永続化・`--deny-list`・`--register-pow 20` |
+| 有効な機能 | `--state` 永続化・`--deny-list`・`--register-pow 20`・ブラウザ版配信とゲートウェイ(`--web-root` / `--gateway`)・音声スペース(`--space-*`)。最新の構成は [deploy-browser.md](deploy-browser.md)・[spaces.md](spaces.md) を参照 |
 
 - アプリの `BUILTIN_SEEDS` に clearnet アドレスを焼き込み済み(2026-12-06。onion は
   2026-12 の廃止に伴い削除)。
@@ -22,7 +22,8 @@
   失うと預かり物が失われる)
 - 2 台目以降を立てる場合は `sudo bash deploy/setup-ubuntu.sh <予約IP> 168.138.222.165:9393` で
   ピア網に参加する
-- 運用上の注意(削除要請・更新手順など)は [deploy-oracle.md](deploy-oracle.md) §6
+- 運用上の注意(削除要請・更新手順など)は [deploy-oracle.md](deploy-oracle.md) §6・
+  [update-node.md](update-node.md)、管理 GUI とノード個別情報は [node-admin.md](node-admin.md) を参照
 
 > **Oracle Cloud(Always Free)で立てる場合は [deploy-oracle.md](deploy-oracle.md) の
 > 手順とスクリプト(`deploy/`)を使ってください。** 以下は一般的な説明です。
@@ -72,6 +73,14 @@ sudo systemctl enable --now kamelio-node
 # 3. ファイアウォールで 9393/tcp を開放
 sudo ufw allow 9393/tcp
 ```
+
+上のユニットは最小構成の例です。現在の公式・参加ノード向けの推奨ユニット
+([deploy/kamelio-node.service](../deploy/kamelio-node.service))は `--deny-list`・
+`--register-pow 20`・systemd の堅牢化・メモリ上限を含み、`deploy/setup-ubuntu.sh` が
+署名済みリリースの自動更新タイマーもインストールして既定で有効にします。
+ブラウザ版の配信・音声スペース・管理 GUI を有効にする手順はそれぞれ
+[deploy-browser.md](deploy-browser.md)・[spaces.md](spaces.md)・[node-admin.md](node-admin.md)
+を参照してください。
 
 ## 動作確認
 

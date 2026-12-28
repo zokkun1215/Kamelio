@@ -23,7 +23,7 @@ kamelio-node 0.0.0.0:9393 \
 起動すると、次の URL が表示されます。
 
 ```
-kamelio-node: admin UI: http://127.0.0.1:9494/
+kamelio-node: admin UI: http://127.0.0.1:9494/ (loopback only; X-Kamelio-Admin header required for API)
 ```
 
 ## 開き方（SSH ポート転送）
@@ -80,7 +80,8 @@ ssh -N -L 9494:127.0.0.1:9494 ubuntu@<ノードのIP>
 
 保存すると `--node-info` の JSON ファイルに書き込まれ、公開の `/kamelio-node.json` に
 `operatorInfo` として載ります。公式の紹介ページ `https://kamelio.top/node-policy.html` の別紙や、
-アプリの「設定 → ネットワーク → 接続診断」から確認できます。
+ブラウザ版の配信元の「設定 → ネットワーク → 接続診断」から確認できます
+(この欄はブラウザ版のみで、デスクトップ版・Android 版の接続診断には出ません)。
 また、起動時の `--operator`・`--advertise`・`--register-pow` の値も画面に表示されます。
 
 `--node-info` のファイル形式（手書き・別ツールでの管理も可能）:

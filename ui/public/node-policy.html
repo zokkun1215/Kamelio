@@ -638,8 +638,8 @@
         <div class="eyebrow">NODE OPERATOR POLICY</div>
         <h1>kamelio ノード運営規約<br />（共通基準）</h1>
         <div class="hero-meta">
-          <span>版 1.0</span>
-          <span>2026-12-20 制定</span>
+          <span>版 1.1</span>
+          <span>2026-12-29 改定</span>
           <span>対象: kamelio のノード運用者</span>
         </div>
         <p class="hero-lead">
@@ -727,7 +727,7 @@
             </table>
           </div>
           <ul>
-            <li>保管期間はソフトウェアの上限に従います（現行の目安: DM・グループの暗号文は最長 30 日、公開投稿・プロフィールは最長 90 日。期限切れ・受領済みのものは削除）。</li>
+            <li>保管期間はソフトウェアの上限に従います（現行の目安: DM・グループの暗号文は最長 30 日、公開投稿・プロフィールは最長 90 日（公式クライアントは時計のずれを見込み約 89 日を指定し、プロフィール等の識別情報は約 3 日ごと、投稿は約 7 日ごとの再公開で延長）。期限切れ・受領済みのものは削除）。</li>
             <li>ノードは配送のため、送信元・宛先のメールボックス ID、暗号文のサイズ、日時などのメタデータを扱います。本文の秘密は守られますが、通信の事実やタイミングは運用者にも見えます。</li>
           </ul>
         </section>
@@ -847,6 +847,13 @@
         <section id="appendix" class="appendix">
           <h2><span class="num">別紙</span><span>ノード個別情報</span></h2>
           <p>各ノードの運用者が記入し、公開する項目です。変更時は最終更新日と内容を更新します。</p>
+          <p>
+            <code>operatorInfo</code> で編集できる項目は、ノード名・運営者・お問い合わせ窓口・準拠法/管轄・
+            ログの有無/保存期間・追加の配信拒否基準・運営規約 URL・透明性レポートの公表先・最終更新日です。
+            公開アドレスと PoW の値は <code>/kamelio-node.json</code> の <code>advertise</code> /
+            <code>registerPow</code> に載ります。開始日や、ブラウザ版・ゲートウェイを提供する場合の配信元など、
+            専用の欄が無い情報は「共通基準に追加する配信拒否基準」などの自由記述に含めて公開してください。
+          </p>
           <div id="node-published" class="appendix-live" aria-live="polite">
             <p class="appendix-live-note">このページを配信しているノードの個別情報を読み込んでいます…</p>
           </div>

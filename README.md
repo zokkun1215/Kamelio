@@ -102,14 +102,17 @@ cargo run -p kamelio-node --release -- \
 
 - `--state`: 預かった暗号文や公開オブジェクトを保存し、再起動後に引き継ぎます。メールボックスの認証鍵を含むため、アクセス権を絞った場所に置いてください。
 - `--seed 168.138.222.165:9393`: 公式ノードをシードとして指定します。公開ネットワークに参加する場合は指定してください。指定しなくても接続クライアントからの告知で徐々に学習しますが、PEX で見つかりやすくするため指定を推奨します（clearnet の IP:port のみ）。
+- `--register-pow 20`: 新規メールボックス登録に計算証明（PoW）を要求します（上限 20 ビット。公式ノードは 20 で運用）。古いクライアントは登録できなくなるため、旧版の利用者がいる環境では外せます（既定 0 = 要求しない）。
+- `--operator <64桁hex>`: ノード運営者のアカウント ID。`--advertise` と同じアドレスをプロフィールの運営ノードに登録すると、アプリで運営者バッジが付きます。
 - `--deny-list`: 運用者が配信を拒否する公開物の一覧。管理 GUI から追加・解除できます。
 - `--node-info`: ノード個別情報（運営規約の別紙）の JSON。`/kamelio-node.json` の `operatorInfo` に載り、利用者や管理 GUI から確認できます。
 - `--admin`: ローカル管理 GUI（例: `http://127.0.0.1:9494/`）。**ループバック限定**なので、遠隔サーバーでは SSH ポート転送（`ssh -L 9494:127.0.0.1:9494 ...`）で開いてください。モデレーションとノード個別情報を編集できます。
 - `--onion` と `.onion` アドレスは廃止しました（指定するとエラーで終了します）。
+- ブラウザ版の配信（`--web-root` / `--gateway`）は [docs/deploy-browser.md](docs/deploy-browser.md)、音声スペース（`--space-ws-url` / `--space-api-key` / `--space-api-secret`）は [docs/spaces.md](docs/spaces.md) を参照してください。
 
 - アプリの注意: ノード運用の管理画面（モデレーション・ノード個別情報）は [docs/node-admin.md](docs/node-admin.md) を参照してください。
 
-VPS での詳しい運用手順は [docs/official-node.md](docs/official-node.md) にまとめています。
+VPS での詳しい運用手順は [docs/official-node.md](docs/official-node.md)・[docs/deploy-oracle.md](docs/deploy-oracle.md)・[docs/update-node.md](docs/update-node.md) にまとめています。
 
 ## 音声スペース（Web 版・Android アプリ版対応・URL参加・E2EE）
 
