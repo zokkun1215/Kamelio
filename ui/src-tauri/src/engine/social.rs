@@ -6039,9 +6039,12 @@ fn recent_page_core(
         None => None,
     };
     let mut conns = NodeConns::new(state, &nodes, route);
-    // 一覧はノードごとに別物なので、最初に答えたノードのものを使う。答えはしたが要求を
+    // 一覧はノードごとに別物なので、最初に答えたノードのものを使う。ただし先頭ページで
+    // 0 件のノードは後回しにし、他のノードに投稿があればそちらを使う(新しい空のノードを
+    // 手動追加したときに「みんなの投稿」が空にならないように)。答えはしたが要求を
     // 知らない(古い版の)ノードと、つながらなかったノードは区別する。
     let mut keys = None;
+    let mut first_empty = None;
     let mut unsupported = false;
     for i in 0..nodes.len() {
         let Some(c) = conns.get(i) else { continue };
@@ -6050,6 +6053,11 @@ fn recent_page_core(
             None => c.list_recent(before.clone()),
         };
         match r {
+            Ok(k) if k.is_empty() && before.is_none() => {
+                if first_empty.is_none() {
+                    first_empty = Some(i);
+                }
+            }
             Ok(k) => {
                 keys = Some((k, i));
                 break;
@@ -6058,7 +6066,7 @@ fn recent_page_core(
             Err(e) => conns.mark_error(i, Some(&e)),
         }
     }
-    let Some((mut keys, src)) = keys else {
+    let Some((mut keys, src)) = keys.or_else(|| first_empty.map(|i| (Vec::new(), i))) else {
         if unsupported {
             return Ok(PublicPage {
                 posts: Vec::new(),

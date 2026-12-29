@@ -1008,6 +1008,39 @@ fn e2e_public_timeline() {
     assert!(page.posts.iter().all(|p| p.author != a_hex));
 }
 
+/// 先頭の実効ノードが空(新しいノード)でも、他のノードに掲載投稿があれば「みんなの投稿」に
+/// 表示される。すべて空なら supported=true の空ページになる。
+#[test]
+fn e2e_public_timeline_falls_back_from_empty_node() {
+    let (empty, _empty_handle) = start_node_with_handle();
+    let (populated, _populated_handle) = start_node_with_handle();
+    let a = device("pfa", &populated);
+    let b = device("pfb", &populated);
+    let _ = create_account(&a, &populated, "Alice");
+    let _ = create_account(&b, &populated, "Bob");
+    let post = social::publish_post_core(&a.state, "別ノードの投稿", Vec::new()).unwrap();
+    let key = social::cached_key(&post);
+
+    // 空のノードが手動設定の先頭、投稿のあるノードが2番目。
+    with_app_data(&b.state, |d| {
+        d.nodes = vec![empty.clone(), populated.clone()];
+    })
+    .unwrap();
+    let page = social::public_timeline_core(&b.state, None).unwrap();
+    assert!(page.supported);
+    assert!(page
+        .posts
+        .iter()
+        .any(|p| p.key == key && p.body == "別ノードの投稿"));
+
+    // 空のノードだけの環境でもエラーにせず空のページを返す。
+    let c = device("pfc", &empty);
+    let _ = create_account(&c, &empty, "Carol");
+    let page = social::public_timeline_core(&c.state, None).unwrap();
+    assert!(page.supported);
+    assert!(page.posts.is_empty());
+}
+
 /// フォローしていない相手の反応(いいね・返信・メンション・引用)が通知で届き、数にも入る。
 /// フォロー・解除はフォロワー一覧に反映される。投稿を削除するとフォロワーの手元からも消え、
 /// 「みんなの投稿」からも外れる。プロフィールの拡張(固定投稿)も公開される。

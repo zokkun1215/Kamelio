@@ -419,7 +419,8 @@ cargo audit                               # 依存変更時(install: cargo insta
   `malformed-request` を返すので、アプリは `supported: false`(タブは出し、「対応したノードに
   つながっていません」と表示)。つながらないだけのときは `supported: false` にせずエラーを返す。
   **公式ノードで使うには再デプロイが要る**
-- アプリ: `social::public_timeline_core`(最初に答えたノードの一覧を使う。続きの位置
+- アプリ: `social::public_timeline_core`(最初に答えたノードの一覧を使う。先頭ページで 0 件の
+  ノードは後回しにし、他のノードに掲載投稿があればそちらを使う。続きの位置
   `<時刻>.<キー>@<ノード>` は同じノードにだけ問い合わせる)。ノードの応答は信用せず、
   端末リストで署名を確かめ、`visibility == "listed"` のものだけを表示。ブロック中は除き、
   詳細画面用に `foreign_posts` に入れる。Vault には書かない。取得した中に自分の投稿への返信があれば
