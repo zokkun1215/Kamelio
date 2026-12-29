@@ -111,6 +111,7 @@ import {
   setSpaceMediaSession,
   setSpaceMediaSessionPlaybackState,
 } from "../spaceMediaSession";
+import { planJoinRequestApproval } from "../spaceJoinApproval";
 
 type Phase = "loading" | "prejoin" | "joining" | "in-room" | "ended" | "error";
 
@@ -914,16 +915,18 @@ export function SpaceRoomScreen() {
         if (!auto) showToast("メンバー一覧の取得中です。しばらくしてからお試しください");
         return "skipped";
       }
-      if (currentRoster.members.some((m) => m.account === req.account)) {
+      const approvalPlan = planJoinRequestApproval(currentRoster, req.account);
+      if (approvalPlan.kind === "existing-member") {
         // 既存メンバーのリクエストはサーバーが受付時に拒否する(受付後にメンバーに
         // なった競合分もここで除外する)。既存メンバーの再接続は元の招待/共有 URL へ。
         setJoinRequests((cur) => cur.filter((x) => x.account !== req.account));
         if (!auto) showToast("この相手はすでにメンバーです（再接続は元の招待または参加 URL から）");
         return "skipped";
       }
-      if (currentRoster.invites.some((i) => i.account === req.account)) {
-        // 未参加の既存招待(スピーカー招待など)を公開参加リクエストの承認で
-        // リスナー招待に上書きしない(元の招待リンクと役割を保持する)。
+      if (approvalPlan.kind === "existing-invite-skip") {
+        // スピーカー招待などの既存招待を公開参加リクエストの承認でリスナー招待に
+        // 上書きしない(元の招待リンクと役割を保持する)。リスナー招待なら既存の
+        // トークンをそのまま使って参加させる(以前の承認が未参加のまま残った場合等)。
         setJoinRequests((cur) => cur.filter((x) => x.account !== req.account));
         if (!auto) {
           showToast(
@@ -947,34 +950,39 @@ export function SpaceRoomScreen() {
       }
       let createdInviteToken: string | null = null;
       try {
-        const envelopes = await sealRoomKeyForAccount(roomId, epochNow, keyHex, req.account);
-        if (roomGenRef.current !== gen) return "skipped";
-        const inv = await createSpaceInvite(roomId, {
-          hostKey,
-          account: req.account,
-          role: "listener",
-          name: req.name,
-          envelopes,
-          // 以前の画面離脱などでメンバー登録が残っている場合も、その役割を
-          // 変えずに再接続できるよう既存招待を使い回す。
-          keepJoinedRole: true,
-        });
-        createdInviteToken = inv.inviteToken;
-        if (roomGenRef.current !== gen) {
-          const unusedInvite = createdInviteToken;
-          createdInviteToken = null;
-          void cancelSpaceInvite(roomId, {
+        let inviteTokenForApproval =
+          approvalPlan.kind === "reuse-listener-invite" ? approvalPlan.inviteToken : "";
+        if (!inviteTokenForApproval) {
+          const envelopes = await sealRoomKeyForAccount(roomId, epochNow, keyHex, req.account);
+          if (roomGenRef.current !== gen) return "skipped";
+          const inv = await createSpaceInvite(roomId, {
             hostKey,
             account: req.account,
-            inviteToken: unusedInvite,
-          }).catch((err) => reportQuiet("space cancel unused invite", err, "debug"));
-          return "skipped";
+            role: "listener",
+            name: req.name,
+            envelopes,
+            // 以前の画面離脱などでメンバー登録が残っている場合も、その役割を
+            // 変えずに再接続できるよう既存招待を使い回す。
+            keepJoinedRole: true,
+          });
+          createdInviteToken = inv.inviteToken;
+          inviteTokenForApproval = inv.inviteToken;
+          if (roomGenRef.current !== gen) {
+            const unusedInvite = createdInviteToken;
+            createdInviteToken = null;
+            void cancelSpaceInvite(roomId, {
+              hostKey,
+              account: req.account,
+              inviteToken: unusedInvite,
+            }).catch((err) => reportQuiet("space cancel unused invite", err, "debug"));
+            return "skipped";
+          }
         }
         await resolveSpaceJoinRequest(roomId, {
           hostKey,
           requestId: req.requestId,
           action: "approve",
-          inviteToken: inv.inviteToken,
+          inviteToken: inviteTokenForApproval,
         });
         createdInviteToken = null;
         if (roomGenRef.current !== gen) return "skipped";
@@ -1536,13 +1544,10 @@ export function SpaceRoomScreen() {
           }
           return;
         }
-        // 既存メンバー(話者・共同ホスト等)のリクエストはサーバーが受付時に拒否する。
-        // 受付後にメンバーになった競合分は即座に拒否して依頼者を待たせない。
-        // (既存メンバーの招待トークンをアカウント ID だけで自動承認で漏らさない)。
-        const existingAccounts = new Set([
-          ...rosterRef.current.members.map((m) => m.account),
-          ...rosterRef.current.invites.map((i) => i.account),
-        ]);
+        // 既存メンバーのリクエストはサーバーが受付時に拒否する。受付後にメンバーに
+        // なった競合分は即座に拒否して依頼者を待たせない(既存メンバーの招待トークンを
+        // アカウント ID だけで自動承認で漏らさない)。
+        const existingAccounts = new Set(rosterRef.current.members.map((m) => m.account));
         for (const req of r.requests.filter((q) => existingAccounts.has(q.account))) {
           void resolveSpaceJoinRequest(roomId, {
             hostKey,
@@ -1561,12 +1566,10 @@ export function SpaceRoomScreen() {
           if (result === "approved" || result === "denied") {
             autoJoinRetryAfterRef.current.delete(req.requestId);
             remaining = remaining.filter((x) => x.account !== req.account);
-          } else if (result === "failed") {
+          } else if (result === "failed" || result === "skipped") {
+            // 1 件の失敗・スキップで後続の参加リクエストまで止めない。
             autoJoinRetryAfterRef.current.set(req.requestId, Date.now() + 5000);
-            break;
-          } else {
-            // 他のホスト操作と競合・準備中。次の巡回で再試行する。
-            break;
+            continue;
           }
         }
         if (alive) setJoinRequests(remaining);
