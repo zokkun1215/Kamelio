@@ -2,6 +2,12 @@ import React from "react";
 import { ScreenHeader } from "../components/ScreenHeader";
 import { Icon } from "../components/Icon";
 import { invalidateAutoModerationCache, releaseImageSafetySession } from "../moderation/imageSafety";
+import { modCategoryLabel } from "../moderation/categories";
+import {
+  MOD_LIST_IMPORT_MAX_TARGETS,
+  formatModListText,
+  parseModListText,
+} from "../moderation/modListText";
 import { Button } from "../components/Button";
 import { Toggle } from "../components/Toggle";
 import { QrCameraScanner, decodeQrFromImageFile, supportsQrScan } from "../components/QrCode";
@@ -72,6 +78,7 @@ import { getMutes, muteAccount, muteThread, setMutedWords,
   listOperatorDirectory,
   listOwnModFlags,
   modListAddTarget,
+  modListAddTargets,
   modListRemoveTarget,
   resolveOperatorBadges,
   retractModFlag,
@@ -268,6 +275,7 @@ function ModerationSettings() {
   const [subInput, setSubInput] = React.useState("");
   const [confirmAdd, setConfirmAdd] = React.useState(false);
   const [busy, setBusy] = React.useState(false);
+  const importModListRef = React.useRef<HTMLInputElement | null>(null);
   const validHex = (v: string) => /^[0-9a-f]{64}$/.test(v.trim().toLowerCase());
   const parseModListAccount = (raw: string): string | null => {
     const s = raw.trim();
@@ -287,7 +295,6 @@ function ModerationSettings() {
       setSearchParams(next, { replace: true });
     }
   }, [searchParams, setSearchParams]);
-  const categoryName = (n: number) => ({ 1: "スパム", 2: "違法", 3: "センシティブな内容", 4: "ハラスメント", 5: "その他" })[n] ?? "その他";
   const reload = React.useCallback(() => {
     void Promise.all([getOwnModList(), listModListSubscriptions(), listOwnModFlags(), getModerationPolicy()])
       .then(([o, ss, fl, pol]) => {
@@ -346,6 +353,47 @@ function ModerationSettings() {
       showToast(friendlyError(e));
     } finally {
       setPolicyBusy(false);
+    }
+  };
+  const importModListFile = async (file: File) => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      if (file.size > 512 * 1024) {
+        throw new Error("ファイルが大きすぎます（512KB まで）");
+      }
+      const parsed = parseModListText(await file.text());
+      if (parsed.overLimit) {
+        throw new Error(`登録できる件数の上限（${MOD_LIST_IMPORT_MAX_TARGETS} 件）を超えています`);
+      }
+      if (parsed.targets.length === 0) {
+        throw new Error(
+          parsed.invalidLines.length > 0
+            ? "登録できる行がありませんでした（形式を確認してください）"
+            : "登録する対象がありません",
+        );
+      }
+      const changed = await modListAddTargets(
+        parsed.targets.map((t) => [t.kind, t.id] as [typeof t.kind, string]),
+      );
+      invalidateAutoModerationCache();
+      bumpFeed();
+      if (changed) {
+        const skipped: string[] = [];
+        if (parsed.invalidLines.length > 0) skipped.push(`形式不一致 ${parsed.invalidLines.length} 行`);
+        if (parsed.duplicates > 0) skipped.push(`重複 ${parsed.duplicates} 行`);
+        showToast(
+          `${parsed.targets.length} 件を共有ブロックリストに追加しました` +
+            (skipped.length > 0 ? `（${skipped.join("・")}は読み飛ばしました）` : ""),
+        );
+      } else {
+        showToast("読み込んだ対象はすべて登録済みでした");
+      }
+      reload();
+    } catch (e) {
+      showToast(friendlyError(e));
+    } finally {
+      setBusy(false);
     }
   };
   const pdqPresets = [16, 24, 31, 40, 48];
@@ -505,10 +553,46 @@ function ModerationSettings() {
           >
             今すぐ同期
           </Button>
+          <Button
+            variant="secondary"
+            disabled={busy}
+            style={{ height: 30, fontSize: 12 }}
+            onClick={() => importModListRef.current?.click()}
+          >
+            ファイルから読み込み
+          </Button>
+          <Button
+            variant="secondary"
+            disabled={busy || !own || own.targets.length === 0}
+            style={{ height: 30, fontSize: 12 }}
+            onClick={() => {
+              if (!own) return;
+              downloadText(
+                "kamelio-modlist.txt",
+                formatModListText(own.targets.map((t) => ({ kind: t.kind, id: t.id }))),
+              );
+            }}
+          >
+            ファイルに保存
+          </Button>
+          <input
+            ref={importModListRef}
+            type="file"
+            accept=".txt,.list,text/plain"
+            aria-label="共有ブロックリストのテキストファイル"
+            style={{ display: "none" }}
+            onChange={(e) => {
+              const file = e.target.files?.[0] ?? null;
+              e.target.value = "";
+              if (file) void importModListFile(file);
+            }}
+          />
         </div>
       </div>
       <div style={{ ...muted, marginTop: 4 }}>
         登録 {own?.targets.length ?? 0} 件{own?.pending_publish ? "・公開処理中" : ""}{own && own.published_seq < own.seq ? "・未公開の変更あり" : ""}
+        <br />
+        画像指紋(PDQ)などはテキストファイルから一括登録できます(1 行に <code>pdq &lt;64桁16進&gt;</code>、<code>account</code> / <code>post</code> も同形式)。
       </div>
       <details style={{ marginTop: 8 }}>
         <summary style={{ fontSize: 13, color: "var(--text-secondary)", cursor: "pointer" }}>
@@ -629,7 +713,7 @@ function ModerationSettings() {
             <div key={`${f.target_kind}:${f.target_hex}`} style={{ display: "flex", alignItems: "center", gap: 8, padding: "7px 0", borderBottom: "1px solid var(--border)" }}>
               <div style={{ flex: 1, minWidth: 0 }}>
                 <div style={{ fontSize: 13, fontWeight: 700 }}>
-                  {f.target_kind === "account" ? "アカウント" : "投稿"}・{categoryName(f.category)}
+                  {f.target_kind === "account" ? "アカウント" : "投稿"}・{modCategoryLabel(f.category)}
                 </div>
                 <div className="truncate" style={{ fontSize: 12, color: "var(--text-secondary)", fontFamily: f.target_name ? "inherit" : "ui-monospace, Consolas, monospace" }}>
                   {f.target_name ? `${f.target_name} (${f.target_hex.slice(0, 8)}…)` : f.target_hex}

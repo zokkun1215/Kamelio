@@ -114,6 +114,7 @@
       .badge-quarantine { background: var(--amber-bg); color: var(--amber); }
       .badge-report { background: var(--red-bg); color: var(--red); }
       .badge-account-report { background: var(--amber-bg); color: var(--amber); }
+      .badge-urgent { background: var(--red); color: #fff; font-weight: 700; }
       .post-body {
         margin: 10px 0 8px; padding: 10px 12px; border-radius: 8px; background: var(--muted-bg);
         white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.7; font-size: 13.5px;
@@ -416,7 +417,10 @@
             var head = el("div", "report-head");
             var targetLabel = r.target === "account" ? "アカウントへの通報" : "投稿への通報";
             head.appendChild(badge(targetLabel, r.target === "account" ? "badge-account-report" : "badge-report"));
-            head.appendChild(badge(r.categoryLabel || ("種類 " + r.category), ""));
+            head.appendChild(badge(
+              (r.urgent ? "緊急: " : "") + (r.categoryLabel || ("種類 " + r.category)),
+              r.urgent ? "badge-urgent" : ""
+            ));
             var who = el("span", "report-reporter",
               r.reporterName ? "\u300c" + r.reporterName + "\u300d " + shortHex(r.reporter, 12, 4) : shortHex(r.reporter, 16, 4));
             who.title = r.reporter || "";
@@ -449,6 +453,7 @@
               (data.truncated ? "（絞り込んでください）" : "")
           ];
           if (data.reportTotal != null) metaParts.push("有効な通報 " + data.reportTotal + " 件");
+          if (data.urgentReportTotal > 0) metaParts.push("緊急通報 " + data.urgentReportTotal + " 件");
           if (reportedOnly) metaParts.push("通報のある投稿のみ");
           if (query) metaParts.push("キーワード: 「" + query + "」");
           if (data.flagScanTruncated) metaParts.push("※ 通報オブジェクトが多いため一部のみ集計しています");
@@ -474,6 +479,7 @@
             var badges = el("div", "badges");
             if (!verified) badges.appendChild(badge("未検証", "badge-quarantine"));
             if (p.reported) badges.appendChild(badge("通報 " + p.reportCount + " 件", "badge-report"));
+            if (p.urgentReportCount > 0) badges.appendChild(badge("緊急通報 " + p.urgentReportCount + " 件", "badge-urgent"));
             if (p.visibility === "listed") badges.appendChild(badge("みんなに掲載", "badge-listed"));
             else if (p.visibility === "public") badges.appendChild(badge("公開"));
             else badges.appendChild(badge(p.visibility || "不明"));

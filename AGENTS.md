@@ -663,6 +663,15 @@ social.rs。匿名性のため、誰が誰をフォロー/ミュート/リスト
 - UI は composer の「閲覧注意」、PostCard の折りたたみ/フラグ作成、設定の
   ModList 管理セクション。フラグは公開発言であることを確認文に出し、自分の投稿には
   メニューを出さない
+- ModFlag category は 0=撤回〜5=その他に加え 6=児童の性的虐待・搾取(CSAM)、
+  7=同意のない性的画像(NCII)を持つ。作成時に許可するのは既知の 0〜7 のみで、
+  6/7 は severe_category(投稿 1 件・アカウント 2 件で折りたたみ)。ノード管理画面は
+  6/7 を緊急通報として赤いバッジ・件数表示・一覧先頭への並べ替えを行う。カテゴリ名は
+  `ui/src/moderation/categories.ts` に集約(PostCard/User の報告フォーム共通部品
+  `ModerationReportFields` は緊急時の公的機関・ノード運営者への連絡案内も出す)
+- 設定の自分の ModList は `kind id` テキストファイル(`account|post|pdq <64桁16進>`)で
+  書き出し・一括読み込みできる(`ui/src/moderation/modListText.ts`、最大 4096 件・512 KiB、
+  コメント `#`、重複・不正行は読み飛ばし)。PDQ ハッシュリストの配布に使う
 - ModList の target kind `pdq`(画像の PDQ 知覚ハッシュ 32B)と、端末内画像判定がある。
   判定はすべてローカル(ui/src/moderation/): PDQ は参照アルゴリズムの TS 実装
   (性質テストは `npm test` = vitest。ThreatExchange 公式回帰ベクタとの相互運用性も

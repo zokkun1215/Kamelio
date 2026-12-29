@@ -8,6 +8,7 @@ import { OperatorBadge } from "../components/OperatorBadge";
 import { PostCard, usePost } from "../components/PostCard";
 import { ProfileBanner } from "../components/Media";
 import { invalidateAutoModerationCache } from "../moderation/imageSafety";
+import { ModerationReportFields } from "../components/ModerationReportFields";
 import { shortId, useUiStore } from "../store";
 import { friendlyError, logFailure } from "../format";
 import {
@@ -126,7 +127,6 @@ export function UserScreen() {
   const [connectedNodesReady, setConnectedNodesReady] = React.useState(false);
   const [connectBusy, setConnectBusy] = React.useState<string | null>(null);
   const [connectFeedback, setConnectFeedback] = React.useState<{ address: string; added: boolean } | null>(null);
-  const categoryName = (n: number) => ({ 1: "スパム", 2: "違法", 3: "センシティブな内容", 4: "ハラスメント", 5: "その他" })[n] ?? "その他";
 
   const userAccount = user?.account;
   const userIsSelf = user?.is_self;
@@ -654,10 +654,13 @@ export function UserScreen() {
             <div style={{ color: "var(--text-secondary)", fontSize: 12, marginTop: 4 }}>
               報告内容は公開され、設定画面からあとで取り消すこともできます。
             </div>
-            <select aria-label="報告の種類" value={flagCategory} disabled={modBusy} onChange={(e) => setFlagCategory(Number(e.target.value))} style={{ width: "100%", marginTop: 8, padding: 8, background: "var(--black)", color: "var(--text-primary)", border: "1px solid var(--border)", borderRadius: "var(--radius-control)" }}>
-              {[1, 2, 3, 4, 5].map((n) => <option key={n} value={n}>{categoryName(n)}</option>)}
-            </select>
-            <textarea aria-label="報告のコメント（任意）" value={flagComment} disabled={modBusy} onChange={(e) => setFlagComment(e.target.value.slice(0, 140))} placeholder="コメント（任意・140 文字まで）" rows={2} style={{ width: "100%", boxSizing: "border-box", marginTop: 8, padding: 8, background: "none", color: "var(--text-primary)", border: "1px solid var(--border)", borderRadius: "var(--radius-control)", resize: "none", fontFamily: "inherit" }} />
+            <ModerationReportFields
+              category={flagCategory}
+              onCategoryChange={setFlagCategory}
+              comment={flagComment}
+              onCommentChange={setFlagComment}
+              disabled={modBusy}
+            />
             <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 8 }}>
               <Button variant="secondary" size="sm" disabled={modBusy} onClick={() => setFlagging(false)}>キャンセル</Button>
               <Button size="sm" disabled={modBusy} onClick={() => void sendAccountFlag()}>{modBusy ? "送信中…" : "公開する"}</Button>

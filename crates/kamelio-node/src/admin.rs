@@ -11,9 +11,9 @@
 use kamelio_core::hybrid::{key_id_of_bytes, HybridVerifyingKey};
 use kamelio_core::keys::device_id_of;
 use kamelio_core::objects::{
-    DeviceList, ModFlag, ModTargetKind, Profile, PublicPost, SignedObject,
-    MOD_CATEGORY_HARASSMENT, MOD_CATEGORY_ILLEGAL, MOD_CATEGORY_OTHER, MOD_CATEGORY_RETRACT,
-    MOD_CATEGORY_SENSITIVE, MOD_CATEGORY_SPAM,
+    is_urgent_mod_category, DeviceList, ModFlag, ModTargetKind, Profile, PublicPost, SignedObject,
+    MOD_CATEGORY_CSAM, MOD_CATEGORY_HARASSMENT, MOD_CATEGORY_ILLEGAL, MOD_CATEGORY_NCII,
+    MOD_CATEGORY_OTHER, MOD_CATEGORY_RETRACT, MOD_CATEGORY_SENSITIVE, MOD_CATEGORY_SPAM,
 };
 use kamelio_delivery::MailboxNode;
 use kamelio_net::http::{
@@ -711,6 +711,8 @@ fn mod_category_label(category: u64) -> &'static str {
         MOD_CATEGORY_SENSITIVE => "センシティブ",
         MOD_CATEGORY_HARASSMENT => "ハラスメント",
         MOD_CATEGORY_OTHER => "その他",
+        MOD_CATEGORY_CSAM => "児童の性的虐待・搾取",
+        MOD_CATEGORY_NCII => "同意のない性的画像",
         _ => "不明",
     }
 }
@@ -1049,7 +1051,9 @@ fn posts_payload_at(
             | MOD_CATEGORY_ILLEGAL
             | MOD_CATEGORY_SENSITIVE
             | MOD_CATEGORY_HARASSMENT
-            | MOD_CATEGORY_OTHER => {
+            | MOD_CATEGORY_OTHER
+            | MOD_CATEGORY_CSAM
+            | MOD_CATEGORY_NCII => {
                 let st = states
                     .entry((reporter, kind_tag, flag.target))
                     .or_default();
@@ -1075,12 +1079,16 @@ fn posts_payload_at(
     // (クライアントの apply_moderation と同じ: 同時刻は撤回を優先)。
     let mut active: HashMap<(u8, [u8; 32]), Vec<ActiveReport>> = HashMap::new();
     let mut report_total = 0usize;
+    let mut urgent_report_total = 0usize;
     for ((reporter, kind_tag, target), st) in states {
         let Some(latest) = st.latest else {
             continue;
         };
         if latest.created_at <= st.retract_at {
             continue;
+        }
+        if is_urgent_mod_category(latest.category) {
+            urgent_report_total += 1;
         }
         active
             .entry((kind_tag, target))
@@ -1095,8 +1103,9 @@ fn posts_payload_at(
     }
     for reports in active.values_mut() {
         reports.sort_by(|a, b| {
-            b.created_at
-                .cmp(&a.created_at)
+            is_urgent_mod_category(b.category)
+                .cmp(&is_urgent_mod_category(a.category))
+                .then_with(|| b.created_at.cmp(&a.created_at))
                 .then_with(|| a.reporter.cmp(&b.reporter))
         });
     }
@@ -1217,10 +1226,15 @@ fn posts_payload_at(
         all_reports.extend(post_reports.iter().map(|r| (REPORT_TARGET_POST, r)));
         all_reports.extend(account_reports.iter().map(|r| (REPORT_TARGET_ACCOUNT, r)));
         all_reports.sort_by(|(_, a), (_, b)| {
-            b.created_at
-                .cmp(&a.created_at)
+            is_urgent_mod_category(b.category)
+                .cmp(&is_urgent_mod_category(a.category))
+                .then_with(|| b.created_at.cmp(&a.created_at))
                 .then_with(|| a.reporter.cmp(&b.reporter))
         });
+        let urgent_report_count = all_reports
+            .iter()
+            .filter(|(_, r)| is_urgent_mod_category(r.category))
+            .count();
         if !q.is_empty() {
             let mut report_hay = String::new();
             for (tag, r) in &all_reports {
@@ -1260,6 +1274,7 @@ fn posts_payload_at(
                     "reporterName": reporter_name,
                     "category": r.category,
                     "categoryLabel": mod_category_label(r.category),
+                    "urgent": is_urgent_mod_category(r.category),
                     "comment": r.comment,
                     "createdAt": r.created_at,
                 })
@@ -1285,6 +1300,7 @@ fn posts_payload_at(
             "reportCount": report_count,
             "postReportCount": post_report_count,
             "accountReportCount": account_report_count,
+            "urgentReportCount": urgent_report_count,
             "reports": reports,
             "reportsTruncated": reports_truncated,
         }));
@@ -1298,6 +1314,7 @@ fn posts_payload_at(
         "bytesStored": total_bytes,
         "reportedPosts": reported_posts,
         "reportTotal": report_total,
+        "urgentReportTotal": urgent_report_total,
         "flagScanTruncated": flag_scan_truncated,
         "verificationTruncated": verification_truncated,
     })
@@ -1445,6 +1462,7 @@ mod tests {
         let other = make_account(setup_now);
         let reporter1 = make_account(setup_now);
         let reporter2 = make_account(setup_now);
+        let reporter3 = make_account(setup_now);
         let p1_id = [0x11u8; 32];
         let p3_id = [0x33u8; 32];
 
@@ -1453,10 +1471,12 @@ mod tests {
         put_identity(&mut node, &other, setup_now, expires);
         put_identity(&mut node, &reporter1, setup_now, expires);
         put_identity(&mut node, &reporter2, setup_now, expires);
+        put_identity(&mut node, &reporter3, setup_now, expires);
         put_profile(&mut node, &author, "投稿者", setup_now, expires);
         put_profile(&mut node, &other, "静かな人", setup_now, expires);
         put_profile(&mut node, &reporter1, "通報者1", setup_now, expires);
         put_profile(&mut node, &reporter2, "通報者2", setup_now, expires);
+        put_profile(&mut node, &reporter3, "通報者3", setup_now, expires);
         put_post(
             &mut node,
             &author,
@@ -1541,6 +1561,19 @@ mod tests {
             setup_now,
             expires,
         );
+        // reporter3: 緊急カテゴリ(児童の性的虐待・搾取)。古い通報でも先頭に表示する。
+        put_flag(
+            &mut node,
+            &reporter3,
+            &reporter3.account_id(),
+            ModTargetKind::Post,
+            p1_id,
+            MOD_CATEGORY_CSAM,
+            "緊急の通報",
+            setup_now + 25,
+            setup_now,
+            expires,
+        );
         // other の投稿 P3: 通常通報 → 撤回、期限切れ通報、偽の通報はいずれも表示しない。
         put_flag(
             &mut node,
@@ -1594,7 +1627,8 @@ mod tests {
         let node = Arc::new(Mutex::new(node));
         let data = posts_payload_at(&node, "", 100, false, now);
         assert_eq!(data["reportedPosts"], 1);
-        assert_eq!(data["reportTotal"], 2);
+        assert_eq!(data["reportTotal"], 3);
+        assert_eq!(data["urgentReportTotal"], 1);
         assert_eq!(data["flagScanTruncated"], false);
         assert_eq!(data["posts"].as_array().unwrap().len(), 2);
         let posts = data["posts"].as_array().unwrap();
@@ -1603,23 +1637,34 @@ mod tests {
             .find(|p| p["postId"].as_str() == Some(&hex_lower(&p1_id)))
             .unwrap();
         assert_eq!(p1["reported"], true);
-        assert_eq!(p1["reportCount"], 2);
-        assert_eq!(p1["postReportCount"], 1);
+        assert_eq!(p1["reportCount"], 3);
+        assert_eq!(p1["postReportCount"], 2);
         assert_eq!(p1["accountReportCount"], 1);
+        assert_eq!(p1["urgentReportCount"], 1);
         let reports = p1["reports"].as_array().unwrap();
-        assert_eq!(reports.len(), 2);
-        assert_eq!(reports[0]["target"], "account");
-        assert_eq!(reports[0]["reporter"], hex_lower(&reporter2.account_id()));
-        assert_eq!(reports[0]["reporterName"], "通報者2");
-        assert_eq!(reports[0]["category"], MOD_CATEGORY_ILLEGAL);
-        assert_eq!(reports[0]["categoryLabel"], "違法");
-        assert_eq!(reports[0]["comment"], "規約違反アカウント");
-        assert_eq!(reports[1]["target"], "post");
-        assert_eq!(reports[1]["reporter"], hex_lower(&reporter1.account_id()));
-        assert_eq!(reports[1]["reporterName"], "通報者1");
-        assert_eq!(reports[1]["category"], MOD_CATEGORY_HARASSMENT);
-        assert_eq!(reports[1]["categoryLabel"], "ハラスメント");
-        assert_eq!(reports[1]["comment"], "再通報コメント");
+        assert_eq!(reports.len(), 3);
+        // 緊急カテゴリは作成時刻が古くても先頭に表示する。
+        assert_eq!(reports[0]["target"], "post");
+        assert_eq!(reports[0]["reporter"], hex_lower(&reporter3.account_id()));
+        assert_eq!(reports[0]["reporterName"], "通報者3");
+        assert_eq!(reports[0]["category"], MOD_CATEGORY_CSAM);
+        assert_eq!(reports[0]["categoryLabel"], "児童の性的虐待・搾取");
+        assert_eq!(reports[0]["urgent"], true);
+        assert_eq!(reports[0]["comment"], "緊急の通報");
+        assert_eq!(reports[1]["target"], "account");
+        assert_eq!(reports[1]["reporter"], hex_lower(&reporter2.account_id()));
+        assert_eq!(reports[1]["reporterName"], "通報者2");
+        assert_eq!(reports[1]["category"], MOD_CATEGORY_ILLEGAL);
+        assert_eq!(reports[1]["categoryLabel"], "違法");
+        assert_eq!(reports[1]["urgent"], false);
+        assert_eq!(reports[1]["comment"], "規約違反アカウント");
+        assert_eq!(reports[2]["target"], "post");
+        assert_eq!(reports[2]["reporter"], hex_lower(&reporter1.account_id()));
+        assert_eq!(reports[2]["reporterName"], "通報者1");
+        assert_eq!(reports[2]["category"], MOD_CATEGORY_HARASSMENT);
+        assert_eq!(reports[2]["categoryLabel"], "ハラスメント");
+        assert_eq!(reports[2]["urgent"], false);
+        assert_eq!(reports[2]["comment"], "再通報コメント");
         let p3 = posts
             .iter()
             .find(|p| p["postId"].as_str() == Some(&hex_lower(&p3_id)))
@@ -1630,6 +1675,7 @@ mod tests {
 
         let filtered = posts_payload_at(&node, "", 100, true, now);
         assert_eq!(filtered["reportedPosts"], 1);
+        assert_eq!(filtered["urgentReportTotal"], 1);
         assert_eq!(filtered["total"], 1);
         assert_eq!(filtered["posts"][0]["postId"], hex_lower(&p1_id));
 

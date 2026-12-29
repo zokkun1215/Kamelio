@@ -8,10 +8,10 @@ use crate::social::kinds;
 use kamelio_core::hybrid::key_id_of_bytes;
 use kamelio_core::keys::AccountId;
 use kamelio_core::objects::{
-    check_version, DeviceList, ModFlag, ModList, ModTarget, ModTargetKind, SignedObject,
-    SignedPayload, MOD_CATEGORY_HARASSMENT, MOD_CATEGORY_ILLEGAL, MOD_CATEGORY_OTHER,
-    MOD_CATEGORY_RETRACT, MOD_CATEGORY_SENSITIVE, MOD_CATEGORY_SPAM, MOD_FLAG_MAX_COMMENT_CHARS,
-    MOD_LIST_MAX_TARGETS_PER_VERSION,
+    check_version, is_known_mod_category, DeviceList, ModFlag, ModList, ModTarget, ModTargetKind,
+    SignedObject, SignedPayload, MOD_CATEGORY_CSAM, MOD_CATEGORY_HARASSMENT, MOD_CATEGORY_ILLEGAL,
+    MOD_CATEGORY_NCII, MOD_CATEGORY_RETRACT, MOD_CATEGORY_SENSITIVE, MOD_CATEGORY_SPAM,
+    MOD_FLAG_MAX_COMMENT_CHARS, MOD_LIST_MAX_TARGETS_PER_VERSION,
 };
 use kamelio_crypto::hash::sha256;
 use kamelio_net::client::NodeClient;
@@ -237,7 +237,11 @@ pub enum ModerationFold {
 fn severe_category(category: u64) -> bool {
     matches!(
         category,
-        MOD_CATEGORY_SPAM | MOD_CATEGORY_ILLEGAL | MOD_CATEGORY_HARASSMENT
+        MOD_CATEGORY_SPAM
+            | MOD_CATEGORY_ILLEGAL
+            | MOD_CATEGORY_HARASSMENT
+            | MOD_CATEGORY_CSAM
+            | MOD_CATEGORY_NCII
     )
 }
 
@@ -547,7 +551,7 @@ impl Client {
                 "unsupported mod flag target kind",
             ));
         }
-        if !(MOD_CATEGORY_RETRACT..=MOD_CATEGORY_OTHER).contains(&category) {
+        if !is_known_mod_category(category) {
             return Err(ClientError::InvalidModerationInput("unknown mod category"));
         }
         if comment.chars().count() > MOD_FLAG_MAX_COMMENT_CHARS {
@@ -1070,7 +1074,7 @@ impl Client {
 mod tests {
     use super::*;
     use kamelio_core::account::Account;
-    use kamelio_core::objects::MOD_LIST_MAX_TARGETS_PER_VERSION;
+    use kamelio_core::objects::{MOD_CATEGORY_OTHER, MOD_LIST_MAX_TARGETS_PER_VERSION};
 
     fn target_account(n: u8) -> ModTarget {
         ModTarget::account([n; 32])
@@ -1179,6 +1183,20 @@ mod tests {
                 sensitive_only: false,
             })
         );
+
+        // 緊急の違法コンテンツ(児童の性的虐待・搾取/同意のない性的画像)も
+        // 投稿フラグ 1 件から折りたたむ。
+        for urgent_category in [MOD_CATEGORY_CSAM, MOD_CATEGORY_NCII] {
+            let urgent = flag(ModTargetKind::Post, post, urgent_category);
+            assert_eq!(
+                apply_moderation(&post, &author, &blocks, &[], None, &[urgent]),
+                ModerationDecision::Fold(ModerationFold::PostFlags {
+                    count: 1,
+                    categories: vec![urgent_category],
+                    sensitive_only: false,
+                })
+            );
+        }
 
         let sensitive = flag(ModTargetKind::Post, post, MOD_CATEGORY_SENSITIVE);
         assert_eq!(
@@ -1402,6 +1420,23 @@ mod tests {
         let list = client.account().initial_device_list(1000, 14 * 86400);
         verify_mod_flag_with_device_list(&obj, &account, &list, 1500).unwrap();
         assert_eq!(obj.payload.category, MOD_CATEGORY_SPAM);
+    }
+
+    #[test]
+    fn mod_flag_accepts_urgent_categories_and_rejects_unknown() {
+        let created = Account::create(1000).unwrap();
+        let client = Client::new(created.account, 1, 1);
+        for category in [MOD_CATEGORY_CSAM, MOD_CATEGORY_NCII] {
+            let env = client
+                .publish_mod_flag(&target_post(4), category, "", 1500)
+                .unwrap();
+            let obj = SignedObject::<ModFlag>::decode_envelope(&env).unwrap();
+            assert_eq!(obj.payload.category, category);
+        }
+        assert!(matches!(
+            client.publish_mod_flag(&target_post(4), 8, "", 1500),
+            Err(ClientError::InvalidModerationInput(_))
+        ));
     }
     #[test]
     fn mod_flag_verify_error_distinguishes_object_from_device_list_context() {

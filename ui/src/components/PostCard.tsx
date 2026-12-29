@@ -5,6 +5,8 @@ import { Button } from "./Button";
 import { Icon } from "./Icon";
 import { isVideoRef, loadMediaUrl, MediaGrid, useInView } from "./Media";
 import { computePdqForImageUrl, invalidateAutoModerationCache, PDQ_MIN_QUALITY } from "../moderation/imageSafety";
+import { modCategoryLabel } from "../moderation/categories";
+import { ModerationReportFields } from "./ModerationReportFields";
 import { RichText } from "./RichText";
 import { copyPostContent } from "../copyPost";
 import { OperatorBadge } from "./OperatorBadge";
@@ -576,7 +578,7 @@ function EmbeddedPost({ postKey }: { postKey: string }) {
         <div style={{ color: "var(--text-secondary)", fontSize: 14, marginTop: 4 }}>
           {p.moderation.kind === "cw"
             ? `閲覧注意${p.moderation.text ? `: ${p.moderation.text}` : ""}`
-            : `信頼するアカウントが報告しています（${p.moderation.count} 件: ${p.moderation.categories.map((n) => ({ 1: "スパム", 2: "違法", 3: "センシティブな内容", 4: "ハラスメント", 5: "その他" })[n] ?? "その他").join("・")}）`}
+            : `信頼するアカウントが報告しています（${p.moderation.count} 件: ${p.moderation.categories.map(modCategoryLabel).join("・")}）`}
           。開いて確認できます
         </div>
       ) : (
@@ -1059,13 +1061,12 @@ function PostBody({
   const quote = state.repost_of && (state.body.trim() || state.atts.length > 0) ? state.repost_of : null;
   const mod = state.moderation;
   const folded = !!mod && !opened;
-  const categoryName = (n: number) => ({ 1: "スパム", 2: "違法", 3: "センシティブな内容", 4: "ハラスメント", 5: "その他" })[n] ?? "その他";
   const foldText = mod?.kind === "cw"
     ? `閲覧注意${mod.text ? `: ${mod.text}` : ""}`
     : mod?.kind === "post_flags"
-      ? `信頼するアカウントがこの投稿を報告しています（${mod.count} 件: ${mod.categories.map(categoryName).join("・")}）`
+      ? `信頼するアカウントがこの投稿を報告しています（${mod.count} 件: ${mod.categories.map(modCategoryLabel).join("・")}）`
       : mod
-        ? `信頼するアカウントがこの投稿者を報告しています（${mod.count} 件: ${mod.categories.map(categoryName).join("・")}）`
+        ? `信頼するアカウントがこの投稿者を報告しています（${mod.count} 件: ${mod.categories.map(modCategoryLabel).join("・")}）`
         : "";
   const sendFlag = async () => {
     if (flagBusy) return;
@@ -1167,10 +1168,13 @@ function PostBody({
             <div style={{ color: "var(--text-secondary)", fontSize: 13, marginTop: 4 }}>
               報告内容は公開され、あなたのアカウントからの報告であることが誰でも確認できます。
             </div>
-            <select aria-label="報告の種類" value={flagCategory} disabled={flagBusy} onChange={(e) => setFlagCategory(Number(e.target.value))} style={{ width: "100%", marginTop: 8, padding: 8, background: "var(--black)", color: "var(--text-primary)", border: "1px solid var(--border)", borderRadius: "var(--radius-control)" }}>
-              {[1, 2, 3, 4, 5].map((n) => <option key={n} value={n}>{categoryName(n)}</option>)}
-            </select>
-            <textarea aria-label="報告のコメント（任意）" value={flagComment} disabled={flagBusy} onChange={(e) => setFlagComment(e.target.value.slice(0, 140))} placeholder="コメント（任意・140 文字まで）" rows={2} style={{ width: "100%", boxSizing: "border-box", marginTop: 8, padding: 8, background: "none", color: "var(--text-primary)", border: "1px solid var(--border)", borderRadius: "var(--radius-control)", resize: "none", fontFamily: "inherit" }} />
+            <ModerationReportFields
+              category={flagCategory}
+              onCategoryChange={setFlagCategory}
+              comment={flagComment}
+              onCommentChange={setFlagComment}
+              disabled={flagBusy}
+            />
             <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 8 }}>
               <Button type="button" variant="secondary" size="sm" disabled={flagBusy} onClick={() => setFlagging(false)}>
                 キャンセル

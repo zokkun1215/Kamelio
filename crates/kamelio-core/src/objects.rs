@@ -742,6 +742,30 @@ pub const MOD_CATEGORY_SENSITIVE: u64 = 3;
 pub const MOD_CATEGORY_HARASSMENT: u64 = 4;
 /// ModFlag category: その他(集計しない)。
 pub const MOD_CATEGORY_OTHER: u64 = 5;
+/// ModFlag category: 児童の性的虐待・搾取(CSAM)。緊急対応の対象。
+pub const MOD_CATEGORY_CSAM: u64 = 6;
+/// ModFlag category: 同意のない性的画像(NCII。盗撮・リベンジポルノ等)。緊急対応の対象。
+pub const MOD_CATEGORY_NCII: u64 = 7;
+
+/// この版が意味を理解する ModFlag category か。
+pub fn is_known_mod_category(category: u64) -> bool {
+    matches!(
+        category,
+        MOD_CATEGORY_RETRACT
+            | MOD_CATEGORY_SPAM
+            | MOD_CATEGORY_ILLEGAL
+            | MOD_CATEGORY_SENSITIVE
+            | MOD_CATEGORY_HARASSMENT
+            | MOD_CATEGORY_OTHER
+            | MOD_CATEGORY_CSAM
+            | MOD_CATEGORY_NCII
+    )
+}
+
+/// 緊急対応を優先する違法コンテンツの category か。
+pub fn is_urgent_mod_category(category: u64) -> bool {
+    matches!(category, MOD_CATEGORY_CSAM | MOD_CATEGORY_NCII)
+}
 
 /// モデレーション対象の種別。
 ///
