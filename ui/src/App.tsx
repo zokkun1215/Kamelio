@@ -490,6 +490,29 @@ export default function App() {
     };
   }, [phase, onboarded, unlocked, sessionEpoch]);
 
+  // 通知一覧・バッジの即時更新。エンジンが通知の変化(新着・更新・削除)を検知したら
+  // 知らせる(poll の結果を待たずに通知タブとバッジを更新する)。
+  React.useEffect(() => {
+    if (phase !== "ready" || runtime() === "mock" || !onboarded || !unlocked) return;
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+    const bumpNotifications = useUiStore.getState().bumpNotifications;
+    const refreshBadges = useUiStore.getState().refreshBadges;
+    listenEngineEvent<number>("notifications_changed", () => {
+      bumpNotifications();
+      void refreshBadges();
+    })
+      .then((u) => {
+        if (cancelled) u();
+        else unlisten = u;
+      })
+      .catch(logFailure("listen notifications_changed"));
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [phase, onboarded, unlocked, sessionEpoch]);
+
   // ブラウザの通知許可は利用者の操作の中でしか求められないため、
   // 通知が有効なら最初の入力のタイミングで 1 回だけ求める。
   React.useEffect(() => {

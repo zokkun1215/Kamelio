@@ -610,6 +610,15 @@ pub struct AppData {
     pub notifications: Vec<Notif>,
     /// 通知を最後に見た時刻(これより新しいものが未読)。
     pub notif_seen_at: u64,
+    /// 通知一覧の変更世代(プロセス内のみ。Vault には保存しない)。
+    /// 通知の追加・更新・削除のたびに `social::bump_notif_rev` で進め、
+    /// フロントへの変更通知とポーリングの検出に使う。
+    pub notif_rev: u64,
+    /// 最後にフロントへ知らせた(またはポーリングが検出した)通知の変更世代。
+    /// フロントへの通知はちょうど 1 回に間引くために使う(保存しない)。
+    pub notif_reported_rev: u64,
+    /// 通知画面の同期でフォロー中タイムラインを最後に取得した時刻(保存しない)。
+    pub last_notif_timeline_sync: u64,
     /// 自分のいいね・リポストの、対象ごとの最終操作(表示の正本。キャッシュが間引かれても残る)。
     /// リンク済みの他端末の操作も同期で届いた自分の投稿からマージする(新しい操作が勝つ)。
     pub my_like_ops: Vec<ReactionOp>,
@@ -844,6 +853,9 @@ impl AppData {
             profile_avatar: String::new(),
             notifications: Vec::new(),
             notif_seen_at: 0,
+            notif_rev: 0,
+            notif_reported_rev: 0,
+            last_notif_timeline_sync: 0,
             my_like_ops: Vec::new(),
             my_repost_ops: Vec::new(),
             my_vote_ops: Vec::new(),
@@ -2216,6 +2228,7 @@ pub fn enforce_cbor_budget(d: &mut AppData) -> zeroize::Zeroizing<Vec<u8>> {
         } else if !d.notifications.is_empty() {
             let drop = (d.notifications.len() / 4).max(1);
             d.notifications.drain(..drop);
+            social::bump_notif_rev(d);
         } else if !d.bookmarks.is_empty() {
             let drop = (d.bookmarks.len() / 4).max(1);
             d.bookmarks.drain(..drop);
@@ -2923,7 +2936,7 @@ pub fn app_data_from_cbor(bytes: &[u8]) -> AppData {
     }
     // 通知の重複(旧形式 ID の併存や、解除→再反応で増えた同じ相手・同じ投稿への
     // いいね/リポスト通知)を整理する。既存利用者の Vault に残った重複もここで直る。
-    social::dedupe_notifications(&mut out.notifications);
+    let _ = social::dedupe_notifications(&mut out.notifications);
     out
 }
 
@@ -7971,15 +7984,71 @@ pub struct PollResult {
     pub deferred_by_cap: bool,
 }
 
-/// 通知一覧の変化を検出するための軽量な指紋。
-fn notif_fingerprint(d: &AppData) -> (usize, String, u64, u64) {
-    let last = d.notifications.last();
-    (
-        d.notifications.len(),
-        last.map(|n| n.id.clone()).unwrap_or_default(),
-        last.map(|n| n.at).unwrap_or(0),
-        d.notifications.iter().map(|n| n.at).max().unwrap_or(0),
-    )
+/// 通知一覧の現在の変更世代(プロセス内)。
+pub(crate) fn notif_rev(state: &AppState) -> u64 {
+    state.app_data.lock().map(|d| d.notif_rev).unwrap_or(0)
+}
+
+/// 通知を生成しうるコマンドの入口で、アカウント世代を覚える。
+pub(crate) fn current_session_gen(state: &AppState) -> u64 {
+    state.session_gen.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// まだフロントへ知らせていない通知の変化があれば true を返し、知らせたことにする。
+/// セッション世代が変わっていたら(アカウント切り替え・ロック)何もしない。
+/// ポーリングと各コマンドのどちらが先に気づいても、知らせるのは 1 回だけになる。
+pub(crate) fn take_notif_change(state: &AppState, gen: u64) -> bool {
+    let Ok(mut d) = state.app_data.lock() else {
+        return false;
+    };
+    if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
+        return false;
+    }
+    if d.notif_rev == d.notif_reported_rev {
+        return false;
+    }
+    d.notif_reported_rev = d.notif_rev;
+    true
+}
+
+/// 未通知の変化があればフロントへ `notifications_changed` を送る。
+/// 送ったら true。通知生成を伴いうるコマンドの出口で呼ぶ。
+pub(crate) fn emit_notif_change(app: &tauri::AppHandle, state: &AppState, gen: u64) -> bool {
+    if !take_notif_change(state, gen) {
+        return false;
+    }
+    use tauri::Emitter;
+    let _ = app.emit("notifications_changed", notif_rev(state));
+    true
+}
+
+/// 通知画面を開いたときのタイムライン同期の最短間隔(秒)。連続で開いても毎回は走らせない。
+const NOTIF_TIMELINE_SYNC_SECS: u64 = 10;
+
+/// 通知画面の同期: フォロー中タイムラインを取得して反応通知の生成元を回す(間引きあり)。
+/// 保留中の通知クレームの強制再試行は poll_messages(forceClaims) が行う。
+/// 返り値は通知に変化があったか。
+#[tauri::command(async)]
+pub fn sync_notifications(
+    app: tauri::AppHandle,
+    state: tauri::State<AppState>,
+) -> Result<bool, String> {
+    let gen = current_session_gen(&state);
+    let due = {
+        let mut d = state.app_data.lock().map_err(|_| "lock poisoned")?;
+        let t = now();
+        if t.saturating_sub(d.last_notif_timeline_sync) >= NOTIF_TIMELINE_SYNC_SECS {
+            d.last_notif_timeline_sync = t;
+            true
+        } else {
+            false
+        }
+    };
+    if due {
+        // 取得に失敗しても(オフライン等)、既に起きていた通知の変化は伝える。
+        let _ = fetch_timeline_core(&state);
+    }
+    Ok(emit_notif_change(&app, &state, gen))
 }
 
 /// 全ノードの自分のメールボックスを巡回し、新着を復号して記録する。
@@ -7990,13 +8059,14 @@ fn notif_fingerprint(d: &AppData) -> (usize, String, u64, u64) {
 pub fn poll_messages(
     app: tauri::AppHandle,
     state: tauri::State<AppState>,
+    force_claims: Option<bool>,
 ) -> Result<PollResult, String> {
     // ピア交換によるノード自動発見(間隔は内部で制限)。失敗しても
     // ポーリング本体には影響させない。
     nodes::discover_nodes_maybe(&app, &state);
     // 期限切れ前の自動再公開(間隔は内部で制限。失敗してもポーリングは続ける)。
     republish_maybe(&app, &state);
-    let r = poll_messages_core(&state);
+    let r = poll_messages_core_inner(&state, force_claims.unwrap_or(false));
     // 配布できていない自分の投稿を配り直し、置けたものの反応の通知を送る。Tor 経由の
     // ノードの接続待ちで受信を止めないよう裏で行う(同時に 1 つだけ動く)。
     let app2 = app.clone();
@@ -8011,6 +8081,12 @@ pub fn poll_messages(
     if !pending.is_empty() {
         use tauri::Emitter;
         let _ = app.emit("os_notifications", pending);
+    }
+    // 通知一覧の変化をフロントへ知らせる(通知タブ・バッジの即時更新)。
+    // poll_messages_core が変化を検出したときだけなので、同じ変化を二重に知らせない。
+    if r.as_ref().is_ok_and(|x| x.notifications_changed) {
+        use tauri::Emitter;
+        let _ = app.emit("notifications_changed", notif_rev(&state));
     }
     r
 }
@@ -8144,8 +8220,14 @@ fn plan_envelope_work(
     work
 }
 
+#[cfg(test)]
 pub(crate) fn poll_messages_core(state: &AppState) -> Result<PollResult, String> {
-    let notif_before = state.app_data.lock().ok().map(|d| notif_fingerprint(&d));
+    poll_messages_core_inner(state, false)
+}
+
+/// `force_claims` が true なら、まだ間隔の空いていない保留クレームも試し直す
+/// (通知タブを開いたとき・可視復帰時。試行回数と上限は通常どおり)。
+fn poll_messages_core_inner(state: &AppState, force_claims: bool) -> Result<PollResult, String> {
     let own = own_node_addrs(state);
     // 1. 全ノードからエンベロープを取得する(ack はまだしない)。
     struct Fetched {
@@ -9206,7 +9288,7 @@ pub(crate) fn poll_messages_core(state: &AppState) -> Result<PollResult, String>
 
     // フォロー・反応の通知を確かめて反映する(ノードへの問い合わせを伴う。待ち行列から
     // 1 回 MAX_FOLLOW_CHECKS 件ずつ)。
-    if social::process_claims(state) {
+    if social::process_claims_with(state, force_claims) {
         read_receipts_advanced = true;
     }
 
@@ -9224,14 +9306,9 @@ pub(crate) fn poll_messages_core(state: &AppState) -> Result<PollResult, String>
     // 8. 間引き中に進んだ既読水位の trailing edge を送る。失敗しても受信結果は変えない。
     flush_pending_read_receipts(state);
 
-    let notifications_changed = same_session()
-        && notif_before.is_some_and(|before| {
-            state
-                .app_data
-                .lock()
-                .map(|d| notif_fingerprint(&d) != before)
-                .unwrap_or(false)
-        });
+    // 通知の変更世代が前回の通知(または直前のコマンド)から進んでいれば変化あり。
+    // ポーリングの外(タイムライン同期など)で増えた分も、まだ知らせていなければ拾う。
+    let notifications_changed = same_session() && take_notif_change(state, gen);
     Ok(PollResult {
         received: new_count,
         errors: err_count,
@@ -9410,6 +9487,7 @@ pub(crate) fn migrate_dm_notif(d: &mut AppData, tag: &str, account_hex: &str) ->
         old.actor_hex = account_hex.to_string();
         d.notifications.push(old);
     }
+    social::bump_notif_rev(d);
     true
 }
 
@@ -9521,8 +9599,15 @@ pub fn list_conversations(state: tauri::State<AppState>) -> Vec<ConversationSumm
 /// 前回の続き(新着)だけ。初めての著者は最新から少し遡った位置から始める
 /// (過去の全履歴をたどらない)。
 #[tauri::command(async)]
-pub fn fetch_timeline(state: tauri::State<AppState>) -> Result<Vec<PostInfo>, String> {
-    fetch_timeline_core(&state)
+pub fn fetch_timeline(
+    app: tauri::AppHandle,
+    state: tauri::State<AppState>,
+) -> Result<Vec<PostInfo>, String> {
+    let gen = current_session_gen(&state);
+    let out = fetch_timeline_core(&state);
+    // タイムライン同期で反応通知が増えたらフロントへ即座に知らせる。
+    emit_notif_change(&app, &state, gen);
+    out
 }
 
 /// ネットワーク同期を行わずに手元キャッシュからタイムラインを即座に返す(Stale-While-Revalidate 用)。
@@ -10057,6 +10142,9 @@ pub(crate) struct NodeConns<'a> {
     /// この回の処理で端末リストを確かめられなかった (アカウント, 送信端末鍵)。
     /// 同じ通知行列の中で同じ相手を何度も問い合わせない。
     failed_senders: std::collections::HashSet<([u8; 32], String)>,
+    /// この回で `get` が呼ばれた回数。クレームごとに処理前後で比べ、
+    /// そのクレームが実際に通信を試みたか(キャッシュ・メモだけで判定していないか)を見る。
+    connect_attempt_count: u64,
     /// 任意の時間予算の期限(`platform::monotonic_ms()` 基準)。設定されていると期限切れ後の
     /// 取得は新たな通信をせず `incomplete` を返す(運営者バッジ照会が単一 Worker を
     /// 長時間占有しないようにするため)。
@@ -10081,6 +10169,7 @@ impl<'a> NodeConns<'a> {
             answered: addrs.iter().map(|_| false).collect(),
             legacy: addrs.iter().map(|_| false).collect(),
             failed_senders: std::collections::HashSet::new(),
+            connect_attempt_count: 0,
             budget_deadline_ms: None,
         }
     }
@@ -10098,6 +10187,7 @@ impl<'a> NodeConns<'a> {
     }
 
     fn get(&mut self, i: usize) -> Option<&mut BoxedNodeClient> {
+        self.connect_attempt_count = self.connect_attempt_count.saturating_add(1);
         if self.dead[i] {
             return None;
         }
@@ -10117,6 +10207,16 @@ impl<'a> NodeConns<'a> {
     /// この回の途中で切れたノードがあるか(以後の取得はそのノードを当たれない)。
     fn interrupted(&self) -> bool {
         self.dropped.iter().any(|d| *d)
+    }
+
+    /// 接続を試みたノードがすべて接続できなかった(ネットワーク不通など)。
+    fn all_dead(&self) -> bool {
+        !self.addrs.is_empty() && self.dead.iter().all(|d| *d)
+    }
+
+    /// この回で `get` が呼ばれた回数(クレームごとの前後差分で通信試行の有無を見る)。
+    fn connect_attempts(&self) -> u64 {
+        self.connect_attempt_count
     }
 
     fn mark_failed(&mut self, i: usize) {

@@ -63,6 +63,7 @@ fn handler() -> tauri::Handler {
             engine::list_conversations,
             engine::social::publish_post_cmd,
             engine::fetch_timeline,
+            engine::sync_notifications,
             engine::get_cached_timeline,
             engine::set_contact_verified,
             engine::social::my_posts,

@@ -261,8 +261,16 @@ pub(crate) fn rename_device_core(
 
 /// 自分の別端末を解除する(端末リストから外して出し直す)。
 #[tauri::command(async)]
-pub fn revoke_device(device: String, state: tauri::State<AppState>) -> Result<(), String> {
-    revoke_device_core(&state, device)
+pub fn revoke_device(
+    app: tauri::AppHandle,
+    device: String,
+    state: tauri::State<AppState>,
+) -> Result<(), String> {
+    let gen = current_session_gen(&state);
+    let out = revoke_device_core(&state, device);
+    // 解除の通知が増えたらフロントへ即座に知らせる。
+    emit_notif_change(&app, &state, gen);
+    out
 }
 
 pub(crate) fn revoke_device_core(state: &AppState, device: String) -> Result<(), String> {
@@ -1439,7 +1447,11 @@ pub fn link_accept_confirm(
     app: tauri::AppHandle,
     state: tauri::State<AppState>,
 ) -> Result<(), String> {
+    let gen = current_session_gen(&state);
     let result = link_accept_confirm_core(&state);
+    // 端末登録の通知が増えたらフロントへ即座に知らせる(登録がコミット済みなら
+    // 転送の預け入れに失敗していても通知は増えている)。
+    emit_notif_change(&app, &state, gen);
     // 端末登録は Vault への永続化をコミット点にする。転送の預け入れだけに
     // 失敗した場合も、登録済みの端末リストは公開し直す。
     let committed = result

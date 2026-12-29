@@ -605,9 +605,34 @@ export async function notifyNetworkRestored(): Promise<void> {
   }
 }
 
-export async function pollMessages(): Promise<PollResult> {
-  if (inTauri()) return invoke<PollResult>("poll_messages");
+export interface PollOptions {
+  /** バックオフ中でも未検証の通知クレームを試し直す(通知タブ表示時・可視復帰時)。 */
+  forceClaims?: boolean;
+}
+
+export async function pollMessages(opts?: PollOptions): Promise<PollResult> {
+  if (inTauri()) {
+    return invoke<PollResult>("poll_messages", { forceClaims: opts?.forceClaims === true });
+  }
   return { received: 0, errors: 0, read_receipts_advanced: false, notifications_changed: false, deferred_by_cap: false };
+}
+
+/** AppLayout の単一ポーラーに、今すぐ受信巡回するよう依頼する(通知タブ表示時など)。 */
+export function requestPollNow(opts?: PollOptions): void {
+  if (typeof window === "undefined") return;
+  window.dispatchEvent(new CustomEvent("kamelio:request-poll", { detail: opts ?? {} }));
+}
+
+/**
+ * 通知画面の同期: フォロー中タイムラインを取得して反応通知の生成元を回す
+ * (連続呼び出しはエンジン側で間引く)。未検証クレームの強制再試行は
+ * requestPollNow({ forceClaims: true }) が行う。通知に変化があったら true。
+ */
+export async function syncNotifications(): Promise<boolean> {
+  // タイムライン同期は重いので、Web では background 優先度で Worker に渡す
+  // (画面内のメディア復号や操作を待たせない。Home の定期同期と同じ扱い)。
+  if (inTauri()) return invoke<boolean>("sync_notifications", undefined, "background");
+  return false;
 }
 
 export interface MessageInfo {

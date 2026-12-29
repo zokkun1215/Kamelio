@@ -1049,6 +1049,39 @@ social.rs。匿名性のため、誰が誰をフォロー/ミュート/リスト
   デスクトップの依存は tauri-plugin-notification 2.3.3(Rust 1.77.2。プロジェクト MSRV 1.89 より古い)
 
 
+## 通知の同期・即時反映(2026-12-28)
+
+- **通知の変更世代 `AppData.notif_rev`**(プロセス内のみ・Vault へ保存しない):
+  通知の追加・更新・削除で `social::bump_notif_rev` を呼ぶ(`push_notif`・重複整理・
+  `migrate_dm_notif`・期限切れ通知の削除・CBOR 予算での間引き)。`push_notif` を通らない
+  直接操作を足すときは必ず世代も進めること
+- **フロントへの通知は 1 回だけ**(`take_notif_change` / `emit_notif_change`):
+  `AppData.notif_reported_rev` と比べ、未通知の変化を `notifications_changed` イベントで
+  送る。`poll_messages_core` が検出して `PollResult.notifications_changed` を立て、
+  `poll_messages` がイベントを emit する。通知を作りうる他コマンド(`fetch_timeline` /
+  `fetch_public_timeline` / `get_replies` / `sync_notifications` / `revoke_device` /
+  `link_accept_confirm` / `add_contact`・`follow_account`)も出口で
+  `emit_notif_change` を呼ぶ。ポーリング外の変化も次の poll がまだ知らせていなければ
+  拾う。フロントは App.tsx がイベントを購読し `bumpNotifications` + `refreshBadges` する
+- **通知タブ表示時の同期**: `Notifications.tsx` は mount・可視復帰で
+  `requestPollNow({forceClaims:true})`(AppLayout の単一ポーラーへ `kamelio:request-poll` で
+  依頼し、その回の poll で未検証クレームを強制再試行)と `sync_notifications`
+  (フォロー中タイムラインを取得して反応通知を生成。`last_notif_timeline_sync` で 10 秒に
+  1 回へ間引き)を呼ぶ。AppLayout は可視復帰・オンライン復帰・起動直後の巡回でも
+  `forceClaims` を渡す
+- **クレーム再試行の短縮**(`claim_backoff_secs`): 15/30/60/120/300 秒。強制再試行は
+  最後の試行から `CLAIM_FORCE_MIN_INTERVAL_SECS`(5 秒)空いていればバックオフを飛ばす
+  (試行回数・上限 `CLAIM_MAX_ATTEMPTS` は通常どおり)
+- **通信できなかった未検証は回数を消費しない**(`next_claim_retry` の transient):
+  `NodeConns::interrupted()`(途中切断)・`all_dead()`(全ノード接続不可)・
+  そのクレームの処理中に `NodeConns::get` が呼ばれていない(クレームごとの
+  `connect_attempts()` の前後差で判定。キャッシュ/メモだけで判定した)ときは attempts を
+  増やさず 15 秒で再試行。全ノード接続不可のときは端末リストの負のキャッシュ(45 秒)を
+  作らない。これでオフラインのまま時間が経っても正規の通知が上限で消えない
+- アカウント切替では `notif_rev` / `notif_reported_rev` は新しい AppData で 0 からやり直し
+  (フロントも再初期化される)。`notifications_changed` イベントは `gen` 一致時だけ emit する
+
+
 ## フォロー外からの DM の受け付け
 
 - 送り側は DM の AppMeta に自分のアカウントを添える(`sacct`、欄 "sa")。名乗りは信用しない

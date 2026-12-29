@@ -7,7 +7,14 @@ import { ago, fullDateTime, logFailure, reportQuiet } from "../format";
 import { postPath } from "../components/PostCard";
 import { OperatorBadge } from "../components/OperatorBadge";
 import { onSessionReset, useUiStore } from "../store";
-import { getPost, listNotifications, markNotificationsRead, type NotifInfo } from "../backend";
+import {
+  getPost,
+  listNotifications,
+  markNotificationsRead,
+  requestPollNow,
+  syncNotifications,
+  type NotifInfo,
+} from "../backend";
 
 // 通知は手元で導出する(あなたの投稿へのいいね・返信・リポスト・引用、メンション、フォロー、
 // グループの招待、端末のリンクなど)。反応した相手のアプリが E2EE で知らせ、届いた知らせは
@@ -164,6 +171,8 @@ export function NotificationsScreen() {
   const setCachedNotifications = useUiStore((s) => s.setCachedNotifications);
   const notificationsVersion = useUiStore((s) => s.notificationsVersion);
   const [items, setItems] = React.useState<NotifInfo[] | null>(() => useUiStore.getState().cachedNotifications);
+  const loadRef = React.useRef<() => Promise<void>>(async () => {});
+  const versionRef = React.useRef(notificationsVersion);
 
   React.useEffect(() => {
     let alive = true;
@@ -195,20 +204,55 @@ export function NotificationsScreen() {
         if (alive && my === seq) setItems((x) => x ?? []);
       }
     };
+    loadRef.current = load;
+    // タイムライン同期(反応通知の生成元)を促し、変化があれば一覧を読み直す。
+    // 連続呼び出しはエンジン側で間引かれる。
+    const syncTimeline = () => {
+      void syncNotifications()
+        .then((changed) => {
+          if (alive && changed) void load();
+        })
+        .catch((e) => reportQuiet("syncNotifications", e, "debug"));
+    };
+    // 通知タブを開いたとき・可視復帰時は、エンジンの受信巡回(未検証の通知の即再試行を
+    // 含む)も単一ポーラーへ依頼する。変化は notifications_changed イベントでも届く。
+    const syncNow = () => {
+      requestPollNow({ forceClaims: true });
+      syncTimeline();
+    };
     const onWake = () => {
-      if (document.visibilityState === "visible") void load();
+      if (document.visibilityState === "visible") {
+        void load();
+        syncNow();
+      }
     };
     document.addEventListener("visibilitychange", onWake);
     window.addEventListener("focus", onWake);
     void load();
-    const t = setInterval(() => void load(), 30000);
+    syncNow();
+    const t = setInterval(() => {
+      if (document.visibilityState === "hidden") return;
+      void load();
+      // 開いている間も反応通知の生成元を追従させる。通常の受信巡回は AppLayout の
+      // ポーラーが 15 秒ごとに行うので、ここでは強制再試行は依頼しない。
+      syncTimeline();
+    }, 30000);
     return () => {
       alive = false;
+      loadRef.current = async () => {};
       clearInterval(t);
       document.removeEventListener("visibilitychange", onWake);
       window.removeEventListener("focus", onWake);
     };
-  }, [refreshBadges, setCachedNotifications, notificationsVersion]);
+  }, [refreshBadges, setCachedNotifications]);
+
+  // notifications_changed イベントなどで通知の版が進んだら一覧を読み直す
+  // (同期トリガーの再実行やタイマーの張り直しはしない)。
+  React.useEffect(() => {
+    if (notificationsVersion === versionRef.current) return;
+    versionRef.current = notificationsVersion;
+    void loadRef.current();
+  }, [notificationsVersion]);
 
   const open = (n: NotifInfo) => {
     if (n.post_key) navigate(postPath(n.post_key));

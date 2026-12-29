@@ -943,6 +943,9 @@ pub(crate) fn purge_expired_messages(d: &mut AppData, now_ts: u64) -> bool {
             true
         });
     }
+    if d.notifications.len() != before_notif {
+        social::bump_notif_rev(d);
+    }
     d.messages.len() != before_dm
         || d.group_messages.len() != before_gr
         || d.notifications.len() != before_notif

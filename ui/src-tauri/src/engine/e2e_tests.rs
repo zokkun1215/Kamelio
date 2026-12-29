@@ -5634,6 +5634,77 @@ fn poll_reports_notifications_changed_only_when_notifications_change() {
     assert!(!after.notifications_changed, "同じ通知は再び立てない");
 }
 
+/// ポーリングの外(タイムライン同期など)で増えた通知も、次のポーリングが 1 回だけ
+/// 変化として拾う(通知タブ・バッジの更新漏れを防ぐ)。通知の追加ごとに変更世代が進む。
+#[test]
+fn poll_reports_notifications_added_outside_poll_once() {
+    let node = start_node();
+    let a = device("nra", &node);
+    let _a_hex = create_account(&a, &node, "Alice");
+    let quiet = poll_messages_core(&a.state).unwrap();
+    assert!(!quiet.notifications_changed, "変化がない巡回では立てない");
+    let rev0 = a.state.app_data.lock().unwrap().notif_rev;
+    with_app_data(&a.state, |d| {
+        social::push_notif(
+            d,
+            Notif {
+                id: "like:outside-poll".into(),
+                kind: "like".into(),
+                actor_hex: "ab".repeat(32),
+                post_key: String::new(),
+                text: String::new(),
+                at: now(),
+                event_at: 0,
+            },
+        );
+    })
+    .unwrap();
+    assert_eq!(
+        a.state.app_data.lock().unwrap().notif_rev,
+        rev0 + 1,
+        "通知の追加で変更世代が進む"
+    );
+    let changed = poll_messages_core(&a.state).unwrap();
+    assert!(
+        changed.notifications_changed,
+        "ポーリング外で増えた通知も次の巡回で拾う"
+    );
+    let again = poll_messages_core(&a.state).unwrap();
+    assert!(!again.notifications_changed, "同じ変化は二度知らせない");
+}
+
+/// 接続できない間は、確かめられない通知クレームの試行回数を消費しない
+/// (オフラインのまま時間が経っても正規の通知が消えない)。
+#[test]
+fn unreachable_nodes_do_not_consume_claim_attempts() {
+    // アカウントは生きたノードで作り、そのあと接続できないアドレスへ繋ぎ替える
+    // (不正なアドレスは接続が即失敗するので、テストを待たせずに接続不可を再現できる)。
+    let live = start_node();
+    let a = device("offline-claim-a", &live);
+    let _a_hex = create_account(&a, &live, "OfflineA");
+    let claim = social::Claim::Follow("ab".repeat(32), "cd".repeat(32));
+    with_app_data(&a.state, |d| {
+        d.nodes = vec!["invalid-node-addr".to_string()];
+        d.discovered_nodes.clear();
+        d.lookup_nodes.clear();
+        d.pending_claims.push(claim.clone());
+    })
+    .unwrap();
+    for _ in 0..16 {
+        // 上限(6 回)を大きく超える回数試し直しても、通信できない間は残る。
+        let _ = social::process_claims_with(&a.state, true);
+    }
+    assert!(
+        a.state
+            .app_data
+            .lock()
+            .unwrap()
+            .pending_claims
+            .contains(&claim),
+        "接続不可の間は試行上限で捨てられない"
+    );
+}
+
 /// Vault バックアップの書き出しと復元(ブラウザ版のストレージ対策)。
 /// バックアップは暗号化されており、正しいパスワードでのみ別の端末状態へ復元できる。
 #[test]

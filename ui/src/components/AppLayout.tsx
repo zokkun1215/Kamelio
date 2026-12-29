@@ -44,7 +44,6 @@ export function AppLayout() {
   const refreshMe = useUiStore((s) => s.refreshMe);
   const refreshBadges = useUiStore((s) => s.refreshBadges);
   const bumpDm = useUiStore((s) => s.bumpDm);
-  const bumpNotifications = useUiStore((s) => s.bumpNotifications);
   const unread = useUiStore((s) => s.unreadNotifications);
   const unreadDm = useUiStore((s) => s.unreadDm);
   const unreadGroups = useUiStore((s) => s.unreadGroups);
@@ -88,8 +87,10 @@ export function AppLayout() {
   }, [composeOpen, openCompose]);
 
   // DM・グループの単一直列ポーラー。重複実行を防ぎつつ、会話中は 8 秒・それ以外は 15 秒間隔で巡回する。
-  // 新着があれば dmVersion / notificationsVersion を進めて開いている画面に再読込を促す。
-  // タブへ戻ったとき・オンライン復帰時は次のタイマーを待たずに即巡回する。
+  // 新着があれば dmVersion を進めて開いている画面に再読込を促す。通知の変化はエンジンからの
+  // notifications_changed イベント(App.tsx)で通知タブ・バッジへ反映する。
+  // タブへ戻ったとき・オンライン復帰時は次のタイマーを待たずに即巡回し、未検証の通知クレームも
+  // 試し直す(forceClaims)。通知タブからの依頼(kamelio:request-poll)も同じ単一ポーラーで処理する。
   const activeChat = inConversation || groupChatOpen;
   const activeChatRef = React.useRef(activeChat);
   activeChatRef.current = activeChat;
@@ -98,17 +99,21 @@ export function AppLayout() {
     let timer: ReturnType<typeof setTimeout> | undefined;
     let running = false;
     let rerun = false;
+    let queuedForce = false;
     let morePending = false;
     let fastPolls = 0;
     const FAST_POLL_DELAY_MS = 400;
     const MAX_FAST_POLLS = 8;
-    const runPoll = async (): Promise<void> => {
+    const runPoll = async (forceClaims = false): Promise<void> => {
       if (!alive) return;
       if (running) {
         rerun = true;
+        queuedForce = queuedForce || forceClaims;
         return;
       }
       running = true;
+      const force = forceClaims || queuedForce;
+      queuedForce = false;
       morePending = false;
       if (timer !== undefined) {
         clearTimeout(timer);
@@ -119,14 +124,14 @@ export function AppLayout() {
       if (document.visibilityState === "hidden") {
         running = false;
         fastPolls = 0;
+        queuedForce = false;
         timer = setTimeout(() => void runPoll(), 15_000);
         return;
       }
       try {
-        const r = await pollMessages();
+        const r = await pollMessages({ forceClaims: force });
         if (!alive) return;
         morePending = r.deferred_by_cap === true;
-        if (r.notifications_changed) bumpNotifications();
         if (r.received > 0 || r.read_receipts_advanced) {
           // 既読水位だけの制御メッセージでも既読表示が変わるので版は進める。
           // ただし新着本文ではないので、件数のトーストは received だけを見る。
@@ -144,7 +149,9 @@ export function AppLayout() {
       running = false;
       if (rerun) {
         rerun = false;
-        void runPoll();
+        const nextForce = queuedForce;
+        queuedForce = false;
+        void runPoll(nextForce);
       } else if (morePending && fastPolls < MAX_FAST_POLLS) {
         // 1 poll の復号上限で残りがある。バックログは短い間隔で続けて消化するが、
         // 連続回数と最低間隔を有界にして未認証の預け入れで fast loop を固定させない。
@@ -156,12 +163,20 @@ export function AppLayout() {
       }
     };
     let lastWakeAt = 0;
-    const wake = () => {
+    const wake = (forceClaims = false) => {
       if (!alive) return;
       const now = Date.now();
-      if (now - lastWakeAt < 2_000) return;
+      if (now - lastWakeAt < 2_000) {
+        // 直前に巡回を始めたばかりなら重ねて走らせない。強制再試行の依頼だけは
+        // 実行中の巡回の後に回す(試行の取りこぼしを防ぐ)。
+        if (forceClaims && running) {
+          queuedForce = true;
+          rerun = true;
+        }
+        return;
+      }
       lastWakeAt = now;
-      void runPoll();
+      void runPoll(forceClaims);
     };
     // 回線復帰(online)のときだけ、ノードの失敗バックオフを解除してから即巡回する。
     // タブの表示復帰では解除しない(停止ノードが残っているのに何度も再試行し、
@@ -171,13 +186,14 @@ export function AppLayout() {
       void notifyNetworkRestored().finally(() => {
         if (!alive) return;
         lastWakeAt = 0;
-        wake();
+        wake(true);
       });
     };
     const onVisibility = () => {
       if (document.visibilityState === "hidden") return;
-      wake();
+      wake(true);
     };
+    const onFocus = () => wake();
     const onOnline = () => wakeFreshNetwork();
     // ゲートウェイ準備完了ではバックオフを解除しない(回線復帰の online だけ解除する)。
     // ゲートウェイ未確定の間に通信経路が無い失敗は記録しないため、ここでの解除は不要。
@@ -186,20 +202,31 @@ export function AppLayout() {
       lastWakeAt = 0;
       wake();
     };
+    // 通知タブなどから「今すぐ巡回して」と依頼されたら、スロットルを無視して 1 回回す。
+    const onRequestPoll = (ev: Event) => {
+      if (!alive) return;
+      const detail = (ev as CustomEvent<{ forceClaims?: boolean }>).detail;
+      lastWakeAt = Date.now();
+      void runPoll(detail?.forceClaims === true);
+    };
     document.addEventListener("visibilitychange", onVisibility);
-    window.addEventListener("focus", wake);
+    window.addEventListener("focus", onFocus);
     window.addEventListener("online", onOnline);
     window.addEventListener("kamelio:gateway-ready", onGatewayReady);
-    void runPoll();
+    window.addEventListener("kamelio:request-poll", onRequestPoll);
+    // 起動直後の巡回では、保留中の通知クレームも待ち時間を置かずに確かめ直す
+    // (再起動ですぐ見えるのと同じ挙動を、再起動なしで得る)。
+    void runPoll(true);
     return () => {
       alive = false;
       if (timer !== undefined) clearTimeout(timer);
       document.removeEventListener("visibilitychange", onVisibility);
-      window.removeEventListener("focus", wake);
+      window.removeEventListener("focus", onFocus);
       window.removeEventListener("online", onOnline);
       window.removeEventListener("kamelio:gateway-ready", onGatewayReady);
+      window.removeEventListener("kamelio:request-poll", onRequestPoll);
     };
-  }, [showToast, refreshBadges, bumpDm, bumpNotifications]);
+  }, [showToast, refreshBadges, bumpDm]);
 
   return (
     <div style={{ display: "flex", justifyContent: "center", minHeight: "100dvh" }}>

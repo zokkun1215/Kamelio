@@ -1485,10 +1485,9 @@ fn record_public_page_results(
         if !mark_public_sync {
             return false;
         }
-        let before = d.notifications.len();
-        let last = d.notifications.last().map(|n| n.id.clone());
+        let before = d.notif_rev;
         notify_from_posts(d, &scope.viewer_hex, posts);
-        d.notifications.len() != before || d.notifications.last().map(|n| n.id.clone()) != last
+        d.notif_rev != before
     })?;
     if added {
         crate::persist_vault_locked(state)?;
@@ -2857,7 +2856,9 @@ fn device_vk_for(
                 .map(|(at, _)| now().saturating_sub(*at) < DEVICE_LIST_CACHE_TTL_SECS)
         })
         .unwrap_or(false);
-    if !has_fresh_cached {
+    // 接続すらできなかったときは「アカウントが無い」と覚えない(負のキャッシュで
+    // 通信復帰後の検証まで 45 秒止めてしまうのを防ぐ)。
+    if !has_fresh_cached && !conns.all_dead() {
         note_missing_device_list(state, account);
     }
     None
@@ -3081,15 +3082,22 @@ static LAST_PUBLIC_SYNC: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 const REPLIES_PUBLIC_SYNC_SECS: u64 = 30;
 
 #[tauri::command(async)]
-pub fn get_replies(key: String, state: tauri::State<AppState>) -> Result<Vec<PostInfo>, String> {
+pub fn get_replies(
+    key: String,
+    app: tauri::AppHandle,
+    state: tauri::State<AppState>,
+) -> Result<Vec<PostInfo>, String> {
     let key = key.trim().to_ascii_lowercase();
     parse_post_key(&key).ok_or("bad post key")?;
+    let gen = current_session_gen(&state);
     // 失敗(ノードにつながらない・古いノード)しても手元の分は返す。
     // 直近で「みんなの投稿」を取得済みなら重複した大量 RPC を避ける。
     let last_pub = LAST_PUBLIC_SYNC.load(std::sync::atomic::Ordering::Relaxed);
     if cfg!(test) || now().saturating_sub(last_pub) >= REPLIES_PUBLIC_SYNC_SECS {
         let _ = public_timeline_core(&state, None);
     }
+    // 最新ページの取得で反応通知が増えたらフロントへ即座に知らせる。
+    emit_notif_change(&app, &state, gen);
     let self_hex = with_client(&state, |c| Ok(hex_encode(&c.account().account_id())))?;
     let d = state.app_data.lock().map_err(|_| "lock poisoned")?;
     let foreign = state.foreign_posts.lock().map_err(|_| "lock poisoned")?;
@@ -3699,6 +3707,8 @@ pub(crate) fn follow_and_notify(
         .unwrap_or(true);
     let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
     add_contact_core(state, account)?;
+    // 仮の印("dm:unknown:...")で届いていた DM 通知が連絡先に統合されたら即座に知らせる。
+    emit_notif_change(app, state, gen);
     if !was_following {
         if let Some(acc) = hex_to_account(&hex) {
             let app = app.clone();
@@ -3969,23 +3979,94 @@ pub(crate) const MAX_INBOUND_DELETED_PER_AUTHOR: usize = 64;
 const CLAIM_MAX_ATTEMPTS: u32 = 6;
 
 /// 確かめられなかった回数に応じた次の試行までの間隔(秒)。
+/// 短めに回して、通知タブを開けばすぐ取り戻せるようにする(上限は 5 分)。
+fn claim_backoff_secs(attempts: u32) -> u64 {
+    match attempts {
+        0 | 1 => 15,
+        2 => 30,
+        3 => 60,
+        4 => 120,
+        _ => 300,
+    }
+}
+
 fn claim_backoff(attempts: u32) -> u64 {
     if cfg!(test) {
         return 0; // テストでは試し直しをすぐ行う
     }
-    match attempts {
-        0 | 1 => 60,
-        2 => 300,
-        3 => 900,
-        4 => 3600,
-        _ => 3 * 3600,
+    claim_backoff_secs(attempts)
+}
+
+/// 接続不可・途中切断・通信を試みていない(キャッシュ/メモだけで判定した)未検証の
+/// 再試行までの間隔(秒)。通信できなかっただけで、試行回数は消費しない。
+const CLAIM_TRANSIENT_RETRY_SECS: u64 = 15;
+
+/// 強制再試行(通知タブ表示時・可視復帰時)で同じクレームを続けて叩かない最短間隔(秒)。
+const CLAIM_FORCE_MIN_INTERVAL_SECS: u64 = 5;
+
+/// 1 クレームの試し直し状態。プロセス内だけに持つ
+/// (再起動すると数え直すが、待ち行列の上限と試行回数の上限で有界)。
+#[derive(Clone, Copy)]
+struct ClaimRetry {
+    /// 確かめられなかった回数(通信できなかっただけの回は数えない)。
+    attempts: u32,
+    /// 次に自動で試してよい時刻。
+    next: u64,
+    /// 最後に試した時刻(強制再試行の間引きに使う)。
+    last: u64,
+}
+
+/// 次にこのクレームを試してよいか。
+fn claim_retry_due(retry: Option<&ClaimRetry>, now_t: u64, force: bool, force_min: u64) -> bool {
+    match retry {
+        None => true,
+        Some(r) => {
+            r.next <= now_t || (force && now_t.saturating_sub(r.last) >= force_min)
+        }
     }
 }
 
-/// 試し直しの状態(通知 → (確かめられなかった回数, 次に試してよい時刻))。プロセス内だけに持つ
-/// (再起動すると数え直すが、待ち行列の上限と試行回数の上限で有界)。
-fn claim_retries() -> &'static std::sync::Mutex<HashMap<Claim, (u32, u64)>> {
-    static R: std::sync::OnceLock<std::sync::Mutex<HashMap<Claim, (u32, u64)>>> =
+fn transient_retry_secs() -> u64 {
+    if cfg!(test) {
+        0
+    } else {
+        CLAIM_TRANSIENT_RETRY_SECS
+    }
+}
+
+fn force_retry_min_interval() -> u64 {
+    if cfg!(test) {
+        0
+    } else {
+        CLAIM_FORCE_MIN_INTERVAL_SECS
+    }
+}
+
+/// 未検証だったクレームの次の試し直し状態を決める。None なら試行上限に達して
+/// 待ち行列から外す。`transient` は接続不可など通信できなかっただけの未検証で、
+/// このときは確かめられなかった回数を消費しない。
+fn next_claim_retry(prev: Option<&ClaimRetry>, now_t: u64, transient: bool) -> Option<ClaimRetry> {
+    if transient {
+        return Some(ClaimRetry {
+            attempts: prev.map_or(0, |x| x.attempts),
+            next: now_t.saturating_add(transient_retry_secs()),
+            last: now_t,
+        });
+    }
+    let attempts = prev.map_or(0, |x| x.attempts) + 1;
+    if attempts >= CLAIM_MAX_ATTEMPTS {
+        return None;
+    }
+    Some(ClaimRetry {
+        attempts,
+        next: now_t.saturating_add(claim_backoff(attempts)),
+        last: now_t,
+    })
+}
+
+/// 試し直しの状態(クレーム → 回数・次回・最終試行)。プロセス内だけに持つ。
+fn claim_retries() -> &'static std::sync::Mutex<HashMap<Claim, ClaimRetry>> {
+    static R: std::sync::OnceLock<std::sync::Mutex<HashMap<Claim, ClaimRetry>>> =
         std::sync::OnceLock::new();
     R.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
@@ -4054,7 +4135,7 @@ fn verified_sender_device_list(
             }
         }
     }
-    if !saw_list {
+    if !saw_list && !conns.all_dead() {
         note_missing_device_list(state, acc);
     }
     conns.failed_senders.insert(memo);
@@ -4623,19 +4704,25 @@ fn concerns_me(d: &AppData, p: &CachedPost, self_hex: &str) -> bool {
 ///
 /// 名乗りは信用しない: フォロー・解除は送信端末が名乗ったアカウントの期限内の端末リストに
 /// 載っているとき、反応は知らされた投稿をその投稿の端末の鍵で確かめられたときだけ。
+#[cfg(test)]
 pub(crate) fn process_claims(state: &AppState) -> bool {
+    process_claims_with(state, false)
+}
+
+/// `force` が true なら、バックオフの待ち時間中でも最後の試行から一定時間が経って
+/// いれば試し直す(通知タブを開いたとき・可視復帰時)。試行回数と上限は通常と同じ。
+pub(crate) fn process_claims_with(state: &AppState, force: bool) -> bool {
     let own = own_node_addrs(state);
     let Ok(scope) = ViewerScope::capture(state) else {
         return false;
     };
     let t_now = now();
+    let force_min = force_retry_min_interval();
     let Ok((nodes, batch)) = state.app_data.lock().map(|d| {
         let retries = claim_retries().lock().ok();
         let due = |c: &Claim| {
-            retries
-                .as_ref()
-                .and_then(|r| r.get(c))
-                .is_none_or(|(_, next)| *next <= t_now)
+            let retry = retries.as_ref().and_then(|r| r.get(c));
+            claim_retry_due(retry, t_now, force, force_min)
         };
         // フォロー・解除は、確かめて反映できたものが同じアカウントの前のもの(試し直しを待って
         // いるもの)を置き換える(別の端末からのフォローと解除が続いたとき、前のものを後から
@@ -4681,6 +4768,9 @@ pub(crate) fn process_claims(state: &AppState) -> bool {
     let mut expired_dm_tags: Vec<String> = Vec::new();
     let mut followers_changed = false;
     for (claim, earlier) in &batch {
+        // このクレームの処理中にノードへ接続を試みたか。バッチ内の別クレームの
+        // 通信に引きずられないよう、クレームごとに前後の回数で比べる。
+        let connect_attempts_before = conns.connect_attempts();
         match process_claim(&ctx, &mut conns, claim, !earlier.is_empty()) {
             outcome @ (ClaimOutcome::Applied | ClaimOutcome::Ignored) => {
                 // 反映したフォロー・解除だけが、同じアカウントの前のものを置き換える(確かめずに
@@ -4708,23 +4798,28 @@ pub(crate) fn process_claims(state: &AppState) -> bool {
             }
             ClaimOutcome::Unverified => {}
         }
+        // 接続不可・途中切断・このクレームで通信を一度も試みていない(キャッシュ/メモや
+        // 負のキャッシュだけで判定した)未検証は、通信できなかっただけの可能性が高い。
+        // 試行回数は消費せず短く再試行する。
+        let claim_attempted = conns.connect_attempts() != connect_attempts_before;
+        let transient = conns.interrupted() || conns.all_dead() || !claim_attempted;
+        let now_t = now();
         if let Ok(mut r) = claim_retries().lock() {
-            let attempts = r.get(claim).map_or(0, |(n, _)| *n) + 1;
-            if attempts >= CLAIM_MAX_ATTEMPTS {
-                r.remove(claim);
-                done.push(claim.clone());
-                if let Claim::DmSender(_, vk) = claim {
-                    expired_dm_tags.push(format!("unknown:{}", &vk[..16.min(vk.len())]));
+            match next_claim_retry(r.get(claim), now_t, transient) {
+                Some(entry) => {
+                    r.insert(claim.clone(), entry);
                 }
-            } else {
-                r.insert(
-                    claim.clone(),
-                    (attempts, now().saturating_add(claim_backoff(attempts))),
-                );
+                None => {
+                    r.remove(claim);
+                    done.push(claim.clone());
+                    if let Claim::DmSender(_, vk) = claim {
+                        expired_dm_tags.push(format!("unknown:{}", &vk[..16.min(vk.len())]));
+                    }
+                }
             }
         }
-        // 途中で切れたノードがあると、以後の通知はそこを当たれず確かめられないまま試行を
-        // 使ってしまう。残りは次の回に回す。
+        // 途中で切れたノードがあると、以後の通知はそこを当たれず確かめられない。
+        // 残りは次の回に回す(上の transient 判定で試行回数は消費していない)。
         if conns.interrupted() {
             break;
         }
@@ -4738,7 +4833,7 @@ pub(crate) fn process_claims(state: &AppState) -> bool {
             r.retain(|c, _| d.pending_claims.contains(c));
             const MAX_CLAIM_RETRIES: usize = 4 * 256; // pending の上限の 4 倍まで
             while r.len() > MAX_CLAIM_RETRIES {
-                let Some(oldest) = r.iter().max_by_key(|(_, (_, next))| *next).map(|(c, _)| c.clone()) else {
+                let Some(oldest) = r.iter().max_by_key(|(_, x)| x.next).map(|(c, _)| c.clone()) else {
                     break;
                 };
                 r.remove(&oldest);
@@ -5240,6 +5335,12 @@ pub fn remove_contact(
 // 通知
 // ---------------------------------------------------------------------------
 
+/// 通知一覧の変更世代を進める(通知の追加・更新・削除で呼ぶ)。
+/// 値はプロセス内だけで、フロントへの変更通知とポーリングの検出に使う。
+pub(crate) fn bump_notif_rev(d: &mut AppData) {
+    d.notif_rev = d.notif_rev.wrapping_add(1);
+}
+
 pub(crate) fn push_notif(d: &mut AppData, n: Notif) {
     if d.notifications.iter().any(|x| x.id == n.id) {
         return;
@@ -5249,6 +5350,7 @@ pub(crate) fn push_notif(d: &mut AppData, n: Notif) {
         let drop = d.notifications.len() - MAX_NOTIFICATIONS;
         d.notifications.drain(..drop);
     }
+    bump_notif_rev(d);
 }
 
 fn is_reaction_notif_kind(kind: &str) -> bool {
@@ -5266,15 +5368,17 @@ fn reaction_notif_key(n: &Notif) -> String {
     )
 }
 
-/// 通知の重複を整理する。
+/// 通知の重複を整理する。1 件でも変化があれば true。
 /// 旧形式 ID (`{kind}:{post_id}`) と新形式 ID の併存、およびいいね/リポストの
 /// 解除→再反応などで増えた同じ相手・同じ投稿への通知を 1 件にまとめる。
 /// 新形式 ID を優先し、時刻は最初に届いた通知のもの(=既読状態)を残す。
-pub(crate) fn dedupe_notifications(items: &mut Vec<Notif>) {
+pub(crate) fn dedupe_notifications(items: &mut Vec<Notif>) -> bool {
+    let before = items.len();
     let mut seen_ids: HashSet<String> = HashSet::new();
     items.retain(|n| seen_ids.insert(n.id.clone()));
+    let mut changed = items.len() != before;
     if items.len() <= 1 {
-        return;
+        return changed;
     }
     let mut groups: HashMap<String, Vec<usize>> = HashMap::new();
     for (i, n) in items.iter().enumerate() {
@@ -5283,7 +5387,7 @@ pub(crate) fn dedupe_notifications(items: &mut Vec<Notif>) {
         }
     }
     if groups.values().all(|g| g.len() <= 1) {
-        return;
+        return changed;
     }
     let mut keep = vec![true; items.len()];
     for idxs in groups.into_values().filter(|g| g.len() > 1) {
@@ -5304,6 +5408,7 @@ pub(crate) fn dedupe_notifications(items: &mut Vec<Notif>) {
                 keep[i] = false;
             }
         }
+        changed = true;
     }
     let mut i = 0;
     items.retain(|_| {
@@ -5311,11 +5416,14 @@ pub(crate) fn dedupe_notifications(items: &mut Vec<Notif>) {
         i += 1;
         k
     });
+    changed
 }
 
 fn push_post_notif(d: &mut AppData, kind: &str, p: &CachedPost, n: Notif) {
     // 既存の重複(旧形式 ID の併存など)を先に整理しておく。
-    dedupe_notifications(&mut d.notifications);
+    if dedupe_notifications(&mut d.notifications) {
+        bump_notif_rev(d);
+    }
     if d.notifications.iter().any(|x| x.id == n.id) {
         return;
     }
@@ -5331,6 +5439,7 @@ fn push_post_notif(d: &mut AppData, kind: &str, p: &CachedPost, n: Notif) {
         .find(|x| x.id == legacy_id && x.actor_hex == p.author_hex && same_target(x))
     {
         existing.id = n.id;
+        bump_notif_rev(d);
         return;
     }
     // いいね・リポストは同じ相手の同じ投稿に対して 1 件だけ表示する
@@ -5843,10 +5952,15 @@ fn parse_recent_cursor(s: &str) -> Option<((u64, Vec<u8>), String)> {
 
 #[tauri::command(async)]
 pub fn fetch_public_timeline(
+    app: tauri::AppHandle,
     before: Option<String>,
     state: tauri::State<AppState>,
 ) -> Result<PublicPage, String> {
-    public_timeline_core(&state, before)
+    let gen = current_session_gen(&state);
+    let out = public_timeline_core(&state, before);
+    // 「みんなの投稿」の最新ページで反応通知が増えたらフロントへ即座に知らせる。
+    emit_notif_change(&app, &state, gen);
+    out
 }
 
 pub(crate) fn public_timeline_core(
@@ -6461,6 +6575,84 @@ pub fn set_lock_on_close(on: bool, state: tauri::State<AppState>) -> Result<(), 
 #[cfg(all(test, not(kamelio_web)))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claim_backoff_is_short_and_capped() {
+        assert_eq!(claim_backoff_secs(0), 15);
+        assert_eq!(claim_backoff_secs(1), 15);
+        assert_eq!(claim_backoff_secs(2), 30);
+        assert_eq!(claim_backoff_secs(3), 60);
+        assert_eq!(claim_backoff_secs(4), 120);
+        assert_eq!(claim_backoff_secs(5), 300);
+        assert_eq!(claim_backoff_secs(50), 300);
+    }
+
+    #[test]
+    fn forced_claim_retry_skips_backoff_only_after_min_interval() {
+        let r = ClaimRetry {
+            attempts: 1,
+            next: 100,
+            last: 90,
+        };
+        // 通常は次回時刻まで待つ。
+        assert!(!claim_retry_due(Some(&r), 50, false, 5));
+        assert!(claim_retry_due(Some(&r), 100, false, 5));
+        // 強制再試行でも最後の試行から最短間隔が経つまでは叩かない。
+        assert!(!claim_retry_due(Some(&r), 94, true, 5));
+        assert!(claim_retry_due(Some(&r), 95, true, 5));
+        // 未試行は常に対象。
+        assert!(claim_retry_due(None, 0, false, 5));
+        assert!(claim_retry_due(None, 0, true, 5));
+    }
+
+    #[test]
+    fn claim_retry_transient_does_not_consume_attempts() {
+        // 初回の通信不可: 回数は 0 のまま、再試行時刻だけ入る。
+        let first = next_claim_retry(None, 1000, true).expect("transient stays pending");
+        assert_eq!(first.attempts, 0);
+        assert_eq!(first.last, 1000);
+        assert_eq!(first.next, 1000 + transient_retry_secs());
+        // 通信できるようになったが未検証: 確かめられなかった回数を 1 数える。
+        let definite = next_claim_retry(Some(&first), 1010, false).expect("still pending");
+        assert_eq!(definite.attempts, 1);
+        // 通信不可を挟んでも回数は増えず、通信不可だけでは上限に達しない。
+        let mut cur = Some(definite);
+        for _ in 0..(CLAIM_MAX_ATTEMPTS + 3) {
+            let t = next_claim_retry(cur.as_ref(), 2000, true).expect("transient never drops");
+            assert_eq!(t.attempts, 1);
+            cur = Some(t);
+        }
+        // 確かめられない状態が続くと上限で外れる。
+        let mut c = None;
+        for _ in 0..(CLAIM_MAX_ATTEMPTS - 1) {
+            c = next_claim_retry(c.as_ref(), 3000, false);
+            assert!(c.is_some(), "上限までは待ち行列に残る");
+        }
+        assert_eq!(c.expect("at limit-1").attempts, CLAIM_MAX_ATTEMPTS - 1);
+        assert!(
+            next_claim_retry(c.as_ref(), 3000, false).is_none(),
+            "上限に達したら外す"
+        );
+    }
+
+    #[test]
+    fn push_notif_advances_revision_only_when_added() {
+        let mut d = AppData::new();
+        let n = Notif {
+            id: "like:rev-test".into(),
+            kind: "like".into(),
+            actor_hex: "ab".repeat(32),
+            post_key: String::new(),
+            text: String::new(),
+            at: 1,
+            event_at: 0,
+        };
+        let rev0 = d.notif_rev;
+        push_notif(&mut d, n.clone());
+        assert_eq!(d.notif_rev, rev0 + 1);
+        push_notif(&mut d, n); // 同じ ID は追加しないので進めない
+        assert_eq!(d.notif_rev, rev0 + 1);
+    }
 
     fn post(id: &str, author: &str, body: &str, at: u64, refs: Vec<String>) -> CachedPost {
         CachedPost {
