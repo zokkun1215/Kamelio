@@ -2297,8 +2297,12 @@ release.mjs の公開確認が失敗する場合は、ファイルのアップ�
   `onAudioBlocked` 再判定)。RemoteAudioTrack は `webAudioMix` 未使用(=audioContext なし)で
   `<audio>` 要素から実音声を出しているため、要素の pause/play が実際の出力に効く。
   `TrackSubscribed` は `outputPaused` 中なら autoplay を切って pause 状態で追加する。
-  `outputPaused` は再接続でも維持し、`disconnect` で false に戻す。`RoomEvent.AudioPlaybackStatusChanged`
-  でも `onAudioBlocked` を更新する(一時停止中は無視)。
+  `outputPaused` は再接続でも維持し、`disconnect` で false に戻す。`onAudioBlocked` は LiveKit の
+  `canPlaybackAudio` ではなく実際の受信 `<audio>` 要素の `paused` で判定する(`emitAudioBlocked`)。
+  `Connected`/`AudioPlaybackStatusChanged` の通知順序や `play()` の未解決で「音声を有効にする」が
+  消えたり出なかったりしないよう、`playing`/`pause` イベントとタイムアウトでも再判定する。
+  `disconnectOnPageLeave` は false(既定は `freeze` でも切断され、タブ復帰後に無音になるため)。
+  切断済みのリモート音声 `<audio>` 要素は `TrackUnsubscribed` で DOM から取り除く。
 - OS の再生/一時停止ハンドラは `audioPaused` state を切り替え、アプリ内にも「音声を再開」バナーを出す。
   画面復帰(`visibilitychange` visible / `pageshow` / `focus`)で `ensureAudioPlayback` を呼び、
   自動再生制限で止まった場合も「音声を有効にする」で復帰できる。

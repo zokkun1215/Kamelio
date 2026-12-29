@@ -635,6 +635,11 @@ export class SpaceAudioSession {
       encryption: { keyProvider, worker },
       adaptiveStream: false,
       dynacast: false,
+      // ページ離脱時の LiveKit 既定の自動切断は `freeze`(タブの凍結)でも走り、
+      // バックグラウンドから戻ったときに部屋が切断されたままになる。SPA の画面移動は
+      // SpaceRoom の後片付けで disconnect し、タブ終了・再読み込みは WebSocket の
+      // 切断でサーバーが検知するため、ここでは自動切断に任せない。
+      disconnectOnPageLeave: false,
       stopLocalTrackOnUnpublish: true,
       // ミュート中もマイク端末のキャプチャを続けると、ブラウザ/OS の録音インジケータが
       // 点いたままになり他アプリもマイクを使えない。ミュート時は端末を解放し、解除時に再取得する。
@@ -661,20 +666,22 @@ export class SpaceAudioSession {
       this.emitParticipants();
       if (this.pendingLocalMediaRecovery) void this.runLocalMediaRecovery();
       // 自動再生ポリシーで止まった場合は UI の「音声を有効にする」で再開する。
+      // room.canPlaybackAudio は楽観的に true のままのことがあるため、実際の audio 要素の
+      // 再生状態で判定する(下の emitAudioBlocked)。
       void room
         .startAudio()
         .then(() => {
           if (!this.isActive(room)) return;
           this.playKeepAlive();
-          this.callbacks.onAudioBlocked(!room.canPlaybackAudio);
+          this.emitAudioBlocked(room);
         })
         .catch(() => {
-          if (this.isActive(room)) this.callbacks.onAudioBlocked(true);
+          if (this.isActive(room)) this.emitAudioBlocked(room);
         });
     });
-    room.on(RoomEvent.AudioPlaybackStatusChanged, (playing: boolean) => {
+    room.on(RoomEvent.AudioPlaybackStatusChanged, () => {
       if (!this.isActive(room) || this.outputPaused) return;
-      this.callbacks.onAudioBlocked(!playing);
+      this.emitAudioBlocked(room);
     });
     room.on(RoomEvent.ParticipantEncryptionStatusChanged, (enabled, participant) => {
       if (!this.isActive(room)) return;
@@ -738,6 +745,10 @@ export class SpaceAudioSession {
           const el = track.attach();
           el.autoplay = !this.outputPaused;
           el.setAttribute("playsinline", "true");
+          // 再生の開始・停止に合わせて表示を追従させる(room.startAudio の完了や
+          // AudioPlaybackStatusChanged の順序に依存して表示が消えないようにする)。
+          el.onplaying = () => this.emitAudioBlocked(room);
+          el.onpause = () => this.emitAudioBlocked(room);
           audioRoot.appendChild(el);
           if (this.outputPaused) {
             try {
@@ -746,33 +757,7 @@ export class SpaceAudioSession {
               // 再生開始前の pause 失敗は無視(要素は DOM に残して後で再開する)。
             }
           } else {
-            const tryPlay = (retry: boolean) => {
-              try {
-                // バックグラウンドで購読したトラックも明示的に再生を試みる。
-                void el.play().catch(() => {
-                  if (!this.isActive(room) || this.outputPaused) return;
-                  if (retry) {
-                    setTimeout(() => {
-                      if (
-                        this.isActive(room) &&
-                        !this.outputPaused &&
-                        el.isConnected &&
-                        el.paused
-                      ) {
-                        tryPlay(false);
-                      }
-                    }, 400);
-                    return;
-                  }
-                  this.callbacks.onAudioBlocked(true);
-                });
-              } catch {
-                if (this.isActive(room) && !this.outputPaused) {
-                  this.callbacks.onAudioBlocked(true);
-                }
-              }
-            };
-            tryPlay(true);
+            this.playRemoteAudioElement(room, el);
           }
         } catch {
           this.callbacks.onEncryptionError("音声を再生できませんでした");
@@ -786,7 +771,13 @@ export class SpaceAudioSession {
       } catch {
         // すでに外れている場合は無視。
       }
-      if (this.isActive(room)) this.emitParticipants();
+      // LiveKit が先に内部で detach している場合があるため、DOM に残った空の
+      // audio 要素もここで取り除く(放置すると再生状態の判定やメモリを圧迫する)。
+      this.pruneDetachedAudioElements();
+      if (this.isActive(room)) {
+        this.emitParticipants();
+        this.emitAudioBlocked(room);
+      }
     });
     room.on(RoomEvent.EncryptionError, (err: Error) => {
       if (!this.isActive(room)) return;
@@ -1573,9 +1564,7 @@ export class SpaceAudioSession {
       this.playKeepAlive();
     }
     if (this.outputPaused) return;
-    const hasPausedRemote = this.audioElements().some(
-      (el) => !el.hasAttribute("data-kamelio-space-keepalive") && el.paused,
-    );
+    const hasPausedRemote = this.remoteAudioElements().some((el) => el.paused);
     if (!room.canPlaybackAudio || hasPausedRemote) {
       void this.ensureAudioPlayback().catch(() => undefined);
     }
@@ -1607,10 +1596,104 @@ export class SpaceAudioSession {
     return Array.from(root.querySelectorAll("audio"));
   }
 
-  private pauseAudioElements(): void {
+  private hasLiveAudioStream(el: HTMLAudioElement): boolean {
+    const stream = el.srcObject as MediaStream | null;
+    return (
+      !!stream &&
+      typeof stream.getAudioTracks === "function" &&
+      stream.getAudioTracks().length > 0
+    );
+  }
+
+  /** 受信音声の要素だけを返す(無音ループや切断済みの空要素は含めない)。 */
+  private remoteAudioElements(): HTMLAudioElement[] {
+    const out: HTMLAudioElement[] = [];
     for (const el of this.audioElements()) {
-      // バックグラウンド維持用の無音ループは出力一時停止中も継続する。
       if (el.hasAttribute("data-kamelio-space-keepalive")) continue;
+      if (!this.hasLiveAudioStream(el)) continue;
+      out.push(el);
+    }
+    return out;
+  }
+
+  /** 切断されたトラックの空の audio 要素を DOM から取り除く。 */
+  private pruneDetachedAudioElements(): void {
+    for (const el of this.audioElements()) {
+      if (el.hasAttribute("data-kamelio-space-keepalive") || this.hasLiveAudioStream(el)) {
+        continue;
+      }
+      el.onplaying = null;
+      el.onpause = null;
+      el.remove();
+    }
+  }
+
+  /**
+   * リモート音声が実際に再生されているかで「音声が有効になっていない」表示を更新する。
+   * LiveKit の canPlaybackAudio は楽観的に true のままのことがあり、また Connected や
+   * AudioPlaybackStatusChanged の通知順序で再生失敗の表示が消えることがあるため、
+   * 最終的な判定は audio 要素の paused に置く。
+   */
+  private emitAudioBlocked(room: Room): void {
+    if (!this.isActive(room)) return;
+    if (this.outputPaused) {
+      this.callbacks.onAudioBlocked(false);
+      return;
+    }
+    const blocked = this.remoteAudioElements().some((el) => el.paused);
+    this.callbacks.onAudioBlocked(blocked);
+  }
+
+  /**
+   * リモート音声要素の再生を試み、失敗した場合は少し待って一度だけ再試行する。
+   * play() の Promise が拒否されない環境でも、実際に paused のままなら表示を更新する。
+   */
+  private playRemoteAudioElement(room: Room, el: HTMLAudioElement, retriesLeft = 1): void {
+    if (!this.isActive(room) || this.outputPaused || !el.isConnected) return;
+    let playback: Promise<void> | undefined;
+    try {
+      playback = el.play();
+    } catch {
+      playback = undefined;
+    }
+    if (!playback || typeof playback.then !== "function") {
+      setTimeout(() => {
+        if (this.isActive(room) && !this.outputPaused && el.isConnected && el.paused) {
+          this.emitAudioBlocked(room);
+        }
+      }, 250);
+      return;
+    }
+    playback.then(
+      () => {
+        if (this.isActive(room) && !this.outputPaused) this.emitAudioBlocked(room);
+      },
+      () => {
+        if (!this.isActive(room) || this.outputPaused) return;
+        // 自動再生制限などで拒否された。表示は即時に更新し、短い再試行も行う。
+        this.emitAudioBlocked(room);
+        if (retriesLeft <= 0) return;
+        setTimeout(() => {
+          if (!this.isActive(room) || this.outputPaused) return;
+          if (!el.isConnected || !el.paused) {
+            this.emitAudioBlocked(room);
+            return;
+          }
+          this.playRemoteAudioElement(room, el, retriesLeft - 1);
+        }, 400);
+      },
+    );
+    // play() の Promise が未解決のまま止まる環境でも、実際に paused なら表示を出す。
+    setTimeout(() => {
+      if (this.isActive(room) && !this.outputPaused && el.isConnected && el.paused) {
+        this.emitAudioBlocked(room);
+      }
+    }, 800);
+  }
+
+  private pauseAudioElements(): void {
+    // バックグラウンド維持用の無音ループは出力一時停止中も継続する。
+    for (const el of this.remoteAudioElements()) {
       try {
         el.pause();
       } catch {
@@ -1620,8 +1703,7 @@ export class SpaceAudioSession {
   }
 
   private playAudioElements(): void {
-    for (const el of this.audioElements()) {
-      if (el.hasAttribute("data-kamelio-space-keepalive")) continue;
+    for (const el of this.remoteAudioElements()) {
       try {
         void el.play().catch(() => undefined);
       } catch {
@@ -1639,6 +1721,8 @@ export class SpaceAudioSession {
     this.outputPaused = paused;
     if (paused) {
       this.pauseAudioElements();
+      // 音声一時停止の案内を出すので、自動再生ブロックの案内は消す。
+      this.callbacks.onAudioBlocked(false);
       // 一時停止中も接続維持のためバックグラウンドの無音ループは続ける。
       this.playKeepAlive();
       return;
@@ -1654,12 +1738,12 @@ export class SpaceAudioSession {
     try {
       await room.startAudio();
     } catch {
-      if (this.isActive(room) && !this.outputPaused) this.callbacks.onAudioBlocked(true);
+      if (this.isActive(room) && !this.outputPaused) this.emitAudioBlocked(room);
       return;
     }
     if (!this.isActive(room) || this.outputPaused) return;
     this.playAudioElements();
-    this.callbacks.onAudioBlocked(!room.canPlaybackAudio);
+    this.emitAudioBlocked(room);
   }
 
   /** ブラウザの自動再生制限を解除する(利用者操作の中で呼ぶ)。 */
@@ -1670,7 +1754,7 @@ export class SpaceAudioSession {
     await room.startAudio();
     if (!this.isActive(room)) return;
     this.playAudioElements();
-    this.callbacks.onAudioBlocked(!room.canPlaybackAudio);
+    this.emitAudioBlocked(room);
   }
 
   /**
