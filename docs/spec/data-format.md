@@ -29,7 +29,10 @@
 加えて以下のリソース制限:
 
 - ネスト深度: 最大 64
-- 入力サイズ: 最大 4 MiB
+- 入力サイズ: 既定 4 MiB(CBOR デコーダの既定上限。プロトコルフレームは別に 2 MiB 上限)
+- Vault の中身(アプリデータ・エンベロープ)は 16 MiB 上限でデコードする
+- 秘密情報の値ツリーは `Zeroizing` で保持し、デコード途中で失敗した
+  部分ツリーも破棄時にゼロ化する(`decode_secret_with_limits`)
 
 ## 署名オブジェクトエンベロープ
 
@@ -48,23 +51,39 @@
 署名入力は `label || 0x00 || encode(body)`。
 `label` はオブジェクト種別(§12.6):
 
-| ラベル | オブジェクト |
-|--------|-------------|
-| `kamelio-device-list-v1` | 端末リスト |
-| `kamelio-public-post-v1` | 公開投稿 |
-| `kamelio-key-rotation-v1` | ルート鍵ローテーション |
-| `kamelio-prekey-bundle-v1` | プレキー束 |
-| `kamelio-spk-v1` / `kamelio-pqspk-v1` | プレキー個別署名 |
-| ほか | profile, mailbox-list, device-link, message-revoke 等 |
+| ラベル | オブジェクト | 署名鍵 |
+|--------|-------------|--------|
+| `kamelio-profile-v1` | 公開プロフィール | ルート鍵 |
+| `kamelio-profile-ext-v1` | プロフィール拡張(ヘッダー・固定投稿・公開フォロー一覧・運営ノード) | ルート鍵 |
+| `kamelio-device-list-v1` | 端末リスト | ルート鍵 |
+| `kamelio-mailbox-list-v1` | 預け先リスト | ルート鍵 |
+| `kamelio-public-post-v1` | 公開投稿 | 端末鍵 |
+| `kamelio-mod-list-v1` | 共有モデレーションリスト | ルート鍵 |
+| `kamelio-mod-flag-v1` | モデレーションフラグ | 端末鍵 |
+| `kamelio-device-link-v1` | 端末リンク | 端末鍵 |
+| `kamelio-key-rotation-v1` | ルート鍵ローテーション | 旧ルート鍵 |
+| `kamelio-prekey-bundle-v1` | プレキー束 | 端末鍵 |
+| `kamelio-spk-v1` / `kamelio-pqspk-v1` | プレキー個別署名 | 端末鍵 |
+| `kamelio-message-revoke-v1` | メッセージ撤回要求 | 端末鍵 |
+
+このほか、ハイブリッド署名のラベルとして KIKA トランスクリプト署名
+`kamelio-kika-transcript-v1`、音声スペースのルーム鍵ラップ署名
+`kamelio-space-key-wrap-sig-v1` がある。
 
 決定的エンコードなので、デコードした body を再エンコードすれば署名時と
-同一のバイト列が得られ、検証が成立する。
+同一のバイト列が得られ、検証が成立する。未知の body キーは表示時に無視するが、
+再エンコードの署名入力を変えないよう `extra_fields` に保持する(公開投稿の
+`poll` のように意味的に無効な既知キーも生値を保持する)。
 
 ## 版管理(§17)
 
 - `version` は単調増加。巻き戻し(受信 < 受理済み)は拒否
 - 同一 `version` で内容ハッシュが異なれば競合として警告
 - 同一 `version` 同一内容は冪等に受理
+- ノードのオブジェクト保管(`put_object` / `put_immutable`)では、同一内容の
+  再 put は版を上げず期限の延長として扱う。公開投稿は版 0 を拒否し、版 2 以上は
+  著者が署名した削除投稿(`dl:`)を確かめた削除マーカーだけを受理する
+  (版はノードが決める)
 
 ## セッションメッセージ形式
 
@@ -84,7 +103,10 @@
 ```
 
 KIKA メッセージ(v2): `{ v: 2, ik_a, ek_a, spk_id, pqspk_id, pqspk_ct(1568B),
-[opk_id], [pqopk_id], [pqopk_ct], sender_vk, sender_sig }`。v1 は拒否する。
+[opk_id], [pqopk_id, pqopk_ct], sender_vk, sender_sig }`。v1 は拒否する。
+`pqopk_id` と `pqopk_ct` は対で現れ、片方だけの形式は不正として拒否する。
+トランスクリプトには `sender_vk`・スイート ID・`kika_version` を含め、
+`sender_sig` はそのトランスクリプトハッシュへの端末鍵ハイブリッド署名。
 
 ## Vault ファイル形式
 
@@ -96,4 +118,6 @@ ciphertext    ; Camellia-256/GCM(aad = header_cbor)
 ```
 
 ヘッダーは AAD として認証されるため、パラメータ改ざんは検出される。
-ペイロード上限は 16 MiB。
+`header_len` は 1〜4096 バイト、ペイロード(暗号文)上限は 16 MiB + 16 バイトの
+タグ。KDF パラメータは認証前の Argon2id 実行を防ぐため、下限(1 MiB / 1 / 1)と
+上限(2 GiB / 32 / 16)を先に検査する。

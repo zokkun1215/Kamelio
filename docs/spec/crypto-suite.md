@@ -31,18 +31,28 @@ Ed25519 と ML-DSA の**両方**の検証を必須とする AND モード。
 
 | ドメイン | 用途 |
 |---------|------|
-| `kamelio-msg-key-v1` | メッセージ暗号鍵 |
-| `kamelio-header-key-v1` | ヘッダー暗号鍵 |
-| `kamelio-next-header-key-v1` | 次ヘッダー暗号鍵 |
+| `kamelio-msg-key-v1` | メッセージ暗号鍵(ラチェット/グループ) |
+| `kamelio-header-key-v1` | ヘッダー暗号鍵(鍵導出のみ。ワイヤ形式への適用は将来作業) |
+| `kamelio-next-header-key-v1` | 次ヘッダー暗号鍵(同上) |
 | `kamelio-attachment-key-v1` | 添付ファイル鍵 |
-| `kamelio-database-key-v1` | データベース鍵 |
-| `kamelio-backup-key-v1` | バックアップ鍵 |
-| `kamelio-mailbox-auth-key-v1` | メールボックス認証鍵 |
-| `kamelio-ratchet-root-v1` / `kamelio-ratchet-chain-v1` | ラチェット |
+| `kamelio-database-key-v1` | データベース鍵(現行では未使用の予約) |
+| `kamelio-backup-key-v1` | バックアップ鍵(現行では未使用の予約) |
+| `kamelio-mailbox-auth-key-v1` | メールボックス認証鍵(現行では未使用の予約。端末別マスターは `kamelio-mailbox-cap-*` を使う) |
+| `kamelio-ratchet-root-v1` / `kamelio-ratchet-chain-v1` | ラチェットのルート/チェーン鍵 |
+| `kamelio-chain-step-v1` | 対称ラチェットのチェーン前進 |
+| `kamelio-message-expand-v1` | メッセージ鍵から AEAD 鍵(32B)とノンス(12B)を展開 |
 | `kamelio-kika-init-v1` | 初回鍵合意の鍵統合 |
 | `kamelio-vault-write-key-v1` | Vault 書き込みごとの鍵 |
 | `kamelio-recovery-root-v1` | リカバリーフレーズからのルート鍵 |
 | `kamelio-mailbox-cap-{read,ack,delete}-v1` | メールボックス権限分離 |
+| `kamelio-sk-msgkey-v1` | グループ Sender Keys のメッセージ鍵 |
+| `kamelio-link-channel-v1` | 端末リンクのチャネル鍵 |
+| `kamelio-link-mailbox-v1` / `kamelio-link-rendezvous-v2` | 端末リンクのランデブー・メールボックス鍵 |
+| `kamelio-space-key-wrap-v1` / `kamelio-space-link-key-wrap-v1` | 音声スペースのルーム鍵ラップ(端末宛て / 共有 URL 用) |
+
+これ以外のラベル(`kamelio-kika-transcript-v1`、`kamelio-mailbox-proof-v2` など)は
+HKDF ではなく署名・MAC・検証コードのドメイン分離に使う。署名ラベルの全体は
+[data-format.md](data-format.md) を参照。
 
 ## ノンス管理(§12.4)
 
@@ -75,6 +85,8 @@ Ed25519 と ML-DSA の**両方**の検証を必須とする AND モード。
 
 Vault フォーマットはヘッダーにパラメータを格納するが、弱い値への
 書き換え(ダウングレード)は下限(m ≥ 1 MiB, t ≥ 1, p ≥ 1)で拒否する。
+同時に、改ざんされた Vault で巨大な KDF を走らせるメモリ・CPU DoS を防ぐため、
+上限(m ≤ 2 GiB, t ≤ 32, p ≤ 16)でも拒否する(認証タグの検証より前に検査する)。
 
 ## スイートのバージョニング(§12.2)
 

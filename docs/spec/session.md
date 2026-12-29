@@ -50,7 +50,11 @@ v2 では sender_vk をトランスクリプトに入れる。差し替えると
 ### ワンタイムプレキー
 
 - OPK/PQOPK があれば使用し、ワンタイム性を加える
-- 使用済み秘密鍵は `PrekeySecrets::take_*` で取り出し時に除去される
+- 開始側は束から無作為に 1 つずつ選ぶ(`Session::initiate`。先頭固定だと
+  消費後の補充まで 2 人目以降の初回メッセージが `UnknownPrekey` になる)
+- 使用済み秘密鍵は `PrekeySecrets::take_opk` / `take_pqopk` で取り出し時に除去される
+- 消費で在庫が減ると、受信側は `replenish` で補充(アプリは 20 個)し、
+  永続化してからバンドルを出し直す(`ensure_prekey_stock` / poll 末尾)
 - OPK なしでも鍵合意は成立する(ワンタイム性は失われる、§16.4)
 
 ## Double Ratchet(§15)

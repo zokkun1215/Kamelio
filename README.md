@@ -1,10 +1,11 @@
 # kamelio
 
-分散型の P2P SNS です。アカウントや投稿を特定企業のサーバーに置かず、利用者どうしで直接やり取りします。DM とグループチャットはポスト量子暗号を含むエンドツーエンド暗号化（Camellia-256/GCM + X25519/ML-KEM-1024 + Ed25519/ML-DSA-65）で保護され、中継ノードからは中身を読めません。
+分散型の P2P SNS です。アカウントや投稿を特定企業のサーバーに置かず、利用者どうしがノードを介してやり取りします。DM とグループチャットはポスト量子暗号を含むエンドツーエンド暗号化（Camellia-256/GCM + X25519/ML-KEM-1024 + Ed25519/ML-DSA-65）で保護され、中継ノードからは中身を読めません。
 
 - ブラウザ版: https://kamelio.top
 - 紹介ページ: https://kamelio.top/lp.html
-- デスクトップ版（Windows / Linux、レガシー）: https://kamelio.top/updates/ — 今後の開発はブラウザ版に集中しています。既存のデスクトップ版はプロトコル互換でそのまま使えます
+- デスクトップ版（Windows / Linux / macOS）: https://kamelio.top/updates/ — ブラウザ版と同じコードベースの軽量クライアントで、自動更新に対応しています
+- Android アプリ版: 同じエンジンを使うモバイル版（音声スペースのバックグラウンド再生に対応）
 
 設計の概要は [docs/overview.md](docs/overview.md)、プロトコル仕様は [docs/spec/](docs/spec/)、設計判断の記録は [docs/adr/](docs/adr/) に置いています。
 
@@ -24,7 +25,7 @@
 | `crates/kamelio-session` | 初回鍵合意（KIKA）と Double Ratchet セッション |
 | `crates/kamelio-group` | Sender Keys ベースのグループ暗号 |
 | `crates/kamelio-delivery` | メールボックスノードの保管・認証・ジャーナル永続化 |
-| `crates/kamelio-net` | TCP トランスポートとワイヤプロトコル |
+| `crates/kamelio-net` | TCP/HTTP トランスポートとワイヤプロトコル |
 | `crates/kamelio-tor` | アドレス分類と通信モード（旧 Tor トランスポート。Arti 依存は削除済み） |
 | `crates/kamelio-client` | クライアント状態機械（セッション、送受信、タイムライン検証、モデレーション） |
 | `crates/kamelio-node` | スタンドアロンのノードサーバー |
@@ -142,7 +143,7 @@ E2EE 非対応ブラウザでは接続せず、E2EE を無効にしたフォー�
   単一レイヤー・既定オフ)でスピーカーカードに映像を表示します。ON 時は映像共有の確認ダイアログを挟みます。
   リスナーは視聴のみ(挙手・昇格後に配信可)。
 - **バックグラウンド再生**: スペース参加中は、別タブ・別アプリへ切り替えても音声を再生し続けます
-  （Android Chrome とデスクトップブラウザ。iOS Safari は E2EE 非対応のため対象外）。OS のメディア通知・
+  （Android アプリ版・Android Chrome とデスクトップブラウザ。iOS Safari は E2EE 非対応のため対象外）。OS のメディア通知・
   ロック画面にスペース名と再生/一時停止を表示し、一時停止しても接続とマイクは維持します。
   スペース参加中は自動ロックされず、退出後に通常どおり自動ロックの計時が始まります。
 - **ノイズキャンセル**: 話者・ホストはマイク操作横で「標準 / 強め / オフ」を選択可能（端末ローカル保存）。

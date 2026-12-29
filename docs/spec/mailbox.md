@@ -80,5 +80,9 @@ params_digest = SHA-256("kamelio-mailbox-proof-params-v2" || 0x00 ||
 ## 配送層・ネットワーク層との対応
 
 - 実際の配送プロトコル(Register / Deposit / Fetch / Ack / Delete)、チャレンジ発行、
-  使用済みチャレンジの記録とジャーナル永続化は `kamelio-delivery` と `kamelio-net` で実装済み
+  使用済みチャレンジの記録は `kamelio-delivery` と `kamelio-net` で実装済み
+- メールボックス・暗号文・公開オブジェクトは `--state` の追記型ジャーナルに永続化する
+  (`kamelio_delivery::journal`)。**チャレンジ MAC 鍵と使用済みチャレンジ記録は保存しない** —
+  鍵は起動ごとに新規生成するため再起動前の証明はすべて無効(リプレイ不可)で、
+  記録の周期保存がクラッシュで抜けるリプレイ窓も作らない
 - 複数預け先への冗長配送と重複排除(§7.2)はクライアント層(`kamelio-client` / アプリエンジン)が担う

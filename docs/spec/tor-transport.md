@@ -4,6 +4,12 @@
 > `tor.rs` / `policy.rs` と Arti 依存は削除済みで、`kamelio-tor` には
 > `addr`(アドレス分類)と `mode`(Standard / Relay のみ)が残っています。
 > 本書は当時の設計記録です。
+>
+> 現在の Tor 機能は、**デスクトップ版クライアントの任意の Tor 接続**
+> (`ui/src-tauri/src/tor.rs`、Arti 0.49)だけです。サーバー側の onion 公開・
+> `.onion` ノード・ノード向け PEX の onion 対応は廃止し、デスクトップ版は
+> 通常の clearnet ノードへの接続だけを Tor 経由にできます(Web 版・Android 版は
+> Tor 非対応)。詳細は `AGENTS.md` の「デスクトップ版の任意 Tor 接続」を参照。
 
 概要書 §5 / §6 / §10 の実装仕様。
 
