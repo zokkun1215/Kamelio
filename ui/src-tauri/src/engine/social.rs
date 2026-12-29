@@ -5940,14 +5940,14 @@ pub(crate) fn listed_visibility(d: &AppData, _body: &str, refs: &[String]) -> &'
     }
 }
 
-/// 続きの位置 `<投稿時刻>.<キー>@<ノード>`。一覧はノードごとに別物なので、続きは
-/// 同じノードから取る。
-fn parse_recent_cursor(s: &str) -> Option<((u64, Vec<u8>), String)> {
-    let (pos, node) = s.split_once('@')?;
+/// 続きの位置 `<投稿時刻>.<キー>`。複数ノードの一覧を統合した順序の位置なので
+/// ノードには依存しない。旧形式 `<時刻>.<キー>@<ノード>` も受理する(ノード指定は無視する)。
+fn parse_recent_cursor(s: &str) -> Option<(u64, Vec<u8>)> {
+    let pos = s.split_once('@').map(|(p, _)| p).unwrap_or(s);
     let (t, k) = pos.split_once('.')?;
     let key = hex_decode(k)?;
     (key.len() == 56).then_some(())?;
-    Some(((t.parse().ok()?, key), node.to_string()))
+    Some((t.parse().ok()?, key))
 }
 
 #[tauri::command(async)]
@@ -6022,29 +6022,19 @@ fn recent_page_core(
     let scope = ViewerScope::capture(state)?;
     let self_hex = scope.viewer_hex.as_str();
     let own = own_node_addrs(state);
-    let (mut nodes, blocked) = {
+    let (nodes, blocked) = {
         let d = state.app_data.lock().map_err(|_| "lock poisoned")?;
         (effective_nodes(&d, &own), d.blocked.clone())
     };
     let route = scope.route;
-    // 続きは、最初のページを返したノードからだけ取る(実効ノードに無いものは使わない)。
-    let before = match before {
-        Some((pos, node)) => {
-            if !nodes.contains(&node) {
-                return Err("bad cursor".into());
-            }
-            nodes.retain(|n| *n == node);
-            Some(pos)
-        }
-        None => None,
-    };
     let mut conns = NodeConns::new(state, &nodes, route);
-    // 一覧はノードごとに別物なので、最初に答えたノードのものを使う。ただし先頭ページで
-    // 0 件のノードは後回しにし、他のノードに投稿があればそちらを使う(新しい空のノードを
-    // 手動追加したときに「みんなの投稿」が空にならないように)。答えはしたが要求を
-    // 知らない(古い版の)ノードと、つながらなかったノードは区別する。
-    let mut keys = None;
-    let mut first_empty = None;
+    // 実効ノードが複数あるので、各ノードの一覧を統合する(同じキーは重複排除し、
+    // 新しい順に並べる)。ノードごとに持っている投稿が違う(新しいノードには過去分が無い・
+    // 配布がずれた)ため、最初に答えた 1 台だけを使うと接続状況で投稿が消えたり
+    // 昔の投稿に戻ったりする。続きの位置は時刻とキーだけの共通カーソルにする。
+    // 答えはしたが要求を知らない(古い版の)ノードと、つながらなかったノードは区別する。
+    let mut merged: HashMap<Vec<u8>, u64> = HashMap::new();
+    let mut responded = false;
     let mut unsupported = false;
     for i in 0..nodes.len() {
         let Some(c) = conns.get(i) else { continue };
@@ -6053,20 +6043,21 @@ fn recent_page_core(
             None => c.list_recent(before.clone()),
         };
         match r {
-            Ok(k) if k.is_empty() && before.is_none() => {
-                if first_empty.is_none() {
-                    first_empty = Some(i);
+            Ok(list) => {
+                responded = true;
+                for (k, t) in list {
+                    // ノードの応答は信用しない(形の合わないキーは捨てる)。
+                    if k.len() != 56 {
+                        continue;
+                    }
+                    merged.entry(k).and_modify(|cur| *cur = (*cur).max(t)).or_insert(t);
                 }
-            }
-            Ok(k) => {
-                keys = Some((k, i));
-                break;
             }
             Err(kamelio_net::client::NetError::NodeError(_)) => unsupported = true,
             Err(e) => conns.mark_error(i, Some(&e)),
         }
     }
-    let Some((mut keys, src)) = keys.or_else(|| first_empty.map(|i| (Vec::new(), i))) else {
+    if !responded {
         if unsupported {
             return Ok(PublicPage {
                 posts: Vec::new(),
@@ -6076,15 +6067,13 @@ fn recent_page_core(
             });
         }
         return Err("ノードに接続できませんでした".into());
-    };
-    let src_addr = nodes[src].clone();
-    // ノードの応答は信用しない(件数を有界にし、形の合わないキーは捨てる)。
+    }
+    let mut keys: Vec<(Vec<u8>, u64)> = merged.into_iter().collect();
+    // ノードの索引と同じ順序(投稿時刻の降順、同時刻はキーの降順)に揃える。
+    keys.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
     keys.truncate(kamelio_delivery::recent::RECENT_PAGE);
     let next = (keys.len() >= kamelio_delivery::recent::RECENT_PAGE)
-        .then(|| {
-            keys.last()
-                .map(|(k, t)| format!("{t}.{}@{src_addr}", hex_encode(k)))
-        })
+        .then(|| keys.last().map(|(k, t)| format!("{t}.{}", hex_encode(k))))
         .flatten();
     const LISTED_POST_CACHE_CAP: usize = 512;
     static LISTED_POST_CACHE_SEQ: std::sync::atomic::AtomicU64 =

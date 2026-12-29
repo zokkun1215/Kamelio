@@ -1009,7 +1009,8 @@ fn e2e_public_timeline() {
 }
 
 /// 先頭の実効ノードが空(新しいノード)でも、他のノードに掲載投稿があれば「みんなの投稿」に
-/// 表示される。すべて空なら supported=true の空ページになる。
+/// 表示される。複数ノードに別々の投稿があれば統合され、ノード順を変えても同じ集合になる。
+/// すべて空なら supported=true の空ページになる。
 #[test]
 fn e2e_public_timeline_falls_back_from_empty_node() {
     let (empty, _empty_handle) = start_node_with_handle();
@@ -1033,9 +1034,35 @@ fn e2e_public_timeline_falls_back_from_empty_node() {
         .iter()
         .any(|p| p.key == key && p.body == "別ノードの投稿"));
 
+    // 2 台のノードに別々の投稿があり、空のノードも混ざっていても、順序に関係なく両方見える。
+    let other = device("pfo", &empty);
+    let _ = create_account(&other, &empty, "Other");
+    let other_post = social::publish_post_core(&other.state, "空だったノードの投稿", Vec::new()).unwrap();
+    let other_key = social::cached_key(&other_post);
+    with_app_data(&b.state, |d| {
+        d.nodes = vec![empty.clone(), populated.clone()];
+    })
+    .unwrap();
+    let page_ab = social::public_timeline_core(&b.state, None).unwrap();
+    assert_eq!(page_ab.posts.len(), 2);
+    assert!(page_ab.posts.iter().any(|p| p.key == key));
+    assert!(page_ab.posts.iter().any(|p| p.key == other_key));
+    with_app_data(&b.state, |d| {
+        d.nodes = vec![populated.clone(), empty.clone()];
+    })
+    .unwrap();
+    let page_ba = social::public_timeline_core(&b.state, None).unwrap();
+    let set = |p: &social::PublicPage| {
+        let mut v: Vec<String> = p.posts.iter().map(|x| x.key.clone()).collect();
+        v.sort();
+        v
+    };
+    assert_eq!(set(&page_ab), set(&page_ba), "ノード順で投稿が変わらない");
+
     // 空のノードだけの環境でもエラーにせず空のページを返す。
-    let c = device("pfc", &empty);
-    let _ = create_account(&c, &empty, "Carol");
+    let (vacant, _vacant_handle) = start_node_with_handle();
+    let c = device("pfc", &vacant);
+    let _ = create_account(&c, &vacant, "Carol");
     let page = social::public_timeline_core(&c.state, None).unwrap();
     assert!(page.supported);
     assert!(page.posts.is_empty());
