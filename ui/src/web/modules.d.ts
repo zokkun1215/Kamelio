@@ -36,8 +36,8 @@ declare module "kamelio:web-engine" {
 // wasm-bindgen(--target web)が生成する糊(src/web/pkg/kamelio_web.js)。
 declare module "kamelio:wasm" {
   export default function init(input?: { module_or_path?: unknown }): Promise<unknown>;
-  export function kamelio_start(isolated: boolean, seed: string): void;
-  export function kamelio_configure_platform(isolated: boolean, seed: string): void;
+  export function kamelio_start(isolated: boolean, seeds: string): void;
+  export function kamelio_configure_platform(isolated: boolean, seeds: string): void;
   export function kamelio_invoke(cmd: string, argsJson: string): string;
   export function kamelio_run_deferred(): void;
   export function kamelio_has_deferred(): boolean;

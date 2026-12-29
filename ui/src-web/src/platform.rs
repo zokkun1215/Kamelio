@@ -52,10 +52,10 @@ thread_local! {
     static SEEDS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
 
-/// 起動時の設定(配信元ノードが宣言した分離モード・配信元ノード自身のアドレス)。
-pub fn configure(isolated: bool, seed: Option<String>) {
+/// 起動時の設定(配信元ノードが宣言した分離モード・配信元ノードや複数シードの候補)。
+pub fn configure(isolated: bool, seeds: Vec<String>) {
     ISOLATED.with(|c| c.set(isolated));
-    SEEDS.with(|s| *s.borrow_mut() = seed.into_iter().collect());
+    SEEDS.with(|s| *s.borrow_mut() = seeds);
 }
 
 pub fn isolated_mode() -> bool {

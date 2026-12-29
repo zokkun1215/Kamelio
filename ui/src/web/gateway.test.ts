@@ -1,5 +1,16 @@
 import { describe, expect, it } from "vitest";
-import { classifyGatewayResponse, provisionalGatewayConfig } from "./gateway";
+import {
+  BUILTIN_SEEDS,
+  classifyGatewayResponse,
+  fallbackGatewayConfig,
+  nodeGatewayCache,
+  nodeGatewayConfig,
+  parseGatewayCache,
+  provisionalGatewayConfig,
+  serializeGatewayCache,
+} from "./gateway";
+
+const ALL_SEEDS = [...BUILTIN_SEEDS];
 
 describe("classifyGatewayResponse", () => {
   it("recognizes a kamelio node config", () => {
@@ -41,30 +52,128 @@ describe("classifyGatewayResponse", () => {
     expect(classifyGatewayResponse(429, false, "slow down")).toEqual({ kind: "retry" });
     expect(classifyGatewayResponse(200, true, "")).toEqual({ kind: "retry" });
     expect(classifyGatewayResponse(200, true, '{"kamelio":1,"gat')).toEqual({ kind: "retry" });
-    // 回線事業者・プロキシ・WAF の HTML を静的ホスティングと誤認しない
+    // プロキシ・WAF が返す HTML を確定の静的ホスティングと誤認しない
     expect(classifyGatewayResponse(200, true, "<!doctype html><html><body>checking your browser</body></html>")).toEqual({
       kind: "retry",
     });
   });
+});
 
-  it("provisional gateway keeps same-origin relay available until metadata arrives", () => {
+describe("gateway fallback with multiple seeds", () => {
+  it("exposes the Rust BUILTIN_SEEDS as the multi-seed fallback list", () => {
+    expect(BUILTIN_SEEDS).toEqual([
+      "168.138.222.165:9393",
+      "34.4.210.94:9393",
+      "220.145.130.173:9393",
+    ]);
+  });
+
+  it("keeps same-origin relay and all built-in seeds until metadata arrives", () => {
     expect(provisionalGatewayConfig("https://kamelio.top/#/settings", false)).toEqual({
       base: "https://kamelio.top/",
       relay: true,
       isolated: false,
-      seed: "168.138.222.165:9393",
+      selfAddr: "168.138.222.165:9393",
+      seeds: ALL_SEEDS,
     });
     expect(provisionalGatewayConfig("https://kamelio.top/web/", true)).toEqual({
       base: "https://kamelio.top/web/",
       relay: true,
       isolated: true,
-      seed: "168.138.222.165:9393",
+      selfAddr: "168.138.222.165:9393",
+      seeds: ["168.138.222.165:9393"],
     });
     expect(provisionalGatewayConfig("http://168.138.222.165:9393/", false)).toEqual({
       base: "http://168.138.222.165:9393/",
       relay: true,
       isolated: false,
-      seed: "168.138.222.165:9393",
+      selfAddr: "168.138.222.165:9393",
+      seeds: ALL_SEEDS,
     });
+  });
+
+  it("uses a cached serving-node config before metadata arrives", () => {
+    const cached = {
+      advertise: "34.4.210.94:9393",
+      relay: false,
+      isolated: false,
+    };
+    expect(provisionalGatewayConfig("https://mirror.example/", false, cached)).toEqual({
+      base: "https://mirror.example/",
+      relay: false,
+      isolated: false,
+      selfAddr: "34.4.210.94:9393",
+      seeds: ["34.4.210.94:9393", "168.138.222.165:9393", "220.145.130.173:9393"],
+    });
+    // isolated を宣言していた配信元のキャッシュでは公式シードへフォールバックしない。
+    expect(
+      provisionalGatewayConfig("https://mirror.example/", false, {
+        advertise: "34.4.210.94:9393",
+        relay: true,
+        isolated: true,
+      }),
+    ).toEqual({
+      base: "https://mirror.example/",
+      relay: true,
+      isolated: true,
+      selfAddr: "34.4.210.94:9393",
+      seeds: ["34.4.210.94:9393"],
+    });
+  });
+
+  it("falls back to all built-in seeds on a non-node HTTPS origin", () => {
+    expect(provisionalGatewayConfig("https://example.com/", false)).toEqual({
+      base: "https://example.com/",
+      relay: true,
+      isolated: false,
+      selfAddr: null,
+      seeds: ALL_SEEDS,
+    });
+    expect(fallbackGatewayConfig(false)).toEqual({
+      base: null,
+      relay: false,
+      isolated: false,
+      selfAddr: null,
+      seeds: ALL_SEEDS,
+    });
+  });
+
+  it("builds serving-node config and cache from a node response", () => {
+    const node = { relay: true, isolated: false, advertise: "34.4.210.94:9393" };
+    expect(nodeGatewayConfig("https://mirror.example/", false, node)).toEqual({
+      base: "https://mirror.example/",
+      relay: true,
+      isolated: false,
+      selfAddr: "34.4.210.94:9393",
+      seeds: ["34.4.210.94:9393", "168.138.222.165:9393", "220.145.130.173:9393"],
+    });
+    expect(nodeGatewayConfig("http://127.0.0.1:9494/", true, { relay: false, isolated: false, advertise: null })).toEqual({
+      base: "http://127.0.0.1:9494/",
+      relay: false,
+      isolated: true,
+      selfAddr: "127.0.0.1:9494",
+      seeds: ["127.0.0.1:9494"],
+    });
+    expect(nodeGatewayCache(node)).toEqual({
+      advertise: "34.4.210.94:9393",
+      relay: true,
+      isolated: false,
+    });
+  });
+
+  it("rejects malformed cached gateway metadata", () => {
+    const good = serializeGatewayCache({
+      advertise: "34.4.210.94:9393",
+      relay: true,
+      isolated: false,
+    });
+    expect(parseGatewayCache(good)).toEqual({
+      advertise: "34.4.210.94:9393",
+      relay: true,
+      isolated: false,
+    });
+    expect(parseGatewayCache("not json")).toBeNull();
+    expect(parseGatewayCache('{"relay":true,"isolated":false,"advertise":"not-an-ip"}')).toBeNull();
+    expect(parseGatewayCache('{"relay":"yes","isolated":false}')).toBeNull();
   });
 });

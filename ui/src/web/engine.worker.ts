@@ -32,6 +32,8 @@ let gateway: string | null = null;
 let relay = false;
 /** 配信元ノードのアドレス(中継せず直接 /rpc を呼ぶ)。 */
 let selfAddr: string | null = null;
+/** エンジンに渡す追加シード(配信元と複数のフォールバック)。 */
+let seedList: string[] = [];
 let latestIsolated = false;
 let started = false;
 let dead: string | null = null;
@@ -288,6 +290,22 @@ function closeAllHandles() {
   handles = [];
 }
 
+function applyGatewayConfig(m: {
+  base?: unknown;
+  relay?: unknown;
+  selfAddr?: unknown;
+  seeds?: unknown;
+  isolated?: unknown;
+}) {
+  gateway = typeof m.base === "string" ? m.base : null;
+  relay = m.relay === true;
+  selfAddr = typeof m.selfAddr === "string" ? m.selfAddr : null;
+  seedList = Array.isArray(m.seeds)
+    ? m.seeds.filter((s): s is string => typeof s === "string")
+    : [];
+  latestIsolated = m.isolated === true;
+}
+
 function scheduleDeferred(soon = false) {
   // 連続する UI コマンドの合間に重い裏同期が割り込まないよう、アイドル時間(800ms)を待つ。
   // ただし後回しのタスクがまだ残っている間の分割実行では、次のタスクを短い間隔(100ms)で回し、
@@ -322,17 +340,14 @@ self.onmessage = async (e: MessageEvent) => {
     if (resetting) return;
     const runInit = async () => {
       try {
-        gateway = typeof m.base === "string" ? m.base : null;
-        relay = m.relay === true;
-        selfAddr = typeof m.seed === "string" ? m.seed : null;
-        latestIsolated = m.isolated === true;
+        applyGatewayConfig(m);
         await Promise.all([openStorage(), init()]);
         if (resetting) {
           closeAllHandles();
           return;
         }
         // init の待機中に配信元設定の更新が届いていれば、そちらを反映する。
-        kamelio_start(latestIsolated, selfAddr ?? "");
+        kamelio_start(latestIsolated, seedList.join("\n"));
         started = true;
         post({ type: "ready" });
       } catch (err) {
@@ -347,13 +362,10 @@ self.onmessage = async (e: MessageEvent) => {
   }
   // 配信元ノードの設定更新(起動時に取得できなかった場合の遅延取得)。
   if (m?.type === "gateway") {
-    gateway = typeof m.base === "string" ? m.base : null;
-    relay = m.relay === true;
-    selfAddr = typeof m.seed === "string" ? m.seed : null;
-    latestIsolated = m.isolated === true;
+    applyGatewayConfig(m);
     if (started && !dead) {
       try {
-        kamelio_configure_platform(latestIsolated, selfAddr ?? "");
+        kamelio_configure_platform(latestIsolated, seedList.join("\n"));
       } catch (err) {
         crashed(err);
       }

@@ -4,7 +4,17 @@
 // 配信元が kamelio のノード(`/kamelio-node.json` に応答する)なら、そのノードを
 // 中継口として使う(HTTPS のページから http:// のノードを直接は呼べないため)。
 
-import { classifyGatewayResponse, provisionalGatewayConfig, type GatewayConfig } from "./gateway";
+import {
+  classifyGatewayResponse,
+  fallbackGatewayConfig,
+  nodeGatewayCache,
+  nodeGatewayConfig,
+  parseGatewayCache,
+  provisionalGatewayConfig,
+  serializeGatewayCache,
+  type GatewayConfig,
+  type NodeGatewayCache,
+} from "./gateway";
 import { AUTO_UNLOCK_DB_NAME } from "./autoUnlock";
 import { rememberMediaBlobUrl } from "../mediaObjectUrls";
 
@@ -80,20 +90,35 @@ const ready = new Promise<void>((r) => {
 
 const GATEWAY_PROBE_TIMEOUT_MS = 8_000;
 const GATEWAY_RETRY_MS = [1_000, 2_000, 5_000, 10_000, 20_000, 30_000] as const;
-const IP_PORT = /^(\d{1,3}(\.\d{1,3}){3}|\[[0-9a-fA-F:]+\]):\d{1,5}$/;
+const GATEWAY_CACHE_KEY = "kamelio.gateway.node.v1";
 
-function fallbackGatewayConfig(): GatewayConfig {
-  return {
-    base: null,
-    relay: false,
-    isolated: import.meta.env.VITE_KAMELIO_ISOLATED === "1",
-    seed: null,
-  };
+function loadGatewayCache(): NodeGatewayCache | null {
+  try {
+    return parseGatewayCache(localStorage.getItem(GATEWAY_CACHE_KEY));
+  } catch {
+    return null;
+  }
+}
+
+function saveGatewayCache(cache: NodeGatewayCache): void {
+  try {
+    localStorage.setItem(GATEWAY_CACHE_KEY, serializeGatewayCache(cache));
+  } catch {
+    // 保存できない環境(ストレージ拒否等)でも動作を続ける。
+  }
+}
+
+function clearGatewayCache(): void {
+  try {
+    localStorage.removeItem(GATEWAY_CACHE_KEY);
+  } catch {
+    // 消せなくても続行する。
+  }
 }
 
 async function probeGatewayConfig(): Promise<{ cfg: GatewayConfig; transient: boolean }> {
   const devIsolated = import.meta.env.VITE_KAMELIO_ISOLATED === "1";
-  const provisional = () => provisionalGatewayConfig(location.href, devIsolated);
+  const provisional = () => provisionalGatewayConfig(location.href, devIsolated, loadGatewayCache());
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), GATEWAY_PROBE_TIMEOUT_MS);
   try {
@@ -110,17 +135,11 @@ async function probeGatewayConfig(): Promise<{ cfg: GatewayConfig; transient: bo
     }
     if (cls.kind === "none") {
       // ノードから配信されていない(開発サーバー・静的ホスティング)。
-      return { cfg: fallbackGatewayConfig(), transient: false };
+      clearGatewayCache();
+      return { cfg: fallbackGatewayConfig(devIsolated), transient: false };
     }
-    return {
-      cfg: {
-        base: new URL(".", location.href).href,
-        relay: cls.relay,
-        isolated: cls.isolated || devIsolated,
-        seed: cls.advertise ?? (IP_PORT.test(location.host) ? location.host : null),
-      },
-      transient: false,
-    };
+    saveGatewayCache(nodeGatewayCache(cls));
+    return { cfg: nodeGatewayConfig(location.href, devIsolated, cls), transient: false };
   } catch {
     // オフライン・タイムアウト・回線切替中。暫定設定で動かしつつ再試行する。
     return { cfg: provisional(), transient: true };
@@ -146,7 +165,14 @@ async function probeAndApplyGateway(force = false): Promise<void> {
   try {
     res = await probeGatewayConfig();
   } catch {
-    res = { cfg: fallbackGatewayConfig(), transient: true };
+    res = {
+      cfg: provisionalGatewayConfig(
+        location.href,
+        import.meta.env.VITE_KAMELIO_ISOLATED === "1",
+        loadGatewayCache(),
+      ),
+      transient: true,
+    };
   } finally {
     gatewayProbePending = false;
   }

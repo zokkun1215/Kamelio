@@ -133,8 +133,8 @@ fn dead(d: &AppData, addr: &str, now: u64) -> bool {
     })
 }
 
-/// 記録の対象(利用者の設定・公式・発見・探索専用のノード)。候補のプローブは記録しない
-/// (ごみで記録の枠を埋めない)。`seeds` は `builtin_seeds()`。
+/// 記録の対象(利用者の設定・公式シード・配信元シード・発見・探索専用のノード)。
+/// 候補のプローブは記録しない(ごみで記録の枠を埋めない)。`seeds` は `seed_addrs()`。
 fn tracked(d: &AppData, seeds: &[String], addr: &str) -> bool {
     d.nodes.iter().any(|a| a == addr)
         || d.discovered_nodes.iter().any(|a| a == addr)
@@ -144,7 +144,7 @@ fn tracked(d: &AppData, seeds: &[String], addr: &str) -> bool {
 
 /// 出来事を記録する。`network_up` はネットワーク自体がつながっているか(失敗を数えるか)。
 pub(crate) fn update(d: &mut AppData, addr: &str, ev: Event, now: u64, network_up: bool) {
-    let seeds = builtin_seeds();
+    let seeds = seed_addrs();
     if !tracked(d, &seeds, addr) {
         return;
     }
@@ -384,7 +384,7 @@ pub(crate) fn order_effective(d: &AppData, manual: Vec<String>, seeds: Vec<Strin
     out.extend(seeds.into_iter().filter(|a| !is_onion_node_addr(a)));
     out.extend(discovered.into_iter().filter(|a| !is_onion_node_addr(a)));
     out.truncate(max);
-    let seed_set = builtin_seeds();
+    let seed_set = seed_addrs();
     out[m..].sort_by_key(|a| {
         let (class, rtt) = rank(d, a);
         (class, !seed_set.contains(a), rtt)
@@ -573,7 +573,7 @@ pub(crate) fn adopt_discovered(d: &mut AppData, live: &[String], now: u64) -> bo
     let nodes = d.nodes.clone();
     let discovered = d.discovered_nodes.clone();
     let lookup = d.lookup_nodes.clone();
-    let seeds = builtin_seeds();
+    let seeds = seed_addrs();
     d.node_health
         .retain(|h| nodes.contains(&h.addr) || discovered.contains(&h.addr) || lookup.contains(&h.addr) || seeds.contains(&h.addr));
     d.discovered_nodes != before
@@ -879,6 +879,29 @@ mod tests {
         update(&mut d, "5.5.5.3:1", Event::ConnectFailed, now, true);
         assert!(adopt_discovered(&mut d, &["6.6.6.6:1".to_string()], now));
         assert_eq!(d.discovered_nodes[3], "6.6.6.6:1");
+    }
+
+    #[test]
+    fn multiple_seeds_stay_effective_and_healthy_ones_sort_first() {
+        let mut d = data();
+        d.nodes.clear();
+        d.discovered_nodes.clear();
+        let seeds = vec![
+            "8.8.8.8:1".to_string(),
+            "9.9.9.9:1".to_string(),
+            "1.0.0.1:1".to_string(),
+        ];
+        // テストでは builtin_seeds() が空なので、健康記録の対象として発見ノードにも入れておく。
+        d.discovered_nodes = seeds.clone();
+        // 9.9.9.9 が落ちていて 1.0.0.1 が速く、8.8.8.8 は未計測でも残る。
+        update(&mut d, "9.9.9.9:1", Event::ConnectFailed, 10, true);
+        update(&mut d, "9.9.9.9:1", Event::ConnectFailed, 11, true);
+        update(&mut d, "1.0.0.1:1", Event::Connected(20), 12, true);
+        let out = order_effective(&d, Vec::new(), seeds, Vec::new(), 16);
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0], "1.0.0.1:1");
+        assert_eq!(out[1], "8.8.8.8:1");
+        assert_eq!(out[2], "9.9.9.9:1");
     }
 
     #[test]

@@ -188,14 +188,23 @@ fn handler() -> tauri::Handler {
         ]
 }
 
+fn parse_seed_lines(seeds: &str) -> Vec<String> {
+    seeds
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
 /// 保存領域を読み込み、アプリの状態を用意する(Worker の起動時に 1 回)。
 ///
 /// `isolated`: 公式シードを使わない(配信元ノードの `--web-isolated`。検証用)。
-/// `seed`: 配信元ノードのアドレス(IP:ポート。分からなければ空)。
+/// `seeds`: 配信元ノードや複数シードの候補(1 行 1 アドレス。分からなければ空)。
 #[wasm_bindgen]
-pub fn kamelio_start(isolated: bool, seed: &str) -> Result<(), JsValue> {
+pub fn kamelio_start(isolated: bool, seeds: &str) -> Result<(), JsValue> {
     std::panic::set_hook(Box::new(|info| platform::console_error(&format!("kamelio: {info}"))));
-    platform::configure(isolated, (!seed.is_empty()).then(|| seed.to_owned()));
+    platform::configure(isolated, parse_seed_lines(seeds));
     platform::open_store().map_err(|e| JsValue::from_str(&e))?;
     if !tauri::manage(initial_app_state(PathBuf::from(DATA_DIR), Some(platform::InstanceLock))) {
         return Err(JsValue::from_str("already started"));
@@ -203,12 +212,12 @@ pub fn kamelio_start(isolated: bool, seed: &str) -> Result<(), JsValue> {
     Ok(())
 }
 
-/// 起動後に配信元ノードの設定(公式シードを使わない isolated と、配信元ノードのシード)を
-/// 更新する。起動時に `/kamelio-node.json` を取得できずフォールバックで起動した場合に、
-/// 取得でき次第呼ばれる(エンジンは platform::extra_seeds / isolated_mode を都度読む)。
+/// 起動後に配信元ノードの設定(公式シードを使わない isolated と、配信元・フォールバックの
+/// シード候補)を更新する。起動時に `/kamelio-node.json` を取得できずフォールバックで
+/// 起動した場合に、取得でき次第呼ばれる(エンジンは platform::extra_seeds / isolated_mode を都度読む)。
 #[wasm_bindgen]
-pub fn kamelio_configure_platform(isolated: bool, seed: &str) {
-    platform::configure(isolated, (!seed.is_empty()).then(|| seed.to_owned()));
+pub fn kamelio_configure_platform(isolated: bool, seeds: &str) {
+    platform::configure(isolated, parse_seed_lines(seeds));
 }
 
 /// コマンドを実行する。成功なら結果の JSON、失敗なら理由の文字列を投げる。

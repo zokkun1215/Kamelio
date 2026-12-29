@@ -131,7 +131,8 @@ cargo audit                               # 依存変更時(install: cargo insta
   `.onion` を保存・返却せず、`routable_discovered_addr` も `.onion` を拒否する。
   ゲートウェイの中継は IP リテラル(clearnet)のみで、`.onion` 宛ては 403。
   ブラウザ版 HTTP クライアントは `.onion` を即失敗させる
-- クライアントの公式シードは clearnet の 1 件のみ。自分自身のノード除外
+- クライアントの公式シードは clearnet の IP リテラル(`BUILTIN_SEEDS`、2026-12-29 時点で
+  `168.138.222.165:9393`・`34.4.210.94:9393`・`220.145.130.173:9393` の 3 件)。自分自身のノード除外
   (`own_node_addrs` / `own-node.txt` / `effective_nodes(d, own)`)は旧埋め込みノードの
   名残として残しているが、過去の `.onion` アドレスはいずれにせよ実効ノードに入らない
 - ノードの `--seed`/`--advertise`/入力された .onion は UI でも拒否する。
@@ -232,6 +233,8 @@ cargo audit                               # 依存変更時(install: cargo insta
   — Oracle Always Free、`BUILTIN_SEEDS` 焼き込み済み、PoW 20 有効(PoW 非対応の
   古いアプリは登録不可)。onion 廃止に伴いクライアントの公式シードから `.onion` は削除済み。
   台帳は docs/official-node.md「稼働中の公式ノード」
+- 追加の組み込みシード(2026-12-29): `34.4.210.94:9393`・`220.145.130.173:9393` を
+  `BUILTIN_SEEDS` に追加(計 3 件)
 
 
 ## タイムライン連鎖・招待・PoW/deny-list の基礎設計
@@ -1297,7 +1300,11 @@ advance_profile_version、端末リストは Vault 内で単調増加管理す�
   HTTPS のページから http:// のノードは呼べないので、配信元ノードが `--gateway` で中継する
   (`/rpc?to=IP:ポート`。中継先は公開 IP のみ、本文は Request として検査してから送る)。
   `GET /kamelio-node.json` で中継の可否・分離モード・`--advertise` のアドレスを知らせ、
-  ブラウザ版は配信元ノードをシードにする
+  ブラウザ版は配信元ノード自身と複数の組み込みシードを実効ノードに含める。
+  `/kamelio-node.json` を取得できない間は、最後に取得できた配信元設定を localStorage に
+  キャッシュして使い(無ければ配信元自身のアドレス/組み込みシード群でフォールバック)、
+  取得でき次第 Worker の設定を更新する。組み込みシードは `168.138.222.165:9393` を
+  既定の先頭とし、`34.4.210.94:9393`・`220.145.130.173:9393` へも接続できる
 - **onion ノードは廃止済み(デスクトップ版のみ任意の Tor 経由接続あり)**: ブラウザ版・
   ネイティブとも .onion ノードには接続せず、通信モードは Standard / Relay のみ(旧 Vault の
   onion/strict は Standard に読み替え)。デスクトップ版の設定で Tor 接続をオンにすると、

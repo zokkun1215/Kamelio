@@ -1237,7 +1237,7 @@ fn effective_nodes(d: &AppData, own: &[String]) -> Vec<String> {
         v
     };
     let manual = pick(&d.nodes);
-    let seeds = pick(&builtin_seeds());
+    let seeds = pick(&seed_addrs());
     let discovered = pick(&d.discovered_nodes);
     nodes::order_effective(d, manual, seeds, discovered, MAX_EFFECTIVE)
 }
@@ -4607,7 +4607,11 @@ pub fn set_nodes(nodes: Vec<String>, state: tauri::State<AppState>) -> Result<()
 ///
 /// 運用者のサーバーが決まったらここにアドレスを追加する。
 /// 形式は host:port(IP リテラル。.onion は廃止したので使わない)。
-const BUILTIN_SEEDS: &[&str] = &["168.138.222.165:9393"];
+const BUILTIN_SEEDS: &[&str] = &[
+    "168.138.222.165:9393",
+    "34.4.210.94:9393",
+    "220.145.130.173:9393",
+];
 
 /// 公式シードのアドレス一覧(有効な形式のものだけ)。
 /// 検証用の分離モード(`KAMELIO_DATA_DIR`)とテストでは使わない(公式ノードを汚さない)。
@@ -4620,6 +4624,19 @@ fn builtin_seeds() -> Vec<String> {
         .filter(|a| valid_node_addr(a))
         .map(|s| s.to_string())
         .collect()
+}
+
+/// 組み込みシードに加えて、ブラウザ版の配信元ノードなど実行環境が渡すシード。
+/// 形式の正しい clearnet アドレスだけを重複なく返す。
+fn seed_addrs() -> Vec<String> {
+    let mut out = builtin_seeds();
+    for raw in crate::platform::extra_seeds() {
+        let a = raw.trim();
+        if valid_node_addr(a) && !is_onion_node_addr(a) && !out.iter().any(|x| x == a) {
+            out.push(a.to_string());
+        }
+    }
+    out
 }
 
 /// seeds.txt(Vault と同じディレクトリ)からブートストラップシードを読む。
@@ -11717,6 +11734,18 @@ mod tests {
             .any(|a| is_own_node(a, &own)));
         // 自分のノードでなくても onion は実効ノードに入らない(手動 1 + 公式シード + 発見 1)。
         assert_eq!(effective_nodes(&d, &[]).len(), 2 + builtin_seeds().len());
+    }
+
+    #[test]
+    fn builtin_seeds_are_unique_valid_clearnet_addresses() {
+        assert!(BUILTIN_SEEDS.len() >= 2, "複数のフォールバックシードを持つ");
+        let mut seen: Vec<&str> = Vec::new();
+        for addr in BUILTIN_SEEDS {
+            assert!(valid_node_addr(addr), "invalid builtin seed: {addr}");
+            assert!(!is_onion_node_addr(addr), "onion seed is forbidden: {addr}");
+            assert!(!seen.contains(addr), "duplicate builtin seed: {addr}");
+            seen.push(addr);
+        }
     }
 
     #[test]
