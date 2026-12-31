@@ -1502,7 +1502,11 @@ advance_profile_version、端末リストは Vault 内で単調増加管理す�
   投稿数に数えず、最新キーが反応だけで埋まっても通常の投稿を表示する。取得した著者の `dl:` は
   `record_deletions_for_viewer` で記録し、キャッシュ済みの削除対象が `get_post`・いいね一覧・
   ブックマーク一覧・ユーザーページに出ないようにする(`my_posts` は自分の削除を
-  `record_own_deletions` に取り込み、削除済み投稿はいいね・ブックマーク一覧の `displayable` でも除く)
+  `record_own_deletions` に取り込み、削除済み投稿はいいね・ブックマーク一覧の `displayable` でも除く)。
+  ユーザーページは端末ごとに新しい順 20 件ずつ返し、続きは `fetch_user` の `next`
+  カーソル(端末ごとのキー連番上限)を `fetch_user_posts` に渡して「もっと読み込む」で取得する
+  (以前は最新 20 件/端末だけで打ち切り、投稿の多い相手の古い投稿が見えなくなっていた)。
+  回帰テスト: `e2e_user_page_paginates_older_posts`
 - 「みんな」の返信フィルタは表示時フィルタ(ページングカーソルは生の一覧に対して進める。
   フィルタ済み表示だけでページを進めると返信ばかりのページで自然に読み進められない)。
   設定は Vault の `public_hide_replies`(CBOR キー `phr`、既定 false)に保存し、

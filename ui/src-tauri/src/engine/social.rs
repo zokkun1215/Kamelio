@@ -3162,12 +3162,68 @@ pub struct UserView {
     pub operator_statuses: Vec<crate::engine::OperatorNodeStatus>,
     /// 既に同期済みの共有ブロックリスト登録件数(未購読・未取得なら 0)。
     pub mod_list_count: usize,
+    /// さらに古い投稿を読むときのカーソル(null なら続きなし)。
+    pub next: Option<String>,
+}
+
+/// ユーザーページの投稿一覧の続き。
+#[derive(Serialize)]
+pub struct UserPostsPage {
+    pub posts: Vec<PostInfo>,
+    pub next: Option<String>,
+}
+
+/// ユーザーページの投稿ページング用カーソル。端末ごとに次に読むキー連番の上限(排他)を持つ。
+fn user_posts_cursor_encode(next: &HashMap<[u8; 16], u64>) -> Option<String> {
+    if next.is_empty() {
+        return None;
+    }
+    let mut items: Vec<(&[u8; 16], u64)> = next.iter().map(|(k, v)| (k, *v)).collect();
+    items.sort_by_key(|(k, _)| **k);
+    Some(
+        items
+            .iter()
+            .map(|(k, v)| format!("{}:{v}", hex_encode(*k)))
+            .collect::<Vec<_>>()
+            .join(","),
+    )
+}
+
+fn user_posts_cursor_parse(s: &str) -> Option<HashMap<[u8; 16], u64>> {
+    let s = s.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let mut out = HashMap::new();
+    for part in s.split(',') {
+        let (dev, bound) = part.split_once(':')?;
+        if dev.len() != 32 {
+            return None;
+        }
+        let bytes = hex_decode(dev)?;
+        let id = <[u8; 16]>::try_from(bytes.as_slice()).ok()?;
+        let bound: u64 = bound.parse().ok()?;
+        if bound == 0 || out.insert(id, bound).is_some() {
+            return None;
+        }
+    }
+    Some(out)
 }
 
 /// ユーザーページ: プロフィールと最近の投稿をノードから直接取る(連絡先でなくてもよい)。
 #[tauri::command(async)]
 pub fn fetch_user(account: String, state: tauri::State<AppState>) -> Result<UserView, String> {
     fetch_user_core(&state, account)
+}
+
+/// ユーザーページの続きの投稿を取る。
+#[tauri::command(async)]
+pub fn fetch_user_posts(
+    account: String,
+    before: String,
+    state: tauri::State<AppState>,
+) -> Result<UserPostsPage, String> {
+    fetch_user_posts_core(&state, account, before)
 }
 
 pub(crate) fn fetch_user_core(state: &AppState, account: String) -> Result<UserView, String> {
@@ -3208,7 +3264,7 @@ pub(crate) fn fetch_user_core(state: &AppState, account: String) -> Result<UserV
     let mut ext: Option<kamelio_core::objects::ProfileExt> = None;
     let mut fetched: Vec<CachedPost> = Vec::new();
     let mut delete_refs: Vec<String> = Vec::new();
-    let mut delete_refs_seen: HashSet<String> = HashSet::new();
+    let mut next_posts: Option<String> = None;
     if !nodes.is_empty() && !blocked {
         let mut conns = NodeConns::new(state, &nodes, route);
         // プロフィールと拡張(ルート鍵で検証)。答えたノード 3 つまでから、それぞれ版の新しい方を
@@ -3263,113 +3319,17 @@ pub(crate) fn fetch_user_core(state: &AppState, account: String) -> Result<UserV
         }
         if let Some(list) = device_vk(state, &mut conns, &acc).filter(|l| now() < l.expires_at) {
             found = true;
-            let mut targets: Vec<([u8; 16], &[u8], Option<u64>)> = list
-                .devices
-                .iter()
-                .take(MAX_DEVICES_PER_AUTHOR)
-                .map(|d| (d.device_id, d.verify_key.as_slice(), None))
-                .collect();
-            for r in list
-                .retired_devices
-                .iter()
-                .take(kamelio_core::objects::MAX_RETIRED_DEVICES)
-            {
-                if r.max_sequence_exclusive > 0
-                    && !targets.iter().any(|(id, _, _)| *id == r.device_id)
-                {
-                    targets.push((r.device_id, r.verify_key.as_slice(), Some(r.max_sequence_exclusive)));
-                }
-            }
-            for (device_id, vk_bytes, max_seq) in targets {
-                let Ok(vk) = HybridVerifyingKey::from_bytes(vk_bytes) else {
-                    continue;
-                };
-                let prefix = [&acc[..], &device_id[..]].concat();
-                // 引退端末は解除前の許可連番が上限。現役端末は同期位置・キャッシュから
-                // 最新キーの見込みを得て、そこから新しい側を取る(一覧は昇順なので、
-                // 先頭から数ページだけでは古い投稿しか取れない)。
-                if let Some(m) = max_seq {
-                    let e = hints.entry(device_id).or_insert(0);
-                    *e = (*e).max(m.saturating_add(1));
-                }
-                let hint = hints.get(&device_id).copied();
-                let Some(mut seqs) = list_newest_seqs(
-                    &mut conns,
-                    &prefix,
-                    hint,
-                    USER_PAGE_FETCH_KEYS,
-                    MAX_LIST_PAGES,
-                ) else {
-                    continue;
-                };
-                seqs.sort_unstable();
-                seqs.dedup();
-                let keys: Vec<Vec<u8>> = seqs
-                    .iter()
-                    .rev()
-                    .take(USER_PAGE_FETCH_KEYS)
-                    .map(|&k| kamelio_client::social::post_key(&acc, &device_id, k))
-                    .collect();
-                let check = |key: &[u8], bytes: &[u8]| -> Option<CachedPost> {
-                    if key.len() != 56 {
-                        return None;
-                    }
-                    let mut k_author = [0u8; 32];
-                    k_author.copy_from_slice(&key[..32]);
-                    let mut k_device = [0u8; 16];
-                    k_device.copy_from_slice(&key[32..48]);
-                    let mut seq_bytes = [0u8; 8];
-                    seq_bytes.copy_from_slice(&key[48..56]);
-                    let seq = u64::from_be_bytes(seq_bytes);
-                    if k_author != acc || k_device != device_id {
-                        return None;
-                    }
-                    let obj = SignedObject::<PublicPost>::decode_envelope(bytes).ok()?;
-                    obj.verify(&vk).ok()?;
-                    let p = &obj.payload;
-                    (p.author_id == acc
-                        && p.device_id == device_id
-                        && max_seq.is_none_or(|m| p.device_sequence < m)
-                        && key_matches(seq, p))
-                        .then(|| to_cached(seq, p))
-                };
-                let mut got = 0usize;
-                for (chunk_idx, chunk) in keys.chunks(USER_PAGE_FETCH_CHUNK).enumerate() {
-                    if got >= USER_PAGE_POSTS {
-                        break;
-                    }
-                    let (found, incomplete) = conns.fetch_objects_verified(
-                        kamelio_net::protocol::objkind::POST,
-                        chunk,
-                        &check,
-                    );
-                    for key in chunk {
-                        let Some(p) = found.get(key) else { continue };
-                        // 反応だけの投稿(削除の dl: を含む)は一覧に出さないが、
-                        // 著者の削除参照は集計に効かせる。
-                        for t in p.refs.iter().filter_map(|r| r.strip_prefix(REF_DELETE)) {
-                            if t.split('.').next() == Some(hex.as_str())
-                                && delete_refs_seen.insert(t.to_string())
-                            {
-                                delete_refs.push(t.to_string());
-                            }
-                        }
-                        if !is_reaction_only(p) && got < USER_PAGE_POSTS {
-                            fetched.push(p.clone());
-                            got += 1;
-                        }
-                    }
-                    // 応答が途中で切れた・予算で省略された疑いがあるときは、これ以上
-                    // 古いキーへ進まず、取れた分だけを表示する(通信の増幅を抑える)。
-                    if incomplete && found.len() < chunk.len() {
-                        break;
-                    }
-                    // バッチ非対応の古いノードでは 1 件ずつの取得になるので、深追いしない。
-                    if chunk_idx >= 1 && conns.legacy.iter().any(|x| *x) {
-                        break;
-                    }
-                }
-            }
+            let (batch, batch_deletes, batch_next) = fetch_user_posts_page(
+                &mut conns,
+                &acc,
+                &hex,
+                &list,
+                &mut hints,
+                None,
+            );
+            fetched = batch;
+            delete_refs = batch_deletes;
+            next_posts = batch_next;
         }
         // 公開フォロー一覧の相手のうち、まだ名前を分かっていない人のプロフィールを
         // まとめて取得する(取得しないと hex の短縮表示のままになる)。自分自身の
@@ -3674,7 +3634,299 @@ pub(crate) fn fetch_user_core(state: &AppState, account: String) -> Result<UserV
         operator_verified,
         operator_statuses,
         mod_list_count,
+        next: next_posts,
     })
+}
+
+/// 1 端末の投稿を、キー連番の新しい側から最大 `USER_PAGE_POSTS` 件(反応だけを除く)読む。
+/// `before_seq` があればそれより古いキーだけを対象にする。戻り値は続きを読む上限(排他)。
+#[allow(clippy::too_many_arguments)]
+fn fetch_user_device_posts(
+    conns: &mut NodeConns,
+    acc: &[u8; 32],
+    hex: &str,
+    device_id: [u8; 16],
+    vk: &HybridVerifyingKey,
+    max_seq: Option<u64>,
+    before_seq: Option<u64>,
+    hint: Option<u64>,
+    fetched: &mut Vec<CachedPost>,
+    delete_refs: &mut Vec<String>,
+    delete_refs_seen: &mut HashSet<String>,
+) -> Option<u64> {
+    let prefix = [&acc[..], &device_id[..]].concat();
+    let from = match before_seq {
+        Some(b) => b.saturating_sub((USER_PAGE_FETCH_KEYS as u64) * 2),
+        None => hint
+            .filter(|h| *h > 0)
+            .map(|h| h.saturating_sub(USER_PAGE_FETCH_KEYS as u64))
+            .unwrap_or(0),
+    };
+    let mut seqs = conns.list_seqs(&prefix, from, MAX_LIST_PAGES)?;
+    if let Some(b) = before_seq {
+        seqs.retain(|&s| s < b);
+    }
+    seqs.sort_unstable();
+    seqs.dedup();
+    if seqs.is_empty() {
+        return if from == 0 { None } else { Some(from) };
+    }
+    let keys: Vec<Vec<u8>> = seqs
+        .iter()
+        .rev()
+        .take(USER_PAGE_FETCH_KEYS)
+        .map(|&k| kamelio_client::social::post_key(acc, &device_id, k))
+        .collect();
+    let check = |key: &[u8], bytes: &[u8]| -> Option<CachedPost> {
+        if key.len() != 56 {
+            return None;
+        }
+        let mut k_author = [0u8; 32];
+        k_author.copy_from_slice(&key[..32]);
+        let mut k_device = [0u8; 16];
+        k_device.copy_from_slice(&key[32..48]);
+        let mut seq_bytes = [0u8; 8];
+        seq_bytes.copy_from_slice(&key[48..56]);
+        let seq = u64::from_be_bytes(seq_bytes);
+        if k_author != *acc || k_device != device_id {
+            return None;
+        }
+        let obj = SignedObject::<PublicPost>::decode_envelope(bytes).ok()?;
+        obj.verify(vk).ok()?;
+        let p = &obj.payload;
+        (p.author_id == *acc
+            && p.device_id == device_id
+            && max_seq.is_none_or(|m| p.device_sequence < m)
+            && key_matches(seq, p))
+            .then(|| to_cached(seq, p))
+    };
+    let mut got = 0usize;
+    let mut next_bound: Option<u64> = None;
+    let mut stopped = false;
+    for (chunk_idx, chunk) in keys.chunks(USER_PAGE_FETCH_CHUNK).enumerate() {
+        if got >= USER_PAGE_POSTS {
+            break;
+        }
+        let (found, incomplete) = conns.fetch_objects_verified(
+            kamelio_net::protocol::objkind::POST,
+            chunk,
+            &check,
+        );
+        for key in chunk {
+            let Some(p) = found.get(key) else { continue };
+            // 反応だけの投稿(削除の dl: を含む)は一覧に出さないが、
+            // 著者の削除参照は集計に効かせる。
+            for t in p.refs.iter().filter_map(|r| r.strip_prefix(REF_DELETE)) {
+                if t.split('.').next() == Some(hex)
+                    && delete_refs_seen.insert(t.to_string())
+                {
+                    delete_refs.push(t.to_string());
+                }
+            }
+            if !is_reaction_only(p) && got < USER_PAGE_POSTS {
+                fetched.push(p.clone());
+                got += 1;
+            }
+            if got >= USER_PAGE_POSTS {
+                let seq = super::key_seq(key).unwrap_or(0);
+                let all_scanned = from == 0
+                    && seqs.len() <= USER_PAGE_FETCH_KEYS
+                    && seqs.first() == Some(&seq);
+                next_bound = (seq > 0 && !all_scanned).then_some(seq);
+                stopped = true;
+                break;
+            }
+        }
+        if stopped {
+            break;
+        }
+        // 応答が途中で切れた・予算で省略された疑いがあるときは、これ以上
+        // 古いキーへ進まず、取れた分だけを表示する(通信の増幅を抑える)。
+        let last_seq = chunk.last().and_then(|k| super::key_seq(k)).unwrap_or(0);
+        if (incomplete && found.len() < chunk.len())
+            || (chunk_idx >= 1 && conns.legacy.iter().any(|x| *x))
+        {
+            next_bound = (last_seq > 0).then_some(last_seq);
+            stopped = true;
+            break;
+        }
+    }
+    if !stopped {
+        if from == 0 && seqs.len() <= USER_PAGE_FETCH_KEYS {
+            next_bound = None;
+        } else {
+            let lowest = keys
+                .last()
+                .and_then(|k| super::key_seq(k))
+                .unwrap_or(from);
+            next_bound = (lowest > 0).then_some(lowest);
+        }
+    }
+    next_bound
+}
+
+/// ユーザーページの 1 ページ分(端末をまたいで新しい順の候補)を取る。
+fn fetch_user_posts_page(
+    conns: &mut NodeConns,
+    acc: &[u8; 32],
+    hex: &str,
+    list: &kamelio_core::objects::DeviceList,
+    hints: &mut HashMap<[u8; 16], u64>,
+    before: Option<&HashMap<[u8; 16], u64>>,
+) -> (Vec<CachedPost>, Vec<String>, Option<String>) {
+    let mut fetched = Vec::new();
+    let mut delete_refs = Vec::new();
+    let mut delete_refs_seen = HashSet::new();
+    let mut next: HashMap<[u8; 16], u64> = HashMap::new();
+    let mut targets: Vec<([u8; 16], &[u8], Option<u64>)> = list
+        .devices
+        .iter()
+        .take(MAX_DEVICES_PER_AUTHOR)
+        .map(|d| (d.device_id, d.verify_key.as_slice(), None))
+        .collect();
+    for r in list
+        .retired_devices
+        .iter()
+        .take(kamelio_core::objects::MAX_RETIRED_DEVICES)
+    {
+        if r.max_sequence_exclusive > 0
+            && !targets.iter().any(|(id, _, _)| *id == r.device_id)
+        {
+            targets.push((
+                r.device_id,
+                r.verify_key.as_slice(),
+                Some(r.max_sequence_exclusive),
+            ));
+        }
+    }
+    for (device_id, vk_bytes, max_seq) in targets {
+        let Ok(vk) = HybridVerifyingKey::from_bytes(vk_bytes) else {
+            continue;
+        };
+        let (before_seq, hint) = match before {
+            Some(map) => {
+                let Some(&bound) = map.get(&device_id) else {
+                    continue;
+                };
+                (Some(bound), None)
+            }
+            None => {
+                // 引退端末は解除前の許可連番が上限。現役端末は同期位置・キャッシュから
+                // 最新キーの見込みを得て、そこから新しい側を取る(一覧は昇順なので、
+                // 先頭から数ページだけでは古い投稿しか取れない)。
+                if let Some(m) = max_seq {
+                    let e = hints.entry(device_id).or_insert(0);
+                    *e = (*e).max(m.saturating_add(1));
+                }
+                (None, hints.get(&device_id).copied())
+            }
+        };
+        let next_bound = fetch_user_device_posts(
+            conns,
+            acc,
+            hex,
+            device_id,
+            &vk,
+            max_seq,
+            before_seq,
+            hint,
+            &mut fetched,
+            &mut delete_refs,
+            &mut delete_refs_seen,
+        );
+        if let Some(bound) = next_bound {
+            next.insert(device_id, bound);
+        }
+    }
+    (fetched, delete_refs, user_posts_cursor_encode(&next))
+}
+
+pub(crate) fn fetch_user_posts_core(
+    state: &AppState,
+    account: String,
+    before: String,
+) -> Result<UserPostsPage, String> {
+    let (hex, invite_nodes) = parse_invite(&account).ok_or("invalid account id")?;
+    let acc = hex_to_account(&hex).ok_or("invalid account id")?;
+    let cursor = user_posts_cursor_parse(&before).ok_or("bad cursor")?;
+    let scope = ViewerScope::capture(state)?;
+    let self_hex = scope.viewer_hex.as_str();
+    let own = own_node_addrs(state);
+    let (mut nodes, route) = {
+        let d = state.app_data.lock().map_err(|_| "lock poisoned")?;
+        (search_nodes(&d, &own), scope.route)
+    };
+    for n in invite_nodes {
+        if !nodes.contains(&n) && !is_own_node(&n, &own) {
+            nodes.push(n);
+        }
+    }
+    let blocked = state
+        .app_data
+        .lock()
+        .map(|d| d.blocked.contains(&hex))
+        .unwrap_or(false);
+    if blocked || nodes.is_empty() {
+        return Ok(UserPostsPage {
+            posts: Vec::new(),
+            next: None,
+        });
+    }
+    let mut conns = NodeConns::new(state, &nodes, route);
+    let Some(list) = device_vk(state, &mut conns, &acc).filter(|l| now() < l.expires_at) else {
+        return Err("ノードに接続できませんでした".into());
+    };
+    let mut hints = HashMap::new();
+    let (fetched, delete_refs, next) = fetch_user_posts_page(
+        &mut conns,
+        &acc,
+        &hex,
+        &list,
+        &mut hints,
+        Some(&cursor),
+    );
+    let delete_targets: Vec<String> = delete_refs
+        .iter()
+        .map(|t| identity_of_post_key(t))
+        .collect();
+    if hex == self_hex {
+        if !delete_refs.is_empty() {
+            let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
+            if !scope.is_current(state) {
+                return Err(ACCOUNT_SWITCHED.into());
+            }
+            let changed = with_app_data(state, |d| {
+                extras::record_own_delete_refs(d, self_hex, &delete_refs)
+            })?;
+            if changed {
+                crate::persist_vault_locked(state)?;
+            }
+        }
+    } else {
+        record_deletions_for_viewer(state, &scope, &delete_targets)?;
+    }
+    remember_foreign_for_viewer(state, &scope, &fetched)?;
+    if !scope.is_current(state) {
+        return Err(ACCOUNT_SWITCHED.into());
+    }
+    let d = state.app_data.lock().map_err(|_| "lock poisoned")?;
+    let mut agg = aggregate(&d, self_hex);
+    for t in &delete_targets {
+        agg.deleted.insert(t.clone());
+    }
+    let mut seen = HashSet::new();
+    let mut posts: Vec<PostInfo> = fetched
+        .iter()
+        .filter(|p| seen.insert((p.device_hex.clone(), p.id.clone())))
+        .filter(|p| displayable(p, &agg))
+        .filter_map(|p| crate::engine::moderation::visible_post_info(&d, p, self_hex, &agg))
+        .collect();
+    posts.sort_by_key(|p| std::cmp::Reverse(p.at));
+    drop(d);
+    if !scope.is_current(state) {
+        return Err(ACCOUNT_SWITCHED.into());
+    }
+    Ok(UserPostsPage { posts, next })
 }
 
 // ---------------------------------------------------------------------------

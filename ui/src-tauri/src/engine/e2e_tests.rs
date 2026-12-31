@@ -6229,6 +6229,37 @@ fn e2e_creator_leave_dissolves_group_for_all_members_and_recovers_undelivered() 
 }
 
 #[test]
+fn e2e_user_page_paginates_older_posts() {
+    let node = start_node();
+    let a = device("up-a", &node);
+    let b = device("up-b", &node);
+    let a_hex = create_account(&a, &node, "Alice");
+    let _b_hex = create_account(&b, &node, "Bob");
+    for i in 0..23 {
+        social::publish_post_core(&a.state, &format!("post {i}"), Vec::new()).unwrap();
+    }
+
+    let first = social::fetch_user_core(&b.state, a_hex.clone()).unwrap();
+    assert_eq!(first.posts.len(), 20);
+    let cursor = first.next.clone().expect("older posts cursor");
+    let second = social::fetch_user_posts_core(&b.state, a_hex.clone(), cursor).unwrap();
+    assert_eq!(second.posts.len(), 3);
+    assert!(second.next.is_none());
+
+    let mut bodies: Vec<String> = first
+        .posts
+        .iter()
+        .chain(second.posts.iter())
+        .map(|p| p.body.clone())
+        .collect();
+    bodies.sort();
+    let mut expected: Vec<String> = (0..23).map(|i| format!("post {i}")).collect();
+    expected.sort();
+    assert_eq!(bodies, expected);
+    assert!(social::fetch_user_posts_core(&b.state, a_hex, "bad cursor".into()).is_err());
+}
+
+#[test]
 fn enforce_cbor_budget_trims_non_history_fields_under_limit() {
     let mut d = AppData::new();
     // 履歴系は空のまま、モデレーションの購読リスト target や通知などの非履歴項目を膨らませる。

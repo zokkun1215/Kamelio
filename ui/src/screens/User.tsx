@@ -15,6 +15,7 @@ import {
   addNode,
   blockAccount,
   fetchUser,
+  fetchUserPosts,
   followAccount,
   getLists,
   getNodes,
@@ -268,6 +269,7 @@ export function UserScreen() {
     }
   };
   const [tab, setTab] = React.useState<"posts" | "replies" | "following" | "followers">("posts");
+  const [moreBusy, setMoreBusy] = React.useState(false);
   const reqRef = React.useRef(0);
 
   const load = React.useCallback(() => {
@@ -291,6 +293,7 @@ export function UserScreen() {
   React.useEffect(() => {
     setUser(null);
     setTab("posts");
+    setMoreBusy(false);
     setConfirmBlock(false);
     setListing(false);
     setConnectFeedback(null);
@@ -301,6 +304,40 @@ export function UserScreen() {
     setInOwnModList(false);
     return load();
   }, [load]);
+  const loadMore = React.useCallback(async () => {
+    if (!user || !user.next || moreBusy) return;
+    const targetAccount = user.account;
+    const cursor = user.next;
+    const startReq = reqRef.current;
+    const stillActive = () =>
+      reqRef.current === startReq && userAccountRef.current === targetAccount;
+    setMoreBusy(true);
+    try {
+      const page = await fetchUserPosts(input, cursor);
+      if (!stillActive()) return;
+      setUser((cur) => {
+        if (!cur || cur.account !== targetAccount) return cur;
+        const have = new Set(cur.posts.map((p) => p.key));
+        const merged = [...cur.posts, ...page.posts.filter((p) => !have.has(p.key))];
+        merged.sort((a, b) => b.at - a.at);
+        return { ...cur, posts: merged, next: page.next };
+      });
+      patchNodeCountsAsync(
+        page.posts,
+        stillActive,
+        (updater) =>
+          setUser((cur) =>
+            cur && cur.account === targetAccount
+              ? { ...cur, posts: updater(cur.posts) }
+              : cur,
+          ),
+      );
+    } catch (e) {
+      if (stillActive()) showToast(friendlyError(e));
+    } finally {
+      setMoreBusy(false);
+    }
+  }, [input, moreBusy, showToast, user]);
   const shownPosts = React.useMemo(
     () => (user ? user.posts.filter((p) => (tab === "posts" ? !p.reply_to : p.reply_to !== null)) : []),
     [user, tab],
@@ -744,26 +781,46 @@ export function UserScreen() {
                 </div>
               );
             })()
-          ) : shownPosts.length === 0 ? (
-            <div className="empty-state">
-              {tab === "posts" ? (
-                <>
-                  <strong>投稿はまだありません</strong>
-                  {user.found ? "公開された投稿がありません。" : ""}
-                </>
-              ) : (
-                <>
-                  <strong>返信はありません</strong>
-                  このアカウントの返信がここに並びます。
-                </>
-              )}
-            </div>
           ) : (
             <>
-              {pinned && <PostCard key={pinned.key} post={pinned} onChanged={load} pinned />}
-              {shownPosts.filter((p) => p.key !== pinned?.key).map((p) => (
-                <PostCard key={p.key} post={p} onChanged={load} />
-              ))}
+              {shownPosts.length === 0 ? (
+                <div className="empty-state">
+                  {user.next ? (
+                    <>
+                      <strong>
+                        {tab === "posts"
+                          ? "この範囲には投稿がありません"
+                          : "この範囲には返信がありません"}
+                      </strong>
+                      もっと読み込むと古い投稿を確認できます。
+                    </>
+                  ) : tab === "posts" ? (
+                    <>
+                      <strong>投稿はまだありません</strong>
+                      {user.found ? "公開された投稿がありません。" : ""}
+                    </>
+                  ) : (
+                    <>
+                      <strong>返信はありません</strong>
+                      このアカウントの返信がここに並びます。
+                    </>
+                  )}
+                </div>
+              ) : (
+                <>
+                  {pinned && <PostCard key={pinned.key} post={pinned} onChanged={load} pinned />}
+                  {shownPosts.filter((p) => p.key !== pinned?.key).map((p) => (
+                    <PostCard key={p.key} post={p} onChanged={load} />
+                  ))}
+                </>
+              )}
+              {user.next && (
+                <div style={{ display: "flex", justifyContent: "center", padding: 16 }}>
+                  <Button variant="secondary" disabled={moreBusy} onClick={() => void loadMore()}>
+                    {moreBusy ? "読み込み中…" : "もっと読み込む"}
+                  </Button>
+                </div>
+              )}
             </>
           )}
         </>

@@ -118,6 +118,7 @@ fn handler() -> tauri::Handler {
             engine::social::get_post,
             engine::social::get_replies,
             engine::social::fetch_user,
+            engine::social::fetch_user_posts,
             engine::social::follow_account,
             engine::social::unfollow_account,
             engine::social::remove_contact,

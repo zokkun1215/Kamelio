@@ -1533,6 +1533,26 @@ export interface UserView {
   operator_statuses?: OperatorNodeStatus[];
   /** 既に同期済みの共有ブロックリスト登録件数。 */
   mod_list_count?: number;
+  /** さらに古い投稿を読むときのカーソル(null なら続きなし)。 */
+  next: string | null;
+}
+
+export interface UserPostsPage {
+  posts: PostInfo[];
+  next: string | null;
+}
+
+export async function fetchUserPosts(account: string, before: string): Promise<UserPostsPage> {
+  if (inTauri()) {
+    const page = await invoke<UserPostsPage>("fetch_user_posts", { account, before });
+    return { ...page, posts: applyCachedNodeCounts(page.posts) };
+  }
+  return {
+    posts: mock.posts
+      .filter((p) => p.author === account && !mock.isReaction(p))
+      .map((p) => ({ ...p })),
+    next: null,
+  };
 }
 
 export async function fetchUser(account: string): Promise<UserView> {
@@ -1565,6 +1585,7 @@ export async function fetchUser(account: string): Promise<UserView> {
     operator_verified: opStatus?.verified ?? false,
     operator_statuses: opStatus?.nodes ?? [],
     mod_list_count: 0,
+    next: null,
   };
 }
 
