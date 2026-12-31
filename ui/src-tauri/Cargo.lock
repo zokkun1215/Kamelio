@@ -3208,7 +3208,7 @@ dependencies = [
 
 [[package]]
 name = "kamelio-app-host"
-version = "0.2.17"
+version = "0.2.18"
 dependencies = [
  "arti-client",
  "kamelio-cbor",
