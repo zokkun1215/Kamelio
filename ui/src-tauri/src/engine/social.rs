@@ -6281,22 +6281,47 @@ fn recent_page_core(
     let scope = ViewerScope::capture(state)?;
     let self_hex = scope.viewer_hex.as_str();
     let own = own_node_addrs(state);
-    let (nodes, blocked) = {
+    let (mut nodes, blocked) = {
         let d = state.app_data.lock().map_err(|_| "lock poisoned")?;
         (effective_nodes(&d, &own), d.blocked.clone())
     };
+    // 公開タイムラインは手動ノード → 公式シード(設定順) → 発見ノードの順に試す。
+    // 実効ノードの並びは健康な順なので、速いだけの新しいシード(過去分が少ない)が
+    // 先頭に来て、1 ページ目だけでは差が出ないが 2 ページ目以降で毎回全ノードに
+    // 当たる羽目になる。公式シードを先に置いて、通常は 1 台で済ませる。
+    let (manual, seed_order) = {
+        let d = state.app_data.lock().map_err(|_| "lock poisoned")?;
+        (d.nodes.clone(), super::seed_addrs())
+    };
+    nodes.sort_by_key(|a| {
+        if let Some(i) = manual.iter().position(|x| x == a) {
+            (0usize, i)
+        } else if let Some(i) = seed_order.iter().position(|x| x == a) {
+            (1usize, i)
+        } else {
+            (2usize, 0)
+        }
+    });
     let route = scope.route;
     let mut conns = NodeConns::new(state, &nodes, route);
     // 実効ノードが複数あるので、各ノードの一覧を統合する(同じキーは重複排除し、
-    // 新しい順に並べる)。ノードごとに持っている投稿が違う(新しいノードには過去分が無い・
-    // 配布がずれた)ため、最初に答えた 1 台だけを使うと接続状況で投稿が消えたり
-    // 昔の投稿に戻ったりする。続きの位置は時刻とキーだけの共通カーソルにする。
+    // 新しい順に並べる)。ただし Web は単一 Worker の同期通信で 1 リクエストごとに
+    // 待ちが入るため、最初に答えたノードが 1 ページ分(50 件)返したら残りは問い合わせない。
+    // 短い・空のノード(新しいノードや手動追加した空ノード)のときだけ他ノードを足して
+    // 埋める。続きの位置は時刻とキーだけの共通カーソルにする。
     // 答えはしたが要求を知らない(古い版の)ノードと、つながらなかったノードは区別する。
     let mut merged: HashMap<Vec<u8>, u64> = HashMap::new();
     let mut responded = false;
     let mut unsupported = false;
+    let mut used_nodes: Vec<String> = Vec::new();
+    let mut attempts = 0usize;
     for i in 0..nodes.len() {
+        // 死んでいる発見ノードを次々に待って Web の単一 Worker を塞がない。
+        if attempts >= 4 {
+            break;
+        }
         let Some(c) = conns.get(i) else { continue };
+        attempts += 1;
         let r = match query {
             Some(q) => c.search_recent(q, before.clone()),
             None => c.list_recent(before.clone()),
@@ -6304,12 +6329,19 @@ fn recent_page_core(
         match r {
             Ok(list) => {
                 responded = true;
+                if !list.is_empty() {
+                    used_nodes.push(nodes[i].clone());
+                }
+                let full_page = list.len() >= kamelio_delivery::recent::RECENT_PAGE;
                 for (k, t) in list {
                     // ノードの応答は信用しない(形の合わないキーは捨てる)。
                     if k.len() != 56 {
                         continue;
                     }
                     merged.entry(k).and_modify(|cur| *cur = (*cur).max(t)).or_insert(t);
+                }
+                if full_page {
+                    break;
                 }
             }
             Err(kamelio_net::client::NetError::NodeError(_)) => unsupported = true,
@@ -6327,6 +6359,9 @@ fn recent_page_core(
         }
         return Err("ノードに接続できませんでした".into());
     }
+    // 以降の取得(端末リスト・投稿本体・プロフィール)も、実際に一覧を返した
+    // ノードだけに絞る。全ノードに当たると Web では応答が数秒単位で詰まる。
+    let mut conns = NodeConns::new(state, &used_nodes, route);
     let mut keys: Vec<(Vec<u8>, u64)> = merged.into_iter().collect();
     // ノードの索引と同じ順序(投稿時刻の降順、同時刻はキーの降順)に揃える。
     keys.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
