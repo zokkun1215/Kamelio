@@ -3471,11 +3471,18 @@ pub(crate) fn fetch_user_core(state: &AppState, account: String) -> Result<UserV
     for t in &delete_targets {
         agg.deleted.insert(t.clone());
     }
-    // 手元のキャッシュにある分も合わせる(同期済みの投稿・自分の投稿)。
+    // 続きのページがあるときは手元のキャッシュを混ぜない。混ぜると古い投稿まで
+    // 先に表示され、「もっと読み込む」で取る続きが全部表示済みの重複になって
+    // 何も増えない(ネットワーク取得が空のときのフォールバックとしてだけ混ぜる)。
+    let merge_local = next_posts.is_none();
     let mut seen = HashSet::new();
     let mut posts: Vec<PostInfo> = fetched
         .iter()
-        .chain(d.timeline.iter().filter(|p| p.author_hex == hex))
+        .chain(
+            d.timeline
+                .iter()
+                .filter(|p| merge_local && p.author_hex == hex),
+        )
         .filter(|p| seen.insert((p.device_hex.clone(), p.id.clone())))
         .filter(|p| displayable(p, &agg))
         .filter_map(|p| crate::engine::moderation::visible_post_info(&d, p, self_hex, &agg))

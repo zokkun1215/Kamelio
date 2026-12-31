@@ -6238,6 +6238,11 @@ fn e2e_user_page_paginates_older_posts() {
     for i in 0..23 {
         social::publish_post_core(&a.state, &format!("post {i}"), Vec::new()).unwrap();
     }
+    // フォロー中で手元のタイムラインに全投稿がある状態でも、1 ページ目は
+    // ネットワークの 20 件だけを返し、続きのページと重複させない。
+    add_contact_core(&b.state, &a_hex).unwrap();
+    let timeline = fetch_timeline_core(&b.state).unwrap();
+    assert_eq!(timeline.len(), 23);
 
     let first = social::fetch_user_core(&b.state, a_hex.clone()).unwrap();
     assert_eq!(first.posts.len(), 20);
