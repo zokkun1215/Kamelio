@@ -121,6 +121,7 @@ import { VerifyDialog } from "./Conversation";
 import { clearMediaCache } from "../components/Media";
 import { clearPostCache } from "../components/PostCard";
 import { openExternalUrl } from "../external-link";
+import { setThemeMode, useThemeMode, type ThemeMode } from "../theme";
 import {
   checkForUpdates,
   getCurrentAppVersion,
@@ -197,6 +198,53 @@ const muted: React.CSSProperties = {
   lineHeight: 1.5,
   margin: "0 0 12px",
 };
+
+const THEME_OPTIONS: { id: ThemeMode; label: string }[] = [
+  { id: "dark", label: "ダーク" },
+  { id: "light", label: "ライト" },
+  { id: "system", label: "端末に合わせる" },
+];
+
+function AppearanceSettings() {
+  const mode = useThemeMode();
+  const showToast = useUiStore((s) => s.showToast);
+  const choose = (next: ThemeMode) => {
+    if (mode === next) return;
+    setThemeMode(next);
+    showToast(
+      next === "dark"
+        ? "外観をダークにしました"
+        : next === "light"
+          ? "外観をライトにしました"
+          : "外観を端末に合わせました",
+    );
+  };
+  return (
+    <Section title="外観">
+      <p style={muted}>
+        画面の配色を選びます。この端末に保存され、ロック画面やオンボーディングにも反映されます。
+      </p>
+      <div role="group" aria-label="外観" className="segmented">
+        {THEME_OPTIONS.map((opt) => (
+          <button
+            key={opt.id}
+            type="button"
+            className="segmented-option"
+            aria-pressed={mode === opt.id}
+            onClick={() => choose(opt.id)}
+          >
+            {opt.label}
+          </button>
+        ))}
+      </div>
+      {mode === "system" && (
+        <p style={{ ...muted, marginTop: 8, marginBottom: 0, fontSize: 12 }}>
+          端末のライト/ダーク設定に合わせて自動で切り替わります。
+        </p>
+      )}
+    </Section>
+  );
+}
 
 function operatorStatusText(n: OperatorNodeStatus): string {
   if (n.verified) return "稼働確認済み";
@@ -2119,6 +2167,7 @@ export function SettingsScreen() {
       </div>
 
       <div style={{ display: tab === "general" ? undefined : "none" }}>
+      <AppearanceSettings />
       <Section title="アカウント">
         <p style={muted}>
           この端末に追加されているアカウントです。切り替えにはパスワードが必要です。

@@ -3137,7 +3137,7 @@ export function SpaceRoomScreen() {
               padding: "10px 8px",
               borderRadius: "var(--radius-control)",
               border: "1px solid var(--border)",
-              background: "rgba(255,255,255,0.02)",
+              background: "var(--inset-bg)",
             }}
           >
             {chatMessages.length === 0 ? (
@@ -3649,7 +3649,7 @@ export function SpaceRoomScreen() {
             padding: "10px 12px",
             borderRadius: "var(--radius-card)",
             border: "1px solid var(--border)",
-            backgroundColor: "rgba(0,0,0,0.88)",
+            backgroundColor: "var(--floating-bg)",
             backdropFilter: "blur(8px)",
             maxWidth: 620,
             width: "100%",
@@ -3837,7 +3837,7 @@ function SpeakerCard({ p, avatarRef }: { p: SpaceAudioParticipant; avatarRef?: s
             fontSize: 11,
             padding: "2px 7px",
             borderRadius: "var(--radius-pill)",
-            background: p.role === "host" ? "var(--blue-soft)" : "rgba(255,255,255,0.06)",
+            background: p.role === "host" ? "var(--blue-soft)" : "var(--chip-bg)",
             color: p.role === "host" ? "var(--blue)" : "var(--text-secondary)",
             fontWeight: 700,
           }}
@@ -3985,7 +3985,7 @@ const rosterRow: React.CSSProperties = {
   padding: "7px 8px",
   borderRadius: "var(--radius-control)",
   border: "1px solid var(--border)",
-  background: "rgba(255,255,255,0.02)",
+  background: "var(--inset-bg)",
   flexWrap: "wrap",
 };
 

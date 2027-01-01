@@ -606,7 +606,7 @@ export function ProfileBanner({ headerRef, src }: { headerRef?: string | null; s
   const { checking, verdict } = useScreenedImage(headerRef, url, !src && !!headerRef);
   const shown = src || (!checking && verdict.action === "allow" ? url : null);
   return (
-    <div style={{ height: 200, backgroundColor: "#1a2633", overflow: "hidden" }}>
+    <div style={{ height: 200, backgroundColor: "var(--banner-bg)", overflow: "hidden" }}>
       {shown && !isVideo(shown) && <img src={shown} alt="" style={{ width: "100%", height: "100%", objectFit: "cover", display: "block" }} />}
     </div>
   );

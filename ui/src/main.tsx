@@ -5,7 +5,10 @@ import App from "./App";
 import { runtime } from "./backend";
 import { WebUpdateBanner } from "./components/WebUpdateBanner";
 import { startSwUpdateWatch } from "./web/swUpdate";
+import { initTheme } from "./theme";
 import "./styles/global.css";
+
+initTheme();
 
 // 日本語フォント未導入の最小 Linux 環境でのみ同梱フォールバックを有効にする。
 if (

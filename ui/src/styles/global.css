@@ -72,6 +72,60 @@
   --shadow-menu: 0 4px 16px rgba(0, 0, 0, 0.5), 0 0 0 1px rgba(255, 255, 255, 0.08);
   --shadow-overlay: 0 8px 28px rgba(0, 0, 0, 0.45),
     0 0 0 1px rgba(255, 255, 255, 0.08);
+
+  /* Theme-dependent surfaces (light theme overrides these) */
+  --header-bg: rgba(0, 0, 0, 0.94);
+  --floating-bg: rgba(0, 0, 0, 0.88);
+  --chip-bg: rgba(255, 255, 255, 0.06);
+  --inset-bg: rgba(255, 255, 255, 0.02);
+  --banner-bg: #1a2633;
+  --blue-tint: rgba(29, 155, 240, 0.1);
+  --green-tint: rgba(0, 186, 124, 0.1);
+  --pink-tint: rgba(249, 24, 128, 0.1);
+}
+
+/* ライトテーマ。既定はダークで、設定画面の「外観」から切り替える。
+ * 背景・文字・枠線・影を上書きし、コンポーネント側は CSS 変数を通して追従する。 */
+:root[data-theme="light"] {
+  color-scheme: light;
+
+  --black: #ffffff;
+  --white: #ffffff;
+  --blue: #106fb8;
+  --blue-hover: #0d5e9f;
+  --blue-soft: rgba(16, 111, 184, 0.12);
+  --blue-tint: rgba(16, 111, 184, 0.1);
+
+  --text-primary: #0f1419;
+  --text-secondary: #536471;
+  --text-dark: #0f1419;
+  --border: #cfd9de;
+  --border-strong: #8899a6;
+  --surface: #f0f3f5;
+  --elevated: #ffffff;
+  --search-bg: #eff3f4;
+  --input-border: #cfd9de;
+  --hover: rgba(15, 20, 25, 0.08);
+
+  --green: #007a57;
+  --pink: #cf1269;
+  --yellow: #8a6500;
+  --red: #d91c28;
+  --gold: #8a6a0a;
+  --green-tint: rgba(0, 122, 87, 0.1);
+  --pink-tint: rgba(207, 18, 105, 0.1);
+
+  --header-bg: rgba(255, 255, 255, 0.94);
+  --floating-bg: rgba(255, 255, 255, 0.92);
+  --chip-bg: rgba(15, 20, 25, 0.06);
+  --inset-bg: rgba(15, 20, 25, 0.025);
+  --banner-bg: #dce5ea;
+
+  --shadow-ring: 0 0 0 1px rgba(15, 20, 25, 0.12);
+  --shadow-menu: 0 4px 16px rgba(15, 20, 25, 0.16),
+    0 0 0 1px rgba(15, 20, 25, 0.08);
+  --shadow-overlay: 0 8px 28px rgba(15, 20, 25, 0.2),
+    0 0 0 1px rgba(15, 20, 25, 0.08);
 }
 
 /* Linux 環境のみ、OS の日本語フォントが無ければ同梱の WOFF2 にフォールバックする */

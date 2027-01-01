@@ -1149,6 +1149,16 @@ Tauri v2 + React + TypeScript。`ui/` で `npm run dev`(ブラウザ開発はモ
 永続化規律を内包し、秘密情報はフロントの状態に残さない設計。デザインは
 DESIGN.md(X 準拠のダークモードトークン)に従う。
 
+**外観(ライトモード)**: 設定画面「一般」→「外観」で ダーク / ライト / 端末に合わせる を選ぶ。
+既定はダーク。選択は端末ローカル(`localStorage` キー `kamelio.theme`)に保存し Vault には入れない
+(ロック画面・オンボーディングにもロック解除前から反映するため)。`ui/src/theme.ts` が状態管理と
+OS 設定(`prefers-color-scheme`)への追従・`<meta name="theme-color">` 更新を行い、初回描画前の
+適用は CSP(`script-src 'self'`)のため `ui/public/theme-init.js` を `<head>` で同期読み込みする
+(同じキーを読む。キーを変えるときは両方直す)。配色は `global.css` の `:root[data-theme="light"]`
+がトークンを上書きし、直値を増やさず `--black`(背景)・`--surface`・`--text-primary`・`--border`・
+`--hover`・`--header-bg`・`--floating-bg`・`--chip-bg`・`--inset-bg` などを使う。ダークの値は
+変えないこと。テーマのテストは `ui/src/theme.test.ts`。
+
 **フックの順序(2026-12-06 にクラッシュで実証)**: 早期 return(loading/error 分岐)の
 後ろに `useUiStore` 等のフックを置くと、レンダー間でフック数が変わり React が
 ルートごとアンマウントして真っ黒な画面になる。zustand のフックも React の

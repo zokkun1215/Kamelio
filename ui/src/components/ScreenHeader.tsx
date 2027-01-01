@@ -2,7 +2,7 @@ import React from "react";
 import { useNavigate } from "react-router-dom";
 import { Icon } from "./Icon";
 
-// DESIGN.md: 画面上端に固定する見出し。背景は不透明の黒にして本文に集中させる。
+// DESIGN.md: 画面上端に固定する見出し。背景は不透明に近いテーマ色にして本文に集中させる。
 export function ScreenHeader({
   title,
   subtitle,
@@ -23,7 +23,7 @@ export function ScreenHeader({
         position: "sticky",
         top: 0,
         zIndex: 200,
-        backgroundColor: "rgba(0,0,0,0.94)",
+        backgroundColor: "var(--header-bg)",
         borderBottom: "1px solid var(--border)",
         padding: "calc(4px + env(safe-area-inset-top, 0px)) 16px 4px",
         minHeight: "calc(53px + env(safe-area-inset-top, 0px))",

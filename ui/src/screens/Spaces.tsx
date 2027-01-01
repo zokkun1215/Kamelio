@@ -472,7 +472,7 @@ function Pill({ children }: { children: React.ReactNode }) {
       style={{
         padding: "3px 9px",
         borderRadius: "var(--radius-pill)",
-        backgroundColor: "rgba(255,255,255,0.06)",
+        backgroundColor: "var(--chip-bg)",
         border: "1px solid var(--border)",
         color: "var(--text-primary)",
       }}

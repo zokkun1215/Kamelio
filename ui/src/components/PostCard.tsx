@@ -315,6 +315,7 @@ function ActionButton({
   icon,
   count,
   color,
+  bg,
   active,
   label,
   onClick,
@@ -322,11 +323,15 @@ function ActionButton({
   icon: "reply" | "repost" | "like" | "like-filled" | "bookmark" | "share";
   count?: number;
   color: string;
+  bg?: string;
   active?: boolean;
   label: string;
   onClick?: () => void;
 }) {
-  const vars = { "--action-color": color, "--action-bg": `${color}1a` } as React.CSSProperties;
+  const vars = {
+    "--action-color": color,
+    "--action-bg": bg ?? `${color}1a`,
+  } as React.CSSProperties;
   return (
     <button
       type="button"
@@ -463,7 +468,7 @@ function PollView({ post, onChanged }: { post: PostInfo; onChanged?: () => void 
                 padding: "10px 12px",
                 border: `1px solid ${marked ? "var(--blue)" : "var(--border)"}`,
                 borderRadius: "var(--radius-card)",
-                background: marked ? "rgba(29,155,240,0.10)" : "none",
+                background: marked ? "var(--blue-tint)" : "none",
                 color: "var(--text-primary)",
                 cursor: busy || ended ? "default" : "pointer",
                 fontSize: 14,
@@ -1209,12 +1214,13 @@ function PostBody({
         {!folded && <MediaGrid atts={state.atts} alts={state.alt_texts} />}
         {!folded && quote && <EmbeddedPost postKey={quote} />}
         {!folded && <div className="post-actions">
-          <ActionButton icon="reply" count={state.reply_count} color="#1d9bf0" label="返信" onClick={() => openCompose(state)} />
+          <ActionButton icon="reply" count={state.reply_count} color="var(--blue)" bg="var(--blue-tint)" label="返信" onClick={() => openCompose(state)} />
           <span style={{ position: "relative" }}>
             <ActionButton
               icon="repost"
               count={state.repost_count}
-              color="#00ba7c"
+              color="var(--green)"
+              bg="var(--green-tint)"
               active={state.reposted}
               label="リポスト・引用"
               onClick={() => setMenu(menu === "repost" ? null : "repost")}
@@ -1224,19 +1230,21 @@ function PostBody({
           <ActionButton
             icon={state.liked ? "like-filled" : "like"}
             count={state.like_count}
-            color="#f91880"
+            color="var(--pink)"
+            bg="var(--pink-tint)"
             active={state.liked}
             label={state.liked ? "いいねを取り消す" : "いいね"}
             onClick={() => void toggle("like")}
           />
           <ActionButton
             icon="bookmark"
-            color="#1d9bf0"
+            color="var(--blue)"
+            bg="var(--blue-tint)"
             active={state.bookmarked}
             label={state.bookmarked ? "ブックマークを外す" : "ブックマーク"}
             onClick={() => void bookmark()}
           />
-          <ActionButton icon="share" color="#1d9bf0" label="本文をコピー" onClick={() => void share()} />
+          <ActionButton icon="share" color="var(--blue)" bg="var(--blue-tint)" label="本文をコピー" onClick={() => void share()} />
         </div>}
       </div>
       </div>
