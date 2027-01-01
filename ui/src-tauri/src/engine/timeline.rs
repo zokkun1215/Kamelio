@@ -257,6 +257,7 @@ pub(crate) fn sync_round(
             posts: Vec::new(),
             valid_devices: None,
             post_valid_devices: None,
+            device_list_version: None,
             profile: None,
             entries: Vec::new(),
             mod_flags: mod_flags.get(author_hex).cloned().unwrap_or_default(),
@@ -284,6 +285,7 @@ pub(crate) fn sync_round(
                 .collect(),
         );
         sync.entries = setup.list.devices.clone();
+        sync.device_list_version = Some(setup.list.version);
         for &(device_id, ref vk, max_seq) in &setup.post_devices {
             let device_hex = hex_encode(&device_id);
             // 署名・著者・端末の検査に通るものだけを候補にする(引退済み端末は上限連番未満のみ)。
@@ -473,11 +475,15 @@ fn batch_mod_flag_authors(
         return Some(HashSet::new());
     }
     let mut need: HashSet<String> = HashSet::new();
-    let mut answered_nodes = 0usize;
+    let mut any_answered = false;
+    // 新しい鍵を返したノードだけを数える。空応答のノードを 2 台分と数えると、
+    // 3 台目以降にだけ置かれたフラグを取りこぼす。
+    let mut nodes_with_new = 0usize;
     for i in 0..conns.addrs.len() {
-        if answered_nodes >= 2 {
+        if nodes_with_new >= 2 {
             break;
         }
+        let mut node_found_new = false;
         let addr = conns.addrs[i].clone();
         let node_bad: Option<HashSet<Vec<u8>>> = state
             .mod_flag_node_bad_keys
@@ -508,6 +514,7 @@ fn batch_mod_flag_authors(
                 return None;
             }
             node_answered = true;
+            any_answered = true;
             for ((author_hex, _), keys) in chunk.iter().zip(results) {
                 if keys.is_empty() {
                     continue;
@@ -515,6 +522,7 @@ fn batch_mod_flag_authors(
                 // 上限いっぱい返った著者は続きがあるかもしれないので従来経路で確かめる。
                 if keys.len() >= MAX_MULTI_PER_PREFIX {
                     need.insert((*author_hex).to_string());
+                    node_found_new = true;
                     continue;
                 }
                 let skip = skips.get(*author_hex);
@@ -524,6 +532,7 @@ fn batch_mod_flag_authors(
                 });
                 if has_new {
                     need.insert((*author_hex).to_string());
+                    node_found_new = true;
                 }
             }
         }
@@ -535,11 +544,11 @@ fn batch_mod_flag_authors(
             // 最初のチャンクで繋がらなかっただけのノードはスキップして次のノードを当たる。
             continue;
         }
-        if node_answered {
-            answered_nodes += 1;
+        if node_found_new {
+            nodes_with_new += 1;
         }
     }
-    (answered_nodes > 0).then_some(need)
+    any_answered.then_some(need)
 }
 
 /// フェーズ C2: 直接フォロー中の著者が公開した ModFlag を取り、端末リストで署名検証する。
@@ -596,7 +605,8 @@ fn prefetch_mod_flags(
         let mut objects: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
         let mut bad_keys = Vec::new();
         let mut context_bad_keys = Vec::new();
-        // フラグは通常ほとんど無い。応答した最大 2 ノードの和集合を取る。
+        // フラグは通常ほとんど無い。空応答のノードは数えず、フラグを返した
+        // 最大 2 ノードの和集合を取る(3 台目以降にだけ置かれたフラグも拾う)。
         let mut answered = 0usize;
         for i in 0..conns.addrs.len() {
             if answered >= 2 || account_budget.exhausted() || round_budget.exhausted() {
@@ -624,9 +634,12 @@ fn prefetch_mod_flags(
                     if report.transport_broken {
                         conns.mark_failed(i);
                     }
-                    // 空応答(全キーが skip_keys で除外された場合を含む)も「このノードが
-                    // 答えた」として数える。数えないと最大 16 ノードへ毎回問い合わせる。
-                    if !report.transport_broken {
+                    // 空応答は「フラグがあるノード」として数えない。数えると、
+                    // 3 台目以降にだけ置かれたフラグを見ないまま打ち切ってしまう。
+                    let had_flags = !report.objects.is_empty()
+                        || !report.invalid_object_keys.is_empty()
+                        || !report.invalid_node_keys.is_empty();
+                    if !report.transport_broken && had_flags {
                         answered += 1;
                     }
                     for key in report.invalid_object_keys {
@@ -1004,7 +1017,7 @@ fn prefetch_profiles(
     authors: &[String],
     self_hex: &str,
     setups: &HashMap<String, AuthorSetup>,
-) -> HashMap<String, (String, String, String)> {
+) -> HashMap<String, (String, String, String, u64)> {
     use kamelio_core::objects::Profile;
     let targets: Vec<(String, AccountId)> = authors
         .iter()
@@ -1020,7 +1033,10 @@ fn prefetch_profiles(
         // フェーズ A で検証・キャッシュ済みのはず。無ければ検証できないので落とす。
         state.root_vk_cache.lock().ok()?.get(&acc).cloned()
     };
-    let (profiles, _inc) = conns.fetch_objects_verified(
+    // ノードごとに版がずれるので、古いプロフィールを先に返すノードがあっても
+    // 全ノードのうち最も新しい版を採用する(連絡先の表示名・アバターを
+    // 古い版で巻き戻さない)。
+    let (profiles, _inc) = conns.fetch_objects_verified_best(
         kamelio_net::protocol::objkind::PROFILE,
         &keys,
         &|key, bytes| {
@@ -1033,6 +1049,7 @@ fn prefetch_profiles(
             }
             Some(signed.payload)
         },
+        |new: &Profile, old: &Profile| new.version > old.version,
     );
     let mut out = HashMap::new();
     for (author_hex, account) in targets {
@@ -1048,6 +1065,7 @@ fn prefetch_profiles(
                     .clone()
                     .filter(|r| media::is_image_ref(r))
                     .unwrap_or_default(),
+                p.version,
             ),
         );
     }

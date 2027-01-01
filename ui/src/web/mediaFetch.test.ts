@@ -26,8 +26,14 @@ async function sha256hexBytes(data: Uint8Array): Promise<string> {
   return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-/** 断片 2 つの画像 1 枚ぶんの素材を作る。 */
-async function makeMedia(pieceA: Uint8Array, pieceB: Uint8Array) {
+const TEST_PIECE_LEN = 200 * 1024;
+
+/** 断片 2 つ(1 断片目は 200 KiB ちょうど)の画像 1 枚ぶんの素材を作る。
+ *  暗号文長 = 12 + 平文長 + 20 * チャンク数の関係を満たす平文長を選ぶ。 */
+async function makeMedia() {
+  const pieceA = new Uint8Array(TEST_PIECE_LEN);
+  for (let i = 0; i < pieceA.length; i++) pieceA[i] = i & 0xff;
+  const pieceB = new Uint8Array([5, 6, 7]);
   const hA = await sha256hexBytes(pieceA);
   const hB = await sha256hexBytes(pieceB);
   const index = new Uint8Array(64);
@@ -36,8 +42,19 @@ async function makeMedia(pieceA: Uint8Array, pieceB: Uint8Array) {
     index[32 + i] = parseInt(hB.slice(i * 2, i * 2 + 2), 16);
   }
   const indexHash = await sha256hexBytes(index);
-  // 平文長 100000 → chunks = ceil(100000/65536) = 2 で辻褄を合わせる(解析側の検査)。
-  const ref = `km1|image/png|100000|2|${indexHash}|${"11".repeat(32)}|${"22".repeat(32)}`;
+  const cipherLen = pieceA.length + pieceB.length;
+  let len = 0;
+  let chunks = 0;
+  for (let c = 1; c <= 8; c++) {
+    const l = cipherLen - 12 - 20 * c;
+    if (l > 0 && Math.ceil(l / 65536) === c) {
+      len = l;
+      chunks = c;
+      break;
+    }
+  }
+  if (chunks === 0) throw new Error("test fixture cannot satisfy cipher length");
+  const ref = `km1|image/png|${len}|${chunks}|${indexHash}|${"11".repeat(32)}|${"22".repeat(32)}`;
   return { ref, index, indexHash, hA, hB, pieceA, pieceB };
 }
 
@@ -94,9 +111,8 @@ describe("parseMediaRef", () => {
 
 describe("fetchMediaParallel", () => {
   it("目録と断片を取り、順序どおりに組み立てて復号に渡す", async () => {
-    const pieceA = new Uint8Array([1, 2, 3, 4]);
-    const pieceB = new Uint8Array([5, 6, 7]);
-    const m = await makeMedia(pieceA, pieceB);
+    const m = await makeMedia();
+    const { pieceA, pieceB } = m;
     installFetch(async (url) => {
       if (url.includes(`/obj/${m.indexHash}`)) return objResponse(m.index);
       if (url.includes(`/obj/${m.hA}`)) return objResponse(pieceA);
@@ -107,15 +123,16 @@ describe("fetchMediaParallel", () => {
     expect(out[m.ref]).toMatch(/^blob:mock-/);
     expect(decryptCalls).toHaveLength(1);
     // 断片は目録の順に連結される。
-    expect([...decryptCalls[0].ciphertext]).toEqual([1, 2, 3, 4, 5, 6, 7]);
+    expect(decryptCalls[0].ciphertext.length).toBe(pieceA.length + pieceB.length);
+    expect([...decryptCalls[0].ciphertext.subarray(0, 4)]).toEqual([...pieceA.subarray(0, 4)]);
+    expect([...decryptCalls[0].ciphertext.subarray(-3)]).toEqual([5, 6, 7]);
     // object URL は参照の種類を持つ Blob から作られる。
     expect(madeBlobs[0].type).toBe("image/png");
   });
 
   it("配信元に無ければ中継で探し、届かないノードはそれ以降当たらない", async () => {
-    const pieceA = new Uint8Array([1, 2, 3, 4]);
-    const pieceB = new Uint8Array([5, 6, 7]);
-    const m = await makeMedia(pieceA, pieceB);
+    const m = await makeMedia();
+    const { pieceA, pieceB } = m;
     const seen: string[] = [];
     installFetch(async (url) => {
       seen.push(url);
@@ -140,9 +157,8 @@ describe("fetchMediaParallel", () => {
   });
 
   it("内容がキーに合わない応答は使わない(キャッシュ汚染・改ざんの無効化)", async () => {
-    const pieceA = new Uint8Array([1, 2, 3, 4]);
-    const pieceB = new Uint8Array([5, 6, 7]);
-    const m = await makeMedia(pieceA, pieceB);
+    const m = await makeMedia();
+    const { pieceB } = m;
     installFetch(async (url) => {
       if (url.includes(`/obj/${m.indexHash}`)) return objResponse(m.index);
       if (url.includes(`/obj/${m.hA}`)) return objResponse(new Uint8Array([9, 9, 9])); // 偽物
@@ -156,9 +172,7 @@ describe("fetchMediaParallel", () => {
   });
 
   it("目録が壊れている(32 の倍数でない)参照は取り込まない", async () => {
-    const pieceA = new Uint8Array([1, 2, 3, 4]);
-    const pieceB = new Uint8Array([5, 6, 7]);
-    const m = await makeMedia(pieceA, pieceB);
+    const m = await makeMedia();
     const badIndex = new Uint8Array(10); // 32 の倍数でない
     const badIndexHash = await sha256hexBytes(badIndex);
     const badRef = m.ref.replace(m.indexHash, badIndexHash);
@@ -172,9 +186,7 @@ describe("fetchMediaParallel", () => {
   });
 
   it("配信元に届かないときは中継に当たらない(中継も同じ経路なので)", async () => {
-    const pieceA = new Uint8Array([1, 2, 3, 4]);
-    const pieceB = new Uint8Array([5, 6, 7]);
-    const m = await makeMedia(pieceA, pieceB);
+    const m = await makeMedia();
     const f = installFetch(async () => {
       throw new Error("network down");
     });
@@ -186,9 +198,8 @@ describe("fetchMediaParallel", () => {
   });
 
   it("同じ画像を指す参照が重なっていても目録・断片は一度だけ取る", async () => {
-    const pieceA = new Uint8Array([1, 2, 3, 4]);
-    const pieceB = new Uint8Array([5, 6, 7]);
-    const m = await makeMedia(pieceA, pieceB);
+    const m = await makeMedia();
+    const { pieceA, pieceB } = m;
     const f = installFetch(async (url) => {
       if (url.includes(`/obj/${m.indexHash}`) && !url.includes("?to=")) return objResponse(m.index);
       if (url.includes(`/obj/${m.hA}`) && !url.includes("?to=")) return objResponse(pieceA);

@@ -70,11 +70,14 @@ export function mergeExtendedPosts(
   const fresh = new Map<string, PostInfo>();
   for (const p of firstPage) fresh.set(p.key, p);
   const seen = new Set<string>();
+  let changed = false;
   const kept = prev.map((old) => {
     seen.add(old.key);
     const updated = fresh.get(old.key);
     if (!updated) return old;
-    return samePost(old, updated) ? old : updated;
+    if (samePost(old, updated)) return old;
+    changed = true;
+    return updated;
   });
   const added: PostInfo[] = [];
   for (const p of firstPage) {
@@ -82,5 +85,6 @@ export function mergeExtendedPosts(
     seen.add(p.key);
     added.push(p);
   }
+  if (added.length === 0 && !changed) return prev;
   return added.length === 0 ? kept : [...added, ...kept];
 }

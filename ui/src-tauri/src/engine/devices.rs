@@ -53,6 +53,22 @@ pub(crate) fn own_of_with_label(e: &DeviceListEntry, added: u64, label: String) 
     }
 }
 
+/// 自分が載っていない検証済みの端末リスト(版 `version`)が、この端末を
+/// 解除したものと言えるか。未公開の端末(リンク直後など)でも、リンク時に
+/// 受け取った版より新しいリストなら解除とみなす。リンク前の古いリスト
+/// (版が device_list_version-2 以前)は誤検出しない。
+pub(crate) fn self_revoked_by_listing(d: &AppData, version: u64) -> bool {
+    if d.own_dl_published > 0 {
+        return version > d.own_dl_published;
+    }
+    // リンク直後の端末は受け取った版(device_list_version = 旧版 + 2)を持つ。
+    // 旧版以前のリストはリンク前のものなので解除とみなさない。
+    if d.device_list_version < 2 {
+        return false;
+    }
+    version > d.device_list_version.saturating_sub(2)
+}
+
 /// 公開する端末リストに載せる、この端末以外の端末を決める。
 ///
 /// `fetched` はノード上の自分の端末リスト(ルート鍵で検証済み、最も新しい版)。
@@ -65,7 +81,7 @@ pub(crate) fn merge_devices(
 ) -> Result<Vec<DeviceListEntry>, ()> {
     if let Some(l) = fetched {
         let listed = l.devices.iter().any(|e| &e.device_id == own_id);
-        if !listed && d.own_dl_published > 0 && l.version > d.own_dl_published {
+        if !listed && self_revoked_by_listing(d, l.version) {
             d.device_revoked = true;
             return Err(());
         }
@@ -1364,6 +1380,7 @@ fn transfer_app_data(
     t.mod_pdq_threshold = d.mod_pdq_threshold;
     t.mod_list_published_seq = d.mod_list_published_seq;
     t.mod_list_pending_publish = d.mod_list_pending_publish;
+    t.last_mod_list_refresh = d.last_mod_list_refresh;
     t.my_like_ops = d.my_like_ops.clone();
     t.my_repost_ops = d.my_repost_ops.clone();
     // 投票の操作と削除の記録も転送する。無いと新しい端末では取消し済みの
@@ -1475,7 +1492,7 @@ pub(crate) fn link_accept_confirm_core_with(
     mut deposit: impl FnMut(&AppState, &str, &[u8; 32], &[u8], NetRoute) -> Result<(), String>,
 ) -> Result<(), String> {
     let route = NetRoute::capture(state)?;
-    let (node, k, gen) = {
+    let (node, k, gen, attempt_id) = {
         let g = state.link_accept.lock().map_err(|_| "lock poisoned")?;
         let a = g.as_ref().ok_or("no link in progress")?;
         if now().saturating_sub(a.started) > LINK_TTL_SECS {
@@ -1484,7 +1501,10 @@ pub(crate) fn link_accept_confirm_core_with(
         if a.code.is_none() {
             return Err("link not ready".into());
         }
-        (a.node.clone(), Zeroizing::new(*a.k), a.gen)
+        (a.node.clone(), Zeroizing::new(*a.k), a.gen, a.started)
+    };
+    let attempt_current = |a: &AcceptState| {
+        a.gen == gen && a.started == attempt_id && a.node == node && a.k[..] == k[..]
     };
     if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
         return Err("account switched".into());
@@ -1500,6 +1520,9 @@ pub(crate) fn link_accept_confirm_core_with(
     let (blobs, new_entry, peer_label) = {
         let mut g = state.link_accept.lock().map_err(|_| "lock poisoned")?;
         let a = g.as_mut().ok_or("no link in progress")?;
+        if !attempt_current(a) {
+            return Err("link cancelled".into());
+        }
         let label = a.peer_label.clone();
         if let Some(t) = &a.transfer_blobs {
             (t.0.clone(), t.1.clone(), label)
@@ -1607,6 +1630,22 @@ pub(crate) fn link_accept_confirm_core_with(
         if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
             return Err("account switched".into());
         }
+        // 取り消し・新しいリンク開始で対話状態が差し替わっていたら、古い試行の
+        // 端末登録や転送予定を書き込まない。
+        {
+            let g = state.link_accept.lock().map_err(|_| "lock poisoned")?;
+            let a = g.as_ref().ok_or("link cancelled")?;
+            if !attempt_current(a) || a.done || a.code.is_none() {
+                return Err("link cancelled".into());
+            }
+            let matches = a
+                .transfer_blobs
+                .as_ref()
+                .is_some_and(|(_, e)| e.device_id == new_entry.device_id);
+            if !matches {
+                return Err("link cancelled".into());
+            }
+        }
         with_app_data(state, |d| {
             if d.device_revoked {
                 return Err("device revoked".to_string());
@@ -1659,6 +1698,14 @@ pub(crate) fn link_accept_confirm_core_with(
         }
     }
     for b in std::iter::once(&primary_blob).chain(extra_blobs.iter()) {
+        // 取り消し・差し替え後の古い試行では、ネットワークへ秘密を預けない。
+        {
+            let g = state.link_accept.lock().map_err(|_| "lock poisoned")?;
+            let a = g.as_ref().ok_or("link cancelled")?;
+            if !attempt_current(a) || a.done {
+                return Err("link cancelled".into());
+            }
+        }
         if let Err(e) = deposit(state, &node, &mj, b, route) {
             let _ = e;
             return Err(LINK_TRANSFER_DEPOSIT_FAILED.into());
@@ -1675,8 +1722,10 @@ pub(crate) fn link_accept_confirm_core_with(
             .and_then(|_| crate::persist_vault_locked(state));
             if let Ok(mut g) = state.link_accept.lock() {
                 if let Some(a) = g.as_mut() {
-                    a.done = true;
-                    a.channel = None;
+                    if attempt_current(a) {
+                        a.done = true;
+                        a.channel = None;
+                    }
                 }
             }
         }
@@ -1893,6 +1942,21 @@ mod tests {
         d.own_dl_published = 3;
         let l4 = list(4, 200, vec![other.clone()]);
         assert!(merge_devices(&mut d, &me.device_id, Some(&l4)).is_err());
+        assert!(d.device_revoked);
+    }
+
+    #[test]
+    fn unpublished_linked_device_is_revoked_by_newer_list_without_self() {
+        let me = entry(1);
+        let other = entry(2);
+        let mut d = AppData::new();
+        d.device_list_version = 4; // リンク時に旧版 2 を受け取った
+        // リンク前の古い版(2)には自分が載っていないが解除ではない。
+        assert!(merge_devices(&mut d, &me.device_id, Some(&list(2, 100, vec![other.clone()])))
+            .is_ok());
+        assert!(!d.device_revoked);
+        // リンク後に別端末が自分を外した版(4)は解除とみなす。
+        assert!(merge_devices(&mut d, &me.device_id, Some(&list(4, 200, vec![other]))).is_err());
         assert!(d.device_revoked);
     }
 

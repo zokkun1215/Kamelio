@@ -765,6 +765,14 @@ select:focus-visible {
     bottom: 76px;
   }
 }
+.offline-banner {
+  bottom: calc(16px + env(safe-area-inset-bottom, 0px));
+}
+@media (max-width: 687px) {
+  .offline-banner {
+    bottom: calc(72px + env(safe-area-inset-bottom, 0px));
+  }
+}
 
 .toast {
   position: fixed;

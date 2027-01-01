@@ -142,6 +142,12 @@ impl MessageContent {
             Some(b) if !b.is_empty() => Some(b.to_vec()),
             _ => None,
         };
+        // 機微なグループ制御ペイロードを確保する前に、失敗しうる本文の検査を済ませる
+        // (途中で decode が失敗したとき、ローカルの平文 Vec がゼロ化されずに残らない)。
+        let body = v.get_text("body").ok_or_else(err)?;
+        if body.len() > MAX_BODY_BYTES {
+            return Err(err());
+        }
         let group_control = match v.get_bytes("gctl") {
             Some(b) if !b.is_empty() => Some(b.to_vec()),
             _ => None,
@@ -155,10 +161,6 @@ impl MessageContent {
             Some(b) if !b.is_empty() && b.len() <= MAX_APP_META_LEN => Some(b.to_vec()),
             _ => None,
         };
-        let body = v.get_text("body").ok_or_else(err)?;
-        if body.len() > MAX_BODY_BYTES {
-            return Err(err());
-        }
         Ok(MessageContent {
             msg_id,
             seq: v.get_uint("seq").ok_or_else(err)?,

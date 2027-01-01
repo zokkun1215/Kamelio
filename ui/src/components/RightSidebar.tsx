@@ -39,6 +39,8 @@ export function RightSidebar() {
     setFollowingSet((prev) => new Set(prev).add(u.account));
     try {
       await followAccount(u.account);
+      // 再取得を待たずにおすすめ欄から外し、完了後に押し直せる状態へ戻さない。
+      setSuggested((prev) => prev.filter((x) => x.account !== u.account));
       showToast(`${u.name} さんをフォローしました`);
       void refreshMe();
       bumpFeed();

@@ -184,14 +184,17 @@ function RealConversation({ account }: { account: string }) {
     setSending(true);
     setSendErr(null);
     const body = draft.trim();
+    // 送信開始時点の添付だけを送る。送信中に追加・削除された添付を巻き込まない
+    // (追加された分は残し、送った分だけを取り除く)。
+    const sentImages = images;
     try {
       // 画像は暗号化してノードに置き、復号鍵つきの参照だけをメッセージで送る。
       const refs: string[] = [];
-      for (const img of images) refs.push(await uploadMedia(img));
+      for (const img of sentImages) refs.push(await uploadMedia(img));
       await sendDm(account, body, refs);
       // 送信中に書き足した分は消さない。
       setDraft((d) => (d.trim() === body ? "" : d));
-      setImages([]);
+      setImages((xs) => xs.filter((x) => !sentImages.includes(x)));
       reload();
     } catch (e) {
       setSendErr(friendlyError(e));

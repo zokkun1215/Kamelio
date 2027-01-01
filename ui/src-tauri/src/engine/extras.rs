@@ -972,19 +972,20 @@ pub(crate) fn prune_os_notifications(state: &AppState) {
     }
 }
 
-pub(crate) fn purge_expired_messages_and_persist(state: &AppState, gen: u64) {
+pub(crate) fn purge_expired_messages_and_persist(state: &AppState, gen: u64) -> bool {
     let now_ts = now();
     let Ok(_persist) = state.persist_lock.lock() else {
-        return;
+        return false;
     };
     if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
-        return;
+        return false;
     }
     let purged = with_app_data(state, |d| purge_expired_messages(d, now_ts)).unwrap_or(false);
     if purged {
         let _ = crate::persist_vault_locked(state);
         prune_os_notifications(state);
     }
+    purged
 }
 
 #[tauri::command(async)]
@@ -2691,6 +2692,7 @@ mod tests {
             avatar: String::new(),
             follow: true,
             verified_fp: String::new(),
+            profile_version: 0,
         });
         // 本物の端末鍵からの通知は信頼され、洪水にあっても残る。
         let genuine = social::Claim::Notice(
@@ -2756,6 +2758,7 @@ mod tests {
             avatar: String::new(),
             follow: true,
             verified_fp: String::new(),
+            profile_version: 0,
         });
         let trusted_notice = social::Claim::Notice(
             social::post_key_str(&trusted_author, &"dd".repeat(16), 1, &"ee".repeat(32)),

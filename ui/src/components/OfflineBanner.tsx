@@ -27,9 +27,9 @@ export function OfflineBanner() {
       role="status"
       aria-live="polite"
       aria-atomic="true"
+      className="offline-banner"
       style={{
         position: "fixed",
-        bottom: "calc(16px + env(safe-area-inset-bottom, 0px))",
         left: "50%",
         transform: "translateX(-50%)",
         width: "min(480px, calc(100vw - 24px))",

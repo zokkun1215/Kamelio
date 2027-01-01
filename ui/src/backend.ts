@@ -593,6 +593,8 @@ export interface PollResult {
   notifications_changed: boolean;
   /** 1 poll の復号上限で後回しにした封筒がある(続けて次の poll を呼ぶ)。 */
   deferred_by_cap: boolean;
+  /** 消えるメッセージの期限切れで Vault の履歴・通知を消去した(開いている画面は読み直す)。 */
+  history_purged: boolean;
 }
 
 /** オンライン復帰時にノードの一時的な失敗バックオフを解除する(スマホの回線切替対策)。 */
@@ -614,7 +616,7 @@ export async function pollMessages(opts?: PollOptions): Promise<PollResult> {
   if (inTauri()) {
     return invoke<PollResult>("poll_messages", { forceClaims: opts?.forceClaims === true });
   }
-  return { received: 0, errors: 0, read_receipts_advanced: false, notifications_changed: false, deferred_by_cap: false };
+  return { received: 0, errors: 0, read_receipts_advanced: false, notifications_changed: false, deferred_by_cap: false, history_purged: false };
 }
 
 /** AppLayout の単一ポーラーに、今すぐ受信巡回するよう依頼する(通知タブ表示時など)。 */

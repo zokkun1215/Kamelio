@@ -1,7 +1,7 @@
 import React from "react";
 import { Routes, Route, Navigate, useNavigate } from "react-router-dom";
 import { AppLayout } from "./components/AppLayout";
-import { useUiStore } from "./store";
+import { onSessionReset, useUiStore } from "./store";
 import { getAutoUnlockStatus, getLockMins, getNotifyOs, getStatus, initAutoUnlockLifecycle, isInviteLink, lockApp, runtime, supportsAutoUnlock, takePendingDeepLink, unlockWithSavedAutoUnlock } from "./backend";
 import { listenEngineEvent, resetWebAppStorage } from "./transport";
 import { friendlyError, logFailure, reportQuiet } from "./format";
@@ -24,6 +24,36 @@ const SpacesScreen = React.lazy(() =>
 const SpaceRoomScreen = React.lazy(() =>
   import("./screens/SpaceRoom").then((m) => ({ default: m.SpaceRoomScreen })),
 );
+
+/** 遅延ルートチャンクの読み込み失敗などでアプリ全体が空白にならないようにする。 */
+class RouteErrorBoundary extends React.Component<
+  { children: React.ReactNode },
+  { failed: boolean }
+> {
+  state = { failed: false };
+  static getDerivedStateFromError(): { failed: boolean } {
+    return { failed: true };
+  }
+  componentDidCatch(error: Error): void {
+    logFailure("route render")(error);
+  }
+  render(): React.ReactNode {
+    if (!this.state.failed) return this.props.children;
+    return (
+      <div
+        role="alert"
+        className="empty-state"
+        style={{ minHeight: "60dvh", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center" }}
+      >
+        <strong>画面を読み込めませんでした</strong>
+        <p style={{ margin: "0 0 16px" }}>通信状況を確認してから、もう一度お試しください。</p>
+        <Button variant="primary" onClick={() => window.location.reload()}>
+          再読み込み
+        </Button>
+      </div>
+    );
+  }
+}
 import { ProfileScreen } from "./screens/Profile";
 import { SettingsScreen } from "./screens/Settings";
 import { PostDetailScreen } from "./screens/PostDetail";
@@ -80,17 +110,29 @@ async function showWebNotification(n: OsNotification): Promise<void> {
 // 同一会話の連投で OS 通知が連発しないよう、同じ通知 id は数秒おさえる。
 const osNotificationShownAt = new Map<string, number>();
 let desktopNotifyPermission: Promise<boolean> | null = null;
+let osNotifChain: Promise<void> = Promise.resolve();
+onSessionReset(() => {
+  osNotificationShownAt.clear();
+  osNotifSentTimes.length = 0;
+  desktopNotifyPermission = null;
+});
 
 async function desktopNotifyAllowed(): Promise<boolean> {
   if (!desktopNotifyPermission) {
-    desktopNotifyPermission = import("@tauri-apps/plugin-notification").then(async (n) => {
-      if (await n.isPermissionGranted()) return true;
-      return (await n.requestPermission()) === "granted";
-    });
+    desktopNotifyPermission = import("@tauri-apps/plugin-notification")
+      .then(async (n) => {
+        if (await n.isPermissionGranted()) return true;
+        return (await n.requestPermission()) === "granted";
+      })
+      .catch((e) => {
+        // 一時的な IPC/プラグイン失敗を恒久キャッシュしない。
+        desktopNotifyPermission = null;
+        throw e;
+      });
   }
   const ok = await desktopNotifyPermission;
   if (!ok) {
-    // 拒否・一時失敗を恒久キャッシュせず、後から許可された場合に再確認する。
+    // 拒否を恒久キャッシュせず、後から許可された場合に再確認する。
     desktopNotifyPermission = null;
   }
   return ok;
@@ -99,6 +141,13 @@ async function desktopNotifyAllowed(): Promise<boolean> {
 const OS_NOTIF_BURST_WINDOW_MS = 15_000;
 const OS_NOTIF_BURST_MAX = 2;
 const osNotifSentTimes: number[] = [];
+
+function enqueueOsNotifications(items: OsNotification[]): void {
+  // 同時に呼ばれてもバースト枠の判定と送信が競合しないよう直列化する。
+  osNotifChain = osNotifChain
+    .then(() => showOsNotifications(items))
+    .catch(logFailure("os notifications"));
+}
 
 async function showOsNotifications(items: OsNotification[]): Promise<void> {
   // アプリのウィンドウが手前でアクティブなときは OS 通知を出さない
@@ -110,36 +159,39 @@ async function showOsNotifications(items: OsNotification[]): Promise<void> {
   while (osNotifSentTimes.length > 0 && nowMs - osNotifSentTimes[0] > OS_NOTIF_BURST_WINDOW_MS) {
     osNotifSentTimes.shift();
   }
-  const fresh: OsNotification[] = [];
+  const candidates: OsNotification[] = [];
+  const batchSeen = new Set<string>();
   for (const n of items) {
+    if (batchSeen.has(n.id)) continue;
+    batchSeen.add(n.id);
     const last = osNotificationShownAt.get(n.id) ?? 0;
     if (nowMs - last < 5000) continue;
-    osNotificationShownAt.set(n.id, nowMs);
-    fresh.push(n);
+    candidates.push(n);
   }
-  if (fresh.length === 0) return;
+  if (candidates.length === 0) return;
 
   // 短時間にまとまって届いた場合は最大 2 件までに抑え、それ以上は 1 件の要約へ集約する。
   const remaining = Math.max(0, OS_NOTIF_BURST_MAX - osNotifSentTimes.length);
   let toShow: OsNotification[];
   if (remaining === 0) {
     return;
-  } else if (fresh.length > remaining) {
+  } else if (candidates.length > remaining) {
     toShow = [
       {
         id: "digest",
         kind: "digest",
         title: "新しい通知",
-        body: `${fresh.length} 件届いています`,
+        body: `${candidates.length} 件届いています`,
         at: Math.floor(nowMs / 1000),
         path: "/notifications",
       },
     ];
   } else {
-    toShow = fresh;
+    toShow = candidates;
   }
 
   for (const n of toShow) {
+    let sent = false;
     try {
       if (runtime() === "web") {
         if (!("Notification" in window) || Notification.permission !== "granted") continue;
@@ -149,9 +201,16 @@ async function showOsNotifications(items: OsNotification[]): Promise<void> {
         const nmod = await import("@tauri-apps/plugin-notification");
         nmod.sendNotification({ title: n.title, body: n.body });
       }
-      osNotifSentTimes.push(Date.now());
+      sent = true;
     } catch (e) {
       logFailure("os notification")(e);
+    }
+    if (!sent) continue;
+    osNotifSentTimes.push(Date.now());
+    if (n.id === "digest") {
+      for (const item of candidates) osNotificationShownAt.set(item.id, nowMs);
+    } else {
+      osNotificationShownAt.set(n.id, nowMs);
     }
   }
   while (osNotificationShownAt.size > 256) {
@@ -477,7 +536,7 @@ export default function App() {
     let cancelled = false;
     let unlisten: (() => void) | undefined;
     listenEngineEvent<OsNotification[]>("os_notifications", (items) => {
-      void showOsNotifications(items);
+      enqueueOsNotifications(items);
     })
       .then((u) => {
         if (cancelled) u();
@@ -639,8 +698,9 @@ export default function App() {
   }
 
   return (
-    <Routes key={sessionEpoch}>
-      <Route element={<AppLayout />}>
+    <RouteErrorBoundary key={sessionEpoch}>
+      <Routes>
+        <Route element={<AppLayout />}>
         <Route path="/" element={<HomeScreen />} />
         <Route path="/explore" element={<ExploreScreen />} />
         <Route path="/notifications" element={<NotificationsScreen />} />
@@ -674,6 +734,7 @@ export default function App() {
         <Route path="/compose" element={<ComposeEntry />} />
         <Route path="*" element={<Navigate to="/" replace />} />
       </Route>
-    </Routes>
+      </Routes>
+    </RouteErrorBoundary>
   );
 }

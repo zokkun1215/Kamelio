@@ -722,6 +722,7 @@ interface LinkMemberRecord {
 }
 
 let linkMemberFallback: LinkMemberRecord[] = [];
+let linkMemberDirty = false;
 
 function linkMemberCutoff(): number {
   return Math.floor(Date.now() / 1000) - 13 * 3600;
@@ -754,13 +755,15 @@ function normalizeLinkMembers(parsed: unknown): LinkMemberRecord[] {
 }
 
 function readLinkMembers(): LinkMemberRecord[] {
-  try {
-    const raw = sessionStorage.getItem(LINK_MEMBER_KEY);
-    if (raw !== null) {
-      linkMemberFallback = normalizeLinkMembers(JSON.parse(raw));
+  if (!linkMemberDirty) {
+    try {
+      const raw = sessionStorage.getItem(LINK_MEMBER_KEY);
+      if (raw !== null) {
+        linkMemberFallback = normalizeLinkMembers(JSON.parse(raw));
+      }
+    } catch {
+      // sessionStorage が使えない環境ではメモリ上のフォールバックを使う
     }
-  } catch {
-    // sessionStorage が使えない環境ではメモリ上のフォールバックを使う
   }
   linkMemberFallback = normalizeLinkMembers(linkMemberFallback);
   return linkMemberFallback;
@@ -770,8 +773,11 @@ function writeLinkMembers(list: LinkMemberRecord[]): void {
   linkMemberFallback = normalizeLinkMembers(list);
   try {
     sessionStorage.setItem(LINK_MEMBER_KEY, JSON.stringify(linkMemberFallback));
+    linkMemberDirty = false;
   } catch {
-    // メモリ上のフォールバックで同じタブ内は継続できる
+    // メモリ上のフォールバックで同じタブ内は継続できる。保存できていない間は
+    // 古い sessionStorage の内容でメモリ上の更新を上書きしない。
+    linkMemberDirty = true;
   }
 }
 

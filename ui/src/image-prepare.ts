@@ -443,6 +443,10 @@ async function validatePassThroughVisible(file: File): Promise<void> {
       canvas.width = 0;
       canvas.height = 0;
     }
+  } catch (e) {
+    // canvas 作成など描画前の例外でも検査基盤の失敗で正常な添付を落とさない(fail-open)。
+    reportQuiet("prepareImage: pass-through visibility probe", e, "debug");
+    invisible = false;
   } finally {
     decoded.close?.();
   }
@@ -462,10 +466,18 @@ export async function prepareImage(file: File, maxDim = 2048): Promise<string> {
   if (meta?.format === "gif" && (meta.width > MAX_GIF_DIM || meta.height > MAX_GIF_DIM)) {
     throw new Error(GIF_OVERSIZE_ERROR);
   }
-  const passTypes = ["image/png", "image/gif", "image/webp"];
+  // pass-through は実際のバイト列の形式(meta.format)と file.type が一致するときだけ行う。
+  // JPEG は EXIF 等を落とすため常に transcode し、MIME 偽装で pass-through させない。
+  const PASS_MIME: Partial<Record<ImageMetadata["format"], string>> = {
+    png: "image/png",
+    gif: "image/gif",
+    webp: "image/webp",
+  };
+  const passMime = meta ? (PASS_MIME[meta.format] ?? null) : null;
   if (
     meta &&
-    passTypes.includes(file.type) &&
+    passMime !== null &&
+    file.type === passMime &&
     meta.width <= maxDim &&
     meta.height <= maxDim &&
     file.size <= MAX_PASSTHROUGH_BYTES

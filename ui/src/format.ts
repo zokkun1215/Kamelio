@@ -163,7 +163,7 @@ export function friendlyError(e: unknown, fallback = "問題が発生しまし�
     "storage init failed": "保存領域の初期化に失敗しました。ブラウザの設定を確認してください",
     "storage not open": "保存領域を開けませんでした。画面を再読み込みしてください",
   };
-  if (map[raw]) return map[raw];
+  if (Object.prototype.hasOwnProperty.call(map, raw)) return map[raw];
   // ネットワーク系のエラーはノードのアドレスなどが前に付くことがあるので、部分一致で探す。
   const partial: [string, string][] = [
     [

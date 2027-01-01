@@ -5760,7 +5760,13 @@ pub(crate) fn notify_from_posts(d: &mut AppData, self_hex: &str, posts: &[Cached
                     kind: kind.to_string(),
                     actor_hex: p.author_hex.clone(),
                     post_key,
-                    text: p.body.chars().take(140).collect(),
+                    // いいね・リポストは反応の投稿本文を通知に載せない(第三者が
+                    // 任意の本文を付けた反応投稿で、通知・OS 通知へ本文を出させない)。
+                    text: if matches!(kind, "like" | "repost") {
+                        String::new()
+                    } else {
+                        p.body.chars().take(140).collect()
+                    },
                     // 届いた時刻(未読の判定に使う。投稿時刻だと、遅れて届いた反応が既読扱いになる)。
                     at: now(),
                     // 出来事の時刻(署名済み)。初回同期や復元で過去の反応がまとめて
@@ -6315,7 +6321,7 @@ fn recent_page_core(
     let mut unsupported = false;
     let mut used_nodes: Vec<String> = Vec::new();
     let mut attempts = 0usize;
-    for i in 0..nodes.len() {
+    for (i, node) in nodes.iter().enumerate() {
         // 死んでいる発見ノードを次々に待って Web の単一 Worker を塞がない。
         if attempts >= 4 {
             break;
@@ -6330,7 +6336,7 @@ fn recent_page_core(
             Ok(list) => {
                 responded = true;
                 if !list.is_empty() {
-                    used_nodes.push(nodes[i].clone());
+                    used_nodes.push(node.clone());
                 }
                 let full_page = list.len() >= kamelio_delivery::recent::RECENT_PAGE;
                 for (k, t) in list {
@@ -7766,6 +7772,7 @@ mod tests {
             avatar: String::new(),
             follow: true,
             verified_fp: String::new(),
+            profile_version: 0,
         });
         // フォロー外の未来日付の投票で対象の枠を埋める。
         for i in 0..MAX_INBOUND_VOTES_PER_TARGET {
@@ -7811,6 +7818,7 @@ mod tests {
                 avatar: String::new(),
                 follow: true,
                 verified_fp: String::new(),
+            profile_version: 0,
             });
             let id = format!("{:064x}", 0x9400 + i);
             let p = post(

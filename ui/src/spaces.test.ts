@@ -231,6 +231,21 @@ describe("spaces storage and key helpers", () => {
     expect(spaces.readSpaceLinkMemberToken(account, "room-link")).toBe("");
   });
 
+  it("keeps link member tokens in memory when sessionStorage writes fail after an earlier save", async () => {
+    const storage = new MemoryStorage();
+    installStorage(storage);
+    const spaces = await import("./spaces");
+    const account = "b".repeat(64);
+    const first = "1".repeat(48);
+    const second = "2".repeat(48);
+    spaces.rememberSpaceLinkMemberToken(account, "room-a", first);
+    storage.failWrites = true;
+    spaces.rememberSpaceLinkMemberToken(account, "room-b", second);
+    // 書き込みに失敗しても、保存先の古い内容でメモリ上の追加を上書きしない。
+    expect(spaces.readSpaceLinkMemberToken(account, "room-b")).toBe(second);
+    expect(spaces.readSpaceLinkMemberToken(account, "room-a")).toBe(first);
+  });
+
   it("keeps the committed key while a rotation is staged and clears it when rejected or committed", async () => {
     const storage = new MemoryStorage();
     installStorage(storage);

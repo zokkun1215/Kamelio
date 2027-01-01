@@ -1894,6 +1894,7 @@ fn e2e_dm_read_watermark() {
         avatar: String::new(),
         follow: true,
         verified_fp: String::new(),
+            profile_version: 0,
     });
     record_dm_read(&mut d, &a_hex, 100);
     record_dm_read(&mut d, &a_hex, 50);
@@ -3204,6 +3205,7 @@ fn contact_mutation_generation_boundary() {
             avatar: String::new(),
             follow: true,
             verified_fp: String::new(),
+            profile_version: 0,
         });
     })
     .unwrap();
@@ -4859,6 +4861,7 @@ fn e2e_device_link_transfers_full_dm_history_settings_and_modlists_chunked() {
             avatar: String::new(),
             follow: true,
             verified_fp: String::new(),
+            profile_version: 0,
         });
         let chunk_text = "x".repeat(2048);
         for i in 0..420u64 {

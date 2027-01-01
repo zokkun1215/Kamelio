@@ -304,7 +304,9 @@ impl<'a> Decoder<'a> {
             input,
             pos: 0,
             max_depth,
-            remaining_nodes: (input.len() / 8).max(1024),
+            // 1 ノードあたり最小 2 バイト未満は許可しない(1 バイト要素の平坦配列を
+            // 拒否しつつ、スナップショットの ahead 配列のような密な整数列は通す)。
+            remaining_nodes: (input.len() / 2).max(1024),
         })
     }
 
@@ -658,6 +660,13 @@ mod tests {
         // 通常の小さな値は予算内で読める。
         let small = encode(&Value::Array(vec![Value::Uint(0); 16])).unwrap();
         assert!(decode(&small).is_ok());
+        // スナップショットの ahead(最大 4096 件の整数列)のような密な配列も往復できる。
+        let ahead = encode(&Value::map(vec![(
+            "ahead",
+            Value::Array((1000u64..5096).map(Value::Uint).collect()),
+        )]))
+        .unwrap();
+        assert!(decode(&ahead).is_ok());
     }
 
     #[test]

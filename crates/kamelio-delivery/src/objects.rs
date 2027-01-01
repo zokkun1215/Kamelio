@@ -171,6 +171,7 @@ impl ObjectStore {
     /// `at` はこのレコードが書かれた時刻(実行時の put の時刻)。上限に当たったら、
     /// その時点で期限切れだったものを捨てて再判定する(実行時の受け入れの再現。
     /// node の `restore_envelope` と同じ方針)。
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn restore(
         &mut self,
         kind: u64,
@@ -179,13 +180,19 @@ impl ObjectStore {
         object: Vec<u8>,
         expires_at: u64,
         at: u64,
+        now: u64,
     ) {
         if object.len() > MAX_OBJECT_LEN || key.len() > MAX_OBJECT_KEY_LEN {
             return;
         }
-        // 圧縮書き出し(at=0)以外のレコードは、実行時に受理できたはずの TTL 上限を
-        // 再生時にも適用する(壊れた・改ざんしたジャーナルの期限を無期限にしない)。
-        if at > 0 && (expires_at <= at || expires_at - at > MAX_OBJECT_TTL_SECS) {
+        // 通常レコード(at>0)は実行時の TTL 上限を、圧縮書き出し(at=0)は再生時刻の
+        // 上限を検査する。壊れた・改ざんしたジャーナルの期限を無期限にしない。
+        let base = if at == 0 { now } else { at };
+        if at > now
+            || expires_at <= base
+            || expires_at - base > MAX_OBJECT_TTL_SECS
+            || expires_at > now.saturating_add(MAX_OBJECT_TTL_SECS)
+        {
             return;
         }
         let k = (kind, key.to_vec());

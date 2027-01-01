@@ -77,6 +77,8 @@ pub struct Contact {
     pub follow: bool,
     /// 相互検証(§14)で照合済みにした端末鍵の指紋(空 = 未検証)。鍵が変わると外れる。
     pub verified_fp: String,
+    /// 最後に採用したプロフィールの署名済み版(古い版での巻き戻しを防ぐ)。
+    pub profile_version: u64,
 }
 
 #[derive(Clone)]
@@ -1589,6 +1591,7 @@ pub fn app_data_to_cbor(d: &AppData) -> zeroize::Zeroizing<Vec<u8>> {
                     ("av", Value::text(c.avatar.clone())),
                     ("fo", Value::Uint(c.follow as u64)),
                     ("vfp", Value::text(c.verified_fp.clone())),
+                    ("pv", Value::Uint(c.profile_version)),
                     (
                         "devices",
                         Value::Array(
@@ -2522,6 +2525,7 @@ pub fn app_data_from_cbor(bytes: &[u8]) -> AppData {
                 // 以前の版の連絡先はすべてタイムラインに表示していた。
                 follow: c.get_uint("fo").unwrap_or(1) != 0,
                 verified_fp: c.get_text("vfp").unwrap_or("").to_string(),
+                profile_version: c.get_uint("pv").unwrap_or(0),
             });
         }
     }
@@ -3560,12 +3564,13 @@ pub fn set_tor_enabled(enabled: bool, state: tauri::State<AppState>) -> Result<(
         } else {
             crate::platform::tor_stop();
         }
-    }
-    #[cfg(not(any(kamelio_web, target_os = "android", target_os = "ios")))]
-    if enabled {
         // Tor 接続へ切り替えた時点で進行中の更新チェック・ダウンロードを中断する
-        // (Tor 有効化後も旧経路の直接 HTTPS 通信が続くのを防ぐ)。
-        crate::updater::clear_pending();
+        // (Tor 有効化後も旧経路の直接 HTTPS 通信が続くのを防ぐ)。設定と同じ
+        // persist_lock 下で世代を進め、更新チェックの許可確認と競合させない。
+        #[cfg(not(any(kamelio_web, target_os = "android", target_os = "ios")))]
+        if enabled {
+            crate::updater::clear_pending();
+        }
     }
     Ok(())
 }
@@ -5642,13 +5647,20 @@ fn refresh_own_posts_impl(
         if deleted_seqs.contains(&key_seq) {
             // 削除マーカーも署名済み投稿と同じくアカウントに結びつく公開操作。
             // ネットワーク読み込みの後ではないが、投入の境界では同じ世代確認を通す。
-            let mut committed = false;
-            for slot in slots.iter_mut() {
-                if !committed {
+            // 通常の投稿と同じく失敗を記録し、未投入なら期限延長の完了時刻を
+            // 進めない(削除時に落ちていたノードへ次の再試行で届けるため)。
+            let mut stored = 0usize;
+            let mut rejected_by: Vec<usize> = Vec::new();
+            let mut transport_failed = false;
+            for (i, slot) in slots.iter_mut().enumerate() {
+                if slot.rejects_puts || slot.dead {
+                    continue;
+                }
+                if stored == 0 {
                     before_commit();
                     ensure_generation_current(state, gen)?;
                 }
-                if call(state, slot, route, |c| {
+                match call(state, slot, route, |c| {
                     c.put_object(
                         kamelio_net::protocol::objkind::POST,
                         &key,
@@ -5656,11 +5668,14 @@ fn refresh_own_posts_impl(
                         extras::DELETED_MARKER,
                         expires,
                     )
-                })
-                .is_ok()
-                {
-                    committed = true;
+                }) {
+                    Ok(()) => stored += 1,
+                    Err(kamelio_net::client::NetError::NodeError(_)) => rejected_by.push(i),
+                    Err(_) => transport_failed = true,
                 }
+            }
+            if stored == 0 {
+                unstored.push((rejected_by, transport_failed));
             }
             continue;
         }
@@ -5820,7 +5835,7 @@ pub(crate) fn add_contact_core(state: &AppState, account_hex: &str) -> Result<()
         return Err("no nodes configured".into());
     }
 
-    type Found = (String, String, String, Vec<ContactDevice>);
+    type Found = (String, String, String, Vec<ContactDevice>, u64);
     let mut found: Option<Found> = None;
     let mut found_at: Option<String> = None;
     let mut last_err = String::new();
@@ -5856,11 +5871,12 @@ pub(crate) fn add_contact_core(state: &AppState, account_hex: &str) -> Result<()
                 .as_ref()
                 .map(|p| p.bio.chars().take(MAX_PROFILE_CHARS).collect())
                 .unwrap_or_default();
+            let profile_version = prof.as_ref().map(|p| p.version).unwrap_or(0);
             let avatar = prof
                 .and_then(|p| p.avatar_ref)
                 .filter(|r| media::is_image_ref(r))
                 .unwrap_or_default();
-            Ok(Some((name, bio, avatar, devices)))
+            Ok(Some((name, bio, avatar, devices, profile_version)))
         })();
         match r {
             Ok(Some(f)) => {
@@ -5872,7 +5888,7 @@ pub(crate) fn add_contact_core(state: &AppState, account_hex: &str) -> Result<()
             Err(e) => last_err = e,
         }
     }
-    let (name, bio, avatar, devices) = found.ok_or(if last_err.is_empty() {
+    let (name, bio, avatar, devices, profile_version) = found.ok_or(if last_err.is_empty() {
         "アカウントが見つかりません。相手が公開済みか確認してください".to_string()
     } else {
         last_err
@@ -5916,11 +5932,15 @@ pub(crate) fn add_contact_core(state: &AppState, account_hex: &str) -> Result<()
             .find(|c| c.account_hex == account_hex.trim())
         {
             Some(c) => {
-                c.display_name = name;
                 c.devices = devices;
-                c.bio = bio;
-                c.avatar = avatar;
                 c.follow = true;
+                // 古いノードが返したプロフィールで表示名などを巻き戻さない。
+                if profile_version > c.profile_version {
+                    c.profile_version = profile_version;
+                    c.display_name = name;
+                    c.bio = bio;
+                    c.avatar = avatar;
+                }
                 Ok(())
             }
             None if !full => {
@@ -5932,6 +5952,7 @@ pub(crate) fn add_contact_core(state: &AppState, account_hex: &str) -> Result<()
                     avatar,
                     follow: true,
                     verified_fp: String::new(),
+                    profile_version,
                 });
                 Ok(())
             }
@@ -6032,6 +6053,7 @@ pub struct PeerJob {
     pub vk_bytes: Vec<u8>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn discover_peer_devices(
     state: &AppState,
     nodes: &[String],
@@ -6039,6 +6061,16 @@ fn discover_peer_devices(
     now: u64,
     route: NetRoute,
 ) -> Result<Vec<PeerJob>, String> {
+    Ok(discover_peer_devices_detailed(state, nodes, account, now, route)?.jobs)
+}
+
+fn discover_peer_devices_detailed(
+    state: &AppState,
+    nodes: &[String],
+    account: &AccountId,
+    now: u64,
+    route: NetRoute,
+) -> Result<PeerDiscovery, String> {
     let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
     // 相手を探すときは、探索専用のノード(招待リンクで相手を見つけた場所)も当たる。
     let mut nodes = nodes.to_vec();
@@ -6050,13 +6082,15 @@ fn discover_peer_devices(
         }
     }
     let nodes = &nodes;
-    let mut jobs: Vec<PeerJob> = Vec::new();
+    // 一部の端末のバンドルが取れなかった場合も、取れた端末ジョブは返しつつ
+    // complete=false で知らせる(グループ配布の完了判定・招待の名簿確定で使う)。
+    let mut best: Option<(Vec<PeerJob>, bool)> = None;
     let mut discovery_err = String::new();
-    'outer: for addr in nodes {
+    for addr in nodes {
         if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
             return Err(social::ACCOUNT_SWITCHED.into());
         }
-        let r = (|| -> Result<(), String> {
+        let r = (|| -> Result<(Vec<PeerJob>, bool), String> {
             let mut conn = connect_node(state, addr, route)?;
             let (list, root_vk) = match fetch_device_list_fresh(state, &mut conn, account, gen)
                 .map_err(|_| "discovery failed".to_string())?
@@ -6127,23 +6161,38 @@ fn discover_peer_devices(
                 // せず次のノードを試す。
                 return Err("no usable peer devices".to_string());
             }
-            jobs.extend(out);
-            Ok(())
+            let complete = out.len() == list.devices.len();
+            Ok((out, complete))
         })();
         match r {
-            Ok(()) => break 'outer,
+            Ok((jobs, true)) => {
+                best = Some((jobs, true));
+                break;
+            }
+            Ok((jobs, false)) => {
+                // 欠けた端末が別ノードには届いている可能性があるので、完全な
+                // 結果が得られるまで次のノードも試す。
+                if best.is_none() {
+                    best = Some((jobs, false));
+                }
+            }
             Err(e) if e == social::ACCOUNT_SWITCHED => return Err(e),
             Err(e) => discovery_err = e,
         }
     }
-    if jobs.is_empty() {
-        return Err(if discovery_err.is_empty() {
+    match best {
+        Some((jobs, complete)) => Ok(PeerDiscovery { jobs, complete }),
+        None => Err(if discovery_err.is_empty() {
             "相手を発見できません".into()
         } else {
             discovery_err
-        });
+        }),
     }
-    Ok(jobs)
+}
+
+struct PeerDiscovery {
+    jobs: Vec<PeerJob>,
+    complete: bool,
 }
 
 fn hex_to_32(hex_str: &str) -> Option<[u8; 32]> {
@@ -6357,12 +6406,23 @@ fn invite_to_group_core_impl(
 
     // 1. 新メンバーと既存メンバーの発見を、名簿変更より先に全部行う。
     //    新メンバーを発見できない招待は何も変えずに失敗する。
-    let jobs = discover_peer_devices(state, &nodes, &account, now, route)?;
+    let new_discovery = discover_peer_devices_detailed(state, &nodes, &account, now, route)?;
+    if !new_discovery.complete {
+        // 新メンバーの全端末を名簿に載せられないまま招待を確定しない
+        // (一部端末だけ名簿に入る部分状態を作らない)。
+        return Err("相手の端末情報を取得できません。時間をおいて再試行してください".into());
+    }
+    let jobs = new_discovery.jobs;
     let mut existing_jobs: Vec<PeerJob> = Vec::new();
     let mut missing_discovery = false;
     for acc in &existing_accounts {
-        match discover_peer_devices(state, &nodes, acc, now, route) {
-            Ok(found) => existing_jobs.extend(found),
+        match discover_peer_devices_detailed(state, &nodes, acc, now, route) {
+            Ok(found) => {
+                if !found.complete {
+                    missing_discovery = true;
+                }
+                existing_jobs.extend(found.jobs);
+            }
             Err(_) => missing_discovery = true,
         }
     }
@@ -6574,16 +6634,22 @@ fn process_pending_seed_distributions_impl(state: &AppState, mut before_critical
         let mut jobs: Vec<PeerJob> = Vec::new();
         let mut all_found = true;
         for acc in &accounts {
-            match discover_peer_devices(state, &nodes, acc, now, route) {
-                Ok(found) => jobs.extend(found),
+            match discover_peer_devices_detailed(state, &nodes, acc, now, route) {
+                Ok(found) => {
+                    if !found.complete {
+                        all_found = false;
+                    }
+                    jobs.extend(found.jobs);
+                }
                 Err(_) => all_found = false,
             }
         }
         if jobs.is_empty() {
-            // 届くメンバーがいない。試行時刻だけ、世代を確かめて記録する。
+            // 届くメンバーがいない。試行時刻だけ、世代を確かめて記録し、
+            // 再起動後も再試行間隔が保たれるよう永続化する。
             if let Ok(_persist) = state.persist_lock.lock() {
                 if ensure_generation_locked(state, gen).is_ok() {
-                    let _ = with_app_data(state, |d| {
+                    let updated = with_app_data(state, |d| {
                         if let Some(p) = d
                             .pending_seed_groups
                             .iter_mut()
@@ -6592,6 +6658,9 @@ fn process_pending_seed_distributions_impl(state: &AppState, mut before_critical
                             p.last_attempt = now;
                         }
                     });
+                    if updated.is_ok() {
+                        let _ = crate::persist_vault_locked(state);
+                    }
                 }
             }
             continue;
@@ -6855,10 +6924,14 @@ fn send_group_envelope_with_gen(
     let mut jobs: Vec<PeerJob> = Vec::new();
     let mut discovery_failed = 0usize;
     for acc in &accounts {
-        if let Ok(found) = discover_peer_devices(state, &nodes, acc, now, route) {
-            jobs.extend(found);
-        } else {
-            discovery_failed += 1;
+        match discover_peer_devices_detailed(state, &nodes, acc, now, route) {
+            Ok(found) => {
+                if !found.complete {
+                    discovery_failed += 1;
+                }
+                jobs.extend(found.jobs);
+            }
+            Err(_) => discovery_failed += 1,
         }
     }
 
@@ -7842,8 +7915,8 @@ fn send_dm_core_impl(
     // 自分の別端末(§18)にも写しを送る(会話の履歴を揃える)。見つからなくても送信は続ける。
     let own_jobs: Vec<PeerJob> = if has_other_devices {
         discover_peer_devices(state, &nodes, &self_acc, now, route)
-            .map(|js| {
-                js.into_iter()
+            .map(|jobs| {
+                jobs.into_iter()
                     .filter(|j| j.peer.device_id != own_dev)
                     .collect()
             })
@@ -7999,6 +8072,9 @@ pub struct PollResult {
     /// 1 poll の復号上限(64 封筒)で後回しにした封筒がある。フロントは間を置かず
     /// 続けて次の poll を呼び、たまったバックログを素早く消化する。
     pub deferred_by_cap: bool,
+    /// 消えるメッセージの期限切れで Vault の履歴・通知を消去した(開いている会話・
+    /// グループ画面は読み直す)。
+    pub history_purged: bool,
 }
 
 /// 通知一覧の現在の変更世代(プロセス内)。
@@ -8296,6 +8372,7 @@ fn poll_messages_core_inner(state: &AppState, force_claims: bool) -> Result<Poll
             read_receipts_advanced: false,
             notifications_changed: false,
             deferred_by_cap: false,
+            history_purged: false,
         });
     }
     let same_session = || state.session_gen.load(std::sync::atomic::Ordering::SeqCst) == gen;
@@ -8414,6 +8491,7 @@ fn poll_messages_core_inner(state: &AppState, force_claims: bool) -> Result<Poll
                 read_receipts_advanced: false,
                 notifications_changed: false,
                 deferred_by_cap: false,
+                history_purged: false,
             });
         }
         // フォローの通知(名乗ったアカウント, 送信端末の検証鍵)。ack の後で確かめる。
@@ -9289,11 +9367,12 @@ fn poll_messages_core_inner(state: &AppState, force_claims: bool) -> Result<Poll
             read_receipts_advanced,
             notifications_changed: false,
             deferred_by_cap,
+            history_purged: false,
         });
     }
 
     // 期限切れの「消えるメッセージ」を Vault から自動消去する。
-    extras::purge_expired_messages_and_persist(
+    let history_purged = extras::purge_expired_messages_and_persist(
         state,
         state.session_gen.load(std::sync::atomic::Ordering::SeqCst),
     );
@@ -9332,6 +9411,7 @@ fn poll_messages_core_inner(state: &AppState, force_claims: bool) -> Result<Poll
         read_receipts_advanced,
         notifications_changed,
         deferred_by_cap,
+        history_purged,
     })
 }
 
@@ -9738,6 +9818,21 @@ pub(crate) fn fetch_timeline_core(state: &AppState) -> Result<Vec<PostInfo>, Str
                 // 全端末が失効した場合も反映しないと、失効済みの端末が信頼の枠を
                 // 使い続ける。上限はプロトコルの端末数に揃える(検証鍵は 1 件
                 // 数 KiB あるので、大きな上限は転送データを圧迫する)。
+                if r.author_hex == self_hex {
+                    if let (Some(version), Some(_)) = (r.device_list_version, &r.valid_devices) {
+                        let listed = r
+                            .entries
+                            .iter()
+                            .any(|e| hex_encode(&e.device_id) == own_dev_hex);
+                        if !listed
+                            && devices::self_revoked_by_listing(d, version)
+                            && !d.device_revoked
+                        {
+                            d.device_revoked = true;
+                            changed = true;
+                        }
+                    }
+                }
                 if r.valid_devices.is_some() {
                     if let Some(c) = d
                         .contacts
@@ -9827,20 +9922,24 @@ pub(crate) fn fetch_timeline_core(state: &AppState) -> Result<Vec<PostInfo>, Str
                     }
                 }
                 // 連絡先の表示名・自己紹介・アバターを最新のプロフィールに合わせる。
-                if let Some((name, bio, avatar)) = &r.profile {
+                // 署名済みの版が保存済みより新しいときだけ採用する(古い版を
+                // 返すノードによる表示の巻き戻しを防ぐ)。
+                if let Some((name, bio, avatar, version)) = &r.profile {
                     if let Some(c) = d
                         .contacts
                         .iter_mut()
                         .find(|c| c.account_hex == r.author_hex)
                     {
-                        if !name.is_empty() && c.display_name != *name {
-                            c.display_name = name.clone();
+                        if *version > c.profile_version {
+                            c.profile_version = *version;
                             changed = true;
-                        }
-                        if c.bio != *bio || c.avatar != *avatar {
-                            c.bio = bio.clone();
-                            c.avatar = avatar.clone();
-                            changed = true;
+                            if !name.is_empty() && c.display_name != *name {
+                                c.display_name = name.clone();
+                            }
+                            if c.bio != *bio || c.avatar != *avatar {
+                                c.bio = bio.clone();
+                                c.avatar = avatar.clone();
+                            }
                         }
                     }
                 }
@@ -9963,8 +10062,10 @@ pub(crate) struct AuthorSync {
     valid_devices: Option<Vec<String>>,
     /// 公開投稿の表示を許す端末(現役は None、引退済みは Some(max_sequence_exclusive))。
     post_valid_devices: Option<std::collections::HashMap<String, Option<u64>>>,
-    /// プロフィール(表示名・自己紹介・アバター参照)。取りに行かなかったら None。
-    profile: Option<(String, String, String)>,
+    /// 端末リストの版(検証済みのリストを取得できたときだけ)。
+    device_list_version: Option<u64>,
+    /// プロフィール(表示名・自己紹介・アバター参照, 版)。取りに行かなかったら None。
+    profile: Option<(String, String, String, u64)>,
     /// 期限内の端末リストの項目(自分のアカウントなら、リンク済みの別端末を知るのに使う)。
     entries: Vec<kamelio_core::objects::DeviceListEntry>,
     /// この同期で署名検証に通った ModFlag。
@@ -11036,6 +11137,7 @@ mod tests {
             avatar: String::new(),
             follow: true,
             verified_fp: String::new(),
+            profile_version: 0,
         });
         d.messages.push(StoredMessage {
             id: "abcd".to_string(),
@@ -12048,6 +12150,7 @@ mod tests {
             avatar: String::new(),
             follow: true,
             verified_fp: String::new(),
+            profile_version: 0,
         });
 
         // 自分の発言だけでは未読にならない。

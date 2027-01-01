@@ -158,6 +158,9 @@ pub const DEVICE_LIST_DEFAULT_TTL_SECS: u64 = 14 * 24 * 60 * 60;
 
 /// 端末リストに載せる引退済み端末の上限(検証鍵は約 2 KiB あるため有界化)。
 pub const MAX_RETIRED_DEVICES: usize = 8;
+/// 端末リストの現役端末数の上限。未信頼ノードのリストでも検証前に
+/// 大量の鍵展開・保持をしないための上限(通常は最大 5 端末)。
+pub const MAX_DEVICES: usize = 64;
 
 /// 端末リストの 1 エントリ。
 #[derive(Clone)]
@@ -218,6 +221,9 @@ impl SignedPayload for DeviceList {
     const LABEL: &'static str = labels::LABEL_DEVICE_LIST;
 
     fn encode_body(&self) -> CoreResult<Value> {
+        if self.devices.len() > MAX_DEVICES {
+            return Err(CoreError::MalformedObject("device list devices limit"));
+        }
         let mut fields = vec![
             ("account", Value::bytes(self.account.to_vec())),
             ("version", Value::Uint(self.version)),
@@ -264,9 +270,13 @@ impl SignedPayload for DeviceList {
         }
         let mut next_root = [0u8; 32];
         next_root.copy_from_slice(nr);
-        let devices = need("devices")?
+        let devices_arr = need("devices")?
             .as_array()
-            .ok_or(CoreError::MalformedObject("device list devices"))?
+            .ok_or(CoreError::MalformedObject("device list devices"))?;
+        if devices_arr.len() > MAX_DEVICES {
+            return Err(CoreError::MalformedObject("device list devices limit"));
+        }
+        let devices = devices_arr
             .iter()
             .map(|d| {
                 if d.as_map().map(|m| m.len()) != Some(5) {

@@ -286,25 +286,50 @@ fn put_objects(
     Ok(ok_nodes)
 }
 
+/// 取得の結果。Missing は「応答したノードには無い」、Failed は「どのノードにも
+/// 問い合わせられなかった(通信の失敗)」。自分の添付の延長では、恒久的に無い
+/// 参照を飛ばし、一時的な失敗だけ再試行対象にするために区別する。
+enum FetchOutcome<T> {
+    Found(T),
+    Missing,
+    Failed,
+}
+
 /// 内容アドレスのオブジェクトを、ハッシュが合うものが見つかるまでノードを順に当たって得る。
 fn get_verified(
     conns: &mut [(String, Option<BoxedNodeClient>)],
     state: &AppState,
     hash: &[u8; 32],
     route: NetRoute,
-) -> Option<Vec<u8>> {
+) -> FetchOutcome<Vec<u8>> {
+    let mut any_answered = false;
+    let mut any_failed = false;
     for (addr, conn) in conns.iter_mut() {
         if conn.is_none() {
             *conn = connect_node(state, addr, route).ok();
         }
-        let Some(c) = conn.as_mut() else { continue };
+        let Some(c) = conn.as_mut() else {
+            any_failed = true;
+            continue;
+        };
         match c.get_object(kamelio_net::protocol::objkind::ATTACHMENT, hash) {
-            Ok(Some((_v, b))) if kamelio_crypto::hash::sha256(&b) == *hash => return Some(b),
-            Ok(_) | Err(kamelio_net::client::NetError::NodeError(_)) => {}
-            Err(_) => *conn = None,
+            Ok(Some((_v, b))) if kamelio_crypto::hash::sha256(&b) == *hash => {
+                return FetchOutcome::Found(b)
+            }
+            Ok(_) | Err(kamelio_net::client::NetError::NodeError(_)) => any_answered = true,
+            Err(_) => {
+                *conn = None;
+                any_failed = true;
+            }
         }
     }
-    None
+    // 一部のノードに問い合わせられなかったなら「無い」と確定しない
+    // (一時的な不通で自分の添付の延長対象を恒久的に外さない)。
+    if any_answered && !any_failed {
+        FetchOutcome::Missing
+    } else {
+        FetchOutcome::Failed
+    }
 }
 
 /// バッチ 1 回に載せる断片数。ノードの応答バジェット(1.5 MiB)を断片サイズ
@@ -322,10 +347,12 @@ fn get_pieces_verified(
     state: &AppState,
     hashes: &[[u8; 32]],
     route: NetRoute,
-) -> Option<Vec<Vec<u8>>> {
+) -> FetchOutcome<Vec<Vec<u8>>> {
     let mut pieces: Vec<Option<Vec<u8>>> = hashes.iter().map(|_| None).collect();
     // バッチ非対応と分かったノードの番号(この取得の間だけ覚える)。
     let mut legacy: Vec<bool> = conns.iter().map(|_| false).collect();
+    let mut any_answered = false;
+    let mut any_failed = false;
     for (done, chunk) in hashes.chunks(PIECES_PER_BATCH).enumerate() {
         let start = done * PIECES_PER_BATCH;
         for (i, (addr, conn)) in conns.iter_mut().enumerate() {
@@ -339,11 +366,15 @@ fn get_pieces_verified(
             if conn.is_none() {
                 *conn = connect_node(state, addr, route).ok();
             }
-            let Some(c) = conn.as_mut() else { continue };
+            let Some(c) = conn.as_mut() else {
+                any_failed = true;
+                continue;
+            };
             if !legacy[i] {
                 let keys: Vec<Vec<u8>> = want.iter().map(|&j| chunk[j].to_vec()).collect();
                 match c.get_objects(kamelio_net::protocol::objkind::ATTACHMENT, &keys) {
                     Ok(items) => {
+                        any_answered = true;
                         for (key, _ver, object) in items {
                             let Ok(key32) = <[u8; 32]>::try_from(key.as_slice()) else {
                                 continue;
@@ -358,11 +389,13 @@ fn get_pieces_verified(
                         continue;
                     }
                     Err(kamelio_net::client::NetError::NodeError(_)) => {
+                        any_answered = true;
                         // バッチを知らない古いノード。以後は 1 件ずつに落とす。
                         legacy[i] = true;
                     }
                     Err(_) => {
                         *conn = None;
+                        any_failed = true;
                         continue;
                     }
                 }
@@ -376,16 +409,23 @@ fn get_pieces_verified(
                     Ok(Some((_v, b))) if kamelio_crypto::hash::sha256(&b) == chunk[j] => {
                         pieces[start + j] = Some(b);
                     }
-                    Ok(_) | Err(kamelio_net::client::NetError::NodeError(_)) => {}
+                    Ok(_) | Err(kamelio_net::client::NetError::NodeError(_)) => {
+                        any_answered = true;
+                    }
                     Err(_) => {
                         *conn = None;
+                        any_failed = true;
                         break;
                     }
                 }
             }
         }
     }
-    pieces.into_iter().collect::<Option<Vec<_>>>()
+    match pieces.into_iter().collect::<Option<Vec<_>>>() {
+        Some(p) => FetchOutcome::Found(p),
+        None if any_answered && !any_failed => FetchOutcome::Missing,
+        None => FetchOutcome::Failed,
+    }
 }
 
 /// 復号済みのメディア(平文)。データ URL 化は出し手の役割で、キャッシュはバイトのまま持つ
@@ -759,29 +799,46 @@ pub(crate) fn refresh_own_media_impl(
     let mut conns: Vec<(String, Option<BoxedNodeClient>)> =
         nodes.iter().map(|a| (a.clone(), None)).collect();
     let mut failed = false;
+    // 恒久的に無い・壊れた参照は延長しようがないので、再試行対象の失敗にせず
+    // own_attachments から外す(残すと毎日の再試行で全添付を取得・再送し続ける)。
+    let mut prune: Vec<String> = Vec::new();
     for r in &refs {
         if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
             return Err("account switched".into());
         }
         let Some(m) = parse_ref(r) else {
-            failed = true;
+            prune.push(r.clone());
             continue;
         };
-        let Some(index) = get_verified(&mut conns, state, &m.index, route) else {
-            failed = true;
-            continue;
+        let index = match get_verified(&mut conns, state, &m.index, route) {
+            FetchOutcome::Found(v) => v,
+            FetchOutcome::Missing => {
+                prune.push(r.clone());
+                continue;
+            }
+            FetchOutcome::Failed => {
+                failed = true;
+                continue;
+            }
         };
         if index.is_empty() || index.len() % 32 != 0 || index.len() / 32 > MAX_PIECES {
-            failed = true;
+            prune.push(r.clone());
             continue;
         }
         let hashes: Vec<[u8; 32]> = index
             .chunks(32)
             .map(|h| <[u8; 32]>::try_from(h).unwrap_or([0u8; 32]))
             .collect();
-        let Some(pieces) = get_pieces_verified(&mut conns, state, &hashes, route) else {
-            failed = true;
-            continue;
+        let pieces = match get_pieces_verified(&mut conns, state, &hashes, route) {
+            FetchOutcome::Found(p) => p,
+            FetchOutcome::Missing => {
+                prune.push(r.clone());
+                continue;
+            }
+            FetchOutcome::Failed => {
+                failed = true;
+                continue;
+            }
         };
         let mut objects: Vec<([u8; 32], Vec<u8>)> = hashes.iter().copied().zip(pieces).collect();
         objects.push((m.index, index));
@@ -796,6 +853,18 @@ pub(crate) fn refresh_own_media_impl(
             // どのノードにも置けなかった=延長できていない。成功として時刻を
             // 進めると 7 日後まで再試行されず、期限切れにつながる。
             failed = true;
+        }
+    }
+    if !prune.is_empty() {
+        if let Ok(_persist) = state.persist_lock.lock() {
+            if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) == gen
+                && with_app_data(state, |d| {
+                    d.own_attachments.retain(|x| !prune.iter().any(|p| p == x));
+                })
+                .is_ok()
+            {
+                let _ = crate::persist_vault_locked(state);
+            }
         }
     }
     if failed {

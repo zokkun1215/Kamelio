@@ -241,9 +241,24 @@ pub fn run() {
                                 .unwrap_or(false)
                             {
                                 cancel_autolock();
+                                // このロック予約の世代。開き直しで cancel_autolock が
+                                // 進めたらロックしない。スペース参加中は自動ロックと
+                                // 同じく抑止し、退出後に通常のタイマーへ戻す。
+                                let lock_gen =
+                                    LOCK_GEN.load(std::sync::atomic::Ordering::SeqCst);
                                 let app = win.app_handle().clone();
                                 platform::spawn("kamelio-lock-on-close", move || {
                                     let state = app.state::<AppState>();
+                                    if LOCK_GEN.load(std::sync::atomic::Ordering::SeqCst) != lock_gen {
+                                        return;
+                                    }
+                                    if state
+                                        .space_active
+                                        .load(std::sync::atomic::Ordering::SeqCst)
+                                    {
+                                        schedule_autolock(&app);
+                                        return;
+                                    }
                                     lock_app_core(&state);
                                     use tauri::Emitter;
                                     let _ = app.emit("session_locked", ());

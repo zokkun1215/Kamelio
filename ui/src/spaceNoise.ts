@@ -70,6 +70,8 @@ function ensureWorkletLoaded(ctx: AudioContext): Promise<void> {
 export class SpaceNoiseSuppressor {
   name = "kamelio-space-noise-suppressor";
   processedTrack?: MediaStreamTrack;
+  /** 処理前の元マイクトラック。OS による中断・ミュート監視に使う。 */
+  sourceTrack?: MediaStreamTrack;
   private source?: MediaStreamAudioSourceNode;
   private worklet?: AudioWorkletNode;
   private sink?: MediaStreamAudioDestinationNode;
@@ -109,6 +111,7 @@ export class SpaceNoiseSuppressor {
       this.source = source;
       this.worklet = worklet;
       this.sink = sink;
+      this.sourceTrack = opts.track;
       this.processedTrack = processed;
     } catch (e) {
       try {
@@ -145,6 +148,7 @@ export class SpaceNoiseSuppressor {
     this.source = undefined;
     this.worklet = undefined;
     this.sink = undefined;
+    this.sourceTrack = undefined;
     this.processedTrack = undefined;
   }
 }

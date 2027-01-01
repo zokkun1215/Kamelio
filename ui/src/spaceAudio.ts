@@ -262,6 +262,8 @@ export class SpaceAudioSession {
   private noiseMode: SpaceNoiseMode;
   /** 現在公開中のマイクトラックを作ったときのノイズ設定(未作成なら null)。 */
   private appliedMicMode: SpaceNoiseMode | null = null;
+  /** ノイズ抑制プロセッサ使用時も OS の中断を検知できるよう、処理前の生マイクトラックを保持する。 */
+  private micSourceTrack: MediaStreamTrack | null = null;
   /** 利用者がマイク/カメラをオンにしている意図(バックグラウンド復帰時の再取得判定)。 */
   private wantMicrophone = false;
   private wantCamera = false;
@@ -672,6 +674,7 @@ export class SpaceAudioSession {
         .startAudio()
         .then(() => {
           if (!this.isActive(room)) return;
+          if (this.outputPaused) this.pauseAudioElements();
           this.playKeepAlive();
           this.emitAudioBlocked(room);
         })
@@ -680,7 +683,12 @@ export class SpaceAudioSession {
         });
     });
     room.on(RoomEvent.AudioPlaybackStatusChanged, () => {
-      if (!this.isActive(room) || this.outputPaused) return;
+      if (!this.isActive(room)) return;
+      if (this.outputPaused) {
+        this.pauseAudioElements();
+        this.callbacks.onAudioBlocked(false);
+        return;
+      }
       this.emitAudioBlocked(room);
     });
     room.on(RoomEvent.ParticipantEncryptionStatusChanged, (enabled, participant) => {
@@ -749,6 +757,18 @@ export class SpaceAudioSession {
           // AudioPlaybackStatusChanged の順序に依存して表示が消えないようにする)。
           el.onplaying = () => this.emitAudioBlocked(room);
           el.onpause = () => this.emitAudioBlocked(room);
+          // LiveKit 内部の startAudio(AudioStreamAcquired 等)で再生されても、
+          // 利用者が一時停止中なら音を出さない(outputPaused を要素側でも強制する)。
+          const pauseIfPaused = () => {
+            if (!this.isActive(room) || !this.outputPaused) return;
+            try {
+              el.pause();
+            } catch {
+              // すでに停止している場合等
+            }
+          };
+          el.addEventListener("play", pauseIfPaused);
+          el.addEventListener("playing", pauseIfPaused);
           audioRoot.appendChild(el);
           if (this.outputPaused) {
             try {
@@ -1143,6 +1163,7 @@ export class SpaceAudioSession {
   /** 既存のマイクトラックを停止・非公開にする(設定変更時の作り直しに使う)。 */
   private async discardMicrophone(room: Room): Promise<void> {
     this.clearLocalTrackWatch("mic");
+    this.micSourceTrack = null;
     const pub = room.localParticipant.getTrackPublication(Track.Source.Microphone);
     const track = pub?.audioTrack;
     this.appliedMicMode = null;
@@ -1171,11 +1192,17 @@ export class SpaceAudioSession {
       throw e;
     }
     if (!this.isActive(room) || !current()) return false;
+    const micTrack = room.localParticipant.getTrackPublication(Track.Source.Microphone)?.audioTrack;
+    // setProcessor 後は mediaStreamTrack が合成トラックになるため、処理前の生トラックを
+    // 中断監視・復帰判定用に先に確保する。
+    const rawBeforeProcessor = micTrack?.mediaStreamTrack;
+    let rawSourceTrack = rawBeforeProcessor;
     if (mode === "strong" && current()) {
-      const track = room.localParticipant.getTrackPublication(Track.Source.Microphone)?.audioTrack;
-      if (track) {
+      if (micTrack) {
+        const suppressor = new SpaceNoiseSuppressor();
         try {
-          await track.setProcessor(new SpaceNoiseSuppressor());
+          await micTrack.setProcessor(suppressor);
+          rawSourceTrack = suppressor.sourceTrack ?? rawBeforeProcessor;
           if (!current()) return false;
         } catch {
           // AudioWorklet が使えない等。ブラウザ標準の抑制で継続する。
@@ -1184,10 +1211,8 @@ export class SpaceAudioSession {
       }
     }
     if (current()) {
-      const mediaTrack =
-        room.localParticipant.getTrackPublication(Track.Source.Microphone)?.audioTrack
-          ?.mediaStreamTrack;
-      this.watchLocalTrack("mic", mediaTrack);
+      this.micSourceTrack = rawSourceTrack ?? null;
+      this.watchLocalTrack("mic", this.micSourceTrack ?? undefined);
       this.emitParticipants();
     }
     return current();
@@ -1215,25 +1240,23 @@ export class SpaceAudioSession {
           if (this.micOperationCurrent(room, op)) {
             this.wantMicrophone = previousWant;
             if (previousWant) {
-              this.watchLocalTrack(
-                "mic",
-                room.localParticipant.getTrackPublication(Track.Source.Microphone)?.audioTrack
-                  ?.mediaStreamTrack,
-              );
+              this.watchLocalTrack("mic", this.micSourceTrack ?? undefined);
             }
           }
           throw e;
         }
         if (!this.micOperationCurrent(room, op)) return;
+        this.micSourceTrack = null;
         this.emitParticipants();
         return;
       }
       const existingPub = room.localParticipant.getTrackPublication(Track.Source.Microphone);
       const existing = existingPub?.audioTrack;
+      const existingRaw = this.micSourceTrack ?? existing?.mediaStreamTrack;
       const interrupted =
         !!existing &&
-        (existing.mediaStreamTrack?.readyState === "ended" ||
-          existing.mediaStreamTrack?.muted === true);
+        (existingRaw?.readyState === "ended" ||
+          existingRaw?.muted === true);
       if (existing && !interrupted && this.appliedMicMode === this.noiseMode) {
         // 同じ設定のトラックを再開する(プロセッサと制約はそのまま)。
         await room.localParticipant.setMicrophoneEnabled(true, this.captureOptions());
@@ -1242,11 +1265,8 @@ export class SpaceAudioSession {
           return;
         }
         this.wantMicrophone = true;
-        this.watchLocalTrack(
-          "mic",
-          room.localParticipant.getTrackPublication(Track.Source.Microphone)?.audioTrack
-            ?.mediaStreamTrack,
-        );
+        this.micSourceTrack = this.micSourceTrack ?? existingRaw ?? null;
+        this.watchLocalTrack("mic", this.micSourceTrack ?? undefined);
         this.emitParticipants();
         return;
       }
@@ -1506,6 +1526,21 @@ export class SpaceAudioSession {
     const cleanup = this.keepAliveCleanup;
     this.keepAliveCleanup = null;
     cleanup?.();
+    const el = this.keepAliveAudio;
+    if (el) {
+      try {
+        el.pause();
+      } catch {
+        // すでに停止している場合は無視。
+      }
+      try {
+        el.removeAttribute("src");
+        el.load();
+        el.remove();
+      } catch {
+        // DOM から外れていても再利用しない。
+      }
+    }
     this.keepAliveAudio = null;
     this.keepAlivePauseRetries = 0;
   }
@@ -1808,7 +1843,7 @@ export class SpaceAudioSession {
     let failed = false;
     if (this.wantMicrophone) {
       const pub = room.localParticipant.getTrackPublication(Track.Source.Microphone);
-      const track = pub?.audioTrack?.mediaStreamTrack;
+      const track = this.micSourceTrack ?? pub?.audioTrack?.mediaStreamTrack;
       let interrupted =
         !pub ||
         !track ||
@@ -1825,7 +1860,7 @@ export class SpaceAudioSession {
           interrupted = true;
         } else {
           const pubNow = room.localParticipant.getTrackPublication(Track.Source.Microphone);
-          const trackNow = pubNow?.audioTrack?.mediaStreamTrack;
+          const trackNow = this.micSourceTrack ?? pubNow?.audioTrack?.mediaStreamTrack;
           interrupted =
             !pubNow ||
             pubNow.isMuted ||

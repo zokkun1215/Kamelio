@@ -27,7 +27,7 @@ const MAX_HTML_CHARS = 64 * 1024 * 1024;
 /** 1 枚の data URL の上限。添付の最大サイズ(縮小後 2048px)を十分に上回る値。 */
 const MAX_DATA_URL_CHARS = 32 * 1024 * 1024;
 const IMAGE_EXT_RE = /\.(?:png|jpe?g|gif|webp)$/i;
-const IMG_SRC_RE = /<img\b[^>]*?\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/gi;
+const IMG_SRC_RE = /<img\b[^>]*?\ssrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/gi;
 const DATA_IMAGE_RE = /^data:(image\/(?:png|jpe?g|gif|webp));base64,([a-z0-9+/=\s]+)$/i;
 
 function decodeHtmlAttr(value: string): string {

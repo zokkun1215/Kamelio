@@ -132,8 +132,8 @@ export function AppLayout() {
         const r = await pollMessages({ forceClaims: force });
         if (!alive) return;
         morePending = r.deferred_by_cap === true;
-        if (r.received > 0 || r.read_receipts_advanced) {
-          // 既読水位だけの制御メッセージでも既読表示が変わるので版は進める。
+        if (r.received > 0 || r.read_receipts_advanced || r.history_purged) {
+          // 既読水位だけの制御メッセージや期限切れの消えるメッセージでも表示は変わるので版は進める。
           // ただし新着本文ではないので、件数のトーストは received だけを見る。
           bumpDm();
           if (r.received > 0 && !activeChatRef.current) {

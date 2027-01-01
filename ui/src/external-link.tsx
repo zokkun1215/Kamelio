@@ -9,9 +9,34 @@ import { spaceRouteFromUrl } from "./spaceLink";
 
 /** http(s) URL の検出。空白・引用符・括弧類に加え、日本語の句読点・全角括弧・全角空白でも区切る
  *  (日本語は空白で区切らないため、全角文字を区切りに含めないと後続の文ごと URL に吸収される)。 */
-const URL_RE = /https?:\/\/[^\s<>"')\]\}。、！？「」『』【】（）〈〉《》　]+/gu;
-/** 文末に付きがちな読点・句点・閉じ括弧は URL に含めない。 */
-const TRAILING = /[.,;:!?\),。、\]\}>"']+$/u;
+const URL_RE = /https?:\/\/[^\s<>"'。、！？「」『』【】（）〈〉《》　]+/gu;
+/** 文末に付きがちな読点・句点・閉じ括弧は URL に含めない。対応の取れた括弧は残す。 */
+const TRAILING_PUNCT = /[.,;:!?。、]/u;
+const URL_AT = new RegExp(URL_RE.source, "uy");
+
+function trimUrlCandidate(raw: string): string {
+  // 閉じ括弧は対応の取れたものだけ URL に含め、最初の対応しない閉じ括弧より後ろは
+  // プレーンテキストとして切り離す(URL の後ろに `)を参照` などが続いても吸収しない)。
+  const stack: string[] = [];
+  let cut = raw.length;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (ch === "(") stack.push(")");
+    else if (ch === "[") stack.push("]");
+    else if (ch === "{") stack.push("}");
+    else if (ch === ")" || ch === "]" || ch === "}") {
+      if (stack.length > 0 && stack[stack.length - 1] === ch) {
+        stack.pop();
+      } else {
+        cut = i;
+        break;
+      }
+    }
+  }
+  let end = cut;
+  while (end > 0 && TRAILING_PUNCT.test(raw[end - 1])) end -= 1;
+  return raw.slice(0, end);
+}
 
 export interface UrlSegment {
   text: string;
@@ -21,11 +46,15 @@ export interface UrlSegment {
 /** テキストの index 位置に有効な URL があればその長さ、なければ 0。
  *  トークナイザ(RichText)が URL 内の # や @ をタグ・メンションと誤認しないための共有。 */
 export function matchUrlAt(text: string, index: number): number {
-  const re = new RegExp(URL_RE.source, "uy");
-  re.lastIndex = index;
-  const m = re.exec(text);
+  // ほとんどの文字は URL の開始ではないので、正規表現実行前に安く弾く。
+  if (text[index] !== "h" && text[index] !== "H") return 0;
+  const head = text.slice(index, index + 8).toLowerCase();
+  if (!head.startsWith("http://") && !head.startsWith("https://")) return 0;
+  URL_AT.lastIndex = index;
+  const m = URL_AT.exec(text);
+  URL_AT.lastIndex = 0;
   if (!m || m.index !== index) return 0;
-  const trimmed = m[0].replace(TRAILING, "");
+  const trimmed = trimUrlCandidate(m[0]);
   if (!trimmed) return 0;
   try {
     const u = new URL(trimmed);
@@ -43,7 +72,7 @@ export function splitUrls(text: string): UrlSegment[] {
   let last = 0;
   let m: RegExpExecArray | null;
   while ((m = re.exec(text)) !== null) {
-    const trimmed = m[0].replace(TRAILING, "");
+    const trimmed = trimUrlCandidate(m[0]);
     let valid = false;
     if (trimmed) {
       try {

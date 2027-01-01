@@ -21,6 +21,12 @@ function endsAtBoundary(needle: string, next: string | undefined): boolean {
   return next === undefined || !(ASCII_WORD.test(needle[needle.length - 1] ?? "") && ASCII_WORD.test(next));
 }
 
+function mentionAt(text: string, index: number, needle: string): boolean {
+  // メールアドレスや識別子の一部(email@Bob など)をメンションとして拾わない。
+  if (index > 0 && ASCII_WORD.test(text[index - 1] ?? "")) return false;
+  return endsAtBoundary(needle, text[index + needle.length]);
+}
+
 interface Token {
   text: string;
   kind: "text" | "tag" | "mention";
@@ -49,7 +55,7 @@ function tokenize(text: string, mentions: { account: string; name: string }[]): 
       continue;
     }
     if (text[i] === "@") {
-      const m = names.find((n) => text.startsWith(n.needle, i) && endsAtBoundary(n.needle, text[i + n.needle.length]));
+      const m = names.find((n) => text.startsWith(n.needle, i) && mentionAt(text, i, n.needle));
       if (m) {
         flush();
         out.push({ text: m.needle, kind: "mention", account: m.account });

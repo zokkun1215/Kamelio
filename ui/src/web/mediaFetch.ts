@@ -23,8 +23,10 @@ interface ParsedRef {
 
 const MAX_MEDIA_BYTES = 12 * 1024 * 1024;
 const CHUNK_SIZE = 64 * 1024;
+/** 1 断片の暗号文サイズの上限(エンジン側の PIECE_LEN と同じ)。 */
+const PIECE_LEN = 200 * 1024;
 /** 断片の目録に並ぶハッシュ数の上限(エンジンの MAX_PIECES と同じ)。 */
-const MAX_PIECES = Math.floor(MAX_MEDIA_BYTES / (200 * 1024)) + 4;
+const MAX_PIECES = Math.floor(MAX_MEDIA_BYTES / PIECE_LEN) + 4;
 /** 同時に開く取得の数(ブラウザのオリジンあたり接続上限を考慮)。 */
 const OBJECT_CONCURRENCY = 6;
 /** 1 回の取得をあきらめるまでの時間。ゲートウェイの中継は接続に最大 10 秒かかりうる。 */
@@ -71,11 +73,30 @@ type FetchOutcome =
   | { kind: "ok"; bytes: Uint8Array }
   /** 応答はあったが無い(404)・内容がキーに合わなかった。探す意味はある。 */
   | { kind: "miss" }
+  /** 403。中継では中継拒否としてバッチ全体で中継を止める。 */
+  | { kind: "denied" }
   /** 相手に届かなかった(タイムアウト・中継先への接続失敗・ネットワークエラー)。 */
   | { kind: "unreachable" };
 
 interface FetchBudget {
   remaining: number;
+}
+
+interface FetchState {
+  deadNodes: Set<string>;
+  /** 配信元ノードに届かなかった。同じ配信元経由の中継も含めて残りを諦める。 */
+  baseDead: boolean;
+  /** ゲートウェイが中継を拒否した。残りのオブジェクトで中継を試さない。 */
+  relayDenied: boolean;
+  budget: FetchBudget;
+}
+
+function discardBody(res: Response): void {
+  try {
+    void res.body?.cancel?.().catch(() => {});
+  } catch {
+    // 既に消費済み等
+  }
 }
 
 /** Content-Length とストリーム読み取りの両方で応答サイズを制限する。 */
@@ -125,17 +146,32 @@ async function readBounded(res: Response, maxBytes: number): Promise<Uint8Array<
   return bytes.length > maxBytes ? null : bytes;
 }
 
-async function fetchOne(url: string, expectHex: string, budget: FetchBudget): Promise<FetchOutcome> {
+async function fetchOne(
+  url: string,
+  expectHex: string,
+  budget: FetchBudget,
+  viaRelay: boolean,
+): Promise<FetchOutcome> {
   if (budget.remaining <= 0) return { kind: "miss" };
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), FETCH_TIMEOUT_MS);
   try {
     const res = await fetch(url, { signal: ctl.signal });
-    if (res.status === 502 || res.status === 504) return { kind: "unreachable" };
-    if (!res.ok) return { kind: "miss" };
+    if (res.status === 502 || res.status === 504) {
+      discardBody(res);
+      return { kind: "unreachable" };
+    }
+    if (!res.ok) {
+      discardBody(res);
+      if (res.status === 403 && viaRelay) return { kind: "denied" };
+      return { kind: "miss" };
+    }
     const limit = Math.min(MAX_OBJECT_RESPONSE_BYTES, budget.remaining);
     const bytes = await readBounded(res, limit);
-    if (!bytes) return { kind: "miss" };
+    if (!bytes) {
+      discardBody(res);
+      return { kind: "miss" };
+    }
     // 内容アドレスの照合: 合わないものは使わない(キャッシュ汚染・中継の改ざんを無効化)。
     if (bytes.length > 0 && (await sha256hex(bytes)) === expectHex) {
       if (bytes.length > budget.remaining) return { kind: "miss" };
@@ -157,26 +193,32 @@ async function fetchObject(
   base: string,
   hexKey: string,
   nodes: string[],
-  deadNodes: Set<string>,
-  budget: FetchBudget,
+  state: FetchState,
 ): Promise<Uint8Array | null> {
-  const direct = await fetchOne(`${base}obj/${hexKey}`, hexKey, budget);
+  if (state.baseDead) return null;
+  const direct = await fetchOne(`${base}obj/${hexKey}`, hexKey, state.budget, false);
   if (direct.kind === "ok") return direct.bytes;
+  if (direct.kind === "denied") return null;
   // 配信元に届かなかったときは中継も同じ経路なので当たらない
   // (中継の要求も配信元が捌く。到達不能を断片ごとに繰り返すとバッチ全体が止まる)。
   if (direct.kind === "unreachable") {
-    for (const n of nodes) deadNodes.add(n);
+    state.baseDead = true;
     return null;
   }
+  if (state.relayDenied) return null;
   let tried = 0;
   for (const node of nodes) {
-    if (deadNodes.has(node)) continue;
+    if (state.deadNodes.has(node)) continue;
     if (tried >= MAX_RELAY_TRIES) break;
     tried += 1;
     const url = `${base}obj/${hexKey}?to=${encodeURIComponent(node)}`;
-    const got = await fetchOne(url, hexKey, budget);
+    const got = await fetchOne(url, hexKey, state.budget, true);
     if (got.kind === "ok") return got.bytes;
-    if (got.kind === "unreachable") deadNodes.add(node);
+    if (got.kind === "unreachable") state.deadNodes.add(node);
+    else if (got.kind === "denied") {
+      state.relayDenied = true;
+      break;
+    }
   }
   return null;
 }
@@ -246,14 +288,18 @@ export async function fetchMediaParallel(
   const out: Record<string, string> = {};
   if (parsed.size === 0) return out;
 
-  const deadNodes = new Set<string>();
-  const budget: FetchBudget = { remaining: MAX_BATCH_FETCH_BYTES };
+  const state: FetchState = {
+    deadNodes: new Set<string>(),
+    baseDead: false,
+    relayDenied: false,
+    budget: { remaining: MAX_BATCH_FETCH_BYTES },
+  };
 
   // フェーズ 1: 目録を並列に取る(重複は除く)。
   const indexHashes = [...new Set([...parsed.values()].map((p) => p.indexHash))];
   const indices = new Map<string, Uint8Array>();
   await mapPool(indexHashes, OBJECT_CONCURRENCY, async (h) => {
-    const got = await fetchObject(base, h, nodes, deadNodes, budget);
+    const got = await fetchObject(base, h, nodes, state);
     if (got) indices.set(h, got);
   });
   if (indices.size === 0) return out;
@@ -263,7 +309,14 @@ export async function fetchMediaParallel(
   const refPieces = new Map<string, string[]>();
   for (const [r, p] of parsed) {
     const index = indices.get(p.indexHash);
-    if (!index || index.length === 0 || index.length % 32 !== 0 || index.length / 32 > MAX_PIECES) continue;
+    if (!index || index.length === 0 || index.length % 32 !== 0) continue;
+    const pieceCount = index.length / 32;
+    // 暗号文全体の長さはヘッダー 12 + 平文長 + チャンクごとの 20 バイト。
+    // その長さから決まる断片数と目録の件数が一致しない参照は先に捨てる
+    // (大きな目録を取得・連結してから wasm に拒否させる無駄を避ける)。
+    const expectedCipherLen = 12 + p.len + 20 * p.chunks;
+    const expectedPieces = Math.ceil(expectedCipherLen / PIECE_LEN);
+    if (pieceCount === 0 || pieceCount > MAX_PIECES || pieceCount !== expectedPieces) continue;
     const hashes: string[] = [];
     for (let i = 0; i < index.length; i += 32) {
       hashes.push(hexOf(index.subarray(i, i + 32)));
@@ -273,7 +326,7 @@ export async function fetchMediaParallel(
   }
   const pieces = new Map<string, Uint8Array>();
   await mapPool([...pieceHashes], OBJECT_CONCURRENCY, async (h) => {
-    const got = await fetchObject(base, h, nodes, deadNodes, budget);
+    const got = await fetchObject(base, h, nodes, state);
     if (got) pieces.set(h, got);
   });
 
@@ -281,13 +334,18 @@ export async function fetchMediaParallel(
   await mapPool([...refPieces.entries()], OBJECT_CONCURRENCY, async ([r, hashes]) => {
     const p = parsed.get(r);
     if (!p) return;
+    const expectedCipherLen = 12 + p.len + 20 * p.chunks;
     const parts: Uint8Array[] = [];
-    for (const h of hashes) {
-      const piece = pieces.get(h);
+    let total = 0;
+    for (let i = 0; i < hashes.length; i += 1) {
+      const piece = pieces.get(hashes[i]);
       if (!piece) return;
+      const last = i === hashes.length - 1;
+      if ((!last && piece.length !== PIECE_LEN) || piece.length === 0 || piece.length > PIECE_LEN) return;
+      total += piece.length;
       parts.push(piece);
     }
-    const total = parts.reduce((n, x) => n + x.length, 0);
+    if (total !== expectedCipherLen) return;
     const ciphertext = new Uint8Array(total);
     let off = 0;
     for (const x of parts) {

@@ -312,6 +312,7 @@ function EditProfileModal({ onClose }: { onClose: () => void }) {
   // 新しいヘッダー画像(同上)。
   const [header, setHeader] = React.useState<string | null>(null);
   const [busy, setBusy] = React.useState(false);
+  const busyRef = React.useRef(false);
   const fileRef = React.useRef<HTMLInputElement>(null);
   const headerRef = React.useRef<HTMLInputElement>(null);
 
@@ -328,7 +329,8 @@ function EditProfileModal({ onClose }: { onClose: () => void }) {
   const ok = nameLen > 0 && nameLen <= MAX_NAME && bioLen <= MAX_BIO && !busy;
 
   const save = async () => {
-    if (!ok) return;
+    if (!ok || busyRef.current) return;
+    busyRef.current = true;
     setBusy(true);
     try {
       let avatarRef: string | undefined;
@@ -342,6 +344,7 @@ function EditProfileModal({ onClose }: { onClose: () => void }) {
     } catch (e) {
       showToast(friendlyError(e));
     } finally {
+      busyRef.current = false;
       void refreshMe();
       setBusy(false);
     }

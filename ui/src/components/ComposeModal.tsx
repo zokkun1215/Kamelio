@@ -7,6 +7,7 @@ import { useUiStore } from "../store";
 import { fallbackOnError, friendlyError, reltime } from "../format";
 import { countGraphemes } from "../graphemes";
 import { pastedImageFiles } from "../clipboardPaste";
+import { useDialogFocus } from "../dialogFocus";
 import {
   listContacts,
   listFollowers,
@@ -122,6 +123,9 @@ export function ComposeModal() {
   // スレッドの途中で失敗したとき、投稿できた最後の投稿のキー(やり直しはその続きから。
   // 引用は最初の投稿に付け済みなので、やり直しでは付けない)。
   const [continueFrom, setContinueFrom] = React.useState<string | null>(null);
+  const [confirmDiscard, setConfirmDiscard] = React.useState(false);
+  const dialogRef = React.useRef<HTMLDivElement>(null);
+  useDialogFocus(true, dialogRef);
   const fileRef = React.useRef<HTMLInputElement>(null);
   // Web Share Target 等の下書き: マウント後の再レンダーや StrictMode の二重実行で二重に付けない。
   const mountedRef = React.useRef(true);
@@ -176,13 +180,13 @@ export function ComposeModal() {
   const hasDraft = parts.some((t) => t.trim().length > 0) || media.length > 0 || (pollEnabled && pollOptions.some((o) => o.trim().length > 0));
   const canPost =
     !posting &&
+    !confirmDiscard &&
     lengths.every((n) => n <= MAX_CHARS) &&
     (parts[0].trim().length > 0 || media.length > 0) &&
     parts.slice(1).every((t) => t.trim().length > 0) &&
     pollValid;
 
   // 下書きがあるときは、アプリ内の確認を挟む(WebView によっては window.confirm が使えない)。
-  const [confirmDiscard, setConfirmDiscard] = React.useState(false);
   // Esc・背景クリックは「一段戻る」操作: 確認表示中なら確認を閉じて編集に戻る。
   // 下書きを捨てるのは「破棄」ボタンを押したときだけ。
   const close = React.useCallback(() => {
@@ -363,6 +367,8 @@ export function ComposeModal() {
       }}
     >
       <div
+        ref={dialogRef}
+        tabIndex={-1}
         role="dialog"
         aria-modal="true"
         aria-label={title}
@@ -653,10 +659,10 @@ export function ComposeModal() {
           >
             <span>下書きを破棄しますか？</span>
             <span style={{ display: "flex", gap: 8 }}>
-              <Button variant="secondary" style={{ height: 32 }} onClick={() => setConfirmDiscard(false)}>
+              <Button variant="secondary" style={{ height: 32 }} disabled={!!posting} onClick={() => setConfirmDiscard(false)}>
                 編集を続ける
               </Button>
-              <Button variant="danger" style={{ height: 32 }} onClick={() => setComposeOpen(false)}>
+              <Button variant="danger" style={{ height: 32 }} disabled={!!posting} onClick={() => setComposeOpen(false)}>
                 破棄
               </Button>
             </span>

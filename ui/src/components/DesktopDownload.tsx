@@ -33,8 +33,12 @@ export function DesktopDownloadLink() {
   React.useEffect(() => {
     if (runtime() !== "web") return;
     let alive = true;
-    fetchDesktopVersion().then((v) => {
-      if (alive && v) setVersion(v);
+    const pending = fetchDesktopVersion();
+    pending.then((v) => {
+      // 画面が消えていても失敗の Promise をキャッシュに残さない(再マウントで再試行できる)。
+      if (v === null && cached === pending) cached = null;
+      if (!alive) return;
+      if (v) setVersion(v);
     });
     return () => {
       alive = false;

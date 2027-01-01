@@ -184,6 +184,9 @@ async function probeAndApplyGateway(force = false): Promise<void> {
       mediaGatewayBase = res.cfg.base;
       worker.postMessage({ type: "init", ...res.cfg });
     }
+    // 再確認(force)が一時失敗しても、確定済みの設定を維持したまま再試行できるよう
+    // gatewaySettled を戻す(scheduleGatewayRetry が gatewaySettled=true で止まらないように)。
+    gatewaySettled = false;
     scheduleGatewayRetry();
     return;
   }
@@ -471,10 +474,21 @@ function start() {
   };
   // 保存領域を勝手に消されないよう、ブラウザに永続化を求める(断られても動く)。
   try {
-    void navigator.storage?.persist?.();
+    const persist = navigator.storage?.persist?.();
+    void persist?.catch(() => {});
   } catch {
     // 非対応
   }
+  // 起動は配信元設定の取得を待たない。暫定設定(キャッシュ・同一オリジン中継)で
+  // すぐ Worker を初期化し、取得でき次第 {type:"gateway"} で確定設定へ更新する。
+  const initialGateway = provisionalGatewayConfig(
+    location.href,
+    import.meta.env.VITE_KAMELIO_ISOLATED === "1",
+    loadGatewayCache(),
+  );
+  gatewayInitSent = true;
+  mediaGatewayBase = initialGateway.base;
+  worker.postMessage({ type: "init", ...initialGateway });
   void probeAndApplyGateway();
   // オンライン復帰・タブ復帰時は、次のバックオフを待たずに配信元設定を取り直す。
   if (typeof window !== "undefined") {

@@ -232,18 +232,33 @@ async function openStorage() {
   if (!storage?.getDirectory) {
     throw new Error("このブラウザは保存領域（OPFS）に対応していません。最新の Chrome・Edge・Firefox・Safari で開いてください");
   }
-  const root = await storage.getDirectory();
-  const dir = await root.getDirectoryHandle("kamelio", { create: true });
   const out: SyncHandle[] = [];
-  for (const name of ["store-a.bin", "store-b.bin"]) {
-    const fh = await dir.getFileHandle(name, { create: true });
-    const create = (fh as unknown as { createSyncAccessHandle?: () => Promise<SyncHandle> }).createSyncAccessHandle;
-    if (!create) {
-      throw new Error("このブラウザは保存領域への同期書き込みに対応していません。最新の Chrome・Edge・Firefox・Safari で開いてください");
+  try {
+    const root = await storage.getDirectory();
+    const dir = await root.getDirectoryHandle("kamelio", { create: true });
+    for (const name of ["store-a.bin", "store-b.bin"]) {
+      const fh = await dir.getFileHandle(name, { create: true });
+      const create = (fh as unknown as { createSyncAccessHandle?: () => Promise<SyncHandle> }).createSyncAccessHandle;
+      if (!create) {
+        throw new Error("このブラウザは保存領域への同期書き込みに対応していません。最新の Chrome・Edge・Firefox・Safari で開いてください");
+      }
+      const handle = await create.call(fh);
+      out.push(handle);
+      if (storageAborted || resetting) throw new Error("storage init cancelled");
     }
-    out.push(await create.call(fh));
+    if (storageAborted || resetting) throw new Error("storage init cancelled");
+    handles = out;
+  } catch (e) {
+    // 2 つ目を開く前に失敗した場合も、既に開いたハンドルを閉じてロックを残さない。
+    for (const h of out) {
+      try {
+        h.close();
+      } catch {
+        // 既に閉じている等
+      }
+    }
+    throw e;
   }
-  handles = out;
 }
 
 /** WebAssembly が止まった(panic)ら、以後のコマンドはすべて断る。 */
@@ -259,6 +274,8 @@ function crashed(err: unknown): boolean {
 let deferredTimer: ReturnType<typeof setTimeout> | undefined;
 let initPromise: Promise<void> | null = null;
 let resetting = false;
+/** 起動/リセットの中断。遅れて完了した openStorage がハンドルを保持し続けないようにする。 */
+let storageAborted = false;
 /** 自動解除用の IndexedDB 操作(enable/disable/consume/touch)を直列化するチェーン。
  *  ロック直後の pagehide 等で touch が disable と競合するのを防ぐ。 */
 let autoUnlockChain: Promise<void> = Promise.resolve();
@@ -338,11 +355,12 @@ self.onmessage = async (e: MessageEvent) => {
   }
   if (m?.type === "init") {
     if (resetting) return;
+    storageAborted = false;
     const runInit = async () => {
       try {
         applyGatewayConfig(m);
         await Promise.all([openStorage(), init()]);
-        if (resetting) {
+        if (resetting || storageAborted) {
           closeAllHandles();
           return;
         }
@@ -351,6 +369,9 @@ self.onmessage = async (e: MessageEvent) => {
         started = true;
         post({ type: "ready" });
       } catch (err) {
+        // init() が先に失敗しても openStorage() が遅れてハンドルを保持しないよう中断する。
+        storageAborted = true;
+        closeAllHandles();
         if (!resetting) {
           post({ type: "fatal", error: describe(err) });
         }
@@ -378,6 +399,7 @@ self.onmessage = async (e: MessageEvent) => {
   // dead(エンジン停止)でも受け付ける — 壊れた状態からの回復経路なので。
   if (m?.type === "reset") {
     resetting = true;
+    storageAborted = true;
     clearDeferredTimer();
     dead = "保存領域を初期化しています";
     if (initPromise) {

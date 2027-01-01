@@ -11,6 +11,7 @@ import {
   type ImageScreenVerdict,
 } from "../moderation/imageSafety";
 import { Icon } from "./Icon";
+import { useDialogFocus } from "../dialogFocus";
 
 // 暗号化添付(画像)の表示。参照からホストが取得・復号した表示用 URL
 // (object URL またはデータ URL)を画面の寿命の間だけメモリに持つ(ロックで画面ごと破棄される)。
@@ -78,6 +79,20 @@ function unpinMediaRef(ref: string) {
   if (next > 0) pinnedRefs.set(ref, next);
   else pinnedRefs.delete(ref);
   evictOverflow();
+}
+
+/**
+ * 表示外の処理(画像ハッシュ計算・コピー等)で URL を使う間、LRU で追い出されて
+ * revoke されないように固定する。返り値を呼ぶと解除する。
+ */
+export function retainMediaReference(ref: string): () => void {
+  pinMediaRef(ref);
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    unpinMediaRef(ref);
+  };
 }
 
 function evictOverflow() {
@@ -341,13 +356,22 @@ export function useMedia(ref?: string | null): { url: string | null; failed: boo
 }
 
 function Lightbox({ url, alt, onClose }: { url: string; alt?: string; onClose: () => void }) {
+  const dialogRef = React.useRef<HTMLDivElement>(null);
+  useDialogFocus(true, dialogRef);
   React.useEffect(() => {
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        onClose();
+      }
+    };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [onClose]);
   return (
     <div
+      ref={dialogRef}
+      tabIndex={-1}
       role="dialog"
       aria-modal="true"
       aria-label="画像"

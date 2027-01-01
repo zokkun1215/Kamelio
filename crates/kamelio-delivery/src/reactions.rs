@@ -105,6 +105,22 @@ fn hex_bytes(s: &str, len: usize) -> Option<Vec<u8>> {
         .collect()
 }
 
+fn parse_post_ref(s: &str) -> Option<Vec<u8>> {
+    let mut it = s.split('.');
+    let author = hex_bytes(it.next()?, 32)?;
+    let _device = hex_bytes(it.next()?, 16)?;
+    let _seq: u64 = it.next()?.parse().ok()?;
+    let post_id = hex_bytes(it.next()?, 32)?;
+    if it.next().is_some() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(80);
+    out.extend_from_slice(&author);
+    out.extend_from_slice(&_device);
+    out.extend_from_slice(&post_id);
+    Some(out)
+}
+
 /// 参照の投稿キー(`<著者>.<端末>.<キー連番>.<投稿 ID>`)をノードのキー
 /// (著者 32 ‖ 端末 16 ‖ 連番 8)にする。
 pub fn node_key(s: &str) -> Option<Vec<u8>> {
@@ -120,6 +136,20 @@ pub fn node_key(s: &str) -> Option<Vec<u8>> {
     k.extend_from_slice(&device);
     k.extend_from_slice(&seq.to_be_bytes());
     Some(k)
+}
+
+/// 投稿の同一性キー(著者 32 ‖ 端末 16 ‖ 投稿 ID 32)。連番(保存位置)は含めない。
+pub fn identity_key(s: &str) -> Option<Vec<u8>> {
+    let id = parse_post_ref(s)?;
+    Some(id.to_vec())
+}
+
+fn post_identity(p: &PublicPost) -> Vec<u8> {
+    let mut out = Vec::with_capacity(80);
+    out.extend_from_slice(&p.author_id);
+    out.extend_from_slice(&p.device_id);
+    out.extend_from_slice(&p.post_id);
+    out
 }
 
 /// 反応・削除の参照を含む投稿か(署名を確かめる前の安価な検査)。
@@ -148,15 +178,23 @@ pub fn unpack(v: u64) -> (u64, u64, u64) {
 pub struct ReactionIndex {
     /// 反応 → 状態。対象ごとに範囲で数えるため BTreeMap。
     map: BTreeMap<EntryKey, Entry>,
-    /// 投稿キー → その投稿が書いた反応(削除・追い出しで取り消すため)。
+    /// 投稿キー(保存位置)→ その投稿が書いた反応(削除・追い出しで取り消すため)。
     by_post: HashMap<Vec<u8>, Vec<EntryKey>>,
+    /// 同一性キー→ 反応を書いた投稿の保存位置(ミラーされた投稿の削除に備える)。
+    identity_posts: HashMap<Vec<u8>, Vec<Vec<u8>>>,
+    /// 保存位置→ 同一性キー(逆引き)。
+    post_identity: HashMap<Vec<u8>, Vec<u8>>,
+    /// 旧クエリ(保存位置キー)互換用: 保存位置 → 対象の同一性キー集合。
+    legacy_targets: HashMap<Vec<u8>, HashSet<Vec<u8>>>,
     /// 取り込み済みの投稿キー(期限延長の再 put で検証をやり直さない)。
     seen: HashSet<Vec<u8>>,
     /// 取り込んだ順(追い出しに使う)。
     order: VecDeque<Vec<u8>>,
-    /// 著者が削除した投稿のキー(削除が対象より先に届いても、後から届いた対象を数えない)。
+    /// 著者が削除した投稿の同一性キー(削除が対象より先に届いても、後から届いた対象を数えない)。
     deleted: HashSet<Vec<u8>>,
-    deleted_order: VecDeque<Vec<u8>>,
+    /// 旧来の保存位置キー削除集合(保存物がデコードできない場合の版 2 印認可用フォールバック)。
+    deleted_legacy: HashSet<Vec<u8>>,
+    deleted_order: VecDeque<(Vec<u8>, Vec<u8>)>,
 }
 
 impl ReactionIndex {
@@ -177,9 +215,14 @@ impl ReactionIndex {
         self.seen.contains(post_key)
     }
 
-    /// 著者が署名した削除(`dl:`)を確かめた投稿か。
+    /// 著者が署名した削除(`dl:`)を確かめた投稿か(旧保存位置キーによる互換判定)。
     pub fn author_deleted(&self, post_key: &[u8]) -> bool {
-        self.deleted.contains(post_key)
+        self.deleted_legacy.contains(post_key)
+    }
+
+    /// 著者が署名した削除(`dl:`)を確かめた投稿か(同一性キー = 著者‖端末‖投稿ID)。
+    pub fn author_deleted_identity(&self, identity: &[u8]) -> bool {
+        self.deleted.contains(identity)
     }
 
     /// 最も古く取り込んだ投稿の分を追い出す。
@@ -188,6 +231,14 @@ impl ReactionIndex {
             return false;
         };
         self.seen.remove(&old);
+        if let Some(identity) = self.post_identity.remove(&old) {
+            if let Some(list) = self.identity_posts.get_mut(&identity) {
+                list.retain(|k| k != &old);
+                if list.is_empty() {
+                    self.identity_posts.remove(&identity);
+                }
+            }
+        }
         for e in self.by_post.remove(&old).unwrap_or_default() {
             // 後の投稿の操作は残す。
             if self.map.get_mut(&e).is_some_and(|v| v.evict(&old)) {
@@ -210,7 +261,10 @@ impl ReactionIndex {
         }
         self.seen.insert(post_key.to_vec());
         self.order.push_back(post_key.to_vec());
-        if self.deleted.contains(post_key) {
+        let post_id_key = post_identity(p);
+        // 同一性(著者・端末・投稿 ID)または旧保存位置キー(corpus/旧形式の削除参照)で
+        // 削除済みの投稿は後から届いても数えない。
+        if self.deleted.contains(&post_id_key) || self.deleted_legacy.contains(post_key) {
             return;
         }
         let stamp: Stamp = (p.created_at, p.device_sequence);
@@ -218,26 +272,49 @@ impl ReactionIndex {
         // 本文・添付のある投稿は引用の可能性がある(rp: を素のリポストとして数えない判定に使う)。
         let contentful = !p.content.trim().is_empty()
             || p.attachment_refs.iter().any(|x| x.starts_with("att:"));
+        let mut contributed = false;
         for r in p.attachment_refs.iter().take(MAX_REFS) {
             if let Some(t) = r.strip_prefix("dl:") {
                 // 削除は著者自身の投稿にだけ効く。
-                let Some(dk) = node_key(t).filter(|k| k[..32] == author[..]) else {
+                let (Some(dk), Some(dk_legacy)) = (identity_key(t), node_key(t)) else {
                     continue;
                 };
+                if dk[..32] != author[..] {
+                    continue;
+                }
                 if !self.deleted.contains(&dk) {
                     if self.deleted.len() >= MAX_POSTS {
-                        if let Some(old) = self.deleted_order.pop_front() {
-                            self.deleted.remove(&old);
+                        if let Some((old_id, old_legacy)) = self.deleted_order.pop_front() {
+                            self.deleted.remove(&old_id);
+                            self.deleted_legacy.remove(&old_legacy);
                         }
                     }
                     self.deleted.insert(dk.clone());
-                    self.deleted_order.push_back(dk.clone());
+                    self.deleted_legacy.insert(dk_legacy.clone());
+                    self.deleted_order.push_back((dk.clone(), dk_legacy.clone()));
                 }
                 // 削除した投稿の操作だけを外す(同じアカウントの別の投稿の操作は残し、それが
-                // 今の状態になる)。削除した投稿は `deleted` にあるので後から取り込まれない。
-                for e in self.by_post.get(&dk).cloned().unwrap_or_default() {
-                    if self.map.get_mut(&e).is_some_and(|v| v.forget(&dk)) {
-                        self.map.remove(&e);
+                // 今の状態になる)。保存位置がミラーされていても同一性で全部外す。同一性が
+                // 見つからない旧形式の参照だけ保存位置キーへフォールバックする。
+                let mut removed_identity = false;
+                if let Some(sources) = self.identity_posts.remove(&dk) {
+                    removed_identity = true;
+                    for src in sources {
+                        self.post_identity.remove(&src);
+                        for e in self.by_post.remove(&src).unwrap_or_default() {
+                            if self.map.get_mut(&e).is_some_and(|v| v.forget(&src)) {
+                                self.map.remove(&e);
+                            }
+                        }
+                    }
+                }
+                if !removed_identity {
+                    if let Some(keys) = self.by_post.remove(&dk_legacy) {
+                        for e in keys {
+                            if self.map.get_mut(&e).is_some_and(|v| v.forget(&dk_legacy)) {
+                                self.map.remove(&e);
+                            }
+                        }
                     }
                 }
                 continue;
@@ -264,9 +341,15 @@ impl ReactionIndex {
             } else {
                 continue;
             };
-            let Some(tk) = node_key(target) else { continue };
-            let id = if kind == REPLY { post_key.to_vec() } else { author.clone() };
-            let key: EntryKey = (tk, kind, id);
+            let (Some(tk_id), Some(tk_legacy)) = (identity_key(target), node_key(target)) else {
+                continue;
+            };
+            let id = if kind == REPLY {
+                post_id_key.clone()
+            } else {
+                author.clone()
+            };
+            let key: EntryKey = (tk_id.clone(), kind, id);
             let rec = Rec {
                 on,
                 stamp,
@@ -274,35 +357,51 @@ impl ReactionIndex {
             };
             // 後から届いた古い操作は時刻の順に入る(今の状態は最も新しい操作)。
             let full = self.map.len() >= MAX_ENTRIES;
+            let accepted = self.map.contains_key(&key) || !full;
+            if !accepted {
+                continue;
+            }
+            // 旧クエリ互換の写像は新しい操作を実際に取り込めるものだけに限り、
+            // 1 つの旧キーが大量の投稿 ID を無制限に溜めないよう少数で打ち切る。
+            if self.legacy_targets.len() < MAX_ENTRIES
+                || self.legacy_targets.contains_key(&tk_legacy)
+            {
+                let ids = self.legacy_targets.entry(tk_legacy).or_default();
+                if ids.len() < 4 || ids.contains(&tk_id) {
+                    ids.insert(tk_id);
+                }
+            }
             match self.map.get_mut(&key) {
                 Some(v) => {
                     if !v.insert(rec) {
                         continue;
                     }
                 }
-                None if full => continue,
                 None => {
                     self.map.insert(key.clone(), Entry { recs: vec![rec] });
                 }
             }
+            contributed = true;
             let list = self.by_post.entry(post_key.to_vec()).or_default();
             if list.len() < MAX_REFS && !list.contains(&key) {
                 list.push(key);
             }
         }
+        if contributed {
+            let list = self.identity_posts.entry(post_id_key.clone()).or_default();
+            if !list.iter().any(|k| k == post_key) {
+                list.push(post_key.to_vec());
+            }
+            self.post_identity.insert(post_key.to_vec(), post_id_key);
+        }
     }
 
-    /// 投稿への反応の数(いいね, リポスト, 返信)。`alive` はその反応を書いた投稿が今も
-    /// 保管されているか(期限切れ・配信拒否・削除の印への置き換えで消えた投稿の反応は数えない)。
-    pub fn counts(&self, target: &[u8], alive: impl Fn(&[u8]) -> bool) -> (u64, u64, u64) {
-        let mut unlimited = usize::MAX;
-        self.counts_budgeted(target, alive, &mut unlimited)
-    }
-
-    /// `counts` と同じだが、`alive` を呼ぶ回数を `budget` までにする(呼ぶたびに減らす)。
-    /// 使い切った後の反応は確かめずに数える。範囲の走査は対象ごとの件数(全体で
-    /// `MAX_ENTRIES` まで)だけで、確かめる重い処理は問い合わせ全体で有界になる。
-    pub fn counts_budgeted(&self, target: &[u8], alive: impl Fn(&[u8]) -> bool, budget: &mut usize) -> (u64, u64, u64) {
+    fn counts_for_identity(
+        &self,
+        target: &[u8],
+        alive: &mut impl FnMut(&[u8]) -> bool,
+        budget: &mut usize,
+    ) -> (u64, u64, u64) {
         let mut c = [0u64; 3];
         let start: EntryKey = (target.to_vec(), 0, Vec::new());
         for ((t, kind, _), e) in self.map.range(start..) {
@@ -322,6 +421,37 @@ impl ReactionIndex {
                 if let Some(x) = c.get_mut(*kind as usize) {
                     *x += 1;
                 }
+            }
+        }
+        (c[0], c[1], c[2])
+    }
+
+    /// 投稿への反応の数(いいね, リポスト, 返信)。`alive` はその反応を書いた投稿が今も
+    /// 保管されているか(期限切れ・配信拒否・削除の印への置き換えで消えた投稿の反応は数えない)。
+    pub fn counts(&self, target: &[u8], alive: impl Fn(&[u8]) -> bool) -> (u64, u64, u64) {
+        let mut unlimited = usize::MAX;
+        self.counts_budgeted(target, alive, &mut unlimited)
+    }
+
+    /// `counts` と同じだが、`alive` を呼ぶ回数を `budget` までにする(呼ぶたびに減らす)。
+    /// 使い切った後の反応は確かめずに数える。範囲の走査は対象ごとの件数(全体で
+    /// `MAX_ENTRIES` まで)だけで、確かめる重い処理は問い合わせ全体で有界になる。
+    pub fn counts_budgeted(
+        &self,
+        target: &[u8],
+        mut alive: impl FnMut(&[u8]) -> bool,
+        budget: &mut usize,
+    ) -> (u64, u64, u64) {
+        if target.len() == 80 {
+            return self.counts_for_identity(target, &mut alive, budget);
+        }
+        let mut c = [0u64; 3];
+        if let Some(ids) = self.legacy_targets.get(target) {
+            for id in ids {
+                let (l, r, p) = self.counts_for_identity(id, &mut alive, budget);
+                c[0] += l;
+                c[1] += r;
+                c[2] += p;
             }
         }
         (c[0], c[1], c[2])

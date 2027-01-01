@@ -320,9 +320,12 @@ function endModelOperation() {
 /** ロック・画面破棄時に ONNX のセッション・Worker を直ちに解放する。 */
 export function releaseImageSafetySession(): void {
   safetyReleaseEpoch += 1;
+  // 解放前の判定を待っている呼び出しに古い Promise を共有させない。
+  verdictInflight.clear();
   clearModelIdleTimer();
   disposeSafetyWorker();
   releaseDirectModelSession();
+  warmStarted = false;
 }
 
 function getSafetyWorker(): Worker | null {
@@ -371,8 +374,10 @@ function yieldToMain(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, 0));
 }
 
-async function classifyImageElement(img: HTMLImageElement): Promise<SafetyScores> {
-  const releaseEpoch = safetyReleaseEpoch;
+async function classifyImageElement(
+  img: HTMLImageElement,
+  releaseEpoch: number,
+): Promise<SafetyScores> {
   await yieldToMain();
   if (releaseEpoch !== safetyReleaseEpoch) return { nsfl: 0, nsfw: 0, sfw: 1 };
   const inputData = imageToModelTensor(img);
@@ -398,6 +403,7 @@ async function classifyImageElement(img: HTMLImageElement): Promise<SafetyScores
     const run = inferQueue.then(async () => {
       if (releaseEpoch !== safetyReleaseEpoch) return;
       const { ort, session } = await getSession();
+      if (releaseEpoch !== safetyReleaseEpoch) return;
       const inputName = session.inputNames[0] ?? "image";
       const tensor = new ort.Tensor("float32", inputData, [1, 3, MODEL_INPUT_SIZE, MODEL_INPUT_SIZE]);
       let outputs: OrtModule.InferenceSession.OnnxValueMapType | null = null;
@@ -456,16 +462,17 @@ let warmStarted = false;
 export function warmUpImageSafety(): void {
   if (warmStarted) return;
   warmStarted = true;
+  const releaseEpoch = safetyReleaseEpoch;
   void (async () => {
     const state = await getPolicyState().catch(() => null);
-    if (!state) return;
+    if (!state || releaseEpoch !== safetyReleaseEpoch) return;
     const { policy } = state;
     const runOnnx =
       policy.image_safety_enabled &&
       policy.sensitive_mode !== "show" &&
       ((policy.image_nsfl_enabled ?? true) || (policy.image_nsfw_enabled ?? true));
     if (!runOnnx) return;
-    if (!getSafetyWorker()) return;
+    if (releaseEpoch !== safetyReleaseEpoch || !getSafetyWorker()) return;
     await callSafetyWorker({ type: "init", modelUrl: modelAssetUrl() }, []).catch(() => {});
   })();
 }
@@ -480,8 +487,9 @@ export async function screenPublicImage(
 ): Promise<ImageScreenVerdict> {
   // ポリシー取得の失敗でも fail-open(表示側に倒す)。遮断は利用者の意思で
   // 個別に行うもので、判定系の故障で画像全体が見えなくなる方が害になる。
+  const releaseEpoch = safetyReleaseEpoch;
   const state = await getPolicyState().catch(() => null);
-  if (!state) return { action: "allow" };
+  if (!state || releaseEpoch !== safetyReleaseEpoch) return { action: "allow" };
   const { policy, pdqBlacklist, pdqBlacklistHex } = state;
 
   const runPdq = policy.pdq_enabled && pdqBlacklist.length > 0;
@@ -495,7 +503,7 @@ export async function screenPublicImage(
     return { action: "allow" };
   }
 
-  const cacheKey = `${refKey}|v${state.version}|${state.fingerprint}`;
+  const cacheKey = `${refKey}|v${state.version}|${state.fingerprint}|e${releaseEpoch}`;
   const cached = verdictCache.get(cacheKey);
   if (cached) {
     verdictCache.delete(cacheKey);
@@ -515,8 +523,9 @@ export async function screenPublicImage(
     pdqBlacklistHex,
     runPdq,
     runOnnx,
+    releaseEpoch,
   ).finally(() => {
-    verdictInflight.delete(cacheKey);
+    if (verdictInflight.get(cacheKey) === running) verdictInflight.delete(cacheKey);
   });
   verdictInflight.set(cacheKey, running);
   return running;
@@ -531,13 +540,17 @@ async function screenImageInner(
   pdqBlacklistHex: string[],
   runPdq: boolean,
   runOnnx: boolean,
+  releaseEpoch: number,
 ): Promise<ImageScreenVerdict> {
+  const allowIfStale = (): boolean => releaseEpoch !== safetyReleaseEpoch;
   try {
     const img = await loadImageElement(imageUrl);
+    if (allowIfStale()) return { action: "allow" };
 
     // 1. PDQ 知覚ハッシュのブラックリスト照合(高速・明確な一致を優先)
     if (runPdq) {
       await yieldToMain();
+      if (allowIfStale()) return { action: "allow" };
       const imgData = imageToPdqData(img);
       let matched = false;
       let distance = 256;
@@ -555,6 +568,7 @@ async function screenImageInner(
           },
           [rgba.buffer],
         );
+        if (allowIfStale()) return { action: "allow" };
         matched = res.matched;
         distance = res.distance;
       } else {
@@ -579,7 +593,9 @@ async function screenImageInner(
     // 2. image-safety-classifier-xs によるローカル ONNX 分類。
     // 統計的な推測なので NSFL/NSFW とも表示ポリシーに従う(show なら推論自体を省略)。
     if (runOnnx) {
-      const scores = await classifyImageElement(img);
+      if (allowIfStale()) return { action: "allow" };
+      const scores = await classifyImageElement(img, releaseEpoch);
+      if (allowIfStale()) return { action: "allow" };
       const checkNsfl = policy.image_nsfl_enabled ?? true;
       const checkNsfw = policy.image_nsfw_enabled ?? true;
       const hit = decideSafetyHit(scores, { checkNsfl, checkNsfw });
@@ -595,7 +611,7 @@ async function screenImageInner(
     }
 
     const allow: ImageScreenVerdict = { action: "allow" };
-    putVerdictCache(cacheKey, stateVersion, allow);
+    if (!allowIfStale()) putVerdictCache(cacheKey, stateVersion, allow);
     return allow;
   } catch (err) {
     console.warn("[image-safety] screening skipped:", err);

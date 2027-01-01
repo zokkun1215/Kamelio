@@ -315,8 +315,9 @@ export function SpaceRoomScreen() {
   const leaveRoomRef = React.useRef<() => void>(() => {});
   const localMicActiveRef = React.useRef(false);
   localMicActiveRef.current = localMicActive;
+  // レンダー時の state 同期に頼らず、準備開始〜終了を同期的に追跡する
+  // (Android の権限確認待ちの間に通知からミュートされた場合も取りこぼさない)。
   const micPreparingRef = React.useRef(false);
-  micPreparingRef.current = micPreparing;
   const micMuteRequestedRef = React.useRef(false);
   const audioPausedRef = React.useRef(false);
   const epochRef = React.useRef(0);
@@ -444,6 +445,7 @@ export function SpaceRoomScreen() {
     setMicBusy(false);
     setLocalMicActive(false);
     setMicPreparing(false);
+    micPreparingRef.current = false;
     setCameraBusy(false);
     setCameraFacing("user");
     setPhase("loading");
@@ -2152,6 +2154,10 @@ export function SpaceRoomScreen() {
     try {
       if (turningOn) {
         micMuteRequestedRef.current = false;
+        // 権限確認・FGS 昇格の待ちに入る前から準備中として記録する
+        // (待機中に通知のミュートが押されても micMuteRequestedRef で取り消せる)。
+        micPreparingRef.current = true;
+        setMicPreparing(true);
         // Android アプリ版では、アプリがフォアグラウンドにある間にマイク権限と
         // MICROPHONE Foreground Service の昇格を済ませてからマイクを取得する。
         const prepared = await prepareAndroidSpaceMicrophone({
@@ -2177,7 +2183,6 @@ export function SpaceRoomScreen() {
           showToast("マイクをミュートしました");
           return;
         }
-        setMicPreparing(true);
       }
       await session.setMicrophoneEnabled(turningOn);
     } catch (e) {
@@ -2196,6 +2201,7 @@ export function SpaceRoomScreen() {
       }
     } finally {
       if (roomGenRef.current === gen) {
+        micPreparingRef.current = false;
         setMicPreparing(false);
         setMicBusy(false);
       }

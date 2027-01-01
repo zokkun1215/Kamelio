@@ -1,6 +1,7 @@
 import React from "react";
 import { runtime } from "../transport";
 import { isIosDevice, isStandalonePwa } from "../web/storageInfo";
+import { logFailure } from "../format";
 
 // web 版をアプリのように使うための PWA インストール案内。
 // ブラウザの保存領域は掃除で消えうるが、インストール済み PWA の領域は保持されやすい。
@@ -39,8 +40,11 @@ export function PwaInstallHint() {
   }, []);
 
   if (runtime() !== "web" || isStandalonePwa()) return null;
-
-  const body = isIosDevice()
+  const ios = isIosDevice();
+  // iOS は共有メニューからの手順案内を常に出せるが、それ以外は install プロンプトが
+  // 用意できたブラウザ(iOS Safari 以外の対応ブラウザ)だけに案内を出す。
+  if (!ios && !installable) return null;
+  const body = ios
     ? "共有ボタンから「ホーム画面に追加」を選ぶと、アプリのように使えます。ブラウザのデータ削除でアカウント情報が消える心配も減ります。"
     : "ホーム画面やアプリ一覧に追加すると、アプリのように使えます。ブラウザのデータ削除でアカウント情報が消える心配も減ります。";
 
@@ -65,7 +69,10 @@ export function PwaInstallHint() {
             if (!ev) return;
             capturedPrompt = null;
             setInstallable(false);
-            void ev.prompt();
+            void ev
+              .prompt()
+              .then(() => ev.userChoice)
+              .catch(logFailure("pwa install prompt", "debug"));
           }}
           style={{
             display: "inline-block",

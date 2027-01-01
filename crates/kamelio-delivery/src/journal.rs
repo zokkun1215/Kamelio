@@ -373,8 +373,7 @@ fn apply(node: &mut MailboxNode, v: &kamelio_cbor::Value, now: u64) -> bool {
                 return false;
             };
             let at = v.get_uint("at").unwrap_or(0);
-            let _ = now;
-            node.objects.restore(kind, key, ver, obj.to_vec(), exp, at);
+            node.objects.restore(kind, key, ver, obj.to_vec(), exp, at, now);
             true
         }
         Some(T_ENVELOPE_META) => {
@@ -383,7 +382,7 @@ fn apply(node: &mut MailboxNode, v: &kamelio_cbor::Value, now: u64) -> bool {
             else {
                 return false;
             };
-            node.restore_envelope_meta(m, &id, at, exp);
+            node.restore_envelope_meta(m, &id, at, exp, now);
             true
         }
         Some(T_OBJECT_META) => {
@@ -395,7 +394,11 @@ fn apply(node: &mut MailboxNode, v: &kamelio_cbor::Value, now: u64) -> bool {
             ) else {
                 return false;
             };
-            node.objects.restore_meta(kind, key, ver, exp);
+            // メタ更新は書かれた時刻を持たないため、再生時刻から見た実行時上限で
+            // 妥当な範囲だけを適用する。期限切れ・遠未来は無視する。
+            if exp > now && exp - now <= crate::objects::MAX_OBJECT_TTL_SECS {
+                node.objects.restore_meta(kind, key, ver, exp);
+            }
             true
         }
         Some(T_OBJECT_QUARANTINE) => {
@@ -465,10 +468,9 @@ fn replay(path: &Path, node: &mut MailboxNode, now: u64) -> std::io::Result<Repl
         if r.read_exact(&mut payload).is_err() {
             return Ok(ReplayEnd::Damaged);
         }
-        let Ok(v) = kamelio_cbor::decode_with_limits(&payload, MAX_RECORD_LEN, 8) else {
+        let Ok(v) = kamelio_cbor::decode_secret_with_limits(&payload, MAX_RECORD_LEN, 8) else {
             return Ok(ReplayEnd::Damaged);
         };
-        let v = zeroize::Zeroizing::new(v);
         if !apply(node, &v, now) {
             return Ok(ReplayEnd::Damaged);
         }
@@ -724,29 +726,105 @@ impl Drop for Journal {
     }
 }
 
+fn corrupt_backup_path(path: &Path, nanos: u128) -> PathBuf {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "journal".into());
+    path.with_file_name(format!("{name}.corrupt-{nanos}"))
+}
+
+/// 壊れたジャーナルを退避する。元のファイルは置き換えが成功するまで残す
+/// (退避してから書き直す途中で落ちても元の状態を失わない)。
+fn backup_corrupt(path: &Path) -> std::io::Result<PathBuf> {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let backup = corrupt_backup_path(path, nanos);
+    if std::fs::hard_link(path, &backup).is_ok() {
+        return Ok(backup);
+    }
+    // ハードリンクできない環境では専用パーミッションで複製する。
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut src = std::fs::File::open(path)?;
+    let mut dst = opts.open(&backup)?;
+    std::io::copy(&mut src, &mut dst)?;
+    dst.sync_all()?;
+    Ok(backup)
+}
+
+/// パスが消えているが壊れたジャーナルの退避が残っている場合、最新のものを復旧の
+/// 手がかりとして返す。退避しか残っていない状態で空の新規ジャーナルを作らない。
+fn latest_corrupt_backup(path: &Path) -> Option<PathBuf> {
+    let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let name = path.file_name()?.to_string_lossy().into_owned();
+    let prefix = format!("{name}.corrupt-");
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    for e in std::fs::read_dir(dir).ok()?.flatten() {
+        let f = e.file_name().to_string_lossy().into_owned();
+        if !f.starts_with(&prefix) {
+            continue;
+        }
+        let modified = e
+            .metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::UNIX_EPOCH);
+        if best.as_ref().is_none_or(|(t, _)| modified > *t) {
+            best = Some((modified, e.path()));
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+fn copy_private(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut src = std::fs::File::open(from)?;
+    let mut dst = opts.open(to)?;
+    std::io::copy(&mut src, &mut dst)?;
+    dst.sync_all()
+}
+
 /// ジャーナルからノードを復元し、以後の変更を記録するように開く。
 ///
 /// 期限切れは捨て、生きている状態だけでジャーナルを書き直してから追記を始める。
 /// チャレンジ鍵は新しく生成される(再起動前のチャレンジ・証明はすべて無効)。
 pub fn open_node(path: &Path, now: u64) -> std::io::Result<MailboxNode> {
-    remove_leftovers(path);
     let mut node = MailboxNode::new();
+    let mut existed = path.exists();
+    if !existed {
+        // 旧版で退避後に書き直しへ失敗した場合、退避だけが残っている。空の新規
+        // ジャーナルで上書きせず、最新の退避から復旧を試みる。
+        if let Some(backup) = latest_corrupt_backup(path) {
+            copy_private(&backup, path)?;
+            existed = true;
+        }
+    }
     if replay(path, &mut node, now)? == ReplayEnd::Damaged {
-        // 読めなかった残りを黙って捨てない。元のファイルを退避してから書き直す。
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "journal".into());
-        std::fs::rename(path, path.with_file_name(format!("{name}.corrupt-{nanos}")))?;
+        // 読めなかった残りを黙って捨てない。元を退避してから置き換える
+        // (退避と置き換えの間に落ちても元のファイルが残る)。
+        backup_corrupt(path)?;
     }
     node.purge_expired_now(now);
     node.objects.purge_expired_now(now);
     let bytes = write_compacted(path, &node, now)?;
     let file = open_append(path)?;
+    if existed {
+        // 正常なジャーナルだと確認できた後でだけ、古い一時ファイル・退避を整理する。
+        remove_leftovers(path);
+    }
     node.attach_journal(Journal::new(file, path.to_path_buf(), bytes));
     Ok(node)
 }

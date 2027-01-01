@@ -10,6 +10,7 @@ import {
 } from "../updates";
 import { runtime } from "../backend";
 import { logFailure } from "../format";
+import { useDialogFocus } from "../dialogFocus";
 
 function progressText(downloaded: number, total: number | null): string {
   const mb = (n: number) => `${(n / (1024 * 1024)).toFixed(1)} MB`;
@@ -21,6 +22,8 @@ function progressText(downloaded: number, total: number | null): string {
 export function UpdateNotice() {
   const state = useUpdateStore();
   const [detailsOpen, setDetailsOpen] = React.useState(false);
+  const dialogRef = React.useRef<HTMLDivElement>(null);
+  useDialogFocus(detailsOpen, dialogRef);
   const rt = runtime();
   React.useEffect(() => setDetailsOpen(false), [state.version]);
   // インストール失敗はバナー下段と詳細ダイアログの両方で知らせる。
@@ -123,6 +126,8 @@ export function UpdateNotice() {
           onClick={() => setDetailsOpen(false)}
         >
           <div
+            ref={dialogRef}
+            tabIndex={-1}
             style={{ backgroundColor: "var(--black)", borderRadius: "var(--radius-card)", width: "100%", maxWidth: 520, padding: 16, boxShadow: "var(--shadow-overlay)", animation: "modal-enter 0.15s ease-out" }}
             onClick={(e) => e.stopPropagation()}
           >

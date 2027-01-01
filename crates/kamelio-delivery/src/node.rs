@@ -1301,6 +1301,7 @@ impl MailboxNode {
                     o.version,
                     o.object.as_slice() == DELETED_MARKER,
                     o.expires_at,
+                    o.object.clone(),
                 )
             });
             match stored {
@@ -1308,29 +1309,45 @@ impl MailboxNode {
                 // (再起動で削除の索引から外れても、著者が印を延長できるように)。更新前の
                 // ノードが受け付けていた版 1 の印は正規のものとは限らない(誰でも置けた)ので、
                 // 著者の削除を確かめ直すまで延長させない。
-                Some((v, true, e)) if v >= DELETED_MARKER_VERSION && e > now => version = v,
+                Some((v, true, e, _)) if v >= DELETED_MARKER_VERSION && e > now => version = v,
                 _ => {
-                    if !self.reactions.author_deleted(key) {
+                    // 保管中の投稿がデコードできる場合は、削除参照の同一性
+                    // (著者・端末・投稿 ID)が一致するときだけ印を許可する
+                    // (連番だけが同じ別投稿の印への置き換えを防ぐ)。投稿が無い・
+                    // デコードできない場合は従来の保存位置キー判定にフォールバックする。
+                    let identity_deleted = stored.as_ref().and_then(|(_, _, _, obj)| {
+                        kamelio_core::objects::SignedObject::<kamelio_core::objects::PublicPost>::decode_envelope(obj)
+                            .ok()
+                            .map(|o| {
+                                let mut id = Vec::with_capacity(80);
+                                id.extend_from_slice(&o.payload.author_id);
+                                id.extend_from_slice(&o.payload.device_id);
+                                id.extend_from_slice(&o.payload.post_id);
+                                self.reactions.author_deleted_identity(&id)
+                            })
+                    });
+                    let allowed = identity_deleted.unwrap_or_else(|| self.reactions.author_deleted(key));
+                    if !allowed {
                         return Err(DeliveryError::ProofInvalid);
                     }
-                    let legacy_marker = stored.is_some_and(|(v, marker, _)| {
-                        marker && v < DELETED_MARKER_VERSION
-                    });
+                    let legacy_marker = stored
+                        .as_ref()
+                        .is_some_and(|(v, marker, _, _)| *marker && *v < DELETED_MARKER_VERSION);
                     // 著者の削除を確かめた投稿は、保管中の版に関係なく印で置き換える(以前の
                     // `put_immutable` は同じ内容の無認証の再 put で版を上げていたので、版 2 では
                     // 置き換えられない投稿が残っている)。
                     version = match stored {
-                        Some((v, _, e)) if v == u64::MAX => {
+                        Some((v, _, e, _)) if v == u64::MAX => {
                             self.objects.restore_meta(kind, key, 1, e);
                             revert = Some((v, e));
                             DELETED_MARKER_VERSION
                         }
-                        Some((v, _, _)) => (v + 1).max(DELETED_MARKER_VERSION),
+                        Some((v, _, _, _)) => (v + 1).max(DELETED_MARKER_VERSION),
                         None => DELETED_MARKER_VERSION,
                     };
                     if legacy_marker {
                         force_version_put = true;
-                        if let Some((_, _, e)) = stored {
+                        if let Some((_, _, e, _)) = stored {
                             force_expires = expires_at.max(e);
                         }
                     }
@@ -1350,7 +1367,7 @@ impl MailboxNode {
             // 外れたままにしない)。削除の印や著者が削除した投稿は戻さない。
             let normalize = is_post
                 && version == 1
-                && !self.reactions.author_deleted(key)
+                && !self.post_deleted_identity(key, &object)
                 && self.objects.stored(kind, key).is_some_and(|o| o.version != 1 && o.object == object)
                 && kamelio_core::objects::SignedObject::<kamelio_core::objects::PublicPost>::decode_envelope(&object).is_ok();
             let put_result = if force_version_put {
@@ -2054,7 +2071,12 @@ impl MailboxNode {
                 && self
                     .objects
                     .stored(crate::recent::kinds::POST, k)
-                    .is_some_and(|s| s.expires_at > now && s.version == 1)
+                    .is_some_and(|s| {
+                        s.expires_at > now
+                            && s.version == 1
+                            && !s.quarantined
+                            && !self.is_denied_post_object(crate::recent::kinds::POST, &s.object)
+                    })
         };
         // 同じキーの繰り返しで走査を重ねさせない(重複は 1 回だけ答える)。見るキーの数も
         // 区切る(フレームいっぱいの重複キーでノードのロックを長く持たせない)。
@@ -2071,15 +2093,47 @@ impl MailboxNode {
         let mut budget = crate::reactions::MAX_ALIVE_CHECKS;
         uniq.into_iter()
             .map(|k| {
-                let v = if self.is_denied(k) {
+                let stored = self.objects.stored(crate::recent::kinds::POST, k);
+                let denied = self.is_denied(k)
+                    || stored.as_ref().is_some_and(|s| {
+                        s.quarantined
+                            || self.is_denied_post_object(crate::recent::kinds::POST, &s.object)
+                    });
+                let v = if denied {
                     0
                 } else {
-                    let (l, r, p) = self.reactions.counts_budgeted(k, alive, &mut budget);
+                    let target = stored
+                        .as_ref()
+                        .and_then(|s| {
+                            kamelio_core::objects::SignedObject::<kamelio_core::objects::PublicPost>::decode_envelope(&s.object).ok()
+                        })
+                        .map(|o| {
+                            let mut id = Vec::with_capacity(80);
+                            id.extend_from_slice(&o.payload.author_id);
+                            id.extend_from_slice(&o.payload.device_id);
+                            id.extend_from_slice(&o.payload.post_id);
+                            id
+                        })
+                        .unwrap_or_else(|| k.clone());
+                    let (l, r, p) = self.reactions.counts_budgeted(&target, alive, &mut budget);
                     crate::reactions::pack(l, r, p)
                 };
                 (k.clone(), v)
             })
             .collect()
+    }
+
+    fn post_deleted_identity(&self, key: &[u8], object: &[u8]) -> bool {
+        kamelio_core::objects::SignedObject::<kamelio_core::objects::PublicPost>::decode_envelope(object)
+            .ok()
+            .map(|o| {
+                let mut id = Vec::with_capacity(80);
+                id.extend_from_slice(&o.payload.author_id);
+                id.extend_from_slice(&o.payload.device_id);
+                id.extend_from_slice(&o.payload.post_id);
+                self.reactions.author_deleted_identity(&id)
+            })
+            .unwrap_or_else(|| self.reactions.author_deleted(key))
     }
 
     /// 反応の索引を保管中の投稿から作り直す(起動時)。新しいものから、確かめる件数に
@@ -2250,7 +2304,14 @@ impl MailboxNode {
         if blob.len() > MAX_BLOB_LEN {
             return;
         }
-        if expires_at <= deposited_at {
+        // 再生時刻より前に期限切れでも、後続の期限延長メタで延びることがある
+        // (再生の最後に期限切れをまとめて捨てる)。延長後は deposited_at(初回預け入れ)
+        // から MAX_ENVELOPE_TTL_SECS を超えるので、元の時刻ではなく再生時刻を基準に
+        // 遠未来の期限だけを拒否する。
+        if expires_at <= deposited_at
+            || deposited_at > now
+            || expires_at > now.saturating_add(MAX_ENVELOPE_TTL_SECS)
+        {
             return;
         }
         let Some(m) = self.mailboxes.get_mut(mailbox_id) else {
@@ -2270,7 +2331,6 @@ impl MailboxNode {
         // (再生の時点ではなく記録の時点で判断するので、後で期限が延びたものは
         // 捨てない — 延長は期限切れ前にしか起きず、期限切れ後の再預け入れは本体ごと
         // 記録される。)
-        let _ = now;
         let at = deposited_at;
         if m.envelopes.len() >= MAX_ENVELOPES_PER_MAILBOX
             || m.bytes.saturating_add(cost) > MAX_MAILBOX_BYTES
@@ -2301,8 +2361,12 @@ impl MailboxNode {
         id: &[u8; 32],
         deposited_at: u64,
         expires_at: u64,
+        now: u64,
     ) {
-        if expires_at <= deposited_at {
+        if expires_at <= deposited_at
+            || deposited_at > now
+            || expires_at > now.saturating_add(MAX_ENVELOPE_TTL_SECS)
+        {
             return;
         }
         if let Some(e) = self

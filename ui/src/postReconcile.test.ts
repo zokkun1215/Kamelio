@@ -129,7 +129,7 @@ describe("postReconcile", () => {
     const p2 = post({ id: "post2", key: "aa.bb.2.post2", body: "second" });
     const prev = [p1, p2];
     const merged = mergeExtendedPosts(prev, [{ ...p1 }, { ...p2 }]);
-    expect(merged).not.toBe(prev);
+    expect(merged).toBe(prev);
     expect(merged[0]).toBe(p1);
     expect(merged[1]).toBe(p2);
   });

@@ -3,7 +3,7 @@ import { Avatar } from "./Avatar";
 import { useScreenNavigate } from "./ScreenNavigation";
 import { Button } from "./Button";
 import { Icon } from "./Icon";
-import { isVideoRef, loadMediaUrl, MediaGrid, useInView } from "./Media";
+import { isVideoRef, loadMediaUrl, MediaGrid, retainMediaReference, useInView } from "./Media";
 import { computePdqForImageUrl, invalidateAutoModerationCache, PDQ_MIN_QUALITY } from "../moderation/imageSafety";
 import { modCategoryLabel } from "../moderation/categories";
 import { ModerationReportFields } from "./ModerationReportFields";
@@ -12,12 +12,13 @@ import { copyPostContent } from "../copyPost";
 import { OperatorBadge } from "./OperatorBadge";
 import { onSessionReset, shortId, useUiStore } from "../store";
 import { extractModListAccount, fallbackOnError, friendlyError, fullDateTime, logFailure, reltime } from "../format";
-import { deletePost, getPost, listModListSubscriptions, modListAddTarget, modListAddTargets, muteAccount, muteThread, onModListSubChanged, pinPost, publishModFlag, reactPost, subscribeModList, syncModListsNow, toggleBookmark, unsubscribeModList, votePost, withdrawVote, type PostInfo } from "../backend";
+import { deletePost, getPost, listModListSubscriptions, modListAddTarget, modListAddTargets, muteAccount, muteThread, onModListSubChanged, pinPost, publishModFlag, reactPost, subscribeModList, syncModListsNow, toggleBookmark, unsubscribeModList, votePost, withdrawVote, type PollInfo, type PostInfo } from "../backend";
 
 // DESIGN.md §4 Post Card + Action Icons 準拠
 
 // 共有ブロックリスト購読状態の共有キャッシュ(カードごとの N+1 照会と二重クリックを防ぐ)。
 let modListSubsLoaded = false;
+let modListSubsFailed = false;
 let modListSubsInflight: Promise<void> | null = null;
 let modListSubsEpoch = 0;
 const modListSubsSet = new Set<string>();
@@ -37,15 +38,25 @@ function subscribeModListSubs(listener: () => void): () => void {
 function ensureModListSubsLoaded(): void {
   if (modListSubsLoaded || modListSubsInflight) return;
   const epoch = modListSubsEpoch;
+  if (modListSubsFailed) {
+    modListSubsFailed = false;
+    notifyModListSubs();
+  }
   modListSubsInflight = listModListSubscriptions()
     .then((subs) => {
       if (epoch !== modListSubsEpoch) return;
       modListSubsSet.clear();
       for (const s of subs) modListSubsSet.add(s.account.toLowerCase());
       modListSubsLoaded = true;
+      modListSubsFailed = false;
       notifyModListSubs();
     })
-    .catch(logFailure("modListSubscriptions", "debug"))
+    .catch((e) => {
+      if (epoch !== modListSubsEpoch) return;
+      modListSubsFailed = true;
+      logFailure("modListSubscriptions", "debug")(e);
+      notifyModListSubs();
+    })
     .finally(() => {
       if (epoch === modListSubsEpoch) modListSubsInflight = null;
     });
@@ -65,6 +76,7 @@ onModListSubChanged((acc, subscribed) => {
 export function clearModListSubCache(): void {
   modListSubsEpoch += 1;
   modListSubsLoaded = false;
+  modListSubsFailed = false;
   modListSubsInflight = null;
   modListSubsSet.clear();
   notifyModListSubs();
@@ -90,6 +102,8 @@ function ModListShareCard({
   const isSelf = !!target && me?.account === target;
 
   const ready = React.useSyncExternalStore(subscribeModListSubs, () => modListSubsLoaded);
+  const failed = React.useSyncExternalStore(subscribeModListSubs, () => modListSubsFailed);
+  const pending = !ready && !failed;
   const subscribed = React.useSyncExternalStore(subscribeModListSubs, () =>
     target ? modListSubsSet.has(target) : false,
   );
@@ -106,7 +120,11 @@ function ModListShareCard({
       : `@${shortId(target)} の共有ブロックリスト`;
   const toggle = async (e: React.MouseEvent) => {
     e.stopPropagation();
-    if (busy || isSelf || !ready) return;
+    if (busy || isSelf) return;
+    if (!ready) {
+      if (failed) ensureModListSubsLoaded();
+      return;
+    }
     setBusy(true);
     try {
       if (subscribed) {
@@ -176,7 +194,7 @@ function ModListShareCard({
       {!isSelf && (
         <button
           type="button"
-          disabled={busy || !ready}
+          disabled={busy || pending}
           onClick={(e) => void toggle(e)}
           style={{
             background: subscribed ? "none" : "var(--blue)",
@@ -186,12 +204,12 @@ function ModListShareCard({
             padding: "6px 12px",
             fontSize: 12,
             fontWeight: 700,
-            cursor: busy || !ready ? "default" : "pointer",
+            cursor: busy || pending ? "default" : "pointer",
             flexShrink: 0,
-            opacity: busy || !ready ? 0.6 : 1,
+            opacity: busy || pending ? 0.6 : 1,
           }}
         >
-          {!ready ? "確認中…" : subscribed ? "使用中（解除）" : "このリストを使う"}
+          {pending ? "確認中…" : failed ? "再試行" : subscribed ? "使用中（解除）" : "このリストを使う"}
         </button>
       )}
     </div>
@@ -281,34 +299,44 @@ export function clearPostCache() {
   postCache.clear();
 }
 export function usePost(key: string | null | undefined, enabled = true): PostInfo | null | undefined {
-  const [p, setP] = React.useState<PostInfo | null | undefined>(() => {
-    if (!key) return null;
-    const prior = postCache.get(key);
-    return prior?.settled ? prior.value : undefined;
-  });
+  const [state, setState] = React.useState<{ key: string | null; value: PostInfo | null | undefined }>(
+    () => {
+      if (!key) return { key: null, value: null };
+      const prior = postCache.get(key);
+      return { key, value: prior?.settled ? prior.value : undefined };
+    },
+  );
   React.useEffect(() => {
     if (!key) {
-      setP(null);
+      setState({ key: null, value: null });
       return;
     }
     const prior = postCache.get(key);
     if (prior && isFreshEntry(prior)) {
-      setP(prior.value);
+      setState({ key, value: prior.value });
       return;
     }
     if (!enabled) {
-      setP(prior?.settled ? prior.value : undefined);
+      setState({ key, value: prior?.settled ? prior.value : undefined });
       return;
     }
     let alive = true;
-    setP(prior?.settled ? prior.value : undefined);
+    setState({ key, value: prior?.settled ? prior.value : undefined });
     const entry = prior && !prior.settled ? prior : fetchPostEntry(key);
-    entry.promise.then((v) => alive && setP(v));
+    entry.promise.then((v) => {
+      if (alive) setState({ key, value: v });
+    });
     return () => {
       alive = false;
     };
   }, [key, enabled]);
-  return p;
+  // key が切り替わった直後は前の投稿を返さない(effect で新しい値に置き換わるまで待つ)。
+  if ((key ?? null) !== state.key) {
+    if (!key) return null;
+    const prior = postCache.get(key);
+    return prior?.settled ? prior.value : undefined;
+  }
+  return state.value;
 }
 
 function ActionButton({
@@ -360,7 +388,15 @@ function sameVoteChoices(a: number[], b: number[]): boolean {
 }
 
 /** 投票。結果は自分が投票するか終了するまで出さない。 */
-function PollView({ post, onChanged }: { post: PostInfo; onChanged?: () => void }) {
+function PollView({
+  post,
+  onChanged,
+  onPollUpdated,
+}: {
+  post: PostInfo;
+  onChanged?: () => void;
+  onPollUpdated?: (poll: PollInfo) => void;
+}) {
   const showToast = useUiStore((s) => s.showToast);
   const [poll, setPoll] = React.useState(post.poll);
   const [selected, setSelected] = React.useState<number[]>(post.poll?.my_votes ?? []);
@@ -394,16 +430,18 @@ function PollView({ post, onChanged }: { post: PostInfo; onChanged?: () => void 
     const counts = poll.options.map((_, i) => poll.counts[i] ?? 0);
     for (const c of poll.my_votes) counts[c] = Math.max(0, (counts[c] ?? 0) - 1);
     for (const c of canonical) counts[c] = (counts[c] ?? 0) + 1;
-    setPoll({
+    const nextPoll: PollInfo = {
       ...poll,
       counts,
       total: poll.total + (poll.my_votes.length === 0 ? 1 : 0),
       my_votes: canonical,
-    });
+    };
+    setPoll(nextPoll);
     setSelected(canonical);
     setBusy(true);
     try {
       await votePost(post.key, canonical);
+      onPollUpdated?.(nextPoll);
       onChanged?.();
     } catch (e) {
       setPoll(previous);
@@ -419,11 +457,13 @@ function PollView({ post, onChanged }: { post: PostInfo; onChanged?: () => void 
     const previous = poll;
     const counts = poll.options.map((_, i) => poll.counts[i] ?? 0);
     for (const c of poll.my_votes) counts[c] = Math.max(0, (counts[c] ?? 0) - 1);
-    setPoll({ ...poll, counts, total: Math.max(0, poll.total - 1), my_votes: [] });
+    const nextPoll: PollInfo = { ...poll, counts, total: Math.max(0, poll.total - 1), my_votes: [] };
+    setPoll(nextPoll);
     setSelected([]);
     setBusy(true);
     try {
       await withdrawVote(post.key);
+      onPollUpdated?.(nextPoll);
     } catch (e) {
       setPoll(previous);
       setSelected(previous.my_votes);
@@ -641,15 +681,40 @@ function PopMenu({
   align?: "left" | "right";
 }) {
   const ref = React.useRef<HTMLDivElement>(null);
+  // 開いたら最初の項目へフォーカスし、閉じたら開く前の要素へ戻す。
   React.useEffect(() => {
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
+    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    ref.current?.querySelector<HTMLButtonElement>('button[role="menuitem"]')?.focus();
+    return () => {
+      if (opener?.isConnected) opener.focus();
+    };
+  }, []);
+  React.useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onClose();
+        return;
+      }
+      if (e.key !== "ArrowDown" && e.key !== "ArrowUp" && e.key !== "Home" && e.key !== "End") {
+        return;
+      }
+      const items = Array.from(
+        ref.current?.querySelectorAll<HTMLButtonElement>('button[role="menuitem"]') ?? [],
+      );
+      if (items.length === 0) return;
+      const current = items.indexOf(document.activeElement as HTMLButtonElement);
+      let next = current;
+      if (e.key === "Home") next = 0;
+      else if (e.key === "End") next = items.length - 1;
+      else if (e.key === "ArrowDown") next = (current + 1 + items.length) % items.length;
+      else next = (current - 1 + items.length) % items.length;
+      e.preventDefault();
+      items[next]?.focus();
+    };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [onClose]);
-  // 開いたらキーボードの操作を最初の項目へ移す。
-  React.useEffect(() => {
-    ref.current?.querySelector<HTMLButtonElement>("button")?.focus();
-  }, []);
   return (
     <>
       <div
@@ -773,6 +838,22 @@ function PostBody({
   const [state, setState] = React.useState(post);
   const stateRef = React.useRef(state);
   stateRef.current = state;
+  const updatePoll = React.useCallback(
+    (poll: PollInfo) => {
+      const current = stateRef.current;
+      const next: PostInfo = { ...current, poll };
+      stateRef.current = next;
+      setState(next);
+      onUpdated?.(next);
+      const patchPoll = (list: PostInfo[]) =>
+        list.map((p) => (p.key === next.key ? { ...p, poll } : p));
+      useUiStore.setState((s) => ({
+        ...(s.cachedTimeline ? { cachedTimeline: patchPoll(s.cachedTimeline) } : {}),
+        ...(s.cachedPublic ? { cachedPublic: { ...s.cachedPublic, posts: patchPoll(s.cachedPublic.posts) } } : {}),
+      }));
+    },
+    [onUpdated],
+  );
   const pendingReactRef = React.useRef({ like: false, repost: false });
   const bookmarkInFlightRef = React.useRef(false);
   React.useEffect(() => {
@@ -867,6 +948,7 @@ function PostBody({
                     const hashes: ["pdq", string][] = [];
                     let skipped = 0;
                     for (const att of state.atts.slice(0, 4)) {
+                      const release = retainMediaReference(att);
                       try {
                         const url = await loadMediaUrl(att);
                         if (isVideoRef(att)) {
@@ -882,6 +964,8 @@ function PostBody({
                         hashes.push(["pdq", hashHex]);
                       } catch {
                         skipped += 1;
+                      } finally {
+                        release();
                       }
                     }
                     if (hashes.length === 0) {
@@ -1038,6 +1122,7 @@ function PostBody({
     const images = state.atts
       .map((ref, i) => ({ ref, alt: state.alt_texts?.[i] }))
       .filter((img) => !isVideoRef(img.ref));
+    const releases = images.map((img) => retainMediaReference(img.ref));
     try {
       const result = await copyPostContent(state.body, images, { loadMediaUrl });
       if (!result.copied) {
@@ -1055,6 +1140,8 @@ function PostBody({
       }
     } catch {
       showToast("コピーできませんでした");
+    } finally {
+      for (const release of releases) release();
     }
   };
 
@@ -1128,14 +1215,30 @@ function PostBody({
             @{state.author.slice(0, 8)}
           </span>
           <span className="post-meta" style={{ flexShrink: 0 }}>·</span>
-          <time
-            dateTime={new Date(state.at * 1000).toISOString()}
-            title={fullDateTime(state.at)}
+          <button
+            type="button"
             className="post-meta"
-            style={{ flexShrink: 0, whiteSpace: "nowrap" }}
+            aria-label={`${fullDateTime(state.at)} の投稿を開く`}
+            title={fullDateTime(state.at)}
+            onClick={(e) => {
+              e.stopPropagation();
+              navigate(postPath(state.key));
+            }}
+            style={{
+              flexShrink: 0,
+              whiteSpace: "nowrap",
+              background: "none",
+              border: "none",
+              padding: 0,
+              color: "inherit",
+              font: "inherit",
+              cursor: "pointer",
+            }}
           >
-            {reltime(state.at)}
-          </time>
+            <time dateTime={new Date(state.at * 1000).toISOString()}>
+              {reltime(state.at)}
+            </time>
+          </button>
           <span style={{ flex: 1 }} />
           <button
             type="button"
@@ -1210,7 +1313,7 @@ function PostBody({
         {!folded && state.body && (
           <ModListShareCard body={state.body} author={state.author} authorName={state.author_name} />
         )}
-        {!folded && state.poll && <PollView post={state} onChanged={onChanged} />}
+        {!folded && state.poll && <PollView post={state} onChanged={onChanged} onPollUpdated={updatePoll} />}
         {!folded && <MediaGrid atts={state.atts} alts={state.alt_texts} />}
         {!folded && quote && <EmbeddedPost postKey={quote} />}
         {!folded && <div className="post-actions">

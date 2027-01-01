@@ -108,8 +108,9 @@ export function initTheme(): void {
   initialized = true;
   bindSystemListener();
   window.addEventListener("storage", (event) => {
-    if (event.key !== THEME_STORAGE_KEY) return;
-    currentMode = parseThemeMode(event.newValue);
+    if (event.key !== THEME_STORAGE_KEY && event.key !== null) return;
+    currentMode =
+      event.key === null ? DEFAULT_THEME_MODE : parseThemeMode(event.newValue);
     resolveAndApply();
     notify();
   });

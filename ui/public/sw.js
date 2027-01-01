@@ -19,7 +19,14 @@ self.addEventListener("install", (event) => {
   event.waitUntil(
     caches
       .open(CACHE_NAME)
-      .then((c) => c.add(new Request("./", { cache: "reload" })).catch(() => undefined))
+      .then((c) =>
+        Promise.all(
+          ["./", "./theme-init.js"].map((path) =>
+            // 初回描画前のテーマ適用はオフラインでも効くよう app shell と一緒に持つ。
+            c.add(new Request(path, { cache: "reload" })).catch(() => undefined),
+          ),
+        ),
+      )
       .then(() => self.skipWaiting()),
   );
 });
@@ -242,6 +249,28 @@ self.addEventListener("fetch", (event) => {
   }
   // Network-first for HTML navigations so deploys are picked up immediately;
   // fallback to cache when offline.
+  if (relPath === "theme-init.js") {
+    event.respondWith(
+      fetch(req)
+        .then((res) => {
+          if (res.ok) {
+            const copy = res.clone();
+            event.waitUntil(
+              caches
+                .open(CACHE_NAME)
+                .then((c) => c.put(req, copy))
+                .catch(() => undefined),
+            );
+          }
+          return res;
+        })
+        .catch(async () => {
+          const cache = await caches.open(CACHE_NAME);
+          return (await cache.match(req)) || Response.error();
+        }),
+    );
+    return;
+  }
   if (req.mode === "navigate") {
     event.respondWith(
       fetch(req)

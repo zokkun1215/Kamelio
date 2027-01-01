@@ -22,4 +22,11 @@ describe("friendlyError", () => {
     expect(friendlyError("account switched")).toContain("アカウント");
     expect(friendlyError(new Error("some unexpected failure"), "失敗しました")).toBe("失敗しました");
   });
+
+  it("does not resolve inherited Object.prototype properties as messages", () => {
+    for (const key of ["toString", "constructor", "hasOwnProperty", "__proto__"]) {
+      expect(typeof friendlyError(new Error(key), "失敗しました")).toBe("string");
+      expect(friendlyError(new Error(key), "失敗しました")).toBe("失敗しました");
+    }
+  });
 });

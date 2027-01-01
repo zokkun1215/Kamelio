@@ -189,6 +189,16 @@ enum TryDecrypt {
     Unknown,
 }
 
+/// 1 セッションへの復号試行の結果。
+enum DecryptAttempt {
+    /// 復号できた(内容検証の成否を含む)。
+    Accepted(Box<ClientResult<Received>>),
+    /// チェーンの先行でまだ復号できない(正当なメッセージの可能性がある)。
+    Retryable,
+    /// 認証失敗・形式不正など。
+    Rejected,
+}
+
 impl Client {
     /// アカウントから構築する。プレキーは指定個数だけ生成する。
     pub fn new(account: Account, opk_count: usize, pqopk_count: usize) -> Self {
@@ -647,7 +657,7 @@ impl Client {
         if self.pending.iter().any(|p| p.blob == blob) {
             return Ok(());
         }
-        let total: usize = self.pending.iter().map(|p| p.blob.len()).sum();
+        let mut total: usize = self.pending.iter().map(|p| p.blob.len()).sum();
         if speculative {
             let mut spec_count = 0usize;
             let mut spec_bytes = 0usize;
@@ -670,7 +680,20 @@ impl Client {
         } else if self.pending.len() >= Self::MAX_PENDING
             || total.saturating_add(blob.len()) > Self::MAX_PENDING_BYTES
         {
-            return Err(ClientError::PendingFull);
+            // 既知チェーンの正規メッセージが、未知チェーンの投機的ごみで枠を
+            // 埋められて永久に保留できない状態を防ぐ。投機的エントリは最古の
+            // ものから 1 件だけ追い出して場所を空ける(正規の保留は押し出さない)。
+            // 満たないまま export すると import_state の上限検査に通らないので
+            // 収まるまで追い出す。
+            while self.pending.len() >= Self::MAX_PENDING
+                || total.saturating_add(blob.len()) > Self::MAX_PENDING_BYTES
+            {
+                let Some(pos) = self.pending.iter().position(|p| p.speculative) else {
+                    return Err(ClientError::PendingFull);
+                };
+                let removed = self.pending.remove(pos);
+                total = total.saturating_sub(removed.blob.len());
+            }
         }
         self.pending.push(PendingEntry {
             held_at: now,
@@ -703,8 +726,20 @@ impl Client {
         speculative: bool,
     ) -> ClientResult<()> {
         let total: usize = self.pending.iter().map(|p| p.blob.len()).sum();
+        let mut spec_count = 0usize;
+        let mut spec_bytes = 0usize;
+        for p in &self.pending {
+            if p.speculative {
+                spec_count += 1;
+                spec_bytes = spec_bytes.saturating_add(p.blob.len());
+            }
+        }
+        let over_spec = speculative
+            && (spec_count >= Self::PENDING_SPEC_MAX
+                || spec_bytes.saturating_add(blob.len()) > Self::PENDING_SPEC_BYTES);
         if self.pending.len() >= Self::MAX_PENDING
             || total.saturating_add(blob.len()) > Self::MAX_PENDING_BYTES
+            || over_spec
         {
             return Err(ClientError::Core(kamelio_core::error::CoreError::MalformedObject(
                 "pending over limit",
@@ -872,6 +907,7 @@ impl Client {
         let mut budget = Self::TRY_DECRYPT_WORK_BUDGET;
         let mut known_failed = false;
         let mut known_skipped = false;
+        let mut known_retryable = false;
         for idx in 0..candidates.len() {
             let (cost, known, _, key) = candidates[idx];
             let charge = cost.max(Self::TRY_DECRYPT_MIN_CHARGE);
@@ -882,14 +918,21 @@ impl Client {
                 break;
             }
             budget -= charge;
-            if let Some(r) = self.try_decrypt_with(key, blob) {
-                return (TryDecrypt::Accepted(Box::new(r)), budget);
-            }
-            if known {
-                known_failed = true;
+            match self.try_decrypt_with(key, blob) {
+                DecryptAttempt::Accepted(r) => return (TryDecrypt::Accepted(r), budget),
+                DecryptAttempt::Retryable => {
+                    if known {
+                        known_retryable = true;
+                    }
+                }
+                DecryptAttempt::Rejected => {
+                    if known {
+                        known_failed = true;
+                    }
+                }
             }
         }
-        let outcome = if known_failed && !known_skipped {
+        let outcome = if known_failed && !known_skipped && !known_retryable {
             TryDecrypt::KnownChainRejected
         } else {
             TryDecrypt::Unknown
@@ -898,11 +941,20 @@ impl Client {
     }
 
     /// 指定セッションでの復号を試みる。成功したら最終使用時刻を進める。
-    fn try_decrypt_with(&mut self, key: [u8; 32], blob: &[u8]) -> Option<ClientResult<Received>> {
-        let session = self.sessions.get_mut(&key)?;
-        let pt = session.decrypt(blob).ok()?;
-        self.touch_session(key);
-        Some(self.accept_plaintext(key, &pt))
+    fn try_decrypt_with(&mut self, key: [u8; 32], blob: &[u8]) -> DecryptAttempt {
+        let Some(session) = self.sessions.get_mut(&key) else {
+            return DecryptAttempt::Rejected;
+        };
+        match session.decrypt(blob) {
+            Ok(pt) => {
+                self.touch_session(key);
+                DecryptAttempt::Accepted(Box::new(self.accept_plaintext(key, &pt)))
+            }
+            // チェーンが先行しすぎているだけで、正当なメッセージかもしれない。
+            // 偽造扱い(ACK して破棄)にせず、既知チェーンとして保有・再試行する。
+            Err(SessionError::ChainTooFarAhead) => DecryptAttempt::Retryable,
+            Err(_) => DecryptAttempt::Rejected,
+        }
     }
 
     /// 保留再試行で「復号できなかった(投機的試行の失敗)」分にのみ課す 1 セッションあたりの予算。
@@ -991,14 +1043,22 @@ impl Client {
                 }
                 next_cursor = (idx + 1) % len;
                 match self.try_decrypt_with(key, &entry.blob) {
-                    Some(Ok(r)) => {
-                        out.push(r);
-                    }
-                    Some(Err(_)) => {
-                        // 消費済みの不正内容は破棄(課金なし)。
-                    }
-                    None => {
+                    DecryptAttempt::Accepted(r) => match *r {
+                        Ok(r) => {
+                            out.push(r);
+                        }
+                        Err(_) => {
+                            // 消費済みの不正内容は破棄(課金なし)。
+                        }
+                    },
+                    DecryptAttempt::Rejected => {
                         // 復号失敗(投機的試行)のときだけ見積もり分を課金する。
+                        attempts += 1;
+                        work_budget = work_budget.saturating_sub(cost);
+                        slots[idx] = Some(entry);
+                    }
+                    DecryptAttempt::Retryable => {
+                        // まだチェーンが先行しすぎている。保留したまま次回に回す。
                         attempts += 1;
                         work_budget = work_budget.saturating_sub(cost);
                         slots[idx] = Some(entry);
@@ -1733,6 +1793,35 @@ mod tests {
             .all(|k| bob.pending.iter().any(|p| p.blob.as_slice() == k.as_slice())));
         let total: usize = bob.pending.iter().map(|p| p.blob.len()).sum();
         assert!(total <= Client::MAX_PENDING_BYTES);
+    }
+
+    #[test]
+    fn known_chain_pending_evicts_speculative_junk_when_full() {
+        let (_alice, mut bob) = make_client_pair();
+        for i in 0..(Client::MAX_PENDING as u32 - Client::PENDING_SPEC_MAX as u32) {
+            bob.push_pending_kind(&i.to_be_bytes(), 1000, false).unwrap();
+        }
+        for i in 0..Client::PENDING_SPEC_MAX as u32 {
+            bob.push_pending_kind(&(1_000_000 + i).to_be_bytes(), 1000, true).unwrap();
+        }
+        assert_eq!(bob.pending_count(), Client::MAX_PENDING);
+        // 正規の既知チェーン保留は、投機的ごみを 1 件追い出して入れられる。
+        bob.push_pending_kind(b"legit-next", 1000, false).unwrap();
+        assert_eq!(bob.pending_count(), Client::MAX_PENDING);
+        assert!(bob.pending.iter().any(|p| p.blob == b"legit-next"));
+        assert_eq!(
+            bob.pending.iter().filter(|p| p.speculative).count(),
+            Client::PENDING_SPEC_MAX - 1
+        );
+        // 投機的ごみが無ければ押し出さず PendingFull。
+        let (_a2, mut bob2) = make_client_pair();
+        for i in 0..Client::MAX_PENDING as u32 {
+            bob2.push_pending_kind(&i.to_be_bytes(), 1000, false).unwrap();
+        }
+        assert!(matches!(
+            bob2.push_pending_kind(b"extra", 1000, false),
+            Err(ClientError::PendingFull)
+        ));
     }
 
     #[test]

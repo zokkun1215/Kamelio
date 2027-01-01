@@ -79,8 +79,8 @@ fn gate_decision(
 /// ロック解除済みで、かつ Tor 接続が無効なときだけ更新操作を許可する
 /// (Tor 有効時は https://kamelio.top への直接通信で IP が漏れるため)。
 /// Tor 設定が読めないときは有効側に倒す(フェイルクローズ)。
-fn ensure_allowed(state: &AppState) -> Result<(), String> {
-    let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
+/// 呼び出し側が persist_lock を保持していること。
+fn ensure_allowed_locked(state: &AppState) -> Result<(), String> {
     let unlocked = state.client.lock().map(|c| c.is_some()).unwrap_or(false);
     let tor_enabled = state
         .app_data
@@ -88,6 +88,11 @@ fn ensure_allowed(state: &AppState) -> Result<(), String> {
         .map(|d| d.tor_enabled)
         .unwrap_or(true);
     gate_decision(unlocked, crate::platform::TOR_SUPPORTED, tor_enabled).map_err(str::to_owned)
+}
+
+fn ensure_allowed(state: &AppState) -> Result<(), String> {
+    let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
+    ensure_allowed_locked(state)
 }
 
 /// 自動差し替えに対応するインストール形式(Windows NSIS / Linux AppImage・deb・rpm)
@@ -116,12 +121,18 @@ pub(crate) async fn check(
     app: &tauri::AppHandle,
     state: &AppState,
 ) -> Result<Option<UpdateMetadata>, String> {
-    ensure_allowed(state)?;
     if !auto_install_bundle_supported() {
         return Err("update unsupported on this bundle".into());
     }
-    clear_pending();
-    let gen = slot().generation.load(Ordering::SeqCst);
+    // 許可確認・保留破棄・世代取得を同じ persist_lock の下で行う。
+    // 確認後に Tor 有効化・ロックが割り込み、その後に clear_pending で新しい
+    // 世代を取って直接通信を始める、という競合を防ぐ。
+    let gen = {
+        let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
+        ensure_allowed_locked(state)?;
+        clear_pending();
+        slot().generation.load(Ordering::SeqCst)
+    };
     let updater = app
         .updater_builder()
         .timeout(Duration::from_secs(15))
@@ -261,6 +272,9 @@ pub(crate) async fn download(app: &tauri::AppHandle, state: &AppState) -> Result
     // (ロック時は clear_session_caches が全体を破棄する)。
     if slot().generation.load(Ordering::SeqCst) != gen {
         return Err("update cancelled".into());
+    }
+    if too_large.load(Ordering::SeqCst) || bytes.len() as u64 > MAX_UPDATE_DOWNLOAD_BYTES {
+        return Err("update download exceeds size limit".into());
     }
     if let Err(e) = ensure_allowed(state) {
         if let Ok(mut p) = slot().pending.lock() {

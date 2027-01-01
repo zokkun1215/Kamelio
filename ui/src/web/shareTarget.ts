@@ -30,19 +30,24 @@ export function consumeShareTarget(token: string): Promise<SharedTargetPayload |
 
 async function consumeShareTargetOnce(token: string): Promise<SharedTargetPayload | null> {
   if (typeof caches === "undefined" || typeof window === "undefined") return null;
+  let cache: Cache | null = null;
+  const keysToDelete: string[] = [];
   try {
-    const cache = await caches.open("kamelio-share-inbox");
+    cache = await caches.open("kamelio-share-inbox");
     const base = new URL("./", window.location.href).href;
     const metaKey = new URL(`__share/${token}/meta`, base).href;
     const metaRes = await cache.match(metaKey);
     if (!metaRes) return null;
+    keysToDelete.push(metaKey);
+    // 壊れた meta でも画像ファイルが残らないよう、トークン配下の既知キーを消す対象にしておく。
+    for (let i = 0; i < 4; i += 1) {
+      keysToDelete.push(new URL(`__share/${token}/file/${i}`, base).href);
+    }
     const meta = (await metaRes.json()) as ShareMeta;
     const fileDescs = Array.isArray(meta.files) ? (meta.files as { name?: unknown; type?: unknown }[]) : [];
     const files: File[] = [];
-    const keysToDelete: string[] = [metaKey];
     for (let i = 0; i < fileDescs.length && i < 4; i += 1) {
       const key = new URL(`__share/${token}/file/${i}`, base).href;
-      keysToDelete.push(key);
       const res = await cache.match(key);
       if (!res) continue;
       const desc = fileDescs[i] ?? {};
@@ -54,7 +59,6 @@ async function consumeShareTargetOnce(token: string): Promise<SharedTargetPayloa
       const blob = await res.blob();
       files.push(new File([blob], name, { type }));
     }
-    await Promise.all(keysToDelete.map((k) => cache.delete(k).catch(() => false)));
     const rawText = typeof meta.text === "string" ? meta.text.trim() : "";
     const rawUrl = typeof meta.url === "string" ? meta.url.trim() : "";
     const rawTitle = typeof meta.title === "string" ? meta.title.trim() : "";
@@ -71,5 +75,9 @@ async function consumeShareTargetOnce(token: string): Promise<SharedTargetPayloa
     return { text, files };
   } catch {
     return null;
+  } finally {
+    if (cache) {
+      await Promise.all([...new Set(keysToDelete)].map((k) => cache!.delete(k).catch(() => false)));
+    }
   }
 }
