@@ -1817,15 +1817,34 @@ advance_profile_version、端末リストは Vault 内で単調増加管理す�
    ノートを省略すると `kamelio X.Y.Z を公開しました。` になる。`--skip-upload` でローカル生成だけにできる
 3. 初回は対話的に `tauri signer generate` を実行し、秘密鍵へパスワードを付ける。2 回目以降は
    `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` を使うか対話入力する
-4. Windows インストーラは `tauri build --bundles nsis` が署名付きで作る。`createUpdaterArtifacts: true` は v2 では通常のインストーラ本体(`bundle/nsis/*-setup.exe`)に
-   直接 `.sig` を作る。`nsis-updater` と `*-setup.nsis.zip` は legacy の `v1Compatible` 用なので使わない(updater の zip feature は
-   脆弱性のある zip crate を引くため無効化してある)。`.sig` が無いか版に束縛されていない場合は `tauri signer sign --app-version` で作り直す
+4. Windows インストーラは **署名鍵をビルド工程に渡さずに**作る。release.mjs は
+   `tauri build --bundles nsis --config '{"bundle":{"createUpdaterArtifacts":false}}'` を署名関連の
+   環境変数を除去した環境で実行し、ビルド後に `tauri signer sign -f <key> --app-version <ver> <artifact>`
+   だけを別プロセスで呼んで `.sig` を作る。`nsis-updater` と `*-setup.nsis.zip` は legacy の
+   `v1Compatible` 用なので使わない(updater の zip feature は脆弱性のある zip crate を引くため無効化してある)。
+   `.sig` は毎回作り直し、release.mjs が暗号学的検証と版束縛(`version:<ver>`)を確かめる
 5. Android APK を配る場合は、別途署名済み APK を `ui/release-input/android/` に 1 つ置いてから
    release.mjs を実行する(Android の署名設定はこのスクリプトでは扱わない)。見つかれば
    `kamelio_<version>_android.apk` として同梱し、`android_url` とダウンロードページに載る
 6. アップロードは SSH で `/tmp` に送り、`/opt/kamelio/updates` を丸ごと入れ替える
    (前の版は `/opt/kamelio/updates.prev`)。接続情報は deploy.mjs と同じく
    `ui/scripts/deploy.local.json` / `KAMELIO_SSH` / `KAMELIO_SSH_KEY`
+7. GitHub Actions のノードビルド(`.github/workflows/release-node.yml`)はデスクトップ updater 鍵と
+   **別の**ノード署名鍵を使う。GitHub Environment `node-release` に Required reviewers と
+   タグ/ブランチ保護を設定し、`KAMELIO_NODE_SIGNING_KEY` / `KAMELIO_NODE_SIGNING_KEY_PASSWORD` を
+   その環境の Secrets に登録する(リポジトリ全体の Secrets や `TAURI_SIGNING_*` を流用しない)。
+   ビルドジョブには秘密情報を渡さず、ビルド完了後の署名ジョブだけで minisign を実行する。
+   ノードの公開鍵はリポジトリ変数 `KAMELIO_NODE_MINISIGN_PUBKEY`(単一行 base64・公開情報)で
+   ビルド時に埋め込む(`crates/kamelio-node/src/minisig.rs` の `OFFICIAL_MINISIGN_PUBKEY`;
+   未設定なら `DEFAULT_MINISIGN_PUBKEY` = 旧デスクトップ updater 鍵で後方互換)。入力の
+   `KAMELIO_NODE_MINISIGN_PUBKEY` はビルドジョブから Docker コンテナへ渡すだけで、秘密情報は
+   渡さない。`deploy/update-node-bin.sh` は `--pubkey`・`KAMELIO_NODE_PUBKEY`・
+   `KAMELIO_NODE_MINISIGN_PUBKEY` と root 所有で group/world 書き込み不可の
+   `/etc/kamelio/update-node.pub`(`KAMELIO_NODE_PUBKEY_FILE`)だけを公開鍵として受け付け、
+   リリース同梱物の鍵は信用しない。未指定なら旧公開鍵へフォールバックする。既存ノードを新しい鍵へ
+   切り替えるときは、新鍵でリリースしたうえで旧バイナリのノードに一度だけ
+   `KAMELIO_NODE_MINISIGN_PUBKEY=<新公開鍵>` か `--pubkey` を渡して更新する(詳細は
+   `docs/update-node.md`)。署名ジョブは checkout しないため `GH_REPO` を明示する。タグ保護ルールも有効にする
 
 ### macOS 成果物の署名(必須)
 
@@ -1855,32 +1874,28 @@ macOS 版は **必ずアプリバンドルと実行ファイルに ad-hoc コー
 
 Linux 版(AppImage/deb/rpm/flatpak)は docker で作る。イメージは
 `deploy/Dockerfile.linux-build` / `Dockerfile.flatpak-build`(`docker build -f ... -t kamelio-linux-build .`
-/ `-t kamelio-flatpak-build .`、一度作れば使い回せる)。Windows ホストの git-bash から実行するときの
-注意: **`export MSYS_NO_PATHCONV=1` を付けないと `/keys/...` などのコンテナ内パスが Windows パスに
-書き換えられて署名に失敗する**(2026-12-14 に 0.2.8 で実発生)。コンテナに渡すシェルスクリプトは
-LF 改行にすること(CRLF だと `set -o pipefail` などが壊れる)。
+/ `-t kamelio-flatpak-build .`、一度作れば使い回せる)。**ビルドコンテナへ署名鍵をマウントしたり
+署名関連の環境変数を渡したりしない**。コンテナでは `createUpdaterArtifacts` を無効化して署名なしで
+ビルドし、署名はホスト側の release.mjs がビルド後に signer だけを使って行う(Windows 側でも署名は作れる)。
+コンテナに渡すシェルスクリプトは LF 改行にすること(CRLF だと `set -o pipefail` などが壊れる)。
 
 ```
-export MSYS_NO_PATHCONV=1
-docker run --rm -v "O:\Project\Kamelio:/src:ro" -v "C:\Users\<user>\.kamelio:/keys:ro" \
+docker run --rm -v "O:\Project\Kamelio:/src:ro" \
   -v "<outdir>:/out" \
-  -e TAURI_SIGNING_PRIVATE_KEY=/keys/kamelio.updater.key \
-  -e TAURI_SIGNING_PRIVATE_KEY_PASSWORD=... \
   kamelio-linux-build bash -c "
     git clone -q /src /workspace && cd /workspace/ui &&
     npm ci --no-audit --no-fund &&
-    npx tauri build --bundles appimage,deb,rpm &&
+    npx tauri build --bundles appimage,deb,rpm --config '{\"bundle\":{\"createUpdaterArtifacts\":false}}' &&
     mkdir -p /out/bundle &&
     cp -r src-tauri/target/release/bundle/{appimage,deb,rpm} /out/bundle/"
 ```
 
 コンテナはリポジトリを `/workspace` に clone してからビルドする(マウント上で直接ビルドすると
-Windows 側の target/ を壊し、IO も遅い)。署名はコンテナ内で自動だが、失敗した場合はホストの
-`ui` で `node node_modules/@tauri-apps/cli/tauri.js signer sign --private-key-path ~/.kamelio/kamelio.updater.key
---app-version <ver> <artifact>` で事後署名できる(Windows 側でも署名は作れる)。
-`ui/release-input/linux` には AppImage と `.sig` に加えて、同梱するなら `.deb` / `.deb.sig`・
-`.rpm` / `.rpm.sig`・`.flatpak` を置く(前の版の成果物は残さず入れ替える。release.mjs が
-ファイル名の版一致と署名の版束縛を検証する)。
+Windows 側の target/ を壊し、IO も遅い)。`ui/release-input/linux` には署名なしの AppImage と、
+同梱するなら `.deb`・`.rpm`・`.flatpak` を置く(前の版の成果物は残さず入れ替える)。release.mjs が
+ファイル名の版一致を確認し、AppImage / `.deb` / `.rpm` を staging へ写してから
+`tauri signer sign --app-version <ver>` で署名し、暗号学的検証と版束縛を確かめて latest.json を作る
+(事前に付いていた `.sig` は使わず作り直す)。
 
 flatpak は deb から組み立てる(`deploy/build-flatpak.sh`、コンテナ内で実行):
 

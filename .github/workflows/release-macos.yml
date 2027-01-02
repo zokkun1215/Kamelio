@@ -60,6 +60,7 @@ jobs:
         working-directory: ui
         run: npm ci
 
+      # デスクトップ updater 署名鍵はビルド工程に渡さない(この workflow は署名鍵を参照しない)。
       - name: Build universal macOS app bundle
         working-directory: ui
         run: |

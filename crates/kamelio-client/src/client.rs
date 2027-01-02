@@ -657,7 +657,7 @@ impl Client {
         if self.pending.iter().any(|p| p.blob == blob) {
             return Ok(());
         }
-        let mut total: usize = self.pending.iter().map(|p| p.blob.len()).sum();
+        let total: usize = self.pending.iter().map(|p| p.blob.len()).sum();
         if speculative {
             let mut spec_count = 0usize;
             let mut spec_bytes = 0usize;
@@ -682,17 +682,39 @@ impl Client {
         {
             // 既知チェーンの正規メッセージが、未知チェーンの投機的ごみで枠を
             // 埋められて永久に保留できない状態を防ぐ。投機的エントリは最古の
-            // ものから 1 件だけ追い出して場所を空ける(正規の保留は押し出さない)。
-            // 満たないまま export すると import_state の上限検査に通らないので
-            // 収まるまで追い出す。
-            while self.pending.len() >= Self::MAX_PENDING
-                || total.saturating_add(blob.len()) > Self::MAX_PENDING_BYTES
+            // ものから追い出して場所を空ける(正規の保留は押し出さない)。
+            // ただし追い出しても収まらない場合は 1 件も変更せず PendingFull を返す
+            // (保持済みの投機的エントリを失わせない)。
+            let mut evict_count = 0usize;
+            let mut kept_len = self.pending.len();
+            let mut kept_total = total;
+            for p in &self.pending {
+                if kept_len < Self::MAX_PENDING
+                    && kept_total.saturating_add(blob.len()) <= Self::MAX_PENDING_BYTES
+                {
+                    break;
+                }
+                if p.speculative {
+                    evict_count += 1;
+                    kept_len = kept_len.saturating_sub(1);
+                    kept_total = kept_total.saturating_sub(p.blob.len());
+                }
+            }
+            if kept_len >= Self::MAX_PENDING
+                || kept_total.saturating_add(blob.len()) > Self::MAX_PENDING_BYTES
             {
-                let Some(pos) = self.pending.iter().position(|p| p.speculative) else {
-                    return Err(ClientError::PendingFull);
-                };
-                let removed = self.pending.remove(pos);
-                total = total.saturating_sub(removed.blob.len());
+                return Err(ClientError::PendingFull);
+            }
+            if evict_count > 0 {
+                let mut left = evict_count;
+                self.pending.retain(|p| {
+                    if left > 0 && p.speculative {
+                        left -= 1;
+                        false
+                    } else {
+                        true
+                    }
+                });
             }
         }
         self.pending.push(PendingEntry {
@@ -1822,6 +1844,35 @@ mod tests {
             bob2.push_pending_kind(b"extra", 1000, false),
             Err(ClientError::PendingFull)
         ));
+    }
+
+    #[test]
+    fn oversized_known_blob_keeps_speculative_entries_intact() {
+        // 投機的エントリを全部追い出しても収まらない大きな既知チェーン blob は
+        // PendingFull で拒否し、投機的エントリを 1 件も失わせない。
+        let (_alice, mut bob) = make_client_pair();
+        let known = vec![1u8; 1024];
+        bob.push_pending_kind(&known, 1000, false).unwrap();
+        let mut spec = Vec::new();
+        for i in 0..4u32 {
+            let mut b = vec![0x10u8; 256];
+            b[..4].copy_from_slice(&i.to_be_bytes());
+            bob.push_pending_kind(&b, 1000, true).unwrap();
+            spec.push(b);
+        }
+        let before = bob.pending_count();
+        // 既知 1 KiB + この blob は MAX_PENDING_BYTES を超える(投機的を全部
+        // 追い出しても足りない)。
+        let blob = vec![0xABu8; Client::MAX_PENDING_BYTES - 512];
+        assert!(matches!(
+            bob.push_pending_kind(&blob, 1000, false),
+            Err(ClientError::PendingFull)
+        ));
+        assert_eq!(bob.pending_count(), before);
+        assert!(spec
+            .iter()
+            .all(|s| bob.pending.iter().any(|p| p.blob.as_slice() == s.as_slice())));
+        assert!(bob.pending.iter().any(|p| p.blob == known));
     }
 
     #[test]

@@ -46,7 +46,12 @@ pub const MAX_MOD_FLAG_SYNC_BYTES_PER_ROUND: usize = 2 * 1024 * 1024;
 /// 512 件。これを超える応答は不正なノードのものとして打ち切る。
 pub const MAX_MOD_FLAG_LIST_PAGE_ENTRIES: usize = 512;
 /// 4096 件までのページングに必要な 512 件ページ 8 枚 + 余裕。
+/// 新しい鍵を含むページに対する上限。
 const MAX_MOD_FLAG_LIST_PAGES: usize = 16;
+/// 既に検証済み・不正確定の鍵だけを含むページを読み飛ばすための別枠の上限。
+/// 大量のデコイで一覧の先頭が埋められても、少数ページの制限で恒久的に
+/// 本物のフラグの手前で止まらないようにする。バイト予算と合わせて有界。
+const MAX_MOD_FLAG_SKIPPED_SCAN_PAGES: usize = 64;
 
 /// ModFlag 同期の硬い予算。件数は不正・検証失敗を含む取得試行に対して消費し、
 /// バイト数は一覧・オブジェクト取得で受信したフレーム(成功・エラー・decode 不能を
@@ -780,6 +785,11 @@ pub struct ModFlagFetchReport {
     /// 残り予算を超える応答フレームを本文まで読まずに切断した。
     /// 接続は応答境界へ再同期できないので、呼び出し側は再利用しないこと。
     pub transport_broken: bool,
+    /// 次回の一覧を再開する位置(この値以上の鍵から列挙する)。
+    /// `None` は一覧を末尾まで走査できた(または先頭からやり直すべき)ことを表す。
+    /// 予算切れ・ページ上限・未取得鍵で中断したときだけ `Some` になる。
+    /// 呼び出し側はノード×著者ごとに保持し、`None` で破棄する。
+    pub next_start: Option<Vec<u8>>,
 }
 
 /// 予算つきの ModFlag 取得。`skip_keys` は既に検証済みで保持している鍵と、
@@ -811,16 +821,61 @@ pub fn fetch_mod_flag_objects_limited_report<S: Read + Write>(
     account_budget: &mut ModFlagFetchBudget,
     round_budget: &mut ModFlagFetchBudget,
 ) -> ClientResult<ModFlagFetchReport> {
+    fetch_mod_flag_objects_limited_report_from(
+        client,
+        account,
+        None,
+        skip_keys,
+        account_budget,
+        round_budget,
+    )
+}
+
+/// 固定長 64 バイトの鍵 `key` の直後から列挙を再開するための `start`。
+/// inclusive な `start` に `key` ではなく `key || 0x00` を渡すと、鍵空間では
+/// `key` 以上の鍵のうち `key` 自身を飛ばして後ろだけが返る。
+fn advance_after_key(key: &[u8]) -> Vec<u8> {
+    let mut next = Vec::with_capacity(key.len() + 1);
+    next.extend_from_slice(key);
+    next.push(0);
+    next
+}
+
+/// `fetch_mod_flag_objects_limited_report` と同じ取得を、一覧の再開位置
+/// `start_at`(inclusive)から行う。返り値の `next_start` は次回の再開位置で、
+/// 一覧を末尾まで走査できたときは `None`(先頭からやり直す)。
+///
+/// 既に検証済み/不正確定の鍵だけを含むページは新しい鍵のページ上限とは別の
+/// 予算(`MAX_MOD_FLAG_SKIPPED_SCAN_PAGES`)で読み飛ばし、大量のデコイが一覧の
+/// 先頭を占めても本物のフラグの手前で恒久的に止まらないようにする。
+/// 一覧・取得の実ワイヤ長は従来どおりアカウント/ラウンドのバイト予算へ計上し、
+/// 予算切れで中断した位置は `next_start` に残す(呼び出し側が保持して再開する)。
+#[allow(clippy::type_complexity)]
+pub fn fetch_mod_flag_objects_limited_report_from<S: Read + Write>(
+    client: &mut NodeClient<S>,
+    account: &AccountId,
+    start_at: Option<&[u8]>,
+    skip_keys: &HashSet<Vec<u8>>,
+    account_budget: &mut ModFlagFetchBudget,
+    round_budget: &mut ModFlagFetchBudget,
+) -> ClientResult<ModFlagFetchReport> {
     let mut keys = Vec::new();
     let mut seen = HashSet::new();
-    let mut start: Option<Vec<u8>> = None;
+    let mut start: Option<Vec<u8>> = start_at.map(|s| s.to_vec());
+    // 一覧を次回どこから再開するか。None は末尾到達(先頭からやり直す)。
+    let mut resume: Option<Vec<u8>> = start.clone();
     let mut stop = false;
     let mut transport_broken = false;
-    for _ in 0..MAX_MOD_FLAG_LIST_PAGES {
+    let mut new_key_pages = 0usize;
+    let mut skipped_pages = 0usize;
+    let max_loop_pages = MAX_MOD_FLAG_LIST_PAGES + MAX_MOD_FLAG_SKIPPED_SCAN_PAGES;
+    for _ in 0..max_loop_pages {
         if stop
             || keys.len() >= MAX_MOD_FLAGS_PER_ACCOUNT
             || account_budget.exhausted()
             || round_budget.exhausted()
+            || new_key_pages >= MAX_MOD_FLAG_LIST_PAGES
+            || skipped_pages >= MAX_MOD_FLAG_SKIPPED_SCAN_PAGES
         {
             break;
         }
@@ -840,11 +895,15 @@ pub fn fetch_mod_flag_objects_limited_report<S: Read + Write>(
         }
         let page = measured.result.map_err(|_| ClientError::Network)?;
         if page.is_empty() {
+            // 末尾まで到達した。次回は先頭からやり直して新着も拾う。
+            resume = None;
             break;
         }
-        let mut progressed = false;
-        let mut last = start.clone();
         let overlong_page = page.len() > MAX_MOD_FLAG_LIST_PAGE_ENTRIES;
+        let mut progressed = false;
+        let mut last_valid: Option<Vec<u8>> = None;
+        let mut page_has_new = false;
+        let mut page_stop_key: Option<Vec<u8>> = None;
         for (index, (key, _ver)) in page.into_iter().enumerate() {
             // 正直なノードの 1 ページは 512 件まで。それより長い応答は、
             // 超過分を読まずにこのノードへのページングを打ち切る
@@ -852,7 +911,6 @@ pub fn fetch_mod_flag_objects_limited_report<S: Read + Write>(
             if index >= MAX_MOD_FLAG_LIST_PAGE_ENTRIES {
                 continue;
             }
-            last = Some(key.clone());
             // start は inclusive。古いノードが start を無視して先頭から返した場合は
             // 既知の手前側を落とし、進展がなければページングを打ち切る。
             if start
@@ -866,38 +924,77 @@ pub fn fetch_mod_flag_objects_limited_report<S: Read + Write>(
             }
             // 取得しない既知/不正鍵でもページは前へ進む。
             progressed = true;
+            last_valid = Some(key.clone());
             if skip_keys.contains(&key) {
                 continue;
             }
             if !take_budget_object(account_budget, round_budget) {
                 stop = true;
+                // この鍵は取得していないので、次回はこの鍵から再開する。
+                page_stop_key = Some(key);
                 break;
             }
-            keys.push(key);
+            keys.push(key.clone());
+            page_has_new = true;
             if keys.len() >= MAX_MOD_FLAGS_PER_ACCOUNT {
+                stop = true;
+                page_stop_key = Some(advance_after_key(&key));
                 break;
             }
         }
-        if !progressed || stop || overlong_page {
+        if !progressed {
+            // 古いノードが start を無視して既知の手前だけを返したか、
+            // 有効な鍵が無いページ。先頭からやり直す。
+            resume = None;
             break;
         }
-        start = last;
+        if page_has_new {
+            new_key_pages += 1;
+        } else {
+            skipped_pages += 1;
+        }
+        if stop {
+            if let Some(key) = page_stop_key {
+                resume = Some(key);
+            }
+            break;
+        }
+        if overlong_page {
+            // 位置は進めず、このノードへのページングを打ち切る。
+            break;
+        }
+        let next_boundary = last_valid.map(|key| advance_after_key(&key));
+        resume = next_boundary.clone();
+        start = next_boundary;
+        if new_key_pages >= MAX_MOD_FLAG_LIST_PAGES
+            || skipped_pages >= MAX_MOD_FLAG_SKIPPED_SCAN_PAGES
+        {
+            break;
+        }
     }
 
     let mut out = Vec::new();
     let mut invalid_object_keys = HashSet::new();
     let mut invalid_node_keys = HashSet::new();
     let mut fetched = HashSet::new();
+    let mut first_unfetched: Option<Vec<u8>> = None;
     let mut fetching = true;
     for chunk in keys.chunks(kamelio_net::protocol::MAX_BATCH_KEYS) {
         if !fetching || account_budget.exhausted() || round_budget.exhausted() {
+            if first_unfetched.is_none() {
+                first_unfetched = chunk.first().cloned();
+            }
             break;
         }
+        let mut chunk_handled: HashSet<Vec<u8>> = HashSet::new();
         let max_wire_bytes = account_budget.bytes_left.min(round_budget.bytes_left);
         let measured = client.get_objects_metered(kinds::MOD_FLAG, chunk, max_wire_bytes);
         take_budget_bytes(account_budget, round_budget, measured.wire_bytes);
         if measured.over_budget {
             transport_broken = true;
+            if first_unfetched.is_none() {
+                first_unfetched = chunk.first().cloned();
+            }
             break;
         }
         let items = match measured.result {
@@ -919,8 +1016,13 @@ pub fn fetch_mod_flag_objects_limited_report<S: Read + Write>(
                         break;
                     }
                     match measured.result {
-                        Ok(Some((version, object))) => single.push((key.clone(), version, object)),
-                        Ok(None) => {}
+                        Ok(Some((version, object))) => {
+                            single.push((key.clone(), version, object))
+                        }
+                        Ok(None) => {
+                            // ノードが明示的に「無い」と答えた鍵は処理済みとする。
+                            chunk_handled.insert(key.clone());
+                        }
                         Err(_) => return Err(ClientError::Network),
                     }
                 }
@@ -939,6 +1041,7 @@ pub fn fetch_mod_flag_objects_limited_report<S: Read + Write>(
                 // 呼び出し側のキャッシュを膨らませない)。
                 continue;
             }
+            chunk_handled.insert(key.clone());
             // 内容アドレスに合わない bytes は、そのノードの応答が不正なだけで、
             // 別のノードは正しい bytes を持ちうる。恒久の negative cache にはしない。
             if key.get(32..) != Some(&sha256(&object)[..]) {
@@ -965,12 +1068,24 @@ pub fn fetch_mod_flag_objects_limited_report<S: Read + Write>(
             }
             out.push((key, version, object));
         }
+        // 応答が返らなかった鍵(バッチ応答の予算省略・取得途中の予算切れ)は
+        // 取得済みとして扱わず、次回の再開位置をその鍵まで戻す。
+        if first_unfetched.is_none() {
+            if let Some(missing) = chunk.iter().find(|k| !chunk_handled.contains(*k)) {
+                first_unfetched = Some(missing.clone());
+            }
+        }
     }
+    let next_start = match (resume, first_unfetched) {
+        (Some(a), Some(b)) => Some(if a <= b { a } else { b }),
+        (a, b) => a.or(b),
+    };
     Ok(ModFlagFetchReport {
         objects: out,
         invalid_object_keys: invalid_object_keys.into_iter().collect(),
         invalid_node_keys: invalid_node_keys.into_iter().collect(),
         transport_broken,
+        next_start,
     })
 }
 
@@ -1659,6 +1774,159 @@ mod tests {
         let stream = client.into_stream();
         assert!(!stream.written.is_empty());
         assert_eq!(stream.read.position(), 4);
+    }
+
+    fn list_page_payload(keys: &[Vec<u8>]) -> Vec<u8> {
+        cbor_payload(vec![
+            ("ok", kamelio_cbor::Value::Uint(1)),
+            (
+                "keys",
+                kamelio_cbor::Value::Array(
+                    keys.iter().map(|k| key_entry(k, 1)).collect(),
+                ),
+            ),
+        ])
+    }
+
+    fn batch_payload(items: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
+        cbor_payload(vec![
+            ("ok", kamelio_cbor::Value::Uint(1)),
+            (
+                "items",
+                kamelio_cbor::Value::Array(
+                    items
+                        .iter()
+                        .map(|(key, object)| {
+                            kamelio_cbor::Value::map(vec![
+                                ("key", kamelio_cbor::Value::bytes(key.clone())),
+                                ("ver", kamelio_cbor::Value::Uint(1)),
+                                ("object", kamelio_cbor::Value::bytes(object.clone())),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+        ])
+    }
+
+    fn decoy_key(account: &[u8; 32], index: u32) -> Vec<u8> {
+        let mut key = account.to_vec();
+        let mut suffix = [0u8; 32];
+        suffix[..4].copy_from_slice(&index.to_be_bytes());
+        key.extend_from_slice(&suffix);
+        key
+    }
+
+    fn real_flag_after_prefix() -> ([u8; 32], Vec<u8>, Vec<u8>) {
+        let account_obj = Account::create(1500).unwrap();
+        let alice = Client::new(account_obj.account, 1, 1);
+        let account = alice.account().account_id();
+        let target = ModTarget::post([0x7au8; 32]);
+        for nonce in 0u64..100_000 {
+            let object = alice
+                .publish_mod_flag(
+                    &target,
+                    MOD_CATEGORY_SPAM,
+                    &format!("real-{nonce}"),
+                    1500 + nonce,
+                )
+                .unwrap();
+            let key = mod_flag_key(&account, &object);
+            // デコイの接尾辞(先頭 4 バイトが小さな連番)より確実に後ろに来る。
+            if key.get(32).is_some_and(|b| *b >= 0x40) {
+                return (account, key, object);
+            }
+        }
+        panic!("could not find a suitable real key prefix");
+    }
+
+    /// 一覧の先頭 16 ページ(8192 件)を既知/不正鍵だけで埋めても、
+    /// 別枠のスキップ走査予算でページ 17 の本物の鍵まで到達する。
+    #[test]
+    fn skipped_decoy_flood_does_not_hide_flag_beyond_page_limit() {
+        let (account, real_key, real_object) = real_flag_after_prefix();
+        let mut skip_keys = HashSet::new();
+        let mut payloads = Vec::new();
+        let mut next = 0u32;
+        for _ in 0..16 {
+            let mut page = Vec::new();
+            for _ in 0..MAX_MOD_FLAG_LIST_PAGE_ENTRIES {
+                let key = decoy_key(&account, next);
+                next += 1;
+                skip_keys.insert(key.clone());
+                page.push(key);
+            }
+            payloads.push(list_page_payload(&page));
+        }
+        payloads.push(list_page_payload(std::slice::from_ref(&real_key)));
+        payloads.push(empty_keys_payload());
+        payloads.push(batch_payload(&[(real_key.clone(), real_object.clone())]));
+        let mut client = scripted_client(&payloads);
+        let mut account_budget = ModFlagFetchBudget::for_account();
+        let mut round_budget = ModFlagFetchBudget::for_round();
+        let report = fetch_mod_flag_objects_limited_report(
+            &mut client,
+            &account,
+            &skip_keys,
+            &mut account_budget,
+            &mut round_budget,
+        )
+        .unwrap();
+        assert!(!report.transport_broken);
+        assert_eq!(report.objects.len(), 1);
+        assert_eq!(report.objects[0].0, real_key);
+        assert!(report.invalid_object_keys.is_empty());
+        assert!(report.invalid_node_keys.is_empty());
+    }
+
+    /// スキップ走査のページ上限を超えるデコイ列でも、返された next_start から
+    /// 次の呼び出しを再開して本物の鍵に到達できる(進捗がカーソルに残る)。
+    #[test]
+    fn mod_flag_continuation_cursor_resumes_beyond_scan_budget() {
+        let (account, real_key, real_object) = real_flag_after_prefix();
+        let mut skip_keys = HashSet::new();
+        let mut payloads = Vec::new();
+        // 1 ページ 1 件の既知鍵を 65 ページ(スキップ走査上限 64 を超える)。
+        for index in 0..=(MAX_MOD_FLAG_SKIPPED_SCAN_PAGES as u32) {
+            let key = decoy_key(&account, index);
+            skip_keys.insert(key.clone());
+            payloads.push(list_page_payload(std::slice::from_ref(&key)));
+        }
+        payloads.push(list_page_payload(std::slice::from_ref(&real_key)));
+        payloads.push(empty_keys_payload());
+        payloads.push(batch_payload(&[(real_key.clone(), real_object.clone())]));
+
+        let mut client = scripted_client(&payloads);
+        let mut account_budget = ModFlagFetchBudget::for_account();
+        let mut round_budget = ModFlagFetchBudget::for_round();
+        let first = fetch_mod_flag_objects_limited_report_from(
+            &mut client,
+            &account,
+            None,
+            &skip_keys,
+            &mut account_budget,
+            &mut round_budget,
+        )
+        .unwrap();
+        assert!(first.objects.is_empty());
+        let cursor = first
+            .next_start
+            .expect("hit scan page limit without advancing continuation cursor");
+        // 64 ページ目の鍵の直後から再開する。
+        assert_eq!(cursor, advance_after_key(&decoy_key(&account, 63)));
+
+        let second = fetch_mod_flag_objects_limited_report_from(
+            &mut client,
+            &account,
+            Some(&cursor),
+            &skip_keys,
+            &mut account_budget,
+            &mut round_budget,
+        )
+        .unwrap();
+        assert_eq!(second.objects.len(), 1);
+        assert_eq!(second.objects[0].0, real_key);
+        assert!(second.next_start.is_none());
     }
 
     #[test]

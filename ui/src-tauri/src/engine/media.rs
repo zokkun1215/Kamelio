@@ -63,6 +63,14 @@ pub(crate) struct MediaRef {
     pub hash: [u8; 32],
 }
 
+/// 参照の平文長とチャンク数から、暗号文全体(ヘッダー 12 + 平文長 + チャンクごと 20)の
+/// 長さを計算する。オーバーフローは None。
+fn expected_cipher_len(m: &MediaRef) -> Option<usize> {
+    let len = usize::try_from(m.len).ok()?;
+    let overhead = (m.chunks as usize).checked_mul(20)?;
+    12usize.checked_add(len)?.checked_add(overhead)
+}
+
 /// 参照を解釈する(相手由来の文字列なので、形式・上限をすべて検査する)。
 pub(crate) fn parse_ref(s: &str) -> Option<MediaRef> {
     if s.len() > 400 {
@@ -316,15 +324,21 @@ fn get_verified(
             Ok(Some((_v, b))) if kamelio_crypto::hash::sha256(&b) == *hash => {
                 return FetchOutcome::Found(b)
             }
-            Ok(_) | Err(kamelio_net::client::NetError::NodeError(_)) => any_answered = true,
+            // 内容が壊れている(ハッシュ不一致)ノードは「無い」の根拠にしない。
+            // 別ノードには正しい内容があるかもしれないので不確定として扱う。
+            Ok(Some(_)) => any_failed = true,
+            // はっきり Ok(None) を返したノードだけを「無い」の根拠にする。
+            Ok(None) => any_answered = true,
+            // ノードエラーは一時的な拒否・障害と区別できないので同様に不確定。
+            Err(kamelio_net::client::NetError::NodeError(_)) => any_failed = true,
             Err(_) => {
                 *conn = None;
                 any_failed = true;
             }
         }
     }
-    // 一部のノードに問い合わせられなかったなら「無い」と確定しない
-    // (一時的な不通で自分の添付の延長対象を恒久的に外さない)。
+    // ノードの一部に問い合わせられなかった・エラーや内容不一致があったなら
+    // 「無い」と確定しない(自分の添付の延長対象を恒久的に外さない)。
     if any_answered && !any_failed {
         FetchOutcome::Missing
     } else {
@@ -377,9 +391,14 @@ fn get_pieces_verified(
                         any_answered = true;
                         for (key, _ver, object) in items {
                             let Ok(key32) = <[u8; 32]>::try_from(key.as_slice()) else {
+                                // 形の壊れたキーの応答はこのノードの異常として扱う。
+                                any_failed = true;
                                 continue;
                             };
                             if kamelio_crypto::hash::sha256(&object) != key32 {
+                                // 内容アドレスに合わない応答は、他のノードに正しい
+                                // 内容があるかもしれないので「無い」と確定しない。
+                                any_failed = true;
                                 continue;
                             }
                             if let Some(&j) = want.iter().find(|&&j| chunk[j] == key32) {
@@ -389,8 +408,8 @@ fn get_pieces_verified(
                         continue;
                     }
                     Err(kamelio_net::client::NetError::NodeError(_)) => {
-                        any_answered = true;
-                        // バッチを知らない古いノード。以後は 1 件ずつに落とす。
+                        // バッチを知らない古いノード。以後は 1 件ずつに落とす
+                        // (この応答自体は「無い」と確定しないので answered にしない)。
                         legacy[i] = true;
                     }
                     Err(_) => {
@@ -409,8 +428,16 @@ fn get_pieces_verified(
                     Ok(Some((_v, b))) if kamelio_crypto::hash::sha256(&b) == chunk[j] => {
                         pieces[start + j] = Some(b);
                     }
-                    Ok(_) | Err(kamelio_net::client::NetError::NodeError(_)) => {
+                    Ok(Some(_)) => {
+                        // 内容が壊れている(ハッシュ不一致)ノードは「無い」の根拠にしない。
+                        any_failed = true;
+                    }
+                    Ok(None) => {
                         any_answered = true;
+                    }
+                    Err(kamelio_net::client::NetError::NodeError(_)) => {
+                        // ノードエラーは一時的な拒否・障害と区別できないので不確定。
+                        any_failed = true;
                     }
                     Err(_) => {
                         *conn = None;
@@ -433,10 +460,19 @@ fn get_pieces_verified(
 pub struct MediaBlob {
     pub mime: String,
     pub bytes: Vec<u8>,
+    /// この平文を結果としてまだ取り出していないバッチの数。
+    /// 並行するバッチが同じ参照を共有しても、すべての呼び出し側が取り出すまで
+    /// 追い出さない(バッチ開始時に他のバッチの固定を外さない)。
+    pins: u32,
 }
 
-/// バッチ取得 1 回に載せる参照数の上限(ワーカーの占有時間とメモリを抑える)。
+/// 断片取得バッチ 1 回に載せる参照数の上限(ワーカーの占有時間とメモリを抑える)。
+/// 超える分は複数バッチに分けて順に処理する。
 const MAX_BATCH_REFS: usize = 16;
+/// 1 回の断片取得バッチで扱う断片(暗号文)の合計上限。JS 側の並列取得と同じ 64 MiB。
+/// 目録を検証したうえで参照ごとの断片数×PIECE_LEN を足し上げ、超える分は
+/// 複数バッチに分割して処理する(1 参照が上限を超える構造は取得前に拒否する)。
+const MAX_BATCH_CIPHER_BYTES: usize = 64 * 1024 * 1024;
 
 /// 参照ごとのバッチ取得結果(メタ情報だけ。平文は media_cache に入る)。
 #[derive(Clone, Debug, serde::Serialize)]
@@ -457,28 +493,52 @@ fn meta_err(r: &str, error: &str) -> BatchMediaMeta {
     BatchMediaMeta { r: r.to_owned(), ok: false, mime: String::new(), error: error.to_owned() }
 }
 
-/// キャッシュにあれば種類を返す(平文の複製はしない)。
-fn cache_mime(state: &AppState, r: &str) -> Option<String> {
-    state
-        .media_cache
-        .lock()
-        .ok()?
-        .iter()
-        .find(|(k, _)| k == r)
-        .map(|(_, b)| b.mime.clone())
+/// キャッシュにあれば種類を返し、このバッチの結果として固定する(同じロック内で
+/// 行う — 参照を確かめてから固定するまでの間に別バッチが取り出して消しうる)。
+fn cache_mime_and_pin(state: &AppState, r: &str) -> Option<String> {
+    let mut cache = state.media_cache.lock().ok()?;
+    let (_, blob) = cache.iter_mut().find(|(k, _)| k == r)?;
+    blob.pins = blob.pins.saturating_add(1);
+    Some(blob.mime.clone())
+}
+
+/// このバッチが結果として固定した参照の固定を 1 つ外す(取得を中断したとき)。
+/// 別バッチが同じ参照を固定していれば、その分は残す。
+fn cache_unpin_refs(state: &AppState, refs: &[String]) {
+    if let Ok(mut cache) = state.media_cache.lock() {
+        for r in refs {
+            let Some(pos) = cache.iter().position(|(k, _)| k == r) else { continue };
+            if cache[pos].1.pins > 1 {
+                cache[pos].1.pins -= 1;
+            } else {
+                cache.remove(pos);
+            }
+        }
+    }
 }
 
 /// キャッシュに入れ、バイト上限を超えた分を古いものから捨てる。
+/// 現在のバッチの結果(ピン留め)は、呼び出し側が取り出すまで追い出さない
+/// (大きな正当バッチが 48 MiB を超えても、先頭の平文が後続の挿入で消えない)。
+/// 同じ参照を並行する別バッチが既に取得・固定していれば、その平文を共有して
+/// 固定を 1 つ増やす(どちらのバッチも取り出せる)。
 fn cache_insert(state: &AppState, r: String, mime: String, bytes: Vec<u8>) {
     if let Ok(mut cache) = state.media_cache.lock() {
-        // 同じ参照の古いエントリは外す(再取得で二重に計上しない)。
         if let Some(pos) = cache.iter().position(|(k, _)| *k == r) {
+            if cache[pos].1.pins > 0 {
+                cache[pos].1.pins = cache[pos].1.pins.saturating_add(1);
+                return;
+            }
+            // 固定されていない古いエントリは残さない(再取得で二重に計上しない)。
             cache.remove(pos);
         }
-        cache.push_back((r, MediaBlob { mime, bytes }));
+        cache.push_back((r, MediaBlob { mime, bytes, pins: 1 }));
         let mut total: usize = cache.iter().map(|(k, v)| k.len() + v.bytes.len()).sum();
         while total > MAX_CACHE_BYTES && cache.len() > 1 {
-            let Some((k, v)) = cache.pop_front() else { break };
+            let Some(pos) = cache.iter().position(|(_, v)| v.pins == 0) else {
+                break;
+            };
+            let Some((k, v)) = cache.remove(pos) else { break };
             total -= k.len() + v.bytes.len();
         }
     }
@@ -494,11 +554,17 @@ pub(crate) fn take_media_blob_core(state: &AppState, r: &str) -> Option<(String,
         .map(|(_, b)| (b.mime.clone(), b.bytes.clone()))
 }
 
-/// キャッシュから平文を取り出してエンジン側の保持を外す。フロントの Media キャッシュへ
-/// Blob/data URL として渡した後は同じ平文を二重に持たない(必要なら再取得する)。
+/// キャッシュから平文を取り出してこのバッチの固定を外す。他の並行バッチも同じ参照を
+/// 固定している間は平文を残し、最後のバッチが取り出したときにエンジン側の保持を外す
+/// (フロントの Media キャッシュへ渡した後は同じ平文を二重に持たない)。
 pub(crate) fn take_media_blob_remove_core(state: &AppState, r: &str) -> Option<(String, Vec<u8>)> {
     let mut cache = state.media_cache.lock().ok()?;
     let pos = cache.iter().position(|(k, _)| k == r)?;
+    if cache[pos].1.pins > 1 {
+        cache[pos].1.pins -= 1;
+        let b = &cache[pos].1;
+        return Some((b.mime.clone(), b.bytes.clone()));
+    }
     cache.remove(pos).map(|(_, b)| (b.mime, b.bytes))
 }
 
@@ -561,41 +627,50 @@ pub(crate) fn fetch_media_into_cache(state: &AppState, refs: &[String]) -> Vec<B
             uniq.push(r);
         }
     }
-    let mut metas: std::collections::HashMap<String, BatchMediaMeta> = std::collections::HashMap::new();
+    // このバッチが結果として固定した参照(キャッシュヒットと新規取得の両方)も持つ。
+    // 中断時はこの分だけ固定を外し、並行する別バッチの固定は残す。
+    let mut out = MediaBatchOut {
+        metas: std::collections::HashMap::new(),
+        pinned: Vec::new(),
+    };
     let mut pending: Vec<ParsedRef> = Vec::new();
-    for r in uniq.iter().take(MAX_BATCH_REFS) {
-        if let Some(mime) = cache_mime(state, r) {
-            metas.insert((*r).to_owned(), meta_ok(r, &mime));
+    for r in uniq.iter() {
+        if let Some(mime) = cache_mime_and_pin(state, r) {
+            // このバッチの結果として取り出されるまでは追い出さない。
+            out.pinned.push((*r).to_owned());
+            out.metas.insert((*r).to_owned(), meta_ok(r, &mime));
             continue;
         }
         match parse_ref(r) {
             Some(m) => pending.push(ParsedRef { r: (*r).to_owned(), m }),
             None => {
-                metas.insert((*r).to_owned(), meta_err(r, "bad media ref"));
+                out.metas.insert((*r).to_owned(), meta_err(r, "bad media ref"));
             }
         }
     }
-    for r in uniq.iter().skip(MAX_BATCH_REFS) {
-        metas.insert((*r).to_owned(), meta_err(r, "batch too large"));
-    }
     if pending.is_empty() {
-        return uniq.iter().map(|r| metas.remove(*r).unwrap()).collect();
+        return uniq.iter().map(|r| out.metas.remove(*r).unwrap()).collect();
     }
 
     let own = own_node_addrs(state);
     let (gen, nodes, route) = {
         let _persist = match state.persist_lock.lock() {
             Ok(g) => g,
-            Err(_) => return err_all(&uniq, "lock poisoned"),
+            Err(_) => {
+                cache_unpin_refs(state, &out.pinned);
+                return err_all(&uniq, "lock poisoned");
+            }
         };
         let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
         let d = match state.app_data.lock() {
             Ok(d) => d,
-            Err(_) => return err_all(&uniq, "lock poisoned"),
+            Err(_) => {
+                cache_unpin_refs(state, &out.pinned);
+                return err_all(&uniq, "lock poisoned");
+            }
         };
         (gen, search_nodes(&d, &own), NetRoute::from_data(&d))
     };
-    let mut conns = NodeConns::new(state, &nodes, route);
     // 内容アドレスの検証: キー = 内容の SHA-256 に合うものだけを値として採用する。
     let verify = |k: &[u8], b: &[u8]| -> Option<Vec<u8>> {
         if k.len() == 32 && kamelio_crypto::hash::sha256(b)[..] == *k {
@@ -605,25 +680,98 @@ pub(crate) fn fetch_media_into_cache(state: &AppState, refs: &[String]) -> Vec<B
         }
     };
 
-    // フェーズ 1: 全画像の目録をまとめて取る。
-    let index_keys: Vec<Vec<u8>> = pending.iter().map(|p| p.m.index.to_vec()).collect();
-    let (indices, _) = conns.fetch_objects_verified(kamelio_net::protocol::objkind::ATTACHMENT, &index_keys, &verify);
-
-    // 目録を解釈し、全画像の断片ハッシュを集める(画像ごとに連続する順 — 同じノードに
-    // まとまって置かれることが多いので、バジェットの切れ目が画像の途中になりにくい)。
-    struct Waiting {
-        r: String,
-        m: MediaRef,
-        hashes: Vec<[u8; 32]>,
+    // 参照数と断片の暗号文バイト数の両方で有界なバッチに分けて順に処理する。
+    // 合計が上限を超えても、正当な参照を "batch too large" で落とさず、
+    // 後ろのバッチで取得する(結果は uniq の順に返す)。
+    let mut rest = pending;
+    while !rest.is_empty() {
+        let chunk_n = MAX_BATCH_REFS.min(rest.len());
+        let chunk: Vec<ParsedRef> = rest.drain(..chunk_n).collect();
+        if fetch_media_chunk(state, gen, &nodes, route, &verify, chunk, &mut out) {
+            cache_unpin_refs(state, &out.pinned);
+            return err_all(&uniq, crate::engine::social::ACCOUNT_SWITCHED);
+        }
     }
-    let mut waiting: Vec<Waiting> = Vec::new();
-    let mut piece_keys: Vec<Vec<u8>> = Vec::new();
-    for p in pending {
+
+    uniq.iter()
+        .map(|r| out.metas.remove(*r).unwrap_or_else(|| meta_err(r, "media not found")))
+        .collect()
+}
+
+/// バッチ取得の出力(参照ごとの結果と、このバッチが固定したキャッシュ参照)。
+struct MediaBatchOut {
+    metas: std::collections::HashMap<String, BatchMediaMeta>,
+    pinned: Vec<String>,
+}
+
+/// 目録を取得・構造検査した参照。断片の取得予算を計算する材料も持つ。
+struct WaitingMedia {
+    r: String,
+    m: MediaRef,
+    hashes: Vec<[u8; 32]>,
+    expected_cipher_len: usize,
+    slot_bytes: usize,
+}
+
+/// 参照チャンク(最大 MAX_BATCH_REFS 件)を目録 → 断片の順で取得・復号する。
+/// 断片は MAX_BATCH_CIPHER_BYTES に収まる複数のサブバッチへ分割して取りに行く。
+/// 世代が切り替わっていたら true を返す(呼び出し側が全体を中断する)。
+fn fetch_media_chunk(
+    state: &AppState,
+    gen: u64,
+    nodes: &[String],
+    route: NetRoute,
+    verify: VerifyFn<'_, Vec<u8>>,
+    chunk: Vec<ParsedRef>,
+    out: &mut MediaBatchOut,
+) -> bool {
+    let MediaBatchOut { metas, pinned } = out;
+    // フェーズ 1: このチャンクの目録をまとめて取る。
+    let index_keys: Vec<Vec<u8>> = chunk.iter().map(|p| p.m.index.to_vec()).collect();
+    let (indices, _) = {
+        let mut conns = NodeConns::new(state, nodes, route);
+        conns.fetch_objects_verified(
+            kamelio_net::protocol::objkind::ATTACHMENT,
+            &index_keys,
+            verify,
+        )
+    };
+
+    // 目録を解釈し、検証済みの参照を集める(画像ごとに断片を連続して並べる)。
+    let mut waiting: Vec<WaitingMedia> = Vec::new();
+    for p in chunk {
         let Some(index) = indices.get(p.m.index.as_slice()) else {
             metas.insert(p.r.clone(), meta_err(&p.r, "media not found"));
             continue;
         };
-        if index.is_empty() || index.len() % 32 != 0 || index.len() / 32 > MAX_PIECES {
+        if index.is_empty() || index.len() % 32 != 0 {
+            metas.insert(p.r.clone(), meta_err(&p.r, "bad media index"));
+            continue;
+        }
+        let piece_count = index.len() / 32;
+        if piece_count > MAX_PIECES {
+            metas.insert(p.r.clone(), meta_err(&p.r, "bad media index"));
+            continue;
+        }
+        // 暗号文はヘッダー 12 + 平文長 + チャンクごと 20 バイト。参照の平文長・
+        // チャンク数から決まる断片数と目録の件数が一致しない参照は、断片を
+        // 取りに行く前に捨てる(巨大な目録でのメモリ圧迫を防ぐ)。
+        let Some(expected_cipher_len) = expected_cipher_len(&p.m) else {
+            metas.insert(p.r.clone(), meta_err(&p.r, "bad media"));
+            continue;
+        };
+        let expected_pieces = expected_cipher_len.div_ceil(PIECE_LEN);
+        if piece_count != expected_pieces {
+            metas.insert(p.r.clone(), meta_err(&p.r, "bad media index"));
+            continue;
+        }
+        // 1 参照の理論最大は PIECE_LEN×断片数。単体でバッチ上限を超える構造は
+        // 断片を取りに行く前に拒否する(parse_ref の上限と合わせ通常は起こらない)。
+        let Some(slot_bytes) = piece_count.checked_mul(PIECE_LEN) else {
+            metas.insert(p.r.clone(), meta_err(&p.r, "bad media index"));
+            continue;
+        };
+        if slot_bytes > MAX_BATCH_CIPHER_BYTES {
             metas.insert(p.r.clone(), meta_err(&p.r, "bad media index"));
             continue;
         }
@@ -631,39 +779,90 @@ pub(crate) fn fetch_media_into_cache(state: &AppState, refs: &[String]) -> Vec<B
             .chunks(32)
             .map(|h| <[u8; 32]>::try_from(h).unwrap_or([0u8; 32]))
             .collect();
-        for h in &hashes {
-            piece_keys.push(h.to_vec());
-        }
-        waiting.push(Waiting { r: p.r, m: p.m, hashes });
+        waiting.push(WaitingMedia {
+            r: p.r,
+            m: p.m,
+            hashes,
+            expected_cipher_len,
+            slot_bytes,
+        });
     }
 
-    // フェーズ 2: 断片をまとめて取る。
-    if !piece_keys.is_empty() {
-        let (pieces, _) = conns.fetch_objects_verified(kamelio_net::protocol::objkind::ATTACHMENT, &piece_keys, &verify);
-        for w in waiting {
-            let mut blob: Option<Vec<u8>> = Some(Vec::new());
+    // フェーズ 2: 断片の予算(MAX_BATCH_CIPHER_BYTES)に収まるサブバッチへ分けて取る。
+    while !waiting.is_empty() {
+        let mut end = 0usize;
+        let mut total = 0usize;
+        while end < waiting.len() {
+            let Some(next) = total.checked_add(waiting[end].slot_bytes) else {
+                break;
+            };
+            if next > MAX_BATCH_CIPHER_BYTES {
+                break;
+            }
+            total = next;
+            end += 1;
+        }
+        if end == 0 {
+            // slot_bytes は単体で上限以下と確認済みなので通常は起きない。
+            let w = waiting.remove(0);
+            metas.insert(w.r.clone(), meta_err(&w.r, "bad media index"));
+            continue;
+        }
+        let batch: Vec<WaitingMedia> = waiting.drain(..end).collect();
+        let mut piece_keys: Vec<Vec<u8>> = Vec::new();
+        for w in &batch {
             for h in &w.hashes {
-                match pieces.get(h.as_slice()) {
-                    Some(piece) => {
-                        if let Some(b) = blob.as_mut() {
-                            if b.len() + piece.len() > MAX_MEDIA_BYTES * 2 {
-                                metas.insert(w.r.clone(), meta_err(&w.r, "bad media"));
-                                blob = None;
-                            } else {
-                                b.extend_from_slice(piece);
-                            }
-                        }
-                    }
-                    None => {
-                        metas.insert(w.r.clone(), meta_err(&w.r, "media not found"));
-                        blob = None;
-                    }
-                }
-                if blob.is_none() {
+                piece_keys.push(h.to_vec());
+            }
+        }
+        // サブバッチごとに接続を新しくする。前のサブバッチの復号に時間がかかり
+        // ノードのアイドルタイムアウトで接続が閉じられていても、次のサブバッチを
+        // 取得できるようにする(閉じた接続を掴んだままだと media not found になる)。
+        let (pieces, _) = {
+            let mut conns = NodeConns::new(state, nodes, route);
+            conns.fetch_objects_verified(
+                kamelio_net::protocol::objkind::ATTACHMENT,
+                &piece_keys,
+                verify,
+            )
+        };
+        for w in batch {
+            let mut blob: Option<Vec<u8>> = Some(Vec::new());
+            for (idx, h) in w.hashes.iter().enumerate() {
+                let Some(piece) = pieces.get(h.as_slice()) else {
+                    metas.insert(w.r.clone(), meta_err(&w.r, "media not found"));
+                    blob = None;
                     break;
+                };
+                let last = idx + 1 == w.hashes.len();
+                // 断片は最終断片以外ちょうど PIECE_LEN、最終断片は 1..=PIECE_LEN。
+                if (!last && piece.len() != PIECE_LEN)
+                    || piece.is_empty()
+                    || piece.len() > PIECE_LEN
+                {
+                    metas.insert(w.r.clone(), meta_err(&w.r, "bad media"));
+                    blob = None;
+                    break;
+                }
+                if let Some(b) = blob.as_mut() {
+                    let Some(next_len) = b.len().checked_add(piece.len()) else {
+                        metas.insert(w.r.clone(), meta_err(&w.r, "bad media"));
+                        blob = None;
+                        break;
+                    };
+                    if next_len > w.expected_cipher_len {
+                        metas.insert(w.r.clone(), meta_err(&w.r, "bad media"));
+                        blob = None;
+                        break;
+                    }
+                    b.extend_from_slice(piece);
                 }
             }
             let Some(blob) = blob else { continue };
+            if blob.len() != w.expected_cipher_len {
+                metas.insert(w.r.clone(), meta_err(&w.r, "bad media"));
+                continue;
+            }
             // 復号と検証(長さ・チャンク認証・平文ハッシュ・種類の一致)は JS 並列取得の
             // 経路と同じ純粋な処理に揃える。
             let plain = match decrypt_media_ref_core(&w.r, &blob) {
@@ -683,17 +882,15 @@ pub(crate) fn fetch_media_into_cache(state: &AppState, refs: &[String]) -> Vec<B
                     }
                 };
                 if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
-                    return err_all(&uniq, crate::engine::social::ACCOUNT_SWITCHED);
+                    return true;
                 }
                 cache_insert(state, w.r.clone(), w.m.mime.to_owned(), plain.to_vec());
+                pinned.push(w.r.clone());
             }
             metas.insert(w.r.clone(), meta_ok(&w.r, w.m.mime));
         }
     }
-
-    uniq.iter()
-        .map(|r| metas.remove(*r).unwrap_or_else(|| meta_err(r, "media not found")))
-        .collect()
+    false
 }
 
 fn err_all(uniq: &[&str], error: &str) -> Vec<BatchMediaMeta> {
@@ -730,7 +927,16 @@ pub fn get_media_nodes(state: tauri::State<AppState>) -> Result<Vec<String>, Str
 /// 平文は `kamelio_take_media` でバイトのまま取り出す(base64・JSON を経由しない)。
 #[tauri::command(async)]
 pub fn get_media_batch_meta(refs: Vec<String>, state: tauri::State<AppState>) -> Result<Vec<BatchMediaMeta>, String> {
-    Ok(fetch_media_into_cache(&state, &refs))
+    let metas = fetch_media_into_cache(&state, &refs);
+    // ブラウザ版は直後に `kamelio_take_media` で平文を取り出す。ネイティブには
+    // その経路が無いため、返すだけの呼び出しで固定したままにしない。
+    #[cfg(not(kamelio_web))]
+    for m in &metas {
+        if m.ok {
+            let _ = take_media_blob_remove_core(&state, &m.r);
+        }
+    }
+    Ok(metas)
 }
 
 /// デスクトップ/Android 用: 参照群をまとめて取得・復号し、データ URL で返す。
@@ -898,6 +1104,64 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_media_batches_keep_results_until_each_take() {
+        let state = AppState::new(
+            std::path::PathBuf::from("."),
+            std::path::PathBuf::from("."),
+            None,
+        );
+        let a = "r-a".to_string();
+        // バッチ 1 が A を入れる。
+        cache_insert(&state, a.clone(), "image/png".into(), b"a".to_vec());
+        // バッチ 2 も同じ参照を取得して固定する(内容は同じ参照なので既存の平文を共有)。
+        cache_insert(&state, a.clone(), "image/png".into(), b"a".to_vec());
+        let first = take_media_blob_remove_core(&state, &a).expect("batch 1 takes A");
+        assert_eq!(first.1, b"a");
+        assert!(
+            state.media_cache.lock().unwrap().iter().any(|(k, _)| k == &a),
+            "another batch still holds a pin"
+        );
+        // バッチ 1 は A を固定したまま、別の大きなバッチが上限を超えて入る。
+        // 以前はバッチ開始時に全固定を外していたため A がここで追い出された。
+        let big = vec![1u8; MAX_CACHE_BYTES / 2 + 1];
+        cache_insert(&state, "r-big1".into(), "image/png".into(), big.clone());
+        cache_insert(&state, "r-big2".into(), "image/png".into(), big.clone());
+        // バッチ 2 が取り出すまで A は残る。
+        let second = take_media_blob_remove_core(&state, &a).expect("batch 2 still gets A");
+        assert_eq!(second.1, b"a");
+        assert!(!state.media_cache.lock().unwrap().iter().any(|(k, _)| k == &a));
+        // 大きなバッチの結果も上限を超えたまま取り出せる。
+        assert_eq!(
+            take_media_blob_remove_core(&state, "r-big1").unwrap().1.len(),
+            big.len()
+        );
+        assert_eq!(
+            take_media_blob_remove_core(&state, "r-big2").unwrap().1.len(),
+            big.len()
+        );
+        assert!(state.media_cache.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn cache_unpin_releases_only_the_interrupted_batch_pin() {
+        let state = AppState::new(
+            std::path::PathBuf::from("."),
+            std::path::PathBuf::from("."),
+            None,
+        );
+        let r = "r-shared".to_string();
+        cache_insert(&state, r.clone(), "image/png".into(), b"x".to_vec());
+        // 別バッチも同じ参照を固定する(2 バッチ分)。
+        assert_eq!(cache_mime_and_pin(&state, &r).as_deref(), Some("image/png"));
+        // 片方の取得が中断して固定を外しても、もう片方の分は残る。
+        cache_unpin_refs(&state, std::slice::from_ref(&r));
+        assert!(cache_mime_and_pin(&state, &r).is_some());
+        // 2 回分(残っていた固定 + 上の確認の固定)を外すと消える。
+        cache_unpin_refs(&state, &[r.clone(), r.clone()]);
+        assert!(state.media_cache.lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn media_refs_are_validated() {
         let ok = format!(
             "km1|image/png|10|1|{}|{}|{}",
@@ -931,5 +1195,137 @@ mod tests {
             Some("video/webm")
         );
         assert_eq!(sniff_mime(b"RIFF\0\0\0\0WEBPVP8 "), Some("image/webp"));
+    }
+
+    #[derive(Clone, Copy)]
+    enum FakeReply {
+        WrongHash,
+        NodeError,
+        Absent,
+    }
+
+    fn fake_media_node(reply: FakeReply) -> String {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            for stream in l.incoming() {
+                let Ok(mut s) = stream else { continue };
+                std::thread::spawn(move || loop {
+                    let mut len = [0u8; 4];
+                    if s.read_exact(&mut len).is_err() {
+                        break;
+                    }
+                    let n = u32::from_be_bytes(len) as usize;
+                    if n > kamelio_net::protocol::MAX_FRAME_LEN as usize {
+                        break;
+                    }
+                    let mut body = vec![0u8; n];
+                    if s.read_exact(&mut body).is_err() {
+                        break;
+                    }
+                    let resp = match kamelio_net::protocol::Request::decode(&body) {
+                        Ok(req) => match reply {
+                            FakeReply::NodeError => {
+                                kamelio_net::protocol::Response::Error("InvalidObject".into())
+                            }
+                            FakeReply::WrongHash => match &req {
+                                kamelio_net::protocol::Request::GetObject { .. } => {
+                                    kamelio_net::protocol::Response::Object {
+                                        version: 1,
+                                        object: vec![0xAA, 0xBB, 0xCC],
+                                    }
+                                }
+                                kamelio_net::protocol::Request::GetObjects { keys, .. } => {
+                                    kamelio_net::protocol::Response::Objects {
+                                        items: keys
+                                            .iter()
+                                            .cloned()
+                                            .map(|k| (k, 1, vec![0xAA, 0xBB, 0xCC]))
+                                            .collect(),
+                                    }
+                                }
+                                _ => kamelio_net::protocol::Response::NotFound,
+                            },
+                            FakeReply::Absent => match &req {
+                                kamelio_net::protocol::Request::GetObject { .. } => {
+                                    kamelio_net::protocol::Response::NotFound
+                                }
+                                kamelio_net::protocol::Request::GetObjects { .. } => {
+                                    kamelio_net::protocol::Response::Objects { items: Vec::new() }
+                                }
+                                _ => kamelio_net::protocol::Response::NotFound,
+                            },
+                        },
+                        Err(_) => kamelio_net::protocol::Response::Error("malformed-request".into()),
+                    };
+                    let Ok(encoded) = resp.encode() else { break };
+                    if s.write_all(&(encoded.len() as u32).to_be_bytes()).is_err()
+                        || s.write_all(&encoded).is_err()
+                    {
+                        break;
+                    }
+                    let _ = s.flush();
+                });
+            }
+        });
+        addr
+    }
+
+    fn media_test_conns(addrs: &[String]) -> Vec<(String, Option<BoxedNodeClient>)> {
+        addrs
+            .iter()
+            .map(|a| {
+                (
+                    a.clone(),
+                    Some(kamelio_net::NodeClient::connect(a).unwrap().boxed()),
+                )
+            })
+            .collect()
+    }
+
+    /// 自分の添付の削除は、全ノードが綺麗に「無い」と答えたときだけ。
+    /// 内容不一致やノードエラーは不確定(Failed)として延長対象に残す。
+    #[test]
+    fn own_attachment_prune_treats_corrupt_and_node_error_as_inconclusive() {
+        let state = AppState::new(
+            std::path::PathBuf::from("."),
+            std::path::PathBuf::from("."),
+            None,
+        );
+        let route = NetRoute::from_data(&state.app_data.lock().unwrap());
+        let hash = [7u8; 32];
+        let wrong = fake_media_node(FakeReply::WrongHash);
+        let error = fake_media_node(FakeReply::NodeError);
+        let absent1 = fake_media_node(FakeReply::Absent);
+        let absent2 = fake_media_node(FakeReply::Absent);
+
+        let mut conns = media_test_conns(&[wrong.clone(), absent1.clone()]);
+        assert!(matches!(
+            get_verified(&mut conns, &state, &hash, route),
+            FetchOutcome::Failed
+        ));
+        let mut conns = media_test_conns(&[error.clone(), absent1.clone()]);
+        assert!(matches!(
+            get_verified(&mut conns, &state, &hash, route),
+            FetchOutcome::Failed
+        ));
+        let mut conns = media_test_conns(&[absent1.clone(), absent2.clone()]);
+        assert!(matches!(
+            get_verified(&mut conns, &state, &hash, route),
+            FetchOutcome::Missing
+        ));
+
+        let hashes = [[9u8; 32], [8u8; 32]];
+        let mut conns = media_test_conns(&[wrong, absent1.clone()]);
+        assert!(matches!(
+            get_pieces_verified(&mut conns, &state, &hashes, route),
+            FetchOutcome::Failed
+        ));
+        let mut conns = media_test_conns(&[absent1, absent2]);
+        assert!(matches!(
+            get_pieces_verified(&mut conns, &state, &hashes, route),
+            FetchOutcome::Missing
+        ));
     }
 }

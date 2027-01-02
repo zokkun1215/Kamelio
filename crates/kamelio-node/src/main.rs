@@ -11,7 +11,10 @@
 //!                          推奨 20(デスクトップで 1 秒未満)。既定 0 = 要求しない
 //!                          (古いクライアントは要求ありのノードに登録できない)
 //!   --deny-list path       配信を拒否する公開物の一覧(運用方針 §23.4)。1 行に
-//!                          アカウント ID(64 桁 16 進)か投稿キー(112 桁 16 進)。
+//!                          `account:<64桁16進>`(アカウントのキー接頭辞)、
+//!                          `post_id:<64桁16進>`(投稿本文の post_id。ミラーにも効く)、
+//!                          `post_key:<112桁16進>`(投稿キーの接頭辞)。
+//!                          後方互換で接頭辞なしの 64 桁は account、112 桁は post_key。
 //!                          '#' 以降はコメント。変更は 1 分以内に反映される
 //!   --state path           保管内容をこのファイルに永続化する(再起動後も残る)。
 //!                          ケイパビリティを含むので、本人だけが読める場所に置くこと
@@ -128,9 +131,119 @@ fn gossip_once(
     true
 }
 
+/// 拒否リストの対象種別。キー接頭辞(account / post_key)と post_id は別名空間
+/// (post_id は投稿者が任意に選べるので、32 バイトの生値をアカウント接頭辞に混ぜない)。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DenyKind {
+    Account,
+    PostId,
+    PostKey,
+}
+
+impl DenyKind {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            DenyKind::Account => "account",
+            DenyKind::PostId => "post_id",
+            DenyKind::PostKey => "post_key",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DenyTarget {
+    pub(crate) kind: DenyKind,
+    pub(crate) bytes: Vec<u8>,
+}
+
+impl DenyTarget {
+    /// 管理画面・ファイルで使う明示的な表記(`kind:hex`)。
+    pub(crate) fn canonical(&self) -> String {
+        let hex: String = self.bytes.iter().map(|b| format!("{b:02x}")).collect();
+        format!("{}:{hex}", self.kind.as_str())
+    }
+}
+
+fn decode_hex_exact(s: &str, len: usize) -> Option<Vec<u8>> {
+    let t = s.trim().to_ascii_lowercase();
+    if t.len() != len * 2 || !t.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    (0..t.len())
+        .step_by(2)
+        .map(|j| u8::from_str_radix(t.get(j..j + 2)?, 16).ok())
+        .collect()
+}
+
+/// 拒否リスト 1 行(コメント・空白除去後)を解釈する。
+///
+/// 明示形式: `account:<64hex>`(アカウントのキー接頭辞)、
+/// `post_id:<64hex>`(本文の post_id。保存位置が違うミラーにも効く)、
+/// `post_key:<112hex>`(投稿キーの接頭辞)。空白区切り(`account <hex>`)も受け付ける。
+/// 後方互換のため、接頭辞の無い 64 桁 16 進は account、112 桁は post_key として扱う。
+pub(crate) fn parse_deny_target(entry: &str) -> Option<DenyTarget> {
+    let entry = entry.trim();
+    if entry.is_empty() {
+        return None;
+    }
+    // 接頭辞は ':' または空白で区切る。
+    let (prefix, rest) = if let Some((a, b)) = entry.split_once(':') {
+        (Some(a.trim()), b.trim())
+    } else if let Some((a, b)) = entry.split_once(char::is_whitespace) {
+        (Some(a.trim()), b.trim())
+    } else {
+        (None, entry)
+    };
+    match prefix.map(|p| p.to_ascii_lowercase()).as_deref() {
+        Some("account") => decode_hex_exact(rest, 32).map(|bytes| DenyTarget {
+            kind: DenyKind::Account,
+            bytes,
+        }),
+        Some("post_id" | "post-id" | "postid" | "post") => {
+            if let Some(bytes) = decode_hex_exact(rest, 32) {
+                Some(DenyTarget {
+                    kind: DenyKind::PostId,
+                    bytes,
+                })
+            } else if prefix.map(|p| p.eq_ignore_ascii_case("post")) == Some(true) {
+                decode_hex_exact(rest, 56).map(|bytes| DenyTarget {
+                    kind: DenyKind::PostKey,
+                    bytes,
+                })
+            } else {
+                None
+            }
+        }
+        Some("post_key" | "post-key" | "postkey" | "key") => {
+            decode_hex_exact(rest, 56).map(|bytes| DenyTarget {
+                kind: DenyKind::PostKey,
+                bytes,
+            })
+        }
+        Some(_) => None,
+        None => {
+            if let Some(bytes) = decode_hex_exact(entry, 32) {
+                Some(DenyTarget {
+                    kind: DenyKind::Account,
+                    bytes,
+                })
+            } else {
+                decode_hex_exact(entry, 56).map(|bytes| DenyTarget {
+                    kind: DenyKind::PostKey,
+                    bytes,
+                })
+            }
+        }
+    }
+}
+
 /// 配信拒否リストを読み、ノードに設定する。読めない行は無視して報告する。
-/// 戻り値は反映した内容(変化の検出の基準にする)。反映できなければ None。
-fn apply_deny_list(node: &Arc<Mutex<MailboxNode>>, path: &std::path::Path) -> Option<Vec<u8>> {
+/// 戻り値は (ファイル内容, 配信へ戻った投稿のキー)。反映できなければ None。
+fn load_and_apply_deny_list_locked(
+    node: &mut MailboxNode,
+    path: &std::path::Path,
+    now: u64,
+) -> Option<(Vec<u8>, Vec<Vec<u8>>)> {
     let raw = match std::fs::read(path) {
         Ok(b) => b,
         // ファイルを消したら拒否リストは空(すべて解除)として扱う。
@@ -142,30 +255,59 @@ fn apply_deny_list(node: &Arc<Mutex<MailboxNode>>, path: &std::path::Path) -> Op
     };
     let body = String::from_utf8_lossy(&raw).into_owned();
     let mut prefixes = Vec::new();
+    let mut post_ids = Vec::new();
     for (i, line) in body.lines().enumerate() {
         let entry = line.split('#').next().unwrap_or("").trim();
         if entry.is_empty() {
             continue;
         }
-        // 16 進の数字だけ(from_str_radix は先頭の '+' を受け付けてしまうので先に確かめる)。
-        let ok_len = (entry.len() == 64 || entry.len() == 112)
-            && entry.bytes().all(|c| c.is_ascii_hexdigit());
-        let bytes: Option<Vec<u8>> = (ok_len && entry.len() % 2 == 0)
-            .then(|| {
-                (0..entry.len())
-                    .step_by(2)
-                    .map(|j| u8::from_str_radix(entry.get(j..j + 2)?, 16).ok())
-                    .collect()
-            })
-            .flatten();
-        match bytes {
-            Some(b) => prefixes.push(b),
-            None => eprintln!("kamelio-node: deny list line {} ignored (expected 64 or 112 hex chars)", i + 1),
+        match parse_deny_target(entry) {
+            Some(DenyTarget {
+                kind: DenyKind::Account | DenyKind::PostKey,
+                bytes,
+            }) => prefixes.push(bytes),
+            Some(DenyTarget {
+                kind: DenyKind::PostId,
+                bytes,
+            }) => match <[u8; 32]>::try_from(bytes.as_slice()) {
+                Ok(id) => post_ids.push(id),
+                Err(_) => eprintln!("kamelio-node: deny list line {} ignored (bad post_id)", i + 1),
+            },
+            None => eprintln!(
+                "kamelio-node: deny list line {} ignored (expected account:<64 hex>, post_id:<64 hex>, post_key:<112 hex>, or legacy 64/112 hex)",
+                i + 1
+            ),
         }
     }
-    let n = prefixes.len();
-    let restored = match node.lock() {
-        Ok(mut node) => node.set_denied_prefixes(prefixes, now()),
+    let n = prefixes.len() + post_ids.len();
+    let restored = node.set_denied_objects(prefixes, post_ids, now);
+    eprintln!("kamelio-node: deny list loaded ({n} entries)");
+    Some((raw, restored))
+}
+
+/// 起動時: 索引(`NodeServer::new` の rebuild_recent / rebuild_reactions)を作り直す前に
+/// 拒否リストをノードへ反映する。拒否された投稿で索引の枠(著者あたり上限)が埋まり、
+/// 正当な投稿が再構築から漏れるのを防ぐ。拒否リスト指定が無い場合は、以前の起動で
+/// ジャーナルに残った隔離を解除してから索引を作り直す。
+fn apply_initial_deny_list(
+    node: &mut MailboxNode,
+    deny_path: Option<&std::path::Path>,
+    now: u64,
+) -> Option<Vec<u8>> {
+    match deny_path {
+        Some(p) => load_and_apply_deny_list_locked(node, p, now).map(|(raw, _)| raw),
+        None => {
+            let _ = node.set_denied_prefixes(Vec::new(), now);
+            None
+        }
+    }
+}
+
+/// 実行中のノードに拒否リストを読み直して適用する(管理 GUI・定期監視用)。
+/// 戻り値は反映した内容(変化の検出の基準にする)。反映できなければ None。
+fn apply_deny_list(node: &Arc<Mutex<MailboxNode>>, path: &std::path::Path) -> Option<Vec<u8>> {
+    let (raw, restored) = match node.lock() {
+        Ok(mut node) => load_and_apply_deny_list_locked(&mut node, path, now())?,
         Err(_) => {
             eprintln!("kamelio-node: ERROR: deny list NOT applied (node state unavailable)");
             return None;
@@ -173,7 +315,6 @@ fn apply_deny_list(node: &Arc<Mutex<MailboxNode>>, path: &std::path::Path) -> Op
     };
     // ロックを手放した後で、戻った投稿の署名だけを上限付きで確かめる。
     kamelio_net::reindex_restored_posts(node, &restored);
-    eprintln!("kamelio-node: deny list loaded ({n} entries)");
     Some(raw)
 }
 
@@ -517,16 +658,18 @@ fn main() {
         },
         None => None,
     };
+    // 索引を作り直す前に拒否リストを反映する(拒否された投稿が「みんなの投稿」の
+    // 著者枠や反応の枠を占有して、正当な投稿が再構築から漏れるのを防ぐ)。
+    let initial_deny = apply_initial_deny_list(&mut mailbox_node, deny_path.as_deref(), now());
     let server = Arc::new(NodeServer::new(mailbox_node).with_http_options(http));
     if let Some(p) = deny_path {
-        // 起動時に一度読み、以後は変更を 1 分ごとに確かめて読み直す。
+        // 起動時は索引の再構築前に反映済み。以後は変更を 1 分ごとに確かめて読み直す。
         let node = server.node();
-        let initial = apply_deny_list(&node, &p);
         std::thread::spawn(move || {
             // 更新時刻ではなく内容で変化を見る(同じ秒の書き直しを取りこぼさない)。
             // 書きかけを読まないよう、2 回続けて同じ内容のときだけ反映する。基準は
             // 実際に反映した内容(読み直した内容ではない)。
-            let mut applied = initial;
+            let mut applied = initial_deny;
             loop {
                 std::thread::sleep(Duration::from_secs(60));
                 let first = std::fs::read(&p).ok().or_else(|| Some(Vec::new()));
@@ -543,16 +686,6 @@ fn main() {
                 }
             }
         });
-    } else {
-        // 拒否リストの指定自体を外して再起動した場合は、以前の起動でジャーナルに
-        // 残った隔離を配信へ戻す(指定がある場合は読み込んだ現行リストで上書きする)。
-        let node = server.node();
-        let restored = if let Ok(mut n) = node.lock() {
-            n.set_denied_prefixes(Vec::new(), now())
-        } else {
-            Vec::new()
-        };
-        kamelio_net::reindex_restored_posts(&node, &restored);
     }
     let node = server.node();
 
@@ -645,5 +778,146 @@ mod tests {
         // PEX で学んだだけの同じアドレスは、ループバックなので接続を拒否する。
         let untrusted = tcp_connector(Vec::new());
         assert!(untrusted(&addr).is_none());
+    }
+
+    #[test]
+    fn deny_target_syntax_and_legacy_compatibility() {
+        let acct = "a".repeat(64);
+        let post_id = "b".repeat(64);
+        let post_key = "c".repeat(112);
+        // 後方互換: 接頭辞なしの 64 桁は account、112 桁は post_key。
+        let t = parse_deny_target(&acct).unwrap();
+        assert_eq!((t.kind, t.bytes.len()), (DenyKind::Account, 32));
+        let t = parse_deny_target(&post_key).unwrap();
+        assert_eq!((t.kind, t.bytes.len()), (DenyKind::PostKey, 56));
+        // 明示形式: 同じ 64 桁でも post_id は別名空間として解釈される。
+        let t = parse_deny_target(&format!("post_id:{post_id}")).unwrap();
+        assert_eq!((t.kind, t.bytes.as_slice()), (DenyKind::PostId, &[0xbb; 32][..]));
+        assert_eq!(t.canonical(), format!("post_id:{post_id}"));
+        assert_eq!(
+            parse_deny_target(&format!("account:{acct}")).unwrap().kind,
+            DenyKind::Account
+        );
+        assert_eq!(
+            parse_deny_target(&format!("post_key:{post_key}"))
+                .unwrap()
+                .kind,
+            DenyKind::PostKey
+        );
+        assert_eq!(
+            parse_deny_target(&format!("account {acct}")).unwrap().kind,
+            DenyKind::Account
+        );
+        assert_eq!(
+            parse_deny_target(&format!("POST-ID:{post_id}"))
+                .unwrap()
+                .kind,
+            DenyKind::PostId
+        );
+        // post_id の長さに 112 桁は合わない。未知の接頭辞・不正な 16 進は拒否。
+        assert!(parse_deny_target(&format!("post_id:{post_key}")).is_none());
+        assert!(parse_deny_target(&format!("post_key:{post_id}")).is_none());
+        assert!(parse_deny_target(&format!("bogus:{acct}")).is_none());
+        assert!(parse_deny_target(&"g".repeat(64)).is_none());
+        assert!(parse_deny_target("abc").is_none());
+    }
+
+    #[test]
+    fn apply_deny_list_wires_post_ids_separately_from_account_prefixes() {
+        let path = std::env::temp_dir().join(format!(
+            "kamelio-deny-targets-{}.txt",
+            std::process::id()
+        ));
+        let acct = "a".repeat(64);
+        let pid = "b".repeat(64);
+        std::fs::write(&path, format!("post_id:{pid}\n{acct}\n")).unwrap();
+        let node = Arc::new(Mutex::new(MailboxNode::new()));
+        assert!(apply_deny_list(&node, &path).is_some());
+        {
+            let n = node.lock().unwrap();
+            let ids: Vec<[u8; 32]> = n.denied_post_ids().copied().collect();
+            assert_eq!(ids, vec![[0xbb; 32]]);
+            let prefixes = n.denied_prefixes();
+            // post_id はアカウント接頭辞に混ぜない。
+            assert_eq!(prefixes.len(), 1);
+            assert_eq!(prefixes[0], vec![0xaa; 32]);
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn initial_deny_list_is_applied_before_indexes_rebuild() {
+        use kamelio_core::objects::{PublicPost, SignedObject};
+        use kamelio_net::protocol::{objkind, Request, Response};
+        let now = now();
+        let acc = kamelio_core::account::Account::create(now).unwrap().account;
+        let author = acc.account_id();
+        let exp = now + 86_400;
+        let root = acc.root().verifying_key().to_bytes();
+        let list = acc.initial_device_list(now, 30 * 86_400);
+        let devices = SignedObject::sign(list, acc.root().signing_key())
+            .unwrap()
+            .encode_envelope()
+            .unwrap();
+        let mut node = MailboxNode::new();
+        node.objects
+            .put(objkind::ROOT_KEY, &author, 1, root, exp, now)
+            .unwrap();
+        node.objects
+            .put(objkind::DEVICE_LIST, &author, 1, devices, exp, now)
+            .unwrap();
+        let mut deny_lines = String::new();
+        let mut allowed_key = Vec::new();
+        for i in 0..11u64 {
+            let post_id = [i as u8 + 1; 32];
+            let post = PublicPost {
+                post_id,
+                author_id: author,
+                device_id: acc.device().device_id(),
+                device_sequence: i,
+                previous_hash: [0u8; 32],
+                created_at: now - i,
+                visibility: "listed".into(),
+                content: format!("post {i}"),
+                attachment_refs: Vec::new(),
+                revision: 0,
+                cw: None,
+                poll: None,
+                extra_fields: Vec::new(),
+            };
+            let bytes = SignedObject::sign(post, acc.device().signing_key())
+                .unwrap()
+                .encode_envelope()
+                .unwrap();
+            let mut key = author.to_vec();
+            key.extend_from_slice(&acc.device().device_id());
+            key.extend_from_slice(&i.to_be_bytes());
+            node.objects
+                .put(objkind::POST, &key, 1, bytes, exp, now)
+                .unwrap();
+            if i < 10 {
+                let hex: String = post_id.iter().map(|b| format!("{b:02x}")).collect();
+                deny_lines.push_str(&format!("post_id:{hex}\n"));
+            } else {
+                allowed_key = key;
+            }
+        }
+        let path = std::env::temp_dir().join(format!(
+            "kamelio-main-deny-order-{}.txt",
+            std::process::id()
+        ));
+        std::fs::write(&path, &deny_lines).unwrap();
+        assert!(apply_initial_deny_list(&mut node, Some(&path), now).is_some());
+        let server = NodeServer::new(node);
+        let node = server.node();
+        match NodeServer::handle(&node, &Request::ListRecent { before: None }) {
+            Response::Keys { keys } => {
+                // 拒否された新しい 10 件が著者枠を占有せず、正当な古い 1 件が載る。
+                assert_eq!(keys.len(), 1);
+                assert_eq!(keys[0].0, allowed_key);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        let _ = std::fs::remove_file(&path);
     }
 }

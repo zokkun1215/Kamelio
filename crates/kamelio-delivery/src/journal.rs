@@ -56,6 +56,7 @@ const T_OBJECT: u64 = 4;
 const T_ENVELOPE_META: u64 = 5;
 const T_OBJECT_META: u64 = 6;
 const T_OBJECT_QUARANTINE: u64 = 7;
+const T_POST_IDENTITY: u64 = 8;
 
 /// ジャーナルの 1 レコード(いずれも「適用後の状態」または取り除いた対象)。
 pub(crate) enum Record<'a> {
@@ -89,6 +90,8 @@ pub(crate) enum Record<'a> {
         id: &'a [u8; 32],
         deposited_at: u64,
         expires_at: u64,
+        /// 記録した時刻(再生時の受け入れ判定に使う)。
+        at: u64,
     },
     /// 既存オブジェクトの版・期限だけの更新(同一内容の再公開)。
     ObjectMeta {
@@ -96,12 +99,20 @@ pub(crate) enum Record<'a> {
         key: &'a [u8],
         version: u64,
         expires_at: u64,
+        /// 記録した時刻(再生時の受け入れ判定に使う)。
+        at: u64,
     },
     /// 既存オブジェクトの隔離状態の更新(配信拒否。本体は書かない)。
     ObjectQuarantine {
         kind: u64,
         key: &'a [u8],
         quarantined: bool,
+    },
+    /// 投稿キー→同一性(著者‖端末‖投稿ID)の対応。削除の印は中身から同一性を
+    /// 復元できないため、post_id 拒否と印の認可のために保存する。
+    PostIdentity {
+        key: &'a [u8],
+        identity: &'a [u8; 80],
     },
 }
 
@@ -261,24 +272,28 @@ fn encode_record(rec: &Record<'_>) -> std::io::Result<zeroize::Zeroizing<Vec<u8>
             id,
             deposited_at,
             expires_at,
+            at,
         } => Value::map(vec![
             ("t", Value::Uint(T_ENVELOPE_META)),
             ("m", Value::bytes(mailbox.to_vec())),
             ("id", Value::bytes(id.to_vec())),
             ("at", Value::Uint(*deposited_at)),
             ("exp", Value::Uint(*expires_at)),
+            ("w", Value::Uint(*at)),
         ]),
         Record::ObjectMeta {
             kind,
             key,
             version,
             expires_at,
+            at,
         } => Value::map(vec![
             ("t", Value::Uint(T_OBJECT_META)),
             ("k", Value::Uint(*kind)),
             ("key", Value::bytes(key.to_vec())),
             ("v", Value::Uint(*version)),
             ("exp", Value::Uint(*expires_at)),
+            ("w", Value::Uint(*at)),
         ]),
         Record::ObjectQuarantine {
             kind,
@@ -289,6 +304,11 @@ fn encode_record(rec: &Record<'_>) -> std::io::Result<zeroize::Zeroizing<Vec<u8>
             ("k", Value::Uint(*kind)),
             ("key", Value::bytes(key.to_vec())),
             ("q", Value::Uint(u64::from(*quarantined))),
+        ]),
+        Record::PostIdentity { key, identity } => Value::map(vec![
+            ("t", Value::Uint(T_POST_IDENTITY)),
+            ("key", Value::bytes(key.to_vec())),
+            ("id", Value::bytes(identity.to_vec())),
         ]),
     };
     // ケイパビリティを含むので、エンコード結果はゼロ化つきで扱う。
@@ -374,15 +394,20 @@ fn apply(node: &mut MailboxNode, v: &kamelio_cbor::Value, now: u64) -> bool {
             };
             let at = v.get_uint("at").unwrap_or(0);
             node.objects.restore(kind, key, ver, obj.to_vec(), exp, at, now);
+            // 版 1 の投稿は中身から同一性を戻す(古いジャーナルにも対応)。
+            // 削除の印は中身に同一性が無いので、直前の対応を残す。
+            node.restore_post_object_identity(key, ver, obj);
             true
         }
         Some(T_ENVELOPE_META) => {
-            let (Some(m), Some(id), Some(at), Some(exp)) =
+            let (Some(m), Some(id), Some(deposited_at), Some(exp)) =
                 (v.get_bytes("m"), b32(v, "id"), v.get_uint("at"), v.get_uint("exp"))
             else {
                 return false;
             };
-            node.restore_envelope_meta(m, &id, at, exp, now);
+            // `w` は記録した時刻。旧形式には無いので 0 として再生時刻基準で扱う。
+            let write_at = v.get_uint("w").unwrap_or(0);
+            node.restore_envelope_meta(m, &id, deposited_at, exp, write_at, now);
             true
         }
         Some(T_OBJECT_META) => {
@@ -394,9 +419,17 @@ fn apply(node: &mut MailboxNode, v: &kamelio_cbor::Value, now: u64) -> bool {
             ) else {
                 return false;
             };
-            // メタ更新は書かれた時刻を持たないため、再生時刻から見た実行時上限で
-            // 妥当な範囲だけを適用する。期限切れ・遠未来は無視する。
-            if exp > now && exp - now <= crate::objects::MAX_OBJECT_TTL_SECS {
+            // `w` は記録した時刻。書き戻しの時計が少し巻き戻っていても、記録時点で
+            // 有効だった更新は適用し、期限は再生時刻 + 上限へ丸める(遠未来は無期限にしない)。
+            let write_at = v.get_uint("w").unwrap_or(0);
+            let cap = now.saturating_add(crate::objects::MAX_OBJECT_TTL_SECS);
+            let applied = if write_at == 0 {
+                // 旧形式(記録時刻なし): 再生時刻より後に期限があるものだけ適用する。
+                (exp > now).then_some(exp.min(cap))
+            } else {
+                (exp > write_at).then_some(exp.min(cap))
+            };
+            if let Some(exp) = applied {
                 node.objects.restore_meta(kind, key, ver, exp);
             }
             true
@@ -413,6 +446,18 @@ fn apply(node: &mut MailboxNode, v: &kamelio_cbor::Value, now: u64) -> bool {
                 return false;
             }
             node.objects.restore_quarantine(kind, key, q != 0);
+            true
+        }
+        Some(T_POST_IDENTITY) => {
+            let (Some(key), Some(id)) = (v.get_bytes("key"), v.get_bytes("id")) else {
+                return false;
+            };
+            if key.len() != 56 || id.len() != 80 {
+                return false;
+            }
+            let mut identity = [0u8; 80];
+            identity.copy_from_slice(id);
+            node.restore_post_identity(key, &identity);
             true
         }
         _ => false,
@@ -930,11 +975,11 @@ mod tests {
             node.register(&mbox, caps(&master, &mbox), None, now).unwrap();
             node.deposit(&mbox, b"short".to_vec(), now, now + 10).unwrap();
             node.deposit(&mbox, b"long".to_vec(), now, now + 3600).unwrap();
-            node.put_object(1, b"k", 1, b"v".to_vec(), now + 10, now, false).unwrap();
+            node.put_object(1, &[1u8; 32], 1, b"v".to_vec(), now + 10, now, false).unwrap();
         }
         let mut node = open_node(&path, now + 100).unwrap();
         assert_eq!(fetch_count(&mut node, &master, &mbox, now + 100), 1);
-        assert!(node.objects.get(1, b"k", now + 100).is_none());
+        assert!(node.objects.get(1, &[1u8; 32], now + 100).is_none());
     }
 
     #[test]
@@ -971,6 +1016,80 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains(".corrupt-"))
             .count();
         assert!(kept >= 1);
+    }
+
+    #[test]
+    fn replay_with_backward_clock_preserves_objects_and_extensions() {
+        let path = tmp_path("backward");
+        let master = [4u8; 32];
+        let mbox = b"mbox-bw".to_vec();
+        let t = 10_000_000;
+        let obj_key = [2u8; 56];
+        let ext_key = [3u8; 56];
+        let blob_a = b"env-a".to_vec();
+        let blob_b = b"env-b".to_vec();
+        let max_obj = crate::objects::MAX_OBJECT_TTL_SECS;
+        let max_env = crate::node::MAX_ENVELOPE_TTL_SECS;
+        {
+            let mut node = open_node(&path, t).unwrap();
+            node.register(&mbox, caps(&master, &mbox), None, t).unwrap();
+            // 記録時刻 t で最大 TTL のオブジェクト。
+            node.put_object(4, &obj_key, 1, b"obj".to_vec(), t + max_obj, t, true)
+                .unwrap();
+            // 短い期限で置いた後に最大 TTL へ延長したオブジェクト(ObjectMeta)。
+            node.put_object(4, &ext_key, 1, b"ext".to_vec(), t + 1000, t, true)
+                .unwrap();
+            node.put_object(4, &ext_key, 1, b"ext".to_vec(), t + max_obj, t, true)
+                .unwrap();
+            // 記録時刻 t で最大 TTL のエンベロープ。
+            node.deposit(&mbox, blob_a.clone(), t, t + max_env).unwrap();
+            // 短い期限の後に最大 TTL へ延長したエンベロープ(EnvelopeMeta)。
+            node.deposit(&mbox, blob_b.clone(), t, t + 1000).unwrap();
+            node.deposit(&mbox, blob_b.clone(), t, t + max_env).unwrap();
+        }
+        // 時計が 1 秒巻き戻った状態で再生しても、記録時点で有効だったものが残る。
+        let rolled = t - 1;
+        let mut node = open_node(&path, rolled).unwrap();
+        assert!(node.objects.get(4, &obj_key, rolled).is_some());
+        let ext = node.objects.get(4, &ext_key, rolled).unwrap();
+        assert_eq!(ext.1, b"ext".to_vec());
+        let ext_stored = node.objects.stored(4, &ext_key).unwrap();
+        assert!(
+            ext_stored.expires_at > rolled + 1000,
+            "ObjectMeta extension must survive replay"
+        );
+        assert!(ext_stored.expires_at <= rolled + max_obj);
+        let (ch, exp) = node.issue_challenge(rolled);
+        let p = prove(&master, &mbox, ProofRequest::Read, &ch, exp);
+        let envs = node.fetch(&mbox, &ch, exp, &p, rolled).unwrap();
+        assert!(envs.iter().any(|e| e.blob == blob_a));
+        let b_env = envs.iter().find(|e| e.blob == blob_b).unwrap();
+        assert!(
+            b_env.expires_at > rolled + 1000,
+            "EnvelopeMeta extension must survive replay"
+        );
+        assert!(b_env.expires_at <= rolled + max_env);
+    }
+
+    #[test]
+    fn recovers_from_corrupt_backup_when_primary_is_missing() {
+        let path = tmp_path("backup-only");
+        let master = [12u8; 32];
+        let mbox = b"mbox-bk".to_vec();
+        let now = 11_000_000;
+        {
+            let mut node = open_node(&path, now).unwrap();
+            node.register(&mbox, caps(&master, &mbox), None, now).unwrap();
+            node.deposit(&mbox, b"keep".to_vec(), now, now + 3600).unwrap();
+        }
+        // 本体が消え、退避だけが残った状態(書き直し途中のクラッシュ等)。
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let backup = path.with_file_name(format!("{name}.corrupt-123456789"));
+        std::fs::rename(&path, &backup).unwrap();
+        assert!(!path.exists());
+        let mut node = open_node(&path, now + 1).unwrap();
+        assert!(path.exists());
+        assert_eq!(fetch_count(&mut node, &master, &mbox, now + 1), 1);
     }
 
     #[test]

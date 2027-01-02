@@ -64,8 +64,14 @@ export function GroupsScreen() {
     setBusy(true);
     try {
       if (accept) {
-        await acceptGroupInvite(hex);
-        showToast("グループに参加しました");
+        const outcome = await acceptGroupInvite(hex);
+        showToast(
+          outcome === "joined"
+            ? "グループに参加しました"
+            : outcome === "removed"
+              ? "このグループには参加できませんでした(作成者によって外されています)"
+              : "参加を承認しました。招待した相手の本人確認が完了すると参加できます",
+        );
       } else {
         await declineGroupInvite(hex);
         showToast("招待を断りました");
@@ -123,53 +129,75 @@ export function GroupsScreen() {
         <Icon name="shield" size={13} />
         グループのメッセージはエンドツーエンドで暗号化され、ノードからはグループの存在も見えません
       </div>
-      {invites.map((inv) => (
-        <div
-          key={inv.group_hex}
-          style={{
-            margin: "12px 16px 0",
-            padding: "12px",
-            backgroundColor: "var(--surface)",
-            borderRadius: "var(--radius-card)",
-            border: `1px solid ${inv.verified ? "var(--blue)" : "var(--red)"}`,
-          }}
-        >
-          <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
-            <Avatar
-              name={inv.verified ? inv.inviter_name : "?"}
-              seed={inv.inviter}
-              avatarRef={inv.verified ? inv.inviter_avatar : undefined}
-              size={40}
-            />
-            <div style={{ flex: 1, minWidth: 0 }}>
-              <div style={{ fontWeight: 700, fontSize: 15 }}>グループの招待</div>
-              <div style={{ color: "var(--text-secondary)", fontSize: 13 }}>
-                {inv.verified
-                  ? `${inv.inviter_name} さんからの招待です。参加すると以降のメッセージを送受信できます。`
-                  : `${inv.inviter_name} を名乗る未確認の相手からの招待です。参加すると以降のメッセージを送受信できます。`}
-              </div>
-              {!inv.verified && (
-                <div role="alert" style={{ color: "var(--red)", fontSize: 12, marginTop: 4, lineHeight: 1.5, fontWeight: 600 }}>
-                  なりすましの可能性があります（送信者の本人確認が完了していません）。心当たりがない場合は必ず断ってください。
+      {invites.map((inv) => {
+        const waitingVerification = !inv.verified && inv.accepted;
+        return (
+          <div
+            key={inv.group_hex}
+            style={{
+              margin: "12px 16px 0",
+              padding: "12px",
+              backgroundColor: "var(--surface)",
+              borderRadius: "var(--radius-card)",
+              border: `1px solid ${inv.verified ? "var(--blue)" : "var(--red)"}`,
+            }}
+          >
+            <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+              <Avatar
+                name={inv.verified ? inv.inviter_name : "?"}
+                seed={inv.inviter}
+                avatarRef={inv.verified ? inv.inviter_avatar : undefined}
+                size={40}
+              />
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  <span style={{ fontWeight: 700, fontSize: 15 }}>グループの招待</span>
+                  {waitingVerification && (
+                    <span
+                      style={{
+                        fontSize: 11,
+                        fontWeight: 700,
+                        color: "var(--yellow)",
+                        border: "1px solid var(--yellow)",
+                        borderRadius: "var(--radius-pill)",
+                        padding: "1px 6px",
+                        whiteSpace: "nowrap",
+                      }}
+                    >
+                      確認待ち
+                    </span>
+                  )}
                 </div>
-              )}
+                <div style={{ color: "var(--text-secondary)", fontSize: 13 }}>
+                  {waitingVerification
+                    ? `${inv.inviter_name} を名乗る相手の招待を承認しました。本人確認が完了するまで、グループにはまだ参加していません。`
+                    : inv.verified
+                      ? `${inv.inviter_name} さんからの招待です。参加すると以降のメッセージを送受信できます。`
+                      : `${inv.inviter_name} を名乗る未確認の相手からの招待です。参加すると以降のメッセージを送受信できます。`}
+                </div>
+                {!inv.verified && (
+                  <div role="alert" style={{ color: "var(--red)", fontSize: 12, marginTop: 4, lineHeight: 1.5, fontWeight: 600 }}>
+                    なりすましの可能性があります（送信者の本人確認が完了していません）。心当たりがない場合は必ず断ってください。
+                  </div>
+                )}
+              </div>
+            </div>
+            <div style={{ display: "flex", gap: 8, marginTop: 10 }}>
+              <Button
+                variant={inv.verified ? "primary" : "secondary"}
+                style={{ height: 34, fontSize: 14 }}
+                disabled={busy || waitingVerification}
+                onClick={() => void answerInvite(inv.group_hex, true)}
+              >
+                {waitingVerification ? "確認待ち" : "参加する"}
+              </Button>
+              <Button variant="secondary" style={{ height: 34, fontSize: 14 }} disabled={busy} onClick={() => void answerInvite(inv.group_hex, false)}>
+                断る
+              </Button>
             </div>
           </div>
-          <div style={{ display: "flex", gap: 8, marginTop: 10 }}>
-            <Button
-              variant={inv.verified ? "primary" : "secondary"}
-              style={{ height: 34, fontSize: 14 }}
-              disabled={busy}
-              onClick={() => void answerInvite(inv.group_hex, true)}
-            >
-              参加する
-            </Button>
-            <Button variant="secondary" style={{ height: 34, fontSize: 14 }} disabled={busy} onClick={() => void answerInvite(inv.group_hex, false)}>
-              断る
-            </Button>
-          </div>
-        </div>
-      ))}
+        );
+      })}
       {groups.length === 0 && invites.length === 0 && (
         <div className="empty-state">
           <strong>参加中のグループはありません</strong>

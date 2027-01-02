@@ -65,12 +65,27 @@ pub fn verify_post(
 
 /// ルート鍵で確かめた端末リスト。著者ごとに 1 回だけ確かめ、同じ著者の多数の投稿の検証で
 /// 使い回す(端末リストの署名の検証を投稿ごとに繰り返さない)。
+#[derive(Clone)]
 pub struct VerifiedDevices {
     author: [u8; 32],
     expires_at: u64,
     keys: Vec<([u8; 16], HybridVerifyingKey)>,
     /// 解除済み端末の過去投稿検証用の鍵と連番上限(`max_sequence_exclusive`)。
     retained_keys: Vec<([u8; 16], HybridVerifyingKey, u64)>,
+}
+
+impl VerifiedDevices {
+    /// 端末リストの署名期限。
+    pub fn expires_at(&self) -> u64 {
+        self.expires_at
+    }
+}
+
+/// 端末リスト(`devices`)の署名ペイロードに書かれた期限(expires_at)。署名検証・
+/// アカウント一致は行わない(検証キャッシュの文脈と失効判定用)。形式が読めなければ None。
+pub fn device_list_payload_expiry(devices: &[u8]) -> Option<u64> {
+    let list = SignedObject::<DeviceList>::decode_envelope(devices).ok()?;
+    Some(list.payload.expires_at)
 }
 
 /// 端末リスト(`devices`)をルート鍵(`root`)で確かめる。期限切れ・別アカウントのものは None。
@@ -487,6 +502,8 @@ mod tests {
                 .put(kind, key, 1, obj, now + 86400, now)
                 .unwrap();
         };
+        // 反応の対象になる生きた投稿が保管されている。
+        put(&mut node, kinds::POST, &tk, b"target".to_vec());
         let (k, p) = post_refs(&liker, 0, now - 10, "public", vec![format!("lk:{target}")]);
         put(&mut node, kinds::POST, &k, p);
         assert!(node.listed_backlog(&liker.acc.account_id(), now).is_none());
@@ -1325,6 +1342,10 @@ mod tests {
             "ef".repeat(32)
         );
         let target_key = crate::reactions::node_key(&target).unwrap();
+        // 反応の対象になる生きた投稿が保管されている。
+        node.objects
+            .put(kinds::POST, &target_key, 1, b"target".to_vec(), exp, now)
+            .unwrap();
         let (key, post_bytes) = post_refs(
             &a,
             0,

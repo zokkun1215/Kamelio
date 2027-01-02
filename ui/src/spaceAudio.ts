@@ -260,6 +260,8 @@ export class SpaceAudioSession {
   private dataKeys: { keyHex: string; keys: Map<string, CryptoKey> } | null = null;
   /** ノイズキャンセル設定(端末ローカル)。 */
   private noiseMode: SpaceNoiseMode;
+  /** ノイズ設定の変更要求世代。古い要求の失敗で新しい選択を巻き戻さないために使う。 */
+  private noiseModeSeq = 0;
   /** 現在公開中のマイクトラックを作ったときのノイズ設定(未作成なら null)。 */
   private appliedMicMode: SpaceNoiseMode | null = null;
   /** ノイズ抑制プロセッサ使用時も OS の中断を検知できるよう、処理前の生マイクトラックを保持する。 */
@@ -441,11 +443,21 @@ export class SpaceAudioSession {
   }
 
   private async abortStaleMicrophone(room: Room): Promise<void> {
+    // 待機中に新しいルーム/マイク操作が始まりうるので世代を覚えておく。
+    const micOp = this.micOpSeq;
+    const roomOp = this.opSeq;
     try {
       await room.localParticipant.setMicrophoneEnabled(false);
     } catch {
       // 切断・停止済みなら無視。
     }
+    if (!this.isActive(room) || this.opSeq !== roomOp || this.micOpSeq !== micOp) {
+      // 新しいルーム・新しいマイク操作の状態を古い後始末で消さない。
+      return;
+    }
+    // 中断した操作の処理済みトラックを生トラック監視として残さない。
+    this.micSourceTrack = null;
+    this.appliedMicMode = null;
   }
 
   private async abortStaleCamera(room: Room): Promise<void> {
@@ -620,6 +632,8 @@ export class SpaceAudioSession {
     this.micQueue = Promise.resolve();
     this.cameraQueue = Promise.resolve();
     this.micEnabling = 0;
+    this.micSourceTrack = null;
+    this.appliedMicMode = null;
     const keyProvider = new ExternalE2EEKeyProvider();
     const worker = new E2EEWorker();
     this.keyProvider = keyProvider;
@@ -1247,15 +1261,23 @@ export class SpaceAudioSession {
         }
         if (!this.micOperationCurrent(room, op)) return;
         this.micSourceTrack = null;
+        // ミュート時に公開トラックは止まる。次回のオンでは同じ設定でも作り直し、
+        // 強めの処理済みトラックを生トラック監視(micSourceTrack)に使わない。
+        this.appliedMicMode = null;
         this.emitParticipants();
         return;
       }
       const existingPub = room.localParticipant.getTrackPublication(Track.Source.Microphone);
       const existing = existingPub?.audioTrack;
-      const existingRaw = this.micSourceTrack ?? existing?.mediaStreamTrack;
+      // 強めのプロセッサ使用時は mediaStreamTrack が処理済みトラックになる。
+      // 生トラックの監視 micSourceTrack が無い間は再利用せず作り直す。
+      const existingRaw =
+        this.micSourceTrack ??
+        (this.appliedMicMode === "strong" ? undefined : existing?.mediaStreamTrack);
       const interrupted =
         !!existing &&
-        (existingRaw?.readyState === "ended" ||
+        ((this.appliedMicMode === "strong" && !this.micSourceTrack) ||
+          existingRaw?.readyState === "ended" ||
           existingRaw?.muted === true);
       if (existing && !interrupted && this.appliedMicMode === this.noiseMode) {
         // 同じ設定のトラックを再開する(プロセッサと制約はそのまま)。
@@ -1471,6 +1493,7 @@ export class SpaceAudioSession {
     if (mode === this.noiseMode) return;
     const previous = this.noiseMode;
     this.noiseMode = mode;
+    const noiseSeq = ++this.noiseModeSeq;
     const room = this.room;
     if (!room) return;
     // ノイズ設定の変更はマイクをオフにする操作ではないので世代を進めない
@@ -1496,7 +1519,7 @@ export class SpaceAudioSession {
         }
         this.wantMicrophone = true;
       } catch (e) {
-        if (this.micOpSeq === op) this.noiseMode = previous;
+        if (this.micOpSeq === op && this.noiseModeSeq === noiseSeq) this.noiseMode = previous;
         if (this.micOperationCurrent(room, op)) {
           try {
             // 新設定での作り直しに失敗しても、旧設定のマイクへ戻せるなら戻す。
@@ -1939,6 +1962,8 @@ export class SpaceAudioSession {
     this.micQueue = Promise.resolve();
     this.cameraQueue = Promise.resolve();
     this.micEnabling = 0;
+    this.micSourceTrack = null;
+    this.appliedMicMode = null;
     this.clearLocalTrackWatch("mic");
     this.clearLocalTrackWatch("camera");
     this.cancelLocalMediaRecovery();

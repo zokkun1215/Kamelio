@@ -18,6 +18,6 @@ pub mod snapshot;
 pub mod social;
 
 pub use client::{Client, ClientError, ClientResult, PeerDevice};
-pub use group::GroupEvent;
+pub use group::{GroupEvent, PromoteGroupOutcome};
 pub use kamelio_group::{DistributionMessage, MemberEntry, MAX_GROUP_MEMBERS};
 pub use message::{conversation_id, ConversationId, MessageContent, ReceivedMessage};

@@ -30,9 +30,17 @@
 
 - ネスト深度: 最大 64
 - 入力サイズ: 既定 4 MiB(CBOR デコーダの既定上限。プロトコルフレームは別に 2 MiB 上限)
+- 値ノード予算(値・配列要素・マップのキー/値を数える。平坦な配列によるメモリ増幅対策):
+  - 未信頼入力(ネットワークなど): 入力 1 バイトあたり 1/8 ノード、最低 128 ノード。
+    `decode` / `decode_with_limits` / `decode_secret_strict_with_limits` が使う
+  - 信頼できる入力(Vault・アプリデータ・ローカル状態のスナップショット): 入力 1 バイトあたり
+    1/2 ノード、最低 1024 ノード。`decode_secret_with_limits` / `decode_trusted_with_limits` が使う
+  - ネットワークプロトコルの CBOR は必ず未信頼用の厳格デコーダ
+    (`decode_with_limits` または `decode_secret_strict_with_limits`)を使うこと
 - Vault の中身(アプリデータ・エンベロープ)は 16 MiB 上限でデコードする
 - 秘密情報の値ツリーは `Zeroizing` で保持し、デコード途中で失敗した
-  部分ツリーも破棄時にゼロ化する(`decode_secret_with_limits`)
+  部分ツリーも破棄時にゼロ化する(`decode_secret_with_limits` /
+  `decode_secret_strict_with_limits`)
 
 ## 署名オブジェクトエンベロープ
 

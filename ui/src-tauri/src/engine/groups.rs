@@ -8,6 +8,7 @@
 // 作成者が抜けるとメンバー管理ができなくなるので、作成者の退出はグループの解散として扱う。
 
 use super::*;
+use kamelio_client::PromoteGroupOutcome;
 
 /// 自分のシードの配布を保留にする(招待・名簿の更新を受けたとき)。
 /// 既に保留中なら、成功回数と試行時刻を戻して最初から配り直す。
@@ -631,10 +632,109 @@ fn restore_pending_dissolve_attempts(state: &AppState, items: &[(String, u64)]) 
     }
 }
 
+/// 招待者の検証(Claim::GroupInviter)が完了した、承認済みの隔離グループを
+/// 有効化する。未検証の招待は承認されていても隔離したまま残し、名簿更新・
+/// シード配布・送受信を行わない(成り済ましの招待対策)。
+///
+/// 1 件ずつ独立にコミットする: 有効化に成功したグループはその場で
+/// 承認待ちから外してシード配布を予約し、永続化する。後続が容量超過などで
+/// 失敗しても成功分は取り消さず、失敗分は承認待ちに残して次の機会に回す
+/// (有効化済みなのに保留にも一覧にも出ないグループを作らない)。
+pub(crate) fn process_pending_group_invites(state: &AppState) {
+    let now = now();
+    let Ok(_persist) = state.persist_lock.lock() else {
+        return;
+    };
+    let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
+    let verified: Vec<PendingGroupInvite> = match state.app_data.lock() {
+        Ok(d) => d
+            .pending_group_invites
+            .iter()
+            .filter(|p| p.verified)
+            .cloned()
+            .collect(),
+        Err(_) => return,
+    };
+    if verified.is_empty() {
+        return;
+    }
+    for invite in verified {
+        let ghex = invite.group_hex.clone();
+        let Some(gid) = hex_to_32(&ghex) else {
+            continue;
+        };
+        // シード配布の予約は有効化のコミットで初めて付く。前回の永続化失敗で
+        // クライアントだけ先に有効化済みの承認グループを見分ける印として使う。
+        let seed_pending = state.app_data.lock().is_ok_and(|d| {
+            d.pending_seed_groups
+                .iter()
+                .any(|p| p.group_hex == ghex)
+        });
+        // 有効化(隔離解除と保留配布の再生)。容量超過などはこのグループだけ
+        // 失敗として扱い、保留に残す。利用者が承認していない招待はクライアントの
+        // グループが非隔離でも(関連付け済みの相手からの招待など)有効化・保留解除
+        // しない。直前の永続化失敗で既に有効化済みの承認グループだけは、隔離が
+        // 解けていてシード配布も予約済みなら完了済みとして再コミットする。
+        //
+        // 隔離中に作成者が自分を外していた場合は再生の結果グループの状態を破棄する
+        // (Removed)。その場合は承認待ちとシード予約だけを片付け、シード配布を
+        // 始めない。
+        let (resolved, still_present, removed) = match with_same_client(state, gen, |c| {
+            if c.group_is_quarantine_accepted(&gid) {
+                match c
+                    .activate_accepted_verified_invite(&gid)
+                    .map_err(|_| "activate group invite failed".to_string())?
+                {
+                    PromoteGroupOutcome::Activated => {
+                        let still_present =
+                            c.group_ids().contains(&gid) && !c.group_is_quarantined(&gid);
+                        Ok((true, still_present, false))
+                    }
+                    PromoteGroupOutcome::Removed => Ok((true, false, true)),
+                    PromoteGroupOutcome::Unchanged => Ok((false, false, false)),
+                }
+            } else {
+                let already_activated = seed_pending
+                    && c.group_ids().contains(&gid)
+                    && !c.group_is_quarantined(&gid);
+                Ok((already_activated, already_activated, false))
+            }
+        }) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        if !resolved {
+            continue;
+        }
+        let commit = with_app_data(state, |d| {
+            d.pending_group_invites.retain(|p| p.group_hex != ghex);
+            if still_present {
+                mark_seed_pending(d, &ghex, now);
+            } else if removed {
+                d.pending_seed_groups.retain(|p| p.group_hex != ghex);
+            }
+        })
+        .and_then(|_| crate::persist_vault_locked(state));
+        if commit.is_err() && still_present {
+            // 永続化に失敗したら承認待ちを戻し、次のポーリングで再コミットする
+            // (クライアントは有効化済みなので上の already_active 経路で進める)。
+            // Removed ではクライアントが既に破棄・墓標化しているため戻さない
+            // (再起動で旧 Vault が読み込まれた場合に再度 Removed を検出して片付く)。
+            let _ = with_app_data(state, |d| {
+                if !d.pending_group_invites.iter().any(|p| p.group_hex == ghex) {
+                    d.pending_group_invites.push(invite.clone());
+                }
+            });
+        }
+    }
+}
+
 /// 解散の未達通知を再送する(ポーリング末尾から呼ぶ)。
 /// 手元のグループは既に破棄済みなので、`Client` のグループ状態ではなく
 /// 保存しておいた署名済み配布を使う。
 pub(crate) fn process_pending_group_dissolves(state: &AppState) {
+    // 招待者の検証が済んだ承認済みグループを先に有効化する。
+    process_pending_group_invites(state);
     /// (group_hex, 署名済み配布, 未達アカウント, 未達端末キー, 経路, 実効ノード, 前回試行時刻)
     type DueDissolve = (String, Vec<u8>, Vec<String>, Vec<String>, NetRoute, Vec<String>, u64);
 
@@ -830,6 +930,8 @@ pub struct GroupInviteInfo {
     pub inviter_avatar: String,
     /// 招待者が確かめ済みか。偽なら UI は成り済ましの可能性を警告する。
     pub verified: bool,
+    /// 未検証の招待を利用者が承認済みか(招待者の検証待ち)。
+    pub accepted: bool,
     pub at: u64,
 }
 
@@ -837,8 +939,25 @@ pub struct GroupInviteInfo {
 #[tauri::command(async)]
 pub fn list_group_invites(state: tauri::State<AppState>) -> Result<Vec<GroupInviteInfo>, String> {
     let self_hex = with_client(&state, |c| Ok(hex_encode(&c.account().account_id())))?;
+    let pending: Vec<PendingGroupInvite> = state
+        .app_data
+        .lock()
+        .map_err(|_| "lock poisoned")?
+        .pending_group_invites
+        .clone();
+    let accepted: std::collections::HashSet<String> = with_client(&state, |c| {
+        Ok(pending
+            .iter()
+            .filter(|p| {
+                hex_to_32(&p.group_hex)
+                    .is_some_and(|gid| c.group_is_quarantine_accepted(&gid))
+            })
+            .map(|p| p.group_hex.clone())
+            .collect::<std::collections::HashSet<String>>())
+    })
+    .unwrap_or_default();
     let d = state.app_data.lock().map_err(|_| "lock poisoned")?;
-    Ok(d.pending_group_invites
+    Ok(pending
         .iter()
         .map(|p| {
             let (name, avatar, _) = social::identity_of(&d, &p.inviter_hex, &self_hex);
@@ -848,52 +967,93 @@ pub fn list_group_invites(state: tauri::State<AppState>) -> Result<Vec<GroupInvi
                 inviter_name: name,
                 inviter_avatar: avatar,
                 verified: p.verified,
+                accepted: accepted.contains(&p.group_hex),
                 at: p.at,
             }
         })
         .collect())
 }
 
+/// グループ招待の承認結果。
+/// - `joined`: 参加済み(承認待ちから外れ、シード配布が始まる)
+/// - `pending_verification`: 承認を記録したが、招待者の本人確認待ちでまだ参加しない
+/// - `removed`: 検証の結果、隔離中に作成者が自分を外していたため参加できない
+pub(crate) const INVITE_OUTCOME_JOINED: &str = "joined";
+pub(crate) const INVITE_OUTCOME_PENDING_VERIFICATION: &str = "pending_verification";
+pub(crate) const INVITE_OUTCOME_REMOVED: &str = "removed";
+
 /// グループ招待を承認する。自分のシード配布(=参加の意思表示)を始め、
-/// グループが一覧に出るようになる。
+/// グループが一覧に出るようになる。未検証の招待は承認状態だけを記録し、
+/// 招待者の本人確認が完了するまで隔離したまま保留する。
 #[tauri::command(async)]
-pub fn accept_group_invite(group_hex: String, state: tauri::State<AppState>) -> Result<(), String> {
+pub fn accept_group_invite(
+    group_hex: String,
+    state: tauri::State<AppState>,
+) -> Result<String, String> {
     accept_group_invite_core(&state, &group_hex)
 }
 
 /// 承認の本体(e2e テストからも呼ぶ)。
-pub(crate) fn accept_group_invite_core(state: &AppState, group_hex: &str) -> Result<(), String> {
+pub(crate) fn accept_group_invite_core(
+    state: &AppState,
+    group_hex: &str,
+) -> Result<String, String> {
     let gid = hex_to_32(group_hex.trim()).ok_or("invalid group id")?;
     let ghex = hex_encode(&gid);
     let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
-    let is_pending = state
+    // 招待者のアカウントと端末鍵が端末リストで照合済みか(Claim::GroupInviter)。
+    // 未検証なら承認は受け付けるが、検証が済むまで隔離したまま保留する。
+    let verified = state
         .app_data
         .lock()
         .map_err(|_| "lock poisoned")?
         .pending_group_invites
         .iter()
-        .any(|p| p.group_hex == ghex);
-    if !is_pending {
-        return Err("承認待ちの招待ではありません".into());
-    }
+        .find(|p| p.group_hex == ghex)
+        .map(|p| p.verified)
+        .ok_or_else(|| "承認待ちの招待ではありません".to_string())?;
     // 暗号状態として参加していなければ承認できない(配布がまだ届いていない等)。
-    with_client(state, |c| {
+    let activated_removed = with_client(state, |c| {
         if c.group_members(&gid).is_empty() {
             return Err("招待のデータがまだ届いていません".to_string());
         }
-        c.promote_group_invite(&gid).map_err(|_| {
+        if !verified {
+            c.accept_group_invite_quarantined(&gid)
+                .map_err(|_| {
+                    "参加できるグループ数の上限に達しています(不要なグループを退出してから再試行してください)"
+                        .to_string()
+                })?;
+            return Ok(false);
+        }
+        match c.promote_group_invite(&gid).map_err(|_| {
             "参加できるグループ数の上限に達しています(不要なグループを退出してから再試行してください)"
                 .to_string()
-        })?;
-        Ok(())
+        })? {
+            PromoteGroupOutcome::Removed => Ok(true),
+            PromoteGroupOutcome::Activated | PromoteGroupOutcome::Unchanged => Ok(false),
+        }
     })?;
     let now = now();
     with_app_data(state, |d| {
-        d.pending_group_invites.retain(|p| p.group_hex != ghex);
-        mark_seed_pending(d, &ghex, now);
+        if verified {
+            d.pending_group_invites.retain(|p| p.group_hex != ghex);
+            if activated_removed {
+                d.pending_seed_groups.retain(|p| p.group_hex != ghex);
+            } else {
+                mark_seed_pending(d, &ghex, now);
+            }
+        }
+        // 未検証の承認は承認待ちのまま残す(Claim::GroupInviter の照合対象)。
+        // シード配布は検証後に process_pending_group_invites が開始する。
     })?;
     crate::persist_vault_locked(state)?;
-    Ok(())
+    Ok(if !verified {
+        INVITE_OUTCOME_PENDING_VERIFICATION.to_string()
+    } else if activated_removed {
+        INVITE_OUTCOME_REMOVED.to_string()
+    } else {
+        INVITE_OUTCOME_JOINED.to_string()
+    })
 }
 
 /// グループ招待を拒否する。退出と同じ片付け(作成者への通知・墓標・履歴の破棄)を行う。

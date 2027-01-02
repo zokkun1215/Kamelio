@@ -887,7 +887,19 @@ pub(crate) fn is_group_msg_expired(d: &AppData, group_hex: &str, at: u64, now_ts
     now_ts.saturating_sub(disappear_base(at, set_at)) >= ttl
 }
 
+/// 期限切れの DM/グループメッセージ・通知を消し、Vault へ保存が済むまで
+/// `expired_purge_dirty` を立てる。すべての消去経路はこの関数を通すこと
+/// (低レベルの `purge_expired_messages_raw` を直接呼ぶと非 poll 経路で dirty が
+/// 立たず、保存失敗時に再起動で古いメッセージが復活する)。
 pub(crate) fn purge_expired_messages(d: &mut AppData, now_ts: u64) -> bool {
+    let purged = purge_expired_messages_raw(d, now_ts);
+    if purged {
+        d.expired_purge_dirty = true;
+    }
+    purged
+}
+
+fn purge_expired_messages_raw(d: &mut AppData, now_ts: u64) -> bool {
     let before_dm = d.messages.len();
     if !d.dm_disappear_secs.is_empty() {
         let rules = d.dm_disappear_secs.clone();
@@ -980,12 +992,37 @@ pub(crate) fn purge_expired_messages_and_persist(state: &AppState, gen: u64) -> 
     if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
         return false;
     }
-    let purged = with_app_data(state, |d| purge_expired_messages(d, now_ts)).unwrap_or(false);
-    if purged {
-        let _ = crate::persist_vault_locked(state);
+    let (purged_now, dirty) = match with_app_data(state, |d| {
+        // 保存に成功するまで dirty のままにする。メモリからだけ消して
+        // 永続化に失敗すると、次の poll では期限切れが既に無く purged=false
+        // になり、再起動で古いメッセージが戻る。
+        let purged = purge_expired_messages(d, now_ts);
+        (purged, d.expired_purge_dirty)
+    }) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    if !dirty {
+        return false;
+    }
+    if purged_now {
+        // 表示前の OS 通知待ち行列からも期限切れの抜粋を即座に外す。
         prune_os_notifications(state);
     }
-    purged
+    if crate::persist_vault_locked(state).is_err() {
+        // 失敗しても dirty を残し、次の poll で保存をやり直す。
+        // 成功したと報告しない(未永続の消去を完了扱いにしない)。
+        return false;
+    }
+    // 保存が済んでから dirty を下ろす。ここで失敗する余地はない(同じ
+    // persist_lock 下の app_data 更新のみ)が、下ろせなければ再試行しても害はない。
+    let cleared = with_app_data(state, |d| {
+        d.expired_purge_dirty = false;
+    })
+    .is_ok();
+    debug_assert!(cleared, "expired_purge_dirty should be cleared");
+    prune_os_notifications(state);
+    true
 }
 
 #[tauri::command(async)]
@@ -1034,6 +1071,7 @@ pub(crate) fn set_dm_disappear_core(
 ) -> Result<(), String> {
     // テスト用の同期版: ローカル更新と制御メッセージ送信を続けて行う。
     let (hex, ttl, now_ts, gen) = set_dm_disappear_local(state, peer, ttl_secs)?;
+    prune_os_notifications(state);
     send_disappear_hint_control(state, gen, &hex, ttl, now_ts);
     Ok(())
 }
@@ -1317,6 +1355,11 @@ fn update_for<R>(state: &AppState, gen: u64, f: impl FnOnce(&mut AppData) -> R) 
     }
     let r = with_app_data(state, f)?;
     crate::persist_vault_locked(state)?;
+    // 書き出しに成功した時点で、この永続化に含まれた期限切れメッセージの消去も
+    // 確定している(同じ persist_lock の下)。dirty を同じ critical section で下ろす。
+    let _ = with_app_data(state, |d| {
+        d.expired_purge_dirty = false;
+    });
     Ok(r)
 }
 

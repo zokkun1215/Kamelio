@@ -210,11 +210,13 @@
         <h2 id="deny-title">拒否リスト</h2>
         <p class="hint">
           現在このノードが配信を拒否している対象です。追加・解除はすぐに反映されます。
-          64 桁の 16 進数はアカウント ID（全公開物）、112 桁は投稿キー（1 件）として扱います。
+          <code>account:&lt;64桁hex&gt;</code>（アカウントの全公開物）、<code>post_id:&lt;64桁hex&gt;</code>（投稿 ID。ミラーにも効く）、
+          <code>post_key:&lt;112桁hex&gt;</code>（保存位置キーの投稿 1 件）で指定できます。
+          接頭辞なしの 64 桁はアカウント ID、112 桁は投稿キーとして扱います。
         </p>
         <div id="deny-list"></div>
         <form id="deny-add-form" class="search-row" style="margin-top: 14px">
-          <input id="deny-target" type="text" spellcheck="false" autocomplete="off" placeholder="64桁（アカウントID）または 112桁（投稿キー）" aria-label="拒否する対象" />
+          <input id="deny-target" type="text" spellcheck="false" autocomplete="off" placeholder="account:&lt;64桁&gt; / post_id:&lt;64桁&gt; / post_key:&lt;112桁&gt;（接頭辞なしも可）" aria-label="拒否する対象" />
           <input id="deny-comment" type="text" maxlength="140" placeholder="理由・メモ（任意）" aria-label="理由・メモ" style="max-width: 260px" />
           <button type="submit" class="btn btn-danger">拒否リストに追加</button>
         </form>
@@ -392,7 +394,8 @@
           }
           entries.forEach(function (entry) {
             var row = el("div", "deny-entry");
-            row.appendChild(badge(entry.kind === "account" ? "アカウント" : "投稿", entry.kind === "account" ? "badge-quarantine" : ""));
+            var kindLabel = entry.kind === "account" ? "アカウント" : (entry.kind === "post_id" ? "投稿ID" : "投稿キー");
+            row.appendChild(badge(kindLabel, entry.kind === "account" ? "badge-quarantine" : ""));
             var target = el("span", "deny-target", entry.target);
             target.title = entry.target;
             row.appendChild(target);
@@ -500,8 +503,13 @@
             postBtn.type = "button";
             postBtn.disabled = busy || !denyConfigured || !!p.deniedAccount;
             if (p.deniedAccount) postBtn.title = "アカウント全体が拒否されているため、先にアカウントの拒否を解除してください";
+            // 拒否済みの投稿はサーバが返す正確な対象(post_id か post_key)で解除する。
+            // 新しく拒否するときは従来どおり保存位置キーの post_key を追加する。
+            var postTarget = p.deniedPost
+              ? (p.deniedPostTarget || ("post_key:" + p.key))
+              : ("post_key:" + p.key);
             postBtn.addEventListener("click", function () {
-              denyAction(p.deniedPost ? "remove" : "add", p.key, "GUI から投稿を" + (p.deniedPost ? "解除" : "拒否"));
+              denyAction(p.deniedPost ? "remove" : "add", postTarget, "GUI から投稿を" + (p.deniedPost ? "解除" : "拒否"));
             });
             actions.appendChild(postBtn);
             var acctBtn = el("button", "btn btn-small" + (p.deniedAccount ? "" : " btn-danger"),
@@ -510,7 +518,7 @@
             acctBtn.disabled = busy || !denyConfigured || !verified;
             if (!verified) acctBtn.title = "署名を確認できない投稿からはアカウントを特定できません";
             acctBtn.addEventListener("click", function () {
-              denyAction(p.deniedAccount ? "remove" : "add", p.author, "GUI からアカウントを" + (p.deniedAccount ? "解除" : "拒否"));
+              denyAction(p.deniedAccount ? "remove" : "add", "account:" + p.author, "GUI からアカウントを" + (p.deniedAccount ? "解除" : "拒否"));
             });
             actions.appendChild(acctBtn);
             if (p.deniedAccount) actions.appendChild(el("span", "post-note", "アカウント単位で停止中"));
@@ -581,12 +589,31 @@
           reportedOnly = $("reported-only").checked;
           loadPosts();
         });
+        function isValidDenyTarget(raw) {
+          var s = raw.trim().toLowerCase();
+          if (/^[0-9a-f]{64}$/.test(s) || /^[0-9a-f]{112}$/.test(s)) return true;
+          var m = s.match(/^([a-z_-]+)\s*[: ]\s*([0-9a-f]+)$/);
+          if (!m) return false;
+          var kind = m[1];
+          var hex = m[2];
+          if (kind === "account") return /^[0-9a-f]{64}$/.test(hex);
+          if (kind === "post_id" || kind === "post-id" || kind === "postid") {
+            return /^[0-9a-f]{64}$/.test(hex);
+          }
+          if (kind === "post_key" || kind === "post-key" || kind === "postkey" || kind === "key") {
+            return /^[0-9a-f]{112}$/.test(hex);
+          }
+          if (kind === "post") {
+            return /^[0-9a-f]{64}$/.test(hex) || /^[0-9a-f]{112}$/.test(hex);
+          }
+          return false;
+        }
         $("deny-add-form").addEventListener("submit", function (ev) {
           ev.preventDefault();
           var target = $("deny-target").value.trim();
           var comment = $("deny-comment").value.trim();
-          if (!/^[0-9a-fA-F]{64}$/.test(target) && !/^[0-9a-fA-F]{112}$/.test(target)) {
-            flash("対象は 64 桁（アカウント ID）または 112 桁（投稿キー）の 16 進数で入力してください。", "error");
+          if (!isValidDenyTarget(target)) {
+            flash("対象は account:<64桁hex>、post_id:<64桁hex>、post_key:<112桁hex>（接頭辞なしの 64 桁はアカウント ID、112 桁は投稿キー）で入力してください。", "error");
             return;
           }
           denyAction("add", target.toLowerCase(), comment).then(function () {

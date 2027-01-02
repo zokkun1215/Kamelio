@@ -7,10 +7,30 @@
 use blake2::{Blake2b512, Digest};
 use ed25519_dalek::{Signature, VerifyingKey};
 
-/// 公式リリースの minisign 公開鍵(ui/src-tauri/tauri.conf.json の updater pubkey と同一)。
+/// 既定の公式リリース minisign 公開鍵(旧デスクトップ updater 鍵。ui/src-tauri/tauri.conf.json
+/// の updater pubkey と同一)。ビルド時に `KAMELIO_NODE_MINISIGN_PUBKEY` が与えられていない場合に使う。
 /// Key ID: A1E8583DBE2B723F
-pub const OFFICIAL_MINISIGN_PUBKEY: &str =
+pub const DEFAULT_MINISIGN_PUBKEY: &str =
     "RWQ/ciu+PVjooVPy1WwApKXwIlDm9wX2cZ+2h8aJ78LCWkhTjWcmuPHm";
+
+/// ビルド時に埋め込む公開鍵(公開情報なので秘密ではない)。未設定・空文字なら既定鍵。
+const INJECTED_MINISIGN_PUBKEY: &str = match option_env!("KAMELIO_NODE_MINISIGN_PUBKEY") {
+    Some(value) => value,
+    None => "",
+};
+
+/// 実行時に使うノード用 minisign 公開鍵。デスクトップ updater の鍵とは別のノード署名鍵へ
+/// 切り替えるときは、ワークフローのリポジトリ変数 `KAMELIO_NODE_MINISIGN_PUBKEY` に公開鍵を
+/// 設定してビルドする(未設定なら `DEFAULT_MINISIGN_PUBKEY` のままで後方互換)。
+const fn resolve_minisign_pubkey(injected: &'static str) -> &'static str {
+    if injected.is_empty() {
+        DEFAULT_MINISIGN_PUBKEY
+    } else {
+        injected
+    }
+}
+
+pub const OFFICIAL_MINISIGN_PUBKEY: &str = resolve_minisign_pubkey(INJECTED_MINISIGN_PUBKEY);
 
 /// 厳格な標準 Base64 デコーダ(パディング付き/なし両対応、不正文字は Err)。
 fn decode_base64(input: &str) -> Result<Vec<u8>, &'static str> {
@@ -248,11 +268,22 @@ mod tests {
     }
 
     #[test]
-    fn official_pubkey_parses_with_expected_key_id() {
-        let (key_id, _vk) = parse_pubkey(OFFICIAL_MINISIGN_PUBKEY).expect("official pubkey");
+    fn default_pubkey_parses_with_expected_key_id() {
+        let (key_id, _vk) = parse_pubkey(DEFAULT_MINISIGN_PUBKEY).expect("default pubkey");
         // minisign key ID is displayed in little-endian hex in comments: A1E8583DBE2B723F
         let displayed = u64::from_le_bytes(key_id);
         assert_eq!(format!("{displayed:016X}"), "A1E8583DBE2B723F");
+    }
+
+    #[test]
+    fn active_pubkey_defaults_to_legacy_key_unless_injected() {
+        let injected = option_env!("KAMELIO_NODE_MINISIGN_PUBKEY").unwrap_or("");
+        if injected.is_empty() {
+            assert_eq!(OFFICIAL_MINISIGN_PUBKEY, DEFAULT_MINISIGN_PUBKEY);
+        } else {
+            assert_eq!(OFFICIAL_MINISIGN_PUBKEY, injected);
+        }
+        parse_pubkey(OFFICIAL_MINISIGN_PUBKEY).expect("active pubkey parses");
     }
 
     #[test]
@@ -284,6 +315,6 @@ mod tests {
         assert!(verify_minisig(&pub_b64, msg, &bad_comment).is_err());
 
         // 5. Wrong public key fails
-        assert!(verify_minisig(OFFICIAL_MINISIGN_PUBKEY, msg, &sig_ed_pre).is_err());
+        assert!(verify_minisig(DEFAULT_MINISIGN_PUBKEY, msg, &sig_ed_pre).is_err());
     }
 }

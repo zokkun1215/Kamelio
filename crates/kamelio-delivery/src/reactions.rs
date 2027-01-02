@@ -26,6 +26,11 @@ pub const MAX_QUERY_KEYS: usize = 64;
 pub const MAX_ALIVE_CHECKS: usize = 4096;
 /// 1 件の投稿から読む参照の数。
 const MAX_REFS: usize = 16;
+/// 旧クエリ互換の写像(保存位置キー → 同一性キー)の上限キー数。
+/// 上限に達したら古いキーから追い出す(メモリを有界にする)。
+const MAX_LEGACY_TARGETS: usize = 4096;
+/// 1 つの旧キーに紐づける同一性キーの数(従来の実装と同じ少数)。
+const MAX_LEGACY_IDS_PER_KEY: usize = 4;
 /// 数の詰め方(`Keys` の `ver` に いいね << 42 | リポスト << 21 | 返信)。
 const COUNT_BITS: u32 = 21;
 const COUNT_MAX: u64 = (1 << COUNT_BITS) - 1;
@@ -174,6 +179,124 @@ pub fn unpack(v: u64) -> (u64, u64, u64) {
     )
 }
 
+struct LegacyEntry {
+    stamp: u64,
+    ids: Vec<Vec<u8>>,
+}
+
+/// 旧クエリ互換の写像。1 キーあたり HashSet を確保せず少数の Vec にし、
+/// キー数全体も有界にして古いものから追い出す。反応がすべて消えた同一性の
+/// 対応は削除・追い出しのときに取り除く。
+#[derive(Default)]
+struct LegacyTargets {
+    map: HashMap<Vec<u8>, LegacyEntry>,
+    /// 同一性キー → それを指す旧キー(削除・追い出し時の逆引き)。
+    by_identity: HashMap<Vec<u8>, Vec<Vec<u8>>>,
+    order: VecDeque<(u64, Vec<u8>)>,
+    clock: u64,
+}
+
+impl LegacyTargets {
+    fn get(&self, key: &[u8]) -> Option<&[Vec<u8>]> {
+        self.map.get(key).map(|e| e.ids.as_slice())
+    }
+
+    /// 既存キーの操作を新しいものとして更新する(古い順の追い出しから守る)。
+    fn touch(&mut self, legacy_key: &[u8]) {
+        self.clock = self.clock.wrapping_add(1);
+        let stamp = self.clock;
+        if let Some(e) = self.map.get_mut(legacy_key) {
+            e.stamp = stamp;
+        } else {
+            return;
+        }
+        self.order.push_back((stamp, legacy_key.to_vec()));
+        if self.order.len() >= MAX_LEGACY_TARGETS * 2 {
+            let map = &self.map;
+            self.order
+                .retain(|(stamp, key)| map.get(key).is_some_and(|e| e.stamp == *stamp));
+        }
+    }
+
+    fn insert(&mut self, legacy_key: &[u8], identity: &[u8]) {
+        if self.map.contains_key(legacy_key) {
+            if let Some(e) = self.map.get_mut(legacy_key) {
+                if e.ids.len() < MAX_LEGACY_IDS_PER_KEY
+                    && !e.ids.iter().any(|id| id.as_slice() == identity)
+                {
+                    e.ids.push(identity.to_vec());
+                    let keys = self.by_identity.entry(identity.to_vec()).or_default();
+                    if !keys.iter().any(|k| k.as_slice() == legacy_key) {
+                        keys.push(legacy_key.to_vec());
+                    }
+                }
+            }
+            self.touch(legacy_key);
+            return;
+        }
+        // 順序キューが古いトークンで肥大しないよう上限の 2 倍で整理する。
+        while self.order.len() >= MAX_LEGACY_TARGETS * 2 {
+            let Some((stamp, old)) = self.order.pop_front() else {
+                break;
+            };
+            if self.map.get(&old).is_some_and(|e| e.stamp == stamp) {
+                self.remove_key(&old);
+            }
+        }
+        while self.map.len() >= MAX_LEGACY_TARGETS {
+            let Some((stamp, old)) = self.order.pop_front() else {
+                break;
+            };
+            if self.map.get(&old).is_some_and(|e| e.stamp == stamp) {
+                self.remove_key(&old);
+            }
+        }
+        self.clock = self.clock.wrapping_add(1);
+        let stamp = self.clock;
+        self.map.insert(
+            legacy_key.to_vec(),
+            LegacyEntry {
+                stamp,
+                ids: vec![identity.to_vec()],
+            },
+        );
+        self.order.push_back((stamp, legacy_key.to_vec()));
+        let keys = self.by_identity.entry(identity.to_vec()).or_default();
+        if !keys.iter().any(|k| k.as_slice() == legacy_key) {
+            keys.push(legacy_key.to_vec());
+        }
+    }
+
+    fn remove_key(&mut self, legacy_key: &[u8]) {
+        if let Some(e) = self.map.remove(legacy_key) {
+            for id in e.ids {
+                if let Some(keys) = self.by_identity.get_mut(&id) {
+                    keys.retain(|k| k.as_slice() != legacy_key);
+                    if keys.is_empty() {
+                        self.by_identity.remove(&id);
+                    }
+                }
+            }
+        }
+    }
+
+    /// 同一性キーへの対応をすべて外す(その同一性の反応がもう無いとき)。
+    fn remove_identity(&mut self, identity: &[u8]) {
+        if let Some(keys) = self.by_identity.remove(identity) {
+            for key in keys {
+                let mut empty = false;
+                if let Some(e) = self.map.get_mut(&key) {
+                    e.ids.retain(|id| id.as_slice() != identity);
+                    empty = e.ids.is_empty();
+                }
+                if empty {
+                    self.map.remove(&key);
+                }
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct ReactionIndex {
     /// 反応 → 状態。対象ごとに範囲で数えるため BTreeMap。
@@ -184,8 +307,8 @@ pub struct ReactionIndex {
     identity_posts: HashMap<Vec<u8>, Vec<Vec<u8>>>,
     /// 保存位置→ 同一性キー(逆引き)。
     post_identity: HashMap<Vec<u8>, Vec<u8>>,
-    /// 旧クエリ(保存位置キー)互換用: 保存位置 → 対象の同一性キー集合。
-    legacy_targets: HashMap<Vec<u8>, HashSet<Vec<u8>>>,
+    /// 旧クエリ(保存位置キー)互換用: 保存位置 → 対象の同一性キー(上限つき)。
+    legacy_targets: LegacyTargets,
     /// 取り込み済みの投稿キー(期限延長の再 put で検証をやり直さない)。
     seen: HashSet<Vec<u8>>,
     /// 取り込んだ順(追い出しに使う)。
@@ -225,6 +348,23 @@ impl ReactionIndex {
         self.deleted.contains(identity)
     }
 
+    fn has_identity_entries(&self, identity: &[u8]) -> bool {
+        let start: EntryKey = (identity.to_vec(), 0, Vec::new());
+        self.map
+            .range(start..)
+            .next()
+            .is_some_and(|((t, _, _), _)| t.as_slice() == identity)
+    }
+
+    /// 反応がすべて消えた対象の旧クエリ互換写像を片付ける。
+    fn prune_legacy_for(&mut self, targets: &[Vec<u8>]) {
+        for id in targets {
+            if !self.has_identity_entries(id) {
+                self.legacy_targets.remove_identity(id);
+            }
+        }
+    }
+
     /// 最も古く取り込んだ投稿の分を追い出す。
     fn evict_oldest(&mut self) -> bool {
         let Some(old) = self.order.pop_front() else {
@@ -239,12 +379,15 @@ impl ReactionIndex {
                 }
             }
         }
+        let mut touched: Vec<Vec<u8>> = Vec::new();
         for e in self.by_post.remove(&old).unwrap_or_default() {
+            touched.push(e.0.clone());
             // 後の投稿の操作は残す。
             if self.map.get_mut(&e).is_some_and(|v| v.evict(&old)) {
                 self.map.remove(&e);
             }
         }
+        self.prune_legacy_for(&touched);
         true
     }
 
@@ -296,12 +439,14 @@ impl ReactionIndex {
                 // 削除した投稿の操作だけを外す(同じアカウントの別の投稿の操作は残し、それが
                 // 今の状態になる)。保存位置がミラーされていても同一性で全部外す。同一性が
                 // 見つからない旧形式の参照だけ保存位置キーへフォールバックする。
+                let mut touched: Vec<Vec<u8>> = Vec::new();
                 let mut removed_identity = false;
                 if let Some(sources) = self.identity_posts.remove(&dk) {
                     removed_identity = true;
                     for src in sources {
                         self.post_identity.remove(&src);
                         for e in self.by_post.remove(&src).unwrap_or_default() {
+                            touched.push(e.0.clone());
                             if self.map.get_mut(&e).is_some_and(|v| v.forget(&src)) {
                                 self.map.remove(&e);
                             }
@@ -311,12 +456,14 @@ impl ReactionIndex {
                 if !removed_identity {
                     if let Some(keys) = self.by_post.remove(&dk_legacy) {
                         for e in keys {
+                            touched.push(e.0.clone());
                             if self.map.get_mut(&e).is_some_and(|v| v.forget(&dk_legacy)) {
                                 self.map.remove(&e);
                             }
                         }
                     }
                 }
+                self.prune_legacy_for(&touched);
                 continue;
             }
             // 本文・添付のある投稿の rp: は引用リポスト — 素のリポストとしては数えない
@@ -361,16 +508,6 @@ impl ReactionIndex {
             if !accepted {
                 continue;
             }
-            // 旧クエリ互換の写像は新しい操作を実際に取り込めるものだけに限り、
-            // 1 つの旧キーが大量の投稿 ID を無制限に溜めないよう少数で打ち切る。
-            if self.legacy_targets.len() < MAX_ENTRIES
-                || self.legacy_targets.contains_key(&tk_legacy)
-            {
-                let ids = self.legacy_targets.entry(tk_legacy).or_default();
-                if ids.len() < 4 || ids.contains(&tk_id) {
-                    ids.insert(tk_id);
-                }
-            }
             match self.map.get_mut(&key) {
                 Some(v) => {
                     if !v.insert(rec) {
@@ -381,6 +518,10 @@ impl ReactionIndex {
                     self.map.insert(key.clone(), Entry { recs: vec![rec] });
                 }
             }
+            // 旧クエリ互換の写像は新しい操作を実際に取り込めたものだけに限り、
+            // 1 つの旧キーが大量の投稿 ID を無制限に溜めないよう少数で打ち切る。
+            // キー数全体も有界(古いものから追い出す)。
+            self.legacy_targets.insert(&tk_legacy, &tk_id);
             contributed = true;
             let list = self.by_post.entry(post_key.to_vec()).or_default();
             if list.len() < MAX_REFS && !list.contains(&key) {
@@ -695,5 +836,138 @@ mod tests {
         assert!(node_key("zz").is_none());
         assert!(node_key(&format!("{}.x", key_str(1, 1))).is_none());
         assert!(node_key(&key_str(1, 1)).is_some_and(|k| k.len() == 56));
+    }
+
+    fn post_same_identity(author: u8, seq: u64, at: u64, refs: Vec<String>) -> PublicPost {
+        let mut p = post_seq(author, at, seq, refs);
+        p.post_id = [9u8; 32];
+        p
+    }
+
+    #[test]
+    fn legacy_targets_are_bounded_and_oldest_evicted() {
+        let mut idx = ReactionIndex::new();
+        let total = MAX_LEGACY_TARGETS + 50;
+        for i in 0..total as u64 {
+            let target = format!(
+                "{}.{}.{}.{}",
+                hex(&[1u8; 32]),
+                hex(&[1u8; 16]),
+                i,
+                hex(&[2u8; 32])
+            );
+            let mut p = post_seq(2, 10 + i, i, vec![format!("lk:{target}")]);
+            p.post_id[..8].copy_from_slice(&i.to_be_bytes());
+            idx.apply(&pk(3, i), &p);
+        }
+        assert!(idx.legacy_targets.map.len() <= MAX_LEGACY_TARGETS);
+        assert!(idx.legacy_targets.by_identity.len() <= MAX_LEGACY_TARGETS * MAX_LEGACY_IDS_PER_KEY);
+        let oldest = format!(
+            "{}.{}.{}.{}",
+            hex(&[1u8; 32]),
+            hex(&[1u8; 16]),
+            0,
+            hex(&[2u8; 32])
+        );
+        assert!(!idx.legacy_targets.map.contains_key(&node_key(&oldest).unwrap()));
+        let newest_seq = (total - 1) as u64;
+        let newest = format!(
+            "{}.{}.{}.{}",
+            hex(&[1u8; 32]),
+            hex(&[1u8; 16]),
+            newest_seq,
+            hex(&[2u8; 32])
+        );
+        assert_eq!(
+            idx.counts(&node_key(&newest).unwrap(), |_| true).0,
+            1
+        );
+    }
+
+    #[test]
+    fn legacy_target_reuse_refreshes_order_and_survives_eviction() {
+        let mut idx = ReactionIndex::new();
+        let target_for = |i: u64| {
+            let mut pid = [0u8; 32];
+            pid[24..].copy_from_slice(&i.to_be_bytes());
+            format!(
+                "{}.{}.{}.{}",
+                hex(&[1u8; 32]),
+                hex(&[1u8; 16]),
+                i,
+                hex(&pid)
+            )
+        };
+        let hot = target_for(0);
+        let hot_key = node_key(&hot).unwrap();
+        idx.apply(&pk(2, 1), &post(2, 10, vec![format!("lk:{hot}")]));
+        let total = (MAX_LEGACY_TARGETS + 100) as u64;
+        for i in 1..total {
+            let target = target_for(i);
+            let mut p = post_seq(2, 1_000 + i, 1_000 + i, vec![format!("lk:{target}")]);
+            p.post_id[..8].copy_from_slice(&i.to_be_bytes());
+            idx.apply(&pk(3, i), &p);
+            // 定期的に対象を再利用する(古い実装は順序を更新しないので追い出される)。
+            if i % 512 == 0 {
+                let p = post_seq(2, 100_000 + i, 100_000 + i, vec![format!("lk:{hot}")]);
+                idx.apply(&pk(4, i), &p);
+            }
+        }
+        assert!(idx.legacy_targets.map.len() <= MAX_LEGACY_TARGETS);
+        assert!(
+            idx.legacy_targets.map.contains_key(&hot_key),
+            "reused legacy target must survive eviction"
+        );
+        let identity = identity_key(&hot).unwrap();
+        assert!(
+            idx.legacy_targets
+                .by_identity
+                .get(&identity)
+                .is_some_and(|keys| keys.iter().any(|k| k == &hot_key)),
+            "identity reverse mapping must stay in sync"
+        );
+        assert!(idx.counts(&hot_key, |_| true).0 >= 1);
+    }
+
+    #[test]
+    fn legacy_target_mapping_pruned_when_reaction_source_deleted() {
+        let mut idx = ReactionIndex::new();
+        let target = key_str(1, 5);
+        let tk = node_key(&target).unwrap();
+        idx.apply(
+            &pk(2, 1),
+            &post_same_identity(2, 1, 10, vec![format!("lk:{target}")]),
+        );
+        assert_eq!(idx.counts(&tk, |_| true).0, 1);
+        assert_eq!(idx.legacy_targets.map.len(), 1);
+        // 反応を書いた投稿を著者が削除すると、反応が消えて旧写像も片付く。
+        idx.apply(
+            &pk(2, 2),
+            &post_same_identity(2, 2, 11, vec![format!("dl:{}", key_str(2, 1))]),
+        );
+        assert_eq!(idx.counts(&tk, |_| true).0, 0);
+        assert!(idx.legacy_targets.map.is_empty());
+        assert!(idx.legacy_targets.by_identity.is_empty());
+    }
+
+    #[test]
+    fn mirrored_reaction_identity_deletion_removes_all_aliases() {
+        let mut idx = ReactionIndex::new();
+        let target = key_str(1, 5);
+        let tk = node_key(&target).unwrap();
+        // 同じ投稿(同一性は同じ)が 2 つの保存位置にミラーされている。
+        let p = post_same_identity(2, 1, 10, vec![format!("lk:{target}")]);
+        idx.apply(&pk(2, 1), &p);
+        let mut mirrored = p.clone();
+        mirrored.device_sequence = 99;
+        idx.apply(&pk(2, 99), &mirrored);
+        assert_eq!(idx.counts(&tk, |_| true).0, 1);
+        // 削除の参照が一方の保存位置を指しても、同一性で両方の反応が外れる。
+        idx.apply(
+            &pk(2, 2),
+            &post_same_identity(2, 2, 11, vec![format!("dl:{}", key_str(2, 1))]),
+        );
+        assert_eq!(idx.counts(&tk, |_| true).0, 0);
+        assert!(idx.legacy_targets.map.is_empty());
     }
 }

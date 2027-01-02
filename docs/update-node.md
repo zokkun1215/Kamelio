@@ -22,7 +22,7 @@ sudo bash deploy/update-node-bin.sh          # 最新リリースを検証して
 sudo bash deploy/update-node-bin.sh --check  # 更新があるか確認するだけ
 ```
 
-- `kamelio-node --verify-minisig` が内蔵の公式公開鍵で `kamelio-node-SHA256SUMS.txt.minisig` を検証し、さらに `sha256sum` でバイナリの改ざんが無いことを確かめます。
+- `kamelio-node --verify-minisig` がビルド時に埋め込まれた公開鍵(未設定なら従来の公式公開鍵。下の「リリース担当者向け」参照)で `kamelio-node-SHA256SUMS.txt.minisig` を検証し、さらに `sha256sum` でバイナリの改ざんが無いことを確かめます。
 - 署名が無い・不正な場合は即座に中止し、入れ替え後にサービスが起動しなかった場合は自動で `.prev` へロールバックします。
 
 ### 定期自動更新（systemd timer・既定で有効）
@@ -58,10 +58,39 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now kamelio-node-update.timer
 ```
 
-> **リリース担当者向け**: GitHub Actions で自動署名を有効にするには、リポジトリの Secrets に
-> `TAURI_SIGNING_PRIVATE_KEY`（`~/.kamelio/kamelio.updater.key` の中身）と
-> `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` を登録してください（デスクトップ自動更新と同じ鍵を使えます）。
+> **リリース担当者向け**: ノードの署名鍵はデスクトップ自動更新の鍵(`TAURI_SIGNING_PRIVATE_KEY`)とは
+> **別の鍵**にし、GitHub の Environment `node-release` の Secrets に
+> `KAMELIO_NODE_SIGNING_KEY`(独立に生成した minisign 秘密鍵。平文または base64)と
+> `KAMELIO_NODE_SIGNING_KEY_PASSWORD` を登録してください。Environment には Required reviewers と、
+> 保護された `v*` タグ/ブランチだけを許可する保護を設定し、リポジトリ全体の Secrets には置かないでください。
+> `release-node.yml` はビルドジョブに秘密情報を渡さず、ビルド成果物を保護環境の署名ジョブだけで署名します。
 > 署名が無いリリースでは自動更新は検証で止まり、バイナリは入れ替わりません。
+>
+> ノードの**公開鍵**はビルド時に埋め込みます。リポジトリの
+> **Settings → Secrets and variables → Actions → Variables** に `KAMELIO_NODE_MINISIGN_PUBKEY` を
+> 登録すると、`release-node.yml` のビルドジョブがそれを `cargo build` へ渡し、
+> `crates/kamelio-node/src/minisig.rs` の `OFFICIAL_MINISIGN_PUBKEY` がその値になります
+> (単一行の base64 公開鍵。公開情報なので Secret ではなく Variable に置く)。
+> 未設定なら従来のデスクトップ updater 公開鍵(`DEFAULT_MINISIGN_PUBKEY`)のままで、既存リリースと
+> 後方互換です。`--verify-minisig` は常にバイナリに埋め込まれたこの鍵を使います。
+>
+> **既存ノードを新しい鍵へ切り替える(ローテーション)**:
+> 1. 新しいノード署名鍵を生成し、公開鍵(1 行)をリポジトリ変数 `KAMELIO_NODE_MINISIGN_PUBKEY` に登録、
+>    秘密鍵とパスワードを Environment `node-release` の Secrets に登録する。
+> 2. 新しい鍵で `v*` リリースを公開する(ビルドされたバイナリに新しい公開鍵が埋め込まれる)。
+> 3. 既存ノード(旧公開鍵入りのバイナリ)はそのままでは新リリースを検証できないため、
+>    一度だけ明示的に公開鍵を渡して更新する:
+>    `sudo KAMELIO_NODE_MINISIGN_PUBKEY='<新しい公開鍵>' bash deploy/update-node-bin.sh`
+>    (または `--pubkey '<新しい公開鍵>'`)。
+>    自動更新(timer)でも切り替える場合は、**root 所有で group/world 書き込み不可**の
+>    `/etc/kamelio/update-node.pub` に公開鍵を 1 行で置く(`KAMELIO_NODE_PUBKEY_FILE` で場所を変更可)。
+>    `update-node-bin.sh` はリリースに同梱された鍵を信用せず、環境変数・引数・この root 所有ファイルの
+>    明示的な指定だけを使う(未指定なら旧公開鍵へフォールバックし、既存の自動更新はそのまま動く)。
+>    新しいバイナリを入れた後は、新しい公開鍵が内蔵されているので追加設定なしで検証できる。
+>
+> 秘密鍵は必ず `node-release` 環境にだけ置き、`TAURI_SIGNING_*` を流用しないでください。
+> タグを保護し、ビルドジョブで外部コードが動いても秘密情報に届かないよう、保護ブランチと
+> タグ保護ルール(Tag protection rules / Environment の deployment branches and tags)を有効にしてください。
 
 ---
 

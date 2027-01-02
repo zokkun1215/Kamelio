@@ -77,7 +77,10 @@ function isSafeInternalPath(path: unknown): path is string {
   return typeof path === "string" && path.startsWith("/") && !path.startsWith("//");
 }
 
-async function showWebNotification(n: OsNotification): Promise<void> {
+async function showWebNotification(
+  n: OsNotification,
+  isCurrent: () => boolean,
+): Promise<void> {
   const path = isSafeInternalPath(n.path) ? n.path : "/notifications";
   const options: NotificationOptions = { body: n.body, tag: n.id, data: { path } };
   const sw = typeof navigator !== "undefined" ? navigator.serviceWorker : undefined;
@@ -91,6 +94,7 @@ async function showWebNotification(n: OsNotification): Promise<void> {
           setTimeout(() => resolve(undefined), 2500);
         }),
       ]);
+      if (!isCurrent()) return;
       if (reg && typeof reg.showNotification === "function") {
         await reg.showNotification(n.title, options);
         return;
@@ -99,6 +103,7 @@ async function showWebNotification(n: OsNotification): Promise<void> {
       // SW 経由が使えなければ Notification 直呼びへフォールバック
     }
   }
+  if (!isCurrent()) return;
   if (!("Notification" in window)) return;
   const notification = new Notification(n.title, options);
   notification.onclick = () => {
@@ -111,27 +116,42 @@ async function showWebNotification(n: OsNotification): Promise<void> {
 const osNotificationShownAt = new Map<string, number>();
 let desktopNotifyPermission: Promise<boolean> | null = null;
 let osNotifChain: Promise<void> = Promise.resolve();
+/** セッション(ロック・アカウント切り替え)ごとに進む世代。古い通知を新しいセッションへ出さない。 */
+let osNotifEpoch = 0;
+/** プロフィール(me)が届く前に届いた OS 通知イベントの保留。アカウント確定後に照合して流す。 */
+const pendingOsNotificationPayloads: {
+  account: string;
+  items: OsNotification[];
+  isCancelled: () => boolean;
+}[] = [];
+const MAX_PENDING_OS_NOTIFICATION_PAYLOADS = 64;
 onSessionReset(() => {
+  osNotifEpoch += 1;
+  pendingOsNotificationPayloads.length = 0;
   osNotificationShownAt.clear();
   osNotifSentTimes.length = 0;
   desktopNotifyPermission = null;
+  // リセット前に積まれた処理は世代差で破棄されるので、新しいセッションの通知は待たせない。
+  osNotifChain = Promise.resolve();
 });
 
 async function desktopNotifyAllowed(): Promise<boolean> {
-  if (!desktopNotifyPermission) {
-    desktopNotifyPermission = import("@tauri-apps/plugin-notification")
+  let pending = desktopNotifyPermission;
+  if (!pending) {
+    pending = import("@tauri-apps/plugin-notification")
       .then(async (n) => {
         if (await n.isPermissionGranted()) return true;
         return (await n.requestPermission()) === "granted";
       })
       .catch((e) => {
         // 一時的な IPC/プラグイン失敗を恒久キャッシュしない。
-        desktopNotifyPermission = null;
+        if (desktopNotifyPermission === pending) desktopNotifyPermission = null;
         throw e;
       });
+    desktopNotifyPermission = pending;
   }
-  const ok = await desktopNotifyPermission;
-  if (!ok) {
+  const ok = await pending;
+  if (!ok && desktopNotifyPermission === pending) {
     // 拒否を恒久キャッシュせず、後から許可された場合に再確認する。
     desktopNotifyPermission = null;
   }
@@ -143,13 +163,16 @@ const OS_NOTIF_BURST_MAX = 2;
 const osNotifSentTimes: number[] = [];
 
 function enqueueOsNotifications(items: OsNotification[]): void {
+  // 積んだ時点のセッションを覚えておき、ロック・切り替えをまたいだ通知は出さない。
+  const epoch = osNotifEpoch;
   // 同時に呼ばれてもバースト枠の判定と送信が競合しないよう直列化する。
   osNotifChain = osNotifChain
-    .then(() => showOsNotifications(items))
+    .then(() => showOsNotifications(items, epoch))
     .catch(logFailure("os notifications"));
 }
 
-async function showOsNotifications(items: OsNotification[]): Promise<void> {
+async function showOsNotifications(items: OsNotification[], epoch: number): Promise<void> {
+  if (epoch !== osNotifEpoch) return;
   // アプリのウィンドウが手前でアクティブなときは OS 通知を出さない
   // (起動直後や閲覧中に画面上で通知が連発するのを防ぐ)。
   if (document.visibilityState === "visible" && document.hasFocus()) {
@@ -191,21 +214,28 @@ async function showOsNotifications(items: OsNotification[]): Promise<void> {
   }
 
   for (const n of toShow) {
+    if (epoch !== osNotifEpoch) return;
     let sent = false;
     try {
       if (runtime() === "web") {
         if (!("Notification" in window) || Notification.permission !== "granted") continue;
-        await showWebNotification(n);
+        await showWebNotification(n, () => epoch === osNotifEpoch);
+        if (epoch !== osNotifEpoch) return;
       } else {
-        if (!(await desktopNotifyAllowed())) continue;
+        const allowed = await desktopNotifyAllowed();
+        if (epoch !== osNotifEpoch) return;
+        if (!allowed) continue;
         const nmod = await import("@tauri-apps/plugin-notification");
+        if (epoch !== osNotifEpoch) return;
         nmod.sendNotification({ title: n.title, body: n.body });
+        if (epoch !== osNotifEpoch) return;
       }
       sent = true;
     } catch (e) {
       logFailure("os notification")(e);
     }
     if (!sent) continue;
+    if (epoch !== osNotifEpoch) return;
     osNotifSentTimes.push(Date.now());
     if (n.id === "digest") {
       for (const item of candidates) osNotificationShownAt.set(item.id, nowMs);
@@ -213,12 +243,88 @@ async function showOsNotifications(items: OsNotification[]): Promise<void> {
       osNotificationShownAt.set(n.id, nowMs);
     }
   }
+  if (epoch !== osNotifEpoch) return;
   while (osNotificationShownAt.size > 256) {
     const first = osNotificationShownAt.keys().next().value;
     if (first === undefined) break;
     osNotificationShownAt.delete(first);
   }
 }
+
+interface OsNotificationsPayload {
+  /** 通知を集めたエンジンのアカウント ID(hex)。別アカウントの通知は出さない。 */
+  account: string;
+  items: OsNotification[];
+}
+
+function isOsNotification(value: unknown): value is OsNotification {
+  if (!value || typeof value !== "object") return false;
+  const n = value as Record<string, unknown>;
+  return (
+    typeof n.id === "string" &&
+    typeof n.kind === "string" &&
+    typeof n.title === "string" &&
+    typeof n.body === "string" &&
+    typeof n.at === "number" &&
+    Number.isFinite(n.at) &&
+    (n.path === undefined || typeof n.path === "string")
+  );
+}
+
+/** アカウント確定後に、保留中の OS 通知のうち現行アカウントのものだけを 1 回流す。
+ *  別アカウント向けの古い payload・キャンセル済みリスナーの payload はここで捨てる。 */
+function flushPendingOsNotifications(): void {
+  if (pendingOsNotificationPayloads.length === 0) return;
+  const me = useUiStore.getState().me;
+  if (!me || !me.account) return;
+  const pending = pendingOsNotificationPayloads.splice(0, pendingOsNotificationPayloads.length);
+  for (const p of pending) {
+    if (p.isCancelled()) continue;
+    if (p.account !== me.account) continue;
+    enqueueOsNotifications(p.items);
+  }
+}
+
+/** エンジンからの OS 通知イベントを受け付け、現行アカウントのものだけをキューへ積む。 */
+function handleOsNotificationsEvent(payload: unknown, isCancelled: () => boolean): void {
+  if (isCancelled()) return;
+  if (!payload || typeof payload !== "object") return;
+  const p = payload as Partial<OsNotificationsPayload>;
+  if (typeof p.account !== "string" || p.account.length === 0) return;
+  if (!Array.isArray(p.items)) return;
+  const items: OsNotification[] = [];
+  for (const item of p.items) {
+    if (!isOsNotification(item)) return;
+    items.push(item);
+  }
+  if (items.length === 0) return;
+  const me = useUiStore.getState().me;
+  if (!me || !me.account) {
+    // プロフィールの読み込みは非同期なので、起動直後に一度だけ届くイベントを捨てない。
+    // アカウントが確定したら照合して積む(上限を超えたら古い保留から捨てる)。
+    if (pendingOsNotificationPayloads.length >= MAX_PENDING_OS_NOTIFICATION_PAYLOADS) {
+      pendingOsNotificationPayloads.shift();
+    }
+    pendingOsNotificationPayloads.push({ account: p.account, items, isCancelled });
+    return;
+  }
+  flushPendingOsNotifications();
+  if (p.account !== me.account) return;
+  enqueueOsNotifications(items);
+}
+
+// `me` は refreshMe で非同期に届く。保留中のイベントをアカウント確定時に流し込む。
+useUiStore.subscribe((state, prev) => {
+  if (state.me === prev.me) return;
+  flushPendingOsNotifications();
+});
+
+/** テスト用: OS 通知キューへ直接積む(セッション破棄で古い通知が出ないことの検証に使う)。 */
+export const osNotificationQueueForTest = {
+  enqueue: enqueueOsNotifications,
+  receive: (payload: unknown, isCancelled?: () => boolean) =>
+    handleOsNotificationsEvent(payload, isCancelled ?? (() => false)),
+};
 
 export default function App() {
   const pendingNavigateRef = React.useRef<string | null>(null);
@@ -535,8 +641,10 @@ export default function App() {
     if (phase !== "ready" || runtime() === "mock" || !onboarded || !unlocked) return;
     let cancelled = false;
     let unlisten: (() => void) | undefined;
-    listenEngineEvent<OsNotification[]>("os_notifications", (items) => {
-      enqueueOsNotifications(items);
+    const listenerEpoch = osNotifEpoch;
+    listenEngineEvent<unknown>("os_notifications", (payload) => {
+      if (cancelled || listenerEpoch !== osNotifEpoch) return;
+      handleOsNotificationsEvent(payload, () => cancelled || listenerEpoch !== osNotifEpoch);
     })
       .then((u) => {
         if (cancelled) u();

@@ -76,6 +76,11 @@ export function invalidateAutoModerationCache(): void {
   cachedPolicy = null;
   policyInflight = null;
   verdictCache.clear();
+  // 無効化前の判定を待っている呼び出しに古い Promise を共有させない。
+  verdictInflight.clear();
+  // 無効な設定で warmUp が走った場合に warmStarted が立ったままになり、
+  // 設定を有効化しても暖機が二度と走らなかった。設定変更時に必ずやり直せるようにする。
+  warmStarted = false;
   for (const fn of verdictListeners) {
     try {
       fn();
@@ -443,8 +448,13 @@ export async function computePdqForImageUrl(src: string): Promise<PdqResult> {
   return computePdqFromImageData(imageData);
 }
 
-function putVerdictCache(key: string, stateVersion: number, verdict: ImageScreenVerdict): void {
-  if (stateVersion !== policyVersion) return;
+function putVerdictCache(
+  key: string,
+  stateVersion: number,
+  releaseEpoch: number,
+  verdict: ImageScreenVerdict,
+): void {
+  if (stateVersion !== policyVersion || releaseEpoch !== safetyReleaseEpoch) return;
   if (verdictCache.has(key)) {
     verdictCache.delete(key);
   } else if (verdictCache.size >= MAX_VERDICT_CACHE) {
@@ -477,6 +487,13 @@ export function warmUpImageSafety(): void {
   })();
 }
 
+class PolicyChangedError extends Error {
+  constructor() {
+    super("auto moderation policy changed");
+    this.name = "PolicyChangedError";
+  }
+}
+
 /**
  * 公開画像(投稿添付・アバター・バナー)をローカルで検査する。
  * DM 添付には呼ばないこと。
@@ -485,50 +502,71 @@ export async function screenPublicImage(
   refKey: string,
   imageUrl: string,
 ): Promise<ImageScreenVerdict> {
+  return screenPublicImageWithEpoch(refKey, imageUrl, safetyReleaseEpoch);
+}
+
+async function screenPublicImageWithEpoch(
+  refKey: string,
+  imageUrl: string,
+  releaseEpoch: number,
+): Promise<ImageScreenVerdict> {
   // ポリシー取得の失敗でも fail-open(表示側に倒す)。遮断は利用者の意思で
   // 個別に行うもので、判定系の故障で画像全体が見えなくなる方が害になる。
-  const releaseEpoch = safetyReleaseEpoch;
-  const state = await getPolicyState().catch(() => null);
-  if (!state || releaseEpoch !== safetyReleaseEpoch) return { action: "allow" };
-  const { policy, pdqBlacklist, pdqBlacklistHex } = state;
+  for (;;) {
+    const state = await getPolicyState().catch(() => null);
+    if (!state || releaseEpoch !== safetyReleaseEpoch) return { action: "allow" };
+    // 取得中に無効化された古いポリシーでは判定しない(新しい版で取り直す)。
+    if (state.version !== policyVersion) continue;
+    const { policy, pdqBlacklist, pdqBlacklistHex } = state;
 
-  const runPdq = policy.pdq_enabled && pdqBlacklist.length > 0;
-  const checkNsfl = policy.image_nsfl_enabled ?? true;
-  const checkNsfw = policy.image_nsfw_enabled ?? true;
-  const runOnnx =
-    policy.image_safety_enabled &&
-    policy.sensitive_mode !== "show" &&
-    (checkNsfl || checkNsfw);
-  if (!runPdq && !runOnnx) {
-    return { action: "allow" };
+    const runPdq = policy.pdq_enabled && pdqBlacklist.length > 0;
+    const checkNsfl = policy.image_nsfl_enabled ?? true;
+    const checkNsfw = policy.image_nsfw_enabled ?? true;
+    const runOnnx =
+      policy.image_safety_enabled &&
+      policy.sensitive_mode !== "show" &&
+      (checkNsfl || checkNsfw);
+    if (!runPdq && !runOnnx) {
+      return { action: "allow" };
+    }
+
+    const cacheKey = `${refKey}|v${state.version}|${state.fingerprint}|e${releaseEpoch}`;
+    const cached = verdictCache.get(cacheKey);
+    if (cached) {
+      verdictCache.delete(cacheKey);
+      verdictCache.set(cacheKey, cached);
+      return cached;
+    }
+
+    const shared = verdictInflight.get(cacheKey);
+    if (shared) return shared;
+
+    const stateVersion = state.version;
+    const running = screenImageInner(
+      cacheKey,
+      stateVersion,
+      imageUrl,
+      policy,
+      pdqBlacklist,
+      pdqBlacklistHex,
+      runPdq,
+      runOnnx,
+      releaseEpoch,
+    )
+      .catch((err) => {
+        if (err instanceof PolicyChangedError) {
+          // 無効化をまたいだ古い判定結果は返さず、現行ポリシーで判定し直す。
+          if (releaseEpoch !== safetyReleaseEpoch) return { action: "allow" } as ImageScreenVerdict;
+          return screenPublicImageWithEpoch(refKey, imageUrl, releaseEpoch);
+        }
+        throw err;
+      })
+      .finally(() => {
+        if (verdictInflight.get(cacheKey) === running) verdictInflight.delete(cacheKey);
+      });
+    verdictInflight.set(cacheKey, running);
+    return running;
   }
-
-  const cacheKey = `${refKey}|v${state.version}|${state.fingerprint}|e${releaseEpoch}`;
-  const cached = verdictCache.get(cacheKey);
-  if (cached) {
-    verdictCache.delete(cacheKey);
-    verdictCache.set(cacheKey, cached);
-    return cached;
-  }
-
-  const shared = verdictInflight.get(cacheKey);
-  if (shared) return shared;
-
-  const running = screenImageInner(
-    cacheKey,
-    state.version,
-    imageUrl,
-    policy,
-    pdqBlacklist,
-    pdqBlacklistHex,
-    runPdq,
-    runOnnx,
-    releaseEpoch,
-  ).finally(() => {
-    if (verdictInflight.get(cacheKey) === running) verdictInflight.delete(cacheKey);
-  });
-  verdictInflight.set(cacheKey, running);
-  return running;
 }
 
 async function screenImageInner(
@@ -542,15 +580,23 @@ async function screenImageInner(
   runOnnx: boolean,
   releaseEpoch: number,
 ): Promise<ImageScreenVerdict> {
-  const allowIfStale = (): boolean => releaseEpoch !== safetyReleaseEpoch;
+  const staleRelease = (): boolean => releaseEpoch !== safetyReleaseEpoch;
+  const checkStale = (): ImageScreenVerdict | null => {
+    // 解放後は fail-open。ポリシー無効化は古い結果を返さず判定し直す。
+    if (staleRelease()) return { action: "allow" };
+    if (stateVersion !== policyVersion) throw new PolicyChangedError();
+    return null;
+  };
   try {
     const img = await loadImageElement(imageUrl);
-    if (allowIfStale()) return { action: "allow" };
+    const staleAfterLoad = checkStale();
+    if (staleAfterLoad) return staleAfterLoad;
 
     // 1. PDQ 知覚ハッシュのブラックリスト照合(高速・明確な一致を優先)
     if (runPdq) {
       await yieldToMain();
-      if (allowIfStale()) return { action: "allow" };
+      const staleBeforePdq = checkStale();
+      if (staleBeforePdq) return staleBeforePdq;
       const imgData = imageToPdqData(img);
       let matched = false;
       let distance = 256;
@@ -568,7 +614,8 @@ async function screenImageInner(
           },
           [rgba.buffer],
         );
-        if (allowIfStale()) return { action: "allow" };
+        const staleAfterPdq = checkStale();
+        if (staleAfterPdq) return staleAfterPdq;
         matched = res.matched;
         distance = res.distance;
       } else {
@@ -580,12 +627,14 @@ async function screenImageInner(
         }
       }
       if (matched) {
+        const staleBeforeReturn = checkStale();
+        if (staleBeforeReturn) return staleBeforeReturn;
         const verdict: ImageScreenVerdict = {
           action: policy.sensitive_mode === "hide" ? "hide" : "fold",
           reason: "pdq",
           distance,
         };
-        putVerdictCache(cacheKey, stateVersion, verdict);
+        putVerdictCache(cacheKey, stateVersion, releaseEpoch, verdict);
         return verdict;
       }
     }
@@ -593,27 +642,34 @@ async function screenImageInner(
     // 2. image-safety-classifier-xs によるローカル ONNX 分類。
     // 統計的な推測なので NSFL/NSFW とも表示ポリシーに従う(show なら推論自体を省略)。
     if (runOnnx) {
-      if (allowIfStale()) return { action: "allow" };
+      const staleBeforeOnnx = checkStale();
+      if (staleBeforeOnnx) return staleBeforeOnnx;
       const scores = await classifyImageElement(img, releaseEpoch);
-      if (allowIfStale()) return { action: "allow" };
+      const staleAfterOnnx = checkStale();
+      if (staleAfterOnnx) return staleAfterOnnx;
       const checkNsfl = policy.image_nsfl_enabled ?? true;
       const checkNsfw = policy.image_nsfw_enabled ?? true;
       const hit = decideSafetyHit(scores, { checkNsfl, checkNsfw });
       if (hit) {
+        const staleBeforeReturn = checkStale();
+        if (staleBeforeReturn) return staleBeforeReturn;
         const verdict: ImageScreenVerdict = {
           action: policy.sensitive_mode === "hide" ? "hide" : "fold",
           reason: hit.reason,
           score: hit.score,
         };
-        putVerdictCache(cacheKey, stateVersion, verdict);
+        putVerdictCache(cacheKey, stateVersion, releaseEpoch, verdict);
         return verdict;
       }
     }
 
+    const staleBeforeAllow = checkStale();
+    if (staleBeforeAllow) return staleBeforeAllow;
     const allow: ImageScreenVerdict = { action: "allow" };
-    if (!allowIfStale()) putVerdictCache(cacheKey, stateVersion, allow);
+    putVerdictCache(cacheKey, stateVersion, releaseEpoch, allow);
     return allow;
   } catch (err) {
+    if (err instanceof PolicyChangedError) throw err;
     console.warn("[image-safety] screening skipped:", err);
     return { action: "allow" };
   }

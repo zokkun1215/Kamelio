@@ -455,9 +455,177 @@ fn mod_flag_skip_keys(state: &AppState, author_hex: &str, list_version: u64) -> 
     skip_keys
 }
 
+/// ModFlag 一覧の再開カーソル(プロセス内)。大量のデコイでノードの一覧先頭が
+/// 埋められても、同期をまたいで続きから走査できるようにする。
+/// キーは (viewer アカウント, 著者, ノードアドレス)。端末リスト版が変わったら
+/// 破棄して端末検証のやり直しを効かせる。件数は有界(超過時は全破棄で安全側)。
+struct ModFlagContinuation {
+    list_version: u64,
+    cursor: Vec<u8>,
+}
+
+const MAX_MOD_FLAG_CONTINUATIONS: usize = 8192;
+
+type ModFlagContinuationKey = (String, String, String);
+type ModFlagContinuationMap = HashMap<ModFlagContinuationKey, ModFlagContinuation>;
+
+fn mod_flag_continuations() -> &'static std::sync::Mutex<ModFlagContinuationMap> {
+    static MAP: std::sync::OnceLock<std::sync::Mutex<ModFlagContinuationMap>> =
+        std::sync::OnceLock::new();
+    MAP.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn mod_flag_viewer_hex(state: &AppState) -> String {
+    state
+        .client
+        .lock()
+        .ok()
+        .and_then(|c| {
+            c.as_ref()
+                .map(|client| hex_encode(&client.account().account_id()))
+        })
+        .unwrap_or_default()
+}
+
+fn mod_flag_continuation_get(
+    viewer_hex: &str,
+    author_hex: &str,
+    node_addr: &str,
+    list_version: u64,
+) -> Option<Vec<u8>> {
+    let key = (
+        viewer_hex.to_string(),
+        author_hex.to_string(),
+        node_addr.to_string(),
+    );
+    let Ok(mut map) = mod_flag_continuations().lock() else {
+        return None;
+    };
+    let current = map.get(&key).map(|entry| {
+        if entry.list_version == list_version {
+            Some(entry.cursor.clone())
+        } else {
+            None
+        }
+    });
+    match current {
+        Some(Some(cursor)) => Some(cursor),
+        Some(None) => {
+            map.remove(&key);
+            None
+        }
+        None => None,
+    }
+}
+
+fn mod_flag_continuation_set(
+    viewer_hex: &str,
+    author_hex: &str,
+    node_addr: &str,
+    list_version: u64,
+    cursor: Option<Vec<u8>>,
+) {
+    let key = (
+        viewer_hex.to_string(),
+        author_hex.to_string(),
+        node_addr.to_string(),
+    );
+    let Ok(mut map) = mod_flag_continuations().lock() else {
+        return;
+    };
+    match cursor {
+        Some(cursor) if cursor.len() <= kamelio_client::moderation::MOD_FLAG_KEY_LEN + 1 => {
+            if !map.contains_key(&key) && map.len() >= MAX_MOD_FLAG_CONTINUATIONS {
+                map.clear();
+            }
+            map.insert(
+                key,
+                ModFlagContinuation {
+                    list_version,
+                    cursor,
+                },
+            );
+        }
+        _ => {
+            map.remove(&key);
+        }
+    }
+}
+
+/// 1 回の同期で ModFlag の問い合わせに使うノード数の上限。
+/// 実効ノードは最大 16 台あるため、全台へ毎同期問い合わせるのを避ける。
+/// ノードは同期ごとに巡回窓で選び、続く同期で全台を一巡する。
+const MAX_MOD_FLAG_NODES_PER_SYNC: usize = 4;
+
+/// ModFlag のノード巡回位置(プロセス内・同期ごとに窓の台数だけ進む)。
+/// 状態を持たないので、負のキャッシュと違い同じ端末リスト版でも新着フラグは
+/// 次の同期で必ず問い合わせ直す(取りこぼしを TTL に依存させない)。
+static MOD_FLAG_NODE_ROTATION: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// 台数が上限以下なら全台、超えるなら `rotation` から連続する
+/// `MAX_MOD_FLAG_NODES_PER_SYNC` 台を巡回窓として返す。
+fn mod_flag_node_window(len: usize, rotation: usize) -> Vec<usize> {
+    if len <= MAX_MOD_FLAG_NODES_PER_SYNC {
+        return (0..len).collect();
+    }
+    let start = rotation % len;
+    (0..MAX_MOD_FLAG_NODES_PER_SYNC)
+        .map(|offset| (start + offset) % len)
+        .collect()
+}
+
+/// 巡回位置 `rotation` から作る順列。`len <= MAX_MOD_FLAG_NODES_PER_SYNC` でも
+/// 順序を rotation で回す(全台を含むことは保つ)。予算切れで窓の途中までしか
+/// 処理できなかったとき、次回は未処理のノードから再開するため。
+fn mod_flag_node_order(len: usize, rotation: usize) -> Vec<usize> {
+    if len == 0 {
+        return Vec::new();
+    }
+    let start = rotation % len;
+    let count = len.min(MAX_MOD_FLAG_NODES_PER_SYNC);
+    (0..count).map(|offset| (start + offset) % len).collect()
+}
+
+/// この同期の巡回窓を読む(まだ巡回位置は進めない)。処理後に
+/// `advance_mod_flag_node_rotation` で実際に処理できた台数ぶんだけ進める。
+fn peek_mod_flag_node_window(len: usize) -> Vec<usize> {
+    let rotation = MOD_FLAG_NODE_ROTATION.load(std::sync::atomic::Ordering::Relaxed);
+    mod_flag_node_order(len, rotation)
+}
+
+/// 実際に処理できたノード台数(`completed`)ぶんだけ巡回位置を進める。
+/// 窓の台数を一括で進めると、予算切れで未処理のまま残った窓の後ろの
+/// ノードが次同期の窓から外れて永久に飛ばされうる。完了台数ぶんだけ進めれば、
+/// 次同期の窓は中断した窓の残りから始まり、通常時は ceil(N/4) 同期で一巡する。
+fn advance_mod_flag_node_rotation(completed: usize) {
+    if completed == 0 {
+        return;
+    }
+    let _ = MOD_FLAG_NODE_ROTATION.fetch_update(
+        std::sync::atomic::Ordering::Relaxed,
+        std::sync::atomic::Ordering::Relaxed,
+        |rotation| Some(next_mod_flag_node_rotation(rotation, completed)),
+    );
+}
+
+/// 予算切れで中断したときも、未処理ノードを次同期の先頭に戻すための
+/// 巡回位置計算(純粋関数。テストから直接シミュレートする)。
+fn next_mod_flag_node_rotation(rotation: usize, completed: usize) -> usize {
+    rotation.wrapping_add(completed.min(MAX_MOD_FLAG_NODES_PER_SYNC))
+}
+
+#[allow(dead_code)]
+fn next_mod_flag_node_window(len: usize) -> Vec<usize> {
+    let rotation = MOD_FLAG_NODE_ROTATION
+        .fetch_add(MAX_MOD_FLAG_NODES_PER_SYNC, std::sync::atomic::Ordering::Relaxed);
+    mod_flag_node_window(len, rotation)
+}
+
 /// 全著者分の ModFlag キー一覧を `list_objects_multi` でまとめて確認し、
 /// 新しいキーがあり得る著者だけを返す。0 件の著者が多い通常時は、著者ごとに
 /// 1 往復していた問い合わせをノードあたり 1 回にまとめる。
+/// 問い合わせるノードは `nodes`(同期ごとの巡回窓)に限定する。
 /// 古いノード(`NodeError`)や形の合わない応答では None を返し、従来の経路に任せる。
 fn batch_mod_flag_authors(
     state: &AppState,
@@ -465,6 +633,7 @@ fn batch_mod_flag_authors(
     authors: &[String],
     setups: &HashMap<String, AuthorSetup>,
     skips: &HashMap<String, HashSet<Vec<u8>>>,
+    nodes: &[usize],
 ) -> Option<HashSet<String>> {
     use kamelio_net::protocol::{MAX_MULTI_PER_PREFIX, MAX_MULTI_PREFIXES};
     let eligible: Vec<(&String, &AuthorSetup)> = authors
@@ -476,15 +645,13 @@ fn batch_mod_flag_authors(
     }
     let mut need: HashSet<String> = HashSet::new();
     let mut any_answered = false;
-    // 新しい鍵を返したノードだけを数える。空応答のノードを 2 台分と数えると、
-    // 3 台目以降にだけ置かれたフラグを取りこぼす。
-    let mut nodes_with_new = 0usize;
-    for i in 0..conns.addrs.len() {
-        if nodes_with_new >= 2 {
-            break;
-        }
-        let mut node_found_new = false;
-        let addr = conns.addrs[i].clone();
+    // 窓に含まれる全ノードを問い合わせる(新しい鍵を見つけたノードが 2 台出た
+    // 時点で打ち切ると、同じ窓の後ろのノードにだけ置かれた別著者のフラグを
+    // 同じ同期で取りこぼす)。
+    for &i in nodes {
+        let Some(addr) = conns.addrs.get(i).cloned() else {
+            continue;
+        };
         let node_bad: Option<HashSet<Vec<u8>>> = state
             .mod_flag_node_bad_keys
             .lock()
@@ -522,7 +689,6 @@ fn batch_mod_flag_authors(
                 // 上限いっぱい返った著者は続きがあるかもしれないので従来経路で確かめる。
                 if keys.len() >= MAX_MULTI_PER_PREFIX {
                     need.insert((*author_hex).to_string());
-                    node_found_new = true;
                     continue;
                 }
                 let skip = skips.get(*author_hex);
@@ -532,7 +698,6 @@ fn batch_mod_flag_authors(
                 });
                 if has_new {
                     need.insert((*author_hex).to_string());
-                    node_found_new = true;
                 }
             }
         }
@@ -543,9 +708,6 @@ fn batch_mod_flag_authors(
             }
             // 最初のチャンクで繋がらなかっただけのノードはスキップして次のノードを当たる。
             continue;
-        }
-        if node_found_new {
-            nodes_with_new += 1;
         }
     }
     any_answered.then_some(need)
@@ -583,7 +745,15 @@ fn prefetch_mod_flags(
             );
         }
     }
-    let batch_need = batch_mod_flag_authors(state, conns, authors, setups, &skips);
+    let viewer_hex = mod_flag_viewer_hex(state);
+    let node_len = conns.addrs.len();
+    // この同期で問い合わせるノード集合(巡回窓)。batch と著者ごとの取得で
+    // 同じ集合を使い、batch が新しい鍵を見つけたノードを取得側でも必ず当たる。
+    let nodes = peek_mod_flag_node_window(node_len);
+    // 実際に処理できた窓内ノード数。予算切れで後ろのノードを飛ばしたぶんは
+    // 巡回位置を進めず、次同期で残りから再開する。
+    let mut completed_nodes = nodes.len();
+    let batch_need = batch_mod_flag_authors(state, conns, authors, setups, &skips, &nodes);
     for author_hex in authors {
         if !generation_current(state, gen) {
             return out;
@@ -605,14 +775,17 @@ fn prefetch_mod_flags(
         let mut objects: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
         let mut bad_keys = Vec::new();
         let mut context_bad_keys = Vec::new();
-        // フラグは通常ほとんど無い。空応答のノードは数えず、フラグを返した
-        // 最大 2 ノードの和集合を取る(3 台目以降にだけ置かれたフラグも拾う)。
-        let mut answered = 0usize;
-        for i in 0..conns.addrs.len() {
-            if answered >= 2 || account_budget.exhausted() || round_budget.exhausted() {
+        // 同じ巡回窓の全ノードから集める。フラグを返した 2 ノードで打ち切ると、
+        // 窓の後ろのノードにだけ置かれたフラグを取りこぼす。
+        for (pos, &i) in nodes.iter().enumerate() {
+            if account_budget.exhausted() || round_budget.exhausted() {
+                // ここから後ろのノードは未処理。巡回位置をこの位置より先へ進めない。
+                completed_nodes = completed_nodes.min(pos);
                 break;
             }
-            let addr = conns.addrs[i].clone();
+            let Some(addr) = conns.addrs.get(i).cloned() else {
+                continue;
+            };
             // ノード固有の不正(内容アドレスに合わない応答)は、そのノードへの再取得だけを止める。
             let mut node_skip_keys = skip_keys.clone();
             if let Ok(bad) = state.mod_flag_node_bad_keys.lock() {
@@ -620,27 +793,35 @@ fn prefetch_mod_flags(
                     node_skip_keys.extend(keys.iter().cloned());
                 }
             }
+            let cursor = mod_flag_continuation_get(
+                &viewer_hex,
+                author_hex,
+                &addr,
+                setup.list.version,
+            );
             let Some(c) = conns.get(i) else { continue };
-            match kamelio_client::moderation::fetch_mod_flag_objects_limited_report(
+            match kamelio_client::moderation::fetch_mod_flag_objects_limited_report_from(
                 c,
                 &setup.account,
+                cursor.as_deref(),
                 &node_skip_keys,
                 &mut account_budget,
                 &mut round_budget,
             ) {
                 Ok(report) => {
+                    if generation_current(state, gen) {
+                        mod_flag_continuation_set(
+                            &viewer_hex,
+                            author_hex,
+                            &addr,
+                            setup.list.version,
+                            report.next_start.clone(),
+                        );
+                    }
                     // 予算超過で応答本文を読み捨てずに切断した場合は、フレーム境界へ
                     // 再同期できない。この回の後続取得で同じ接続を使わない。
                     if report.transport_broken {
                         conns.mark_failed(i);
-                    }
-                    // 空応答は「フラグがあるノード」として数えない。数えると、
-                    // 3 台目以降にだけ置かれたフラグを見ないまま打ち切ってしまう。
-                    let had_flags = !report.objects.is_empty()
-                        || !report.invalid_object_keys.is_empty()
-                        || !report.invalid_node_keys.is_empty();
-                    if !report.transport_broken && had_flags {
-                        answered += 1;
                     }
                     for key in report.invalid_object_keys {
                         skip_keys.insert(key.clone());
@@ -784,6 +965,11 @@ fn prefetch_mod_flags(
             flags.truncate(MAX_STORED_MOD_FLAGS_PER_ACCOUNT);
             out.insert(author_hex.clone(), flags);
         }
+    }
+    if generation_current(state, gen) {
+        // 実際に処理できた台数ぶんだけ巡回位置を進める。予算切れで中断した
+        // ウィンドウの残りは次同期の窓の先頭に来る。
+        advance_mod_flag_node_rotation(completed_nodes);
     }
     out
 }
@@ -1255,5 +1441,273 @@ mod tests {
         assert!(mod_flag_verify_failure_is_permanent(
             ModFlagVerifyError::InvalidObject
         ));
+    }
+
+    fn start_mod_flag_node() -> String {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        drop(l);
+        let a = addr.clone();
+        std::thread::spawn(move || {
+            let server =
+                kamelio_net::server::NodeServer::new(kamelio_delivery::MailboxNode::new());
+            let _ = server.serve(&a);
+        });
+        for _ in 0..200 {
+            if kamelio_net::NodeClient::connect(&addr).is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        addr
+    }
+
+    fn put_mod_flag(node: &str, account: &[u8; 32], payload: &[u8]) {
+        let mut key = account.to_vec();
+        key.extend_from_slice(&kamelio_crypto::hash::sha256(payload));
+        let mut conn = kamelio_net::NodeClient::connect(node).unwrap();
+        conn.put_object(
+            kamelio_net::protocol::objkind::MOD_FLAG,
+            &key,
+            1,
+            payload,
+            now() + 3600,
+        )
+        .unwrap();
+    }
+
+    fn test_setup(account: [u8; 32], version: u64) -> AuthorSetup {
+        AuthorSetup {
+            account,
+            list: DeviceList {
+                account,
+                version,
+                created_at: 1,
+                expires_at: u64::MAX,
+                next_root_commitment: [0u8; 32],
+                devices: Vec::new(),
+                retired_devices: Vec::new(),
+            },
+            post_devices: Vec::new(),
+        }
+    }
+
+    fn test_state() -> AppState {
+        AppState::new(
+            std::path::PathBuf::from("."),
+            std::path::PathBuf::from("."),
+            None,
+        )
+    }
+
+    /// 3 台目にだけ置かれたフラグは、空応答のノードを飛ばして見つける。
+    #[test]
+    fn batch_mod_flag_discovers_flag_on_third_node() {
+        let n1 = start_mod_flag_node();
+        let n2 = start_mod_flag_node();
+        let n3 = start_mod_flag_node();
+        let account = [0x31u8; 32];
+        let author_hex = hex_encode(&account);
+        put_mod_flag(&n3, &account, b"flag-on-third-node");
+        let state = test_state();
+        let addrs = vec![n1.clone(), n2.clone(), n3.clone()];
+        let route = NetRoute { tor: false };
+        let mut conns = NodeConns::new(&state, &addrs, route);
+        let authors = vec![author_hex.clone()];
+        let mut setups = HashMap::new();
+        setups.insert(author_hex.clone(), test_setup(account, 7));
+        let skips = HashMap::new();
+        let nodes = mod_flag_node_window(addrs.len(), 0);
+        let need = batch_mod_flag_authors(&state, &mut conns, &authors, &setups, &skips, &nodes)
+            .expect("batch path");
+        assert!(need.contains(&author_hex), "3 台目のフラグを取りこぼさない");
+    }
+
+    /// 巡回窓は 4 台以下なら全台、超えるなら最大 4 台。窓は台数ぶん進むので、
+    /// 最悪の開始位置からでも ceil(N/4) 同期以内に全ノードを網羅する。
+    #[test]
+    fn mod_flag_node_window_bounded_and_covers_all_nodes() {
+        for len in 1..=MAX_MOD_FLAG_NODES_PER_SYNC {
+            assert_eq!(mod_flag_node_window(len, 0), (0..len).collect::<Vec<_>>());
+            assert_eq!(mod_flag_node_window(len, 99), (0..len).collect::<Vec<_>>());
+        }
+        for len in 1usize..=16 {
+            let expected_syncs = len.div_ceil(MAX_MOD_FLAG_NODES_PER_SYNC);
+            for start in 0..len {
+                let mut seen: HashSet<usize> = HashSet::new();
+                for step in 0..expected_syncs {
+                    let window =
+                        mod_flag_node_window(len, start + step * MAX_MOD_FLAG_NODES_PER_SYNC);
+                    assert_eq!(window.len(), len.min(MAX_MOD_FLAG_NODES_PER_SYNC));
+                    let unique: HashSet<usize> = window.iter().copied().collect();
+                    assert_eq!(unique.len(), window.len(), "同一同期の窓に重複がない");
+                    assert!(window.iter().all(|&i| i < len));
+                    seen.extend(window);
+                }
+                assert_eq!(
+                    seen.len(),
+                    len,
+                    "len={len} start={start}: {expected_syncs} 同期以内に全ノードを網羅する"
+                );
+            }
+        }
+    }
+
+    /// ノードが 4 台を超えても、窓の外のノードに置かれたフラグは次の巡回で見つける。
+    /// 巡回は窓の台数ぶん進むので、5 台なら 2 同期以内に 5 台目へ届く。
+    /// 負のキャッシュを持たないので、同じ端末リスト版でも次の同期で必ず再確認する。
+    #[test]
+    fn batch_mod_flag_rotates_window_and_discovers_later_node() {
+        let nodes_addr: Vec<String> = (0..5).map(|_| start_mod_flag_node()).collect();
+        let account = [0x42u8; 32];
+        let author_hex = hex_encode(&account);
+        put_mod_flag(&nodes_addr[4], &account, b"flag-on-fifth-node");
+        let state = test_state();
+        let route = NetRoute { tor: false };
+        let authors = vec![author_hex.clone()];
+        let mut setups = HashMap::new();
+        setups.insert(author_hex.clone(), test_setup(account, 9));
+        let skips = HashMap::new();
+        let expected_syncs = nodes_addr.len().div_ceil(MAX_MOD_FLAG_NODES_PER_SYNC);
+        let mut found_at = None;
+        for step in 0..expected_syncs {
+            let nodes = mod_flag_node_window(
+                nodes_addr.len(),
+                step * MAX_MOD_FLAG_NODES_PER_SYNC,
+            );
+            assert!(nodes.len() <= MAX_MOD_FLAG_NODES_PER_SYNC);
+            let mut conns = NodeConns::new(&state, &nodes_addr, route);
+            let need =
+                batch_mod_flag_authors(&state, &mut conns, &authors, &setups, &skips, &nodes)
+                    .expect("batch path");
+            if step == 0 {
+                assert!(
+                    !need.contains(&author_hex),
+                    "窓の外のノードはこの同期では問い合わせない"
+                );
+            }
+            if need.contains(&author_hex) {
+                found_at = Some(step);
+                break;
+            }
+        }
+        assert!(
+            found_at.is_some_and(|s| s < expected_syncs),
+            "窓の台数ぶん進む巡回で 5 台目のフラグを {expected_syncs} 同期以内に見つける"
+        );
+    }
+
+    /// 同じ窓の複数ノードに別著者のフラグが分かれていても、全ノードを問い合わせて
+    /// 全著者の新着を返す(新しい鍵を 2 台見つけた時点で打ち切らない)。
+    #[test]
+    fn batch_mod_flag_queries_all_nodes_in_window_for_all_authors() {
+        let nodes_addr: Vec<String> = (0..4).map(|_| start_mod_flag_node()).collect();
+        let accounts = [[0x51u8; 32], [0x52u8; 32], [0x53u8; 32]];
+        let author_hexes: Vec<String> = accounts.iter().map(|a| hex_encode(a)).collect();
+        // 3 台目にだけ置かれた 3 人目のフラグを取りこぼさない。
+        put_mod_flag(&nodes_addr[0], &accounts[0], b"flag-a-on-first");
+        put_mod_flag(&nodes_addr[1], &accounts[1], b"flag-b-on-second");
+        put_mod_flag(&nodes_addr[3], &accounts[2], b"flag-c-on-fourth");
+        let state = test_state();
+        let route = NetRoute { tor: false };
+        let mut setups = HashMap::new();
+        for (account, hex) in accounts.iter().zip(&author_hexes) {
+            setups.insert(hex.clone(), test_setup(*account, 11));
+        }
+        let skips = HashMap::new();
+        let nodes = mod_flag_node_window(nodes_addr.len(), 0);
+        assert_eq!(nodes.len(), nodes_addr.len(), "4 台以下は全台が窓");
+        let mut conns = NodeConns::new(&state, &nodes_addr, route);
+        let need =
+            batch_mod_flag_authors(&state, &mut conns, &author_hexes, &setups, &skips, &nodes)
+                .expect("batch path");
+        for hex in &author_hexes {
+            assert!(need.contains(hex), "同じ窓の後ろのノードのフラグも返す: {hex}");
+        }
+    }
+
+    /// 著者ごとの取得も窓の全ノードを当たる(フラグを返す 2 ノードで打ち切らない)。
+    /// 先頭 2 ノードの不正フラグで打ち切ると、4 台目の不正鍵を検出できない。
+    #[test]
+    fn prefetch_mod_flags_queries_all_nodes_in_window() {
+        let nodes_addr: Vec<String> = (0..4).map(|_| start_mod_flag_node()).collect();
+        let account = [0x61u8; 32];
+        let author_hex = hex_encode(&account);
+        let payloads: [&[u8]; 3] = [b"bad-one", b"bad-two", b"bad-three"];
+        put_mod_flag(&nodes_addr[0], &account, payloads[0]);
+        put_mod_flag(&nodes_addr[1], &account, payloads[1]);
+        put_mod_flag(&nodes_addr[3], &account, payloads[2]);
+        let state = test_state();
+        let route = NetRoute { tor: false };
+        let authors = vec![author_hex.clone()];
+        let mut setups = HashMap::new();
+        setups.insert(author_hex, test_setup(account, 13));
+        let mut conns = NodeConns::new(&state, &nodes_addr, route);
+        let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
+        let _ = prefetch_mod_flags(&state, &mut conns, &authors, &setups, now(), gen);
+        let bad = state.mod_flag_bad_keys.lock().unwrap();
+        for payload in payloads {
+            let mut key = account.to_vec();
+            key.extend_from_slice(&kamelio_crypto::hash::sha256(payload));
+            assert!(bad.contains(&key), "4 台目の不正フラグも確認する");
+        }
+    }
+
+    /// 予算切れで窓の途中までしか処理できなかったとき、巡回位置は処理できた
+    /// 台数ぶんだけ進み、次同期は未処理のノードから再開する。どんなノード数・
+    /// 予算でも有界の同期数で全ノードに到達し、飢餓が起きない。
+    #[test]
+    fn interrupted_mod_flag_window_resumes_without_starving_nodes() {
+        for len in 1usize..=16 {
+            for budget in 1usize..=MAX_MOD_FLAG_NODES_PER_SYNC {
+                let mut rotation = 0usize;
+                let mut seen: HashSet<usize> = HashSet::new();
+                for _ in 0..(len * 2 + 8) {
+                    let window = mod_flag_node_order(len, rotation);
+                    assert_eq!(window.len(), len.min(MAX_MOD_FLAG_NODES_PER_SYNC));
+                    assert_eq!(
+                        window.iter().copied().collect::<HashSet<_>>().len(),
+                        window.len()
+                    );
+                    let completed = window.len().min(budget);
+                    seen.extend(window.iter().take(completed).copied());
+                    rotation = next_mod_flag_node_rotation(rotation, completed);
+                    if seen.len() == len {
+                        break;
+                    }
+                }
+                assert_eq!(
+                    seen.len(),
+                    len,
+                    "len={len} budget={budget}: all nodes must be reached"
+                );
+            }
+        }
+        // 8 台で 1 台しか進めないとき、旧来の +4 固定では窓 [0..3] の後が
+        // [4..7] に飛んで 1..3 が飢餓になる。完了台数ぶんの +1 なら 1 から再開する。
+        let rotation = next_mod_flag_node_rotation(0, 1);
+        assert_eq!(mod_flag_node_order(8, rotation)[0], 1);
+    }
+
+    #[test]
+    fn mod_flag_continuation_cursor_is_scoped_and_resets_on_list_version_change() {
+        let viewer = "test-viewer-modflag-cursor";
+        let author = "test-author-modflag-cursor";
+        let node = "test-node-modflag-cursor";
+        mod_flag_continuation_set(viewer, author, node, 7, Some(vec![1; 64]));
+        assert_eq!(
+            mod_flag_continuation_get(viewer, author, node, 7),
+            Some(vec![1; 64])
+        );
+        // 端末リスト版が変わったら破棄して先頭からやり直す。
+        assert_eq!(mod_flag_continuation_get(viewer, author, node, 8), None);
+        assert_eq!(mod_flag_continuation_get(viewer, author, node, 7), None);
+        mod_flag_continuation_set(viewer, author, node, 8, Some(vec![2; 65]));
+        assert_eq!(
+            mod_flag_continuation_get(viewer, author, node, 8),
+            Some(vec![2; 65])
+        );
+        mod_flag_continuation_set(viewer, author, node, 8, None);
+        assert_eq!(mod_flag_continuation_get(viewer, author, node, 8), None);
     }
 }

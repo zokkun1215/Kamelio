@@ -1930,18 +1930,22 @@ export async function getMediaBatch(refs: string[]): Promise<Record<string, stri
     // 取れなかった分はエンジンの従来経路(RPC・逐次)で拾う。
     const base = webGatewayBase();
     if (base) {
-      const { objEndpointSupported, fetchMediaParallel } = await import("./web/mediaFetch");
+      const { objEndpointSupported, fetchMediaParallelDetailed } = await import("./web/mediaFetch");
       if (await objEndpointSupported(base)) {
         // パイプラインの予期せぬ失敗でフォールバックごと止まらないよう、
         // 取れた分は必ず活かし、残りだけエンジンの従来経路に任せる。
         let fast: Record<string, string> = {};
+        let rejected = new Set<string>();
         try {
           const nodes = await mediaNodes();
-          fast = await fetchMediaParallel(refs, base, nodes);
+          const res = await fetchMediaParallelDetailed(refs, base, nodes);
+          fast = res.urls;
+          rejected = res.rejected;
         } catch (e) {
           reportQuiet("fetchMediaParallel", e);
         }
-        const missing = refs.filter((r) => !(r in fast));
+        // 構造的に不正で別経路でも成功しない参照はエンジンへ投げ直さない。
+        const missing = refs.filter((r) => !(r in fast) && !rejected.has(r));
         if (missing.length === 0) {
           const out: Record<string, string | null> = {};
           for (const r of refs) out[r] = fast[r] ?? null;
@@ -1955,7 +1959,7 @@ export async function getMediaBatch(refs: string[]): Promise<Record<string, stri
           reportQuiet("getMediaBatch fallback", e);
         }
         const out: Record<string, string | null> = {};
-        for (const r of refs) out[r] = fast[r] ?? rest[r] ?? null;
+        for (const r of refs) out[r] = fast[r] ?? (rejected.has(r) ? null : (rest[r] ?? null));
         return out;
       }
     }
@@ -2065,8 +2069,13 @@ export interface GroupInviteInfo {
   inviter_avatar: string;
   /** 招待者が確かめ済みか。偽なら成り済ましの可能性を警告する。 */
   verified: boolean;
+  /** 未検証の招待を利用者が承認済みか(招待者の本人確認待ち)。 */
+  accepted: boolean;
   at: number;
 }
+
+/** グループ招待の承認結果。未検証の招待は本人確認待ちとして保留される。 */
+export type AcceptGroupInviteOutcome = "joined" | "pending_verification" | "removed";
 
 /** 承認待ちのグループ招待の一覧。 */
 export async function listGroupInvites(): Promise<GroupInviteInfo[]> {
@@ -2074,9 +2083,15 @@ export async function listGroupInvites(): Promise<GroupInviteInfo[]> {
   return invoke<GroupInviteInfo[]>("list_group_invites");
 }
 
-/** グループ招待を承認する(シード配布=参加の意思表示が始まり、一覧に出る)。 */
-export async function acceptGroupInvite(groupHex: string): Promise<void> {
-  if (inTauri()) await invoke("accept_group_invite", { groupHex });
+/**
+ * グループ招待を承認する。検証済みの招待は参加して一覧に出る("joined")。
+ * 未検証の招待は承認だけを記録し、本人確認が済むまで参加しない
+ * ("pending_verification")。本人確認の結果、その間に作成者が自分を外して
+ * いた場合は参加せず "removed" を返す。
+ */
+export async function acceptGroupInvite(groupHex: string): Promise<AcceptGroupInviteOutcome> {
+  if (inTauri()) return invoke<AcceptGroupInviteOutcome>("accept_group_invite", { groupHex });
+  return "joined";
 }
 
 /** グループ招待を拒否する(作成者に通知が行き、名簿から外される)。 */

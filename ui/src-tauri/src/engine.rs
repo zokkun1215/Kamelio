@@ -171,6 +171,15 @@ pub struct OwnDevice {
     pub ikx_hex: String,
     pub pq_hex: String,
     pub added: u64,
+    /// この端末でリンクを追加した時点の基準版(ノード上の検証済みリストの最大版と
+    /// ローカルの公開版の大きい方。旧 Vault の端末は 0)。この端末がその端末を含む
+    /// 端末リストを公開するまでは、他の端末が出した新しめのリストに載っていないことを
+    /// 解除とみなさない(古い兄弟端末の公開がリンク直後の端末を落とすのを防ぐ)。
+    pub added_version: u64,
+    /// この端末が最後に成功して公開した端末リストのうち、この端末を含んだ版
+    /// (0 = まだ含んで公開していない)。含んで公開した後の欠落は、古い兄弟端末の
+    /// 公開ではなく本物の解除として扱う(`merge_devices`)。
+    pub published_version: u64,
     /// 利用者が付けた端末名(空なら未設定)。手元管理用。
     pub label: String,
 }
@@ -553,7 +562,15 @@ pub struct AppData {
     pub tor_enabled: bool,
     /// 端末リストの公開版(単調増加)。ノードは同版の再公開を拒否するため、
     /// 公開のたびに進める。ローカルで管理し、ノードの巻き戻しに騙されない。
+    /// 公開に失敗した試行でも進むため、解除の検出や内容の新旧判定には使わない。
     pub device_list_version: u64,
+    /// 検証済み・公開済みで内容を取り込んだ端末リストの最大版(旧 Vault は 0)。
+    /// `device_list_version` と違い公開失敗の試行では進まない。
+    pub device_list_known_version: u64,
+    /// リンクされた新しい端末が自分の解除を判定する版の基準(この版より新しい
+    /// 自分不在のリストで解除とみなす)。最初の公開に成功するまでの間だけ使う。
+    /// 公開失敗の試行(device_list_version)とは独立。
+    pub link_baseline_version: u64,
     /// プレキーバンドルの公開 epoch(同じく単調増加が必要)。
     pub bundle_epoch: u64,
     /// 補充したプレキーバンドルをまだ公開できていない(再試行用)。
@@ -619,6 +636,10 @@ pub struct AppData {
     /// 最後にフロントへ知らせた(またはポーリングが検出した)通知の変更世代。
     /// フロントへの通知はちょうど 1 回に間引くために使う(保存しない)。
     pub notif_reported_rev: u64,
+    /// 期限切れメッセージの消去をメモリには反映したが、Vault への保存が
+    /// まだ成功していない(再起動で古い内容が戻らないよう、次の poll で
+    /// 保存をやり直す。プロセス内のみで Vault には保存しない)。
+    pub expired_purge_dirty: bool,
     /// 通知画面の同期でフォロー中タイムラインを最後に取得した時刻(保存しない)。
     pub last_notif_timeline_sync: u64,
     /// 自分のいいね・リポストの、対象ごとの最終操作(表示の正本。キャッシュが間引かれても残る)。
@@ -830,6 +851,8 @@ impl AppData {
             comm_mode: CommMode::Standard,
             tor_enabled: false,
             device_list_version: 0,
+            device_list_known_version: 0,
+            link_baseline_version: 0,
             bundle_epoch: 0,
             bundle_dirty: false,
             discovered_nodes: Vec::new(),
@@ -857,6 +880,7 @@ impl AppData {
             notif_seen_at: 0,
             notif_rev: 0,
             notif_reported_rev: 0,
+            expired_purge_dirty: false,
             last_notif_timeline_sync: 0,
             my_like_ops: Vec::new(),
             my_repost_ops: Vec::new(),
@@ -934,6 +958,14 @@ pub struct OsNotification {
     pub at: u64,
     /// 通知クリック時に開くアプリ内パス(HashRouter のパス。例: `/post/<key>`)。
     pub path: String,
+}
+
+/// フロントへ渡す OS 通知イベント。受信処理中に別アカウントへ切り替わった
+/// 通知を新しいセッションへ出さないよう、集めたアカウントを明示する。
+#[derive(Serialize, Clone)]
+pub struct OsNotificationsEvent {
+    pub account: String,
+    pub items: Vec<OsNotification>,
 }
 
 /// 通知の保持上限。
@@ -1650,6 +1682,8 @@ pub fn app_data_to_cbor(d: &AppData) -> zeroize::Zeroizing<Vec<u8>> {
         ("mode", Value::text(mode_text)),
         ("tor", Value::Uint(d.tor_enabled as u64)),
         ("dlver", Value::Uint(d.device_list_version)),
+        ("dlkn", Value::Uint(d.device_list_known_version)),
+        ("dlbl", Value::Uint(d.link_baseline_version)),
         ("bepoch", Value::Uint(d.bundle_epoch)),
         (
             "gmsgs",
@@ -2002,6 +2036,8 @@ pub fn app_data_to_cbor(d: &AppData) -> zeroize::Zeroizing<Vec<u8>> {
                             ("ikx", Value::text(o.ikx_hex.clone())),
                             ("pq", Value::text(o.pq_hex.clone())),
                             ("at", Value::Uint(o.added)),
+                            ("av", Value::Uint(o.added_version)),
+                            ("pv", Value::Uint(o.published_version)),
                         ];
                         if !o.label.is_empty() {
                             m.push(("lb", Value::text(o.label.clone())));
@@ -2482,6 +2518,8 @@ pub fn app_data_from_cbor(bytes: &[u8]) -> AppData {
         .retain(|a| valid_node_addr(a) && kamelio_delivery::routable_discovered_addr(a));
     out.discovered_nodes.truncate(MAX_DISCOVERED);
     out.device_list_version = v.get_uint("dlver").unwrap_or(0);
+    out.device_list_known_version = v.get_uint("dlkn").unwrap_or(0);
+    out.link_baseline_version = v.get_uint("dlbl").unwrap_or(0);
     out.bundle_epoch = v.get_uint("bepoch").unwrap_or(0);
     // onion(Tor)は廃止した。旧 Onion / Strict(および未知の値)は Standard に読み替える。
     out.comm_mode = match v.get_text("mode") {
@@ -2602,6 +2640,7 @@ pub fn app_data_from_cbor(bytes: &[u8]) -> AppData {
     out.own_attachments.truncate(MAX_OWN_ATTACHMENTS);
     out.last_attachment_refresh = v.get_uint("latr").unwrap_or(0);
     out.last_attachment_attempt = v.get_uint("laat").unwrap_or(0);
+    out.own_dl_published = v.get_uint("odp").unwrap_or(0);
     if let Some(Value::Array(items)) = v.get("odev") {
         for o in items
             .iter()
@@ -2615,12 +2654,22 @@ pub fn app_data_from_cbor(bytes: &[u8]) -> AppData {
             ) else {
                 continue;
             };
+            let added_version = o.get_uint("av").unwrap_or(0);
+            // 旧 Vault には published_version が無い。旧来の判定
+            // (own_dl_published > added_version)を後継として引き継ぐ。
+            let published_version = match o.get_uint("pv") {
+                Some(pv) => pv,
+                None if out.own_dl_published > added_version => out.own_dl_published,
+                None => 0,
+            };
             out.own_devices.push(OwnDevice {
                 device_hex: dv.to_string(),
                 vk_hex: vk.to_string(),
                 ikx_hex: ikx.to_string(),
                 pq_hex: pq.to_string(),
                 added: o.get_uint("at").unwrap_or(0),
+                added_version,
+                published_version,
                 label: sanitize_device_label(o.get_text("lb").unwrap_or("")),
             });
         }
@@ -2696,8 +2745,13 @@ pub fn app_data_from_cbor(bytes: &[u8]) -> AppData {
             });
         }
     }
-    out.own_dl_published = v.get_uint("odp").unwrap_or(0);
     out.device_revoked = v.get_uint("drv").unwrap_or(0) != 0;
+    // 旧 Vault は device_list_known_version が無いので、公開成功済みの版から引き継ぐ
+    // (device_list_version は失敗した試行でも進むため、既知版には使わない)。
+    if out.device_list_known_version == 0 {
+        out.device_list_known_version = out.own_dl_published;
+    }
+    out.device_list_known_version = out.device_list_known_version.max(out.own_dl_published);
     out.list_publicly = v.get_uint("lpub").unwrap_or(1) != 0;
     out.public_hide_replies = v.get_uint("phr").unwrap_or(0) != 0;
     out.dm_open = v.get_uint("dmopen").unwrap_or(1) != 0;
@@ -4789,6 +4843,51 @@ pub(crate) fn publish_identity_with(
     publish_identity_with_expected(state, profile, app, None)
 }
 
+/// 識別情報・バンドルのネットワーク公開フェーズを状態ごとに直列化する。
+///
+/// 版の確定は publish_lock で直列化しているが、ネットワーク送信はロックを
+/// 手放してから行う(設定操作を待たせないため)。確定した順と逆に送信されると、
+/// 古い版の put がノードに VersionRollback で拒否され、公開全体が失敗したように
+/// 見えてメールボックス登録まで飛ばしてしまう。送信フェーズだけをこのロックで
+/// 直列化し、確定した版の順に届くようにする。
+///
+/// ロック順は publish_net → publish_lock → persist_lock。publish_lock を保持した
+/// ままこのロックを取る経路を作らないこと(デッドロックする)。
+fn publish_net_mutex(state: &AppState) -> &'static std::sync::Mutex<()> {
+    static LOCKS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<usize, &'static std::sync::Mutex<()>>>,
+    > = std::sync::OnceLock::new();
+    let key = state as *const AppState as usize;
+    let map = LOCKS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut map = map.lock().unwrap_or_else(|e| e.into_inner());
+    map.entry(key).or_insert_with(|| -> &'static std::sync::Mutex<()> {
+        Box::leak(Box::new(std::sync::Mutex::new(())))
+    })
+}
+
+fn lock_publish_net(state: &AppState) -> std::sync::MutexGuard<'static, ()> {
+    publish_net_mutex(state)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+fn try_lock_publish_net(state: &AppState) -> Option<std::sync::MutexGuard<'static, ()>> {
+    match publish_net_mutex(state).try_lock() {
+        Ok(guard) => Some(guard),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
+/// ノードが版の巻き戻り(同版の別内容を含む)で put を拒否したか。
+/// ノードは DeliveryError を Debug 表記のままエラー文字列にする。
+fn is_version_rollback(err: &kamelio_net::client::NetError) -> bool {
+    matches!(
+        err,
+        kamelio_net::client::NetError::NodeError(msg) if msg.as_str() == "VersionRollback"
+    )
+}
+
 pub(crate) fn publish_identity_with_expected(
     state: &AppState,
     profile: Option<ProfileInput>,
@@ -4881,9 +4980,11 @@ pub(crate) fn publish_identity_with_expected(
     //    端末リスト版の前進。公開前に必ず永続化する(§15.7)。
     //    永続化前に公開すると、クラッシュ後に同じ版で別内容を署名しかねない。
     //    公開の直列化(publish_lock)はこの区間だけ: 公開する内容はここで確定し、
-    //    後から確定した方がより大きな版を持つので、ネットワーク送信の順序が前後
-    //    しても、最後に確定した内容がノードに残る(手動の変更を自動が上書きしない)。
+    //    後から確定した方がより大きな版を持つので、手動の変更を自動が上書きしない。
     //    差し替えと同じ persist_lock の下で、世代を確かめてから行う。
+    //    送信フェーズは publish_net で直列化し、確定した順にネットワークへ出す
+    //    (バンドル補充の並行公開が先に届いて VersionRollback になるのを防ぐ)。
+    let _publish_net = lock_publish_net(state);
     let (profile_version, dl_version, bundle_epoch, display_name, bio, avatar, others, retired) = {
         let _publishing = state.publish_lock.lock().map_err(|_| "lock poisoned")?;
         let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
@@ -4959,7 +5060,11 @@ pub(crate) fn publish_identity_with_expected(
         let seen_version = seen_list.as_ref().map_or(0, |l| l.version);
         let (dl_version, bundle_epoch, retired) = with_app_data(state, |d| {
             d.device_list_version = d.device_list_version.max(seen_version).saturating_add(1);
+            d.device_list_known_version = d.device_list_known_version.max(seen_version);
             d.bundle_epoch = d.bundle_epoch.saturating_add(1);
+            // この公開がバンドルを含む。ネットワーク送信・クラッシュで完了しなければ
+            // 次の補充/再公開で出し直せるよう、試行前に dirty を永続化しておく。
+            d.bundle_dirty = true;
             // 自動再公開で同じ内容を出し直せるよう、公開する内容も保存しておく。
             d.profile_name = display_name.clone();
             d.profile_bio = bio.clone();
@@ -5068,14 +5173,16 @@ pub(crate) fn publish_identity_with_expected(
             tor_regs,
         ))
     })?;
+    let published_device_ids: Vec<[u8; 16]> = others.iter().map(|e| e.device_id).collect();
     let signed_id = std::sync::Arc::new(signed_id);
     let publish_batch = move |state: &AppState,
                               regs: &[MailboxRegistration],
                               id: &SignedIdentity|
-          -> (usize, Option<String>) {
+          -> (usize, Option<String>, bool) {
         use kamelio_net::protocol::objkind;
         let mut ok = 0usize;
         let mut first_err: Option<String> = None;
+        let mut bundle_rollback = false;
         for reg in regs {
             if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
                 break;
@@ -5109,14 +5216,21 @@ pub(crate) fn publish_identity_with_expected(
                     id.expires,
                 )
                 .map_err(|_| "profile publish failed".to_string())?;
-                conn.put_object(
+                match conn.put_object(
                     objkind::BUNDLE,
                     &id.bundle_key,
                     id.bundle_epoch,
                     &id.bundle_obj,
                     id.expires,
-                )
-                .map_err(|_| "bundle publish failed".to_string())?;
+                ) {
+                    Ok(()) => {}
+                    // 新しい epoch のバンドルが既に置かれている(並行する補充・再公開、
+                    // または旧 epoch の遅れて届いた送信)。バンドルだけが新しい版で
+                    // 上書きされているので、登録・識別情報の成功は妨げない。dirty は
+                    // 残るため、必要なら次の補充/再公開が次の epoch で追いつく。
+                    Err(e) if is_version_rollback(&e) => bundle_rollback = true,
+                    Err(_) => return Err("bundle publish failed".to_string()),
+                }
                 conn.register(&reg.mbox, &reg.read, &reg.ack, &reg.delete)
                     .map_err(|_| "mailbox register failed".to_string())?;
                 Ok(())
@@ -5130,9 +5244,10 @@ pub(crate) fn publish_identity_with_expected(
                 }
             }
         }
-        (ok, first_err)
+        (ok, first_err, bundle_rollback)
     };
-    let (mut published, mut first_err) = publish_batch(state, &direct_regs, &signed_id);
+    let (mut published, mut first_err, mut bundle_rollback) =
+        publish_batch(state, &direct_regs, &signed_id);
     if !tor_regs.is_empty() {
         match app {
             Some(app) if published > 0 => {
@@ -5142,12 +5257,17 @@ pub(crate) fn publish_identity_with_expected(
                 crate::platform::spawn("kamelio-id-tor", move || {
                     use tauri::Manager;
                     let state = app.state::<AppState>();
+                    // 後から確定した公開と送信が前後しないよう、送信フェーズの
+                    // ロックを取ってから送る。
+                    let _publish_net = lock_publish_net(&state);
                     let _ = publish_batch(&state, &tor_regs, &id_bg);
                 });
             }
             _ => {
-                let (tor_ok, tor_err) = publish_batch(state, &tor_regs, &signed_id);
+                let (tor_ok, tor_err, tor_rollback) =
+                    publish_batch(state, &tor_regs, &signed_id);
                 published += tor_ok;
+                bundle_rollback |= tor_rollback;
                 if first_err.is_none() {
                     first_err = tor_err;
                 }
@@ -5171,10 +5291,21 @@ pub(crate) fn publish_identity_with_expected(
             && with_app_data(state, |d| {
                 d.last_identity_publish = now;
                 d.own_dl_published = d.own_dl_published.max(dl_version);
+                d.device_list_known_version = d.device_list_known_version.max(dl_version);
+                // この公開リストに含まれた端末を記録する。以後の検証済みリストから
+                // その端末が欠けたら本物の解除として扱う。
+                for o in d.own_devices.iter_mut() {
+                    if published_device_ids
+                        .iter()
+                        .any(|id| hex_encode(id) == o.device_hex)
+                    {
+                        o.published_version = o.published_version.max(dl_version);
+                    }
+                }
                 if d.device_list_version == dl_version {
                     d.identity_dirty = false;
                 }
-                if d.bundle_epoch == bundle_epoch {
+                if d.bundle_epoch == bundle_epoch && !bundle_rollback {
                     d.bundle_dirty = false;
                 }
             })
@@ -7221,10 +7352,46 @@ fn render_os_notification(d: &AppData, n: &Notif, self_hex: &str) -> OsNotificat
     }
 }
 
+/// OS 通知待ち行列のエントリを、収集したときのセッション(世代・アカウント)に
+/// 結び付けるためのタグ。待ち行列本体は AppState 側の型を変えず、ここで
+/// (AppState ごと × 通知キー) に持つ。古い poll の終了が新しいセッションの通知を
+/// 捨てないようにするため、stale 側の破棄はこのタグで自分の分だけを選ぶ。
+type OsNotifKey = (String, u64, String);
+type OsNotifTags = std::collections::HashMap<OsNotifKey, (u64, String)>;
+
+fn os_notif_key(n: &Notif) -> OsNotifKey {
+    (n.id.clone(), n.at, n.text.clone())
+}
+
+fn os_notif_tags_registry(
+) -> &'static std::sync::Mutex<std::collections::HashMap<usize, OsNotifTags>> {
+    static TAGS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<usize, OsNotifTags>>,
+    > = std::sync::OnceLock::new();
+    TAGS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn os_notif_state_key(state: &AppState) -> usize {
+    state as *const AppState as usize
+}
+
+/// 待ち行列から消えたエントリのタグを掃除する(外部からの queue.clear() にも追従)。
+fn os_notif_sync_tags(queue: &[Notif], tags: &mut OsNotifTags) {
+    tags.retain(|k, _| {
+        queue
+            .iter()
+            .any(|n| n.id == k.0 && n.at == k.1 && n.text == k.2)
+    });
+}
+
 /// 永続化に成功した範囲で新しくできたアプリ内通知を OS 通知の待ち行列に移す。
 /// push_notif を経由するすべての種類が対象。ここではまだ表示文を作らず、
 /// 取り出す時点の設定(本文を出すか・ミュートか)で評価する。
 pub(crate) fn collect_os_notifications(state: &AppState, since: u64) {
+    // 収集時点のセッションを覚える(通常は persist_lock 保持中なので切り替わらない)。
+    let session_gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
+    let session_account = with_client(state, |c| Ok(hex_encode(&c.account().account_id())))
+        .unwrap_or_default();
     let Ok(d) = state.app_data.lock() else {
         return;
     };
@@ -7255,11 +7422,21 @@ pub(crate) fn collect_os_notifications(state: &AppState, since: u64) {
     if fresh.is_empty() {
         return;
     }
+    let fresh_keys: Vec<OsNotifKey> = fresh.iter().map(os_notif_key).collect();
     if let Ok(mut q) = state.os_notifs.lock() {
         q.extend(fresh);
         if q.len() > 100 {
             let drop = q.len() - 100;
             q.drain(..drop);
+        }
+        // 待ち行列ロック → タグのロックの順を保つ(drain/discard と同じ)。
+        if let Ok(mut registry) = os_notif_tags_registry().lock() {
+            let tags = registry.entry(os_notif_state_key(state)).or_default();
+            os_notif_sync_tags(&q, tags);
+            for key in fresh_keys {
+                tags.insert(key, (session_gen, session_account.clone()));
+            }
+            os_notif_sync_tags(&q, tags);
         }
     }
 }
@@ -7334,11 +7511,17 @@ fn digest_os_notification(d: &AppData, items: &[Notif]) -> OsNotification {
 /// 待っている OS 通知を取り出す(取り出したものは再送しない)。
 /// 本文の露出・ミュート・通知の可否はこの時点の設定で評価する。
 pub(crate) fn drain_os_notifications(state: &AppState) -> Vec<OsNotification> {
-    let queued: Vec<Notif> = state
-        .os_notifs
-        .lock()
-        .map(|mut q| std::mem::take(&mut *q))
-        .unwrap_or_default();
+    let queued: Vec<Notif> = {
+        let Ok(mut q) = state.os_notifs.lock() else {
+            return Vec::new();
+        };
+        let queued = std::mem::take(&mut *q);
+        // 待ち行列をすべて取り出したので対応するタグも捨てる。
+        if let Ok(mut registry) = os_notif_tags_registry().lock() {
+            registry.remove(&os_notif_state_key(state));
+        }
+        queued
+    };
     if queued.is_empty() {
         return Vec::new();
     }
@@ -8159,6 +8342,17 @@ pub fn poll_messages(
     nodes::discover_nodes_maybe(&app, &state);
     // 期限切れ前の自動再公開(間隔は内部で制限。失敗してもポーリングは続ける)。
     republish_maybe(&app, &state);
+    // OS 通知は受信処理の結果としてキューに集めるが、処理中にアカウントが
+    // 切り替わったら別セッションへ出さない。開始時の世代とアカウントを
+    // 同じ persist_lock の下で確かめて覚える。
+    let (poll_gen, poll_account) = {
+        let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
+        let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
+        let account = with_same_client(&state, gen, |c| {
+            Ok(hex_encode(&c.account().account_id()))
+        })?;
+        (gen, account)
+    };
     let r = poll_messages_core_inner(&state, force_claims.unwrap_or(false));
     // 配布できていない自分の投稿を配り直し、置けたものの反応の通知を送る。Tor 経由の
     // ノードの接続待ちで受信を止めないよう裏で行う(同時に 1 つだけ動く)。
@@ -8170,10 +8364,10 @@ pub fn poll_messages(
     });
     // OS 通知は受信処理の結果としてキューに集め、ここでフロントへ 1 回だけ渡す。
     // webview は隠れていても生きているので、表示はフロント側でプラットフォームごとの API を呼ぶ。
-    let pending = drain_os_notifications(&state);
-    if !pending.is_empty() {
+    // 世代・アカウントが変わっていたら古いセッションの通知は捨てて emit しない。
+    if let Some(event) = take_os_notifications_event(&state, poll_gen, &poll_account) {
         use tauri::Emitter;
-        let _ = app.emit("os_notifications", pending);
+        let _ = app.emit("os_notifications", event);
     }
     // 通知一覧の変化をフロントへ知らせる(通知タブ・バッジの即時更新)。
     // poll_messages_core が変化を検出したときだけなので、同じ変化を二重に知らせない。
@@ -8182,6 +8376,74 @@ pub fn poll_messages(
         let _ = app.emit("notifications_changed", notif_rev(&state));
     }
     r
+}
+
+/// 古いセッションの poll が終わったとき、待ち行列からそのセッションに属する
+/// エントリだけを捨てる。新しいセッションが積んだ通知は残す。
+fn discard_stale_os_notifications(state: &AppState, stale_gen: u64, stale_account: &str) {
+    let Ok(mut q) = state.os_notifs.lock() else {
+        return;
+    };
+    let Ok(mut registry) = os_notif_tags_registry().lock() else {
+        // タグが読めないときは新しいセッションの通知を巻き込まない側に倒す。
+        return;
+    };
+    let state_key = os_notif_state_key(state);
+    let tags = registry.entry(state_key).or_default();
+    let mut kept: Vec<Notif> = Vec::new();
+    for n in std::mem::take(&mut *q) {
+        let key = os_notif_key(&n);
+        match tags.get(&key) {
+            Some((g, a)) if *g == stale_gen && a == stale_account => {
+                // この poll を始めた古いセッションの通知。
+                tags.remove(&key);
+            }
+            Some(_) => kept.push(n),
+            None => {
+                // タグの無いエントリ(旧経路・テストの直接投入)は古いものとして扱う。
+            }
+        }
+    }
+    *q = kept;
+    os_notif_sync_tags(&q, tags);
+    let empty = tags.is_empty();
+    if empty {
+        registry.remove(&state_key);
+    }
+}
+
+/// 開始時の世代・アカウントのままなら OS 通知待ち行列を取り出してイベントにする。
+/// 世代またはアカウントが変わっていたら、その古いセッションに属するエントリだけを
+/// 捨てて None を返す(新しいセッションの通知は残す)。
+pub(crate) fn take_os_notifications_event(
+    state: &AppState,
+    gen: u64,
+    account: &str,
+) -> Option<OsNotificationsEvent> {
+    let _persist = state.persist_lock.lock().ok()?;
+    let current = if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) == gen {
+        with_same_client(state, gen, |c| {
+            Ok(hex_encode(&c.account().account_id()))
+        })
+        .ok()
+    } else {
+        None
+    };
+    if current.as_deref() != Some(account) {
+        // 受信処理中に世代・アカウントが変わっていたら、古いセッションの通知だけを
+        // 破棄する。待ち行列全体を drain すると、切り替え後に新しいセッションが
+        // 積んだ通知まで捨ててしまう。
+        discard_stale_os_notifications(state, gen, account);
+        return None;
+    }
+    let items = drain_os_notifications(state);
+    if items.is_empty() {
+        return None;
+    }
+    Some(OsNotificationsEvent {
+        account: account.to_owned(),
+        items,
+    })
 }
 
 /// 1 回の poll で復号を試す封筒の上限。無認証の預け入れが大量に並んでも単一 Worker を
@@ -9418,11 +9680,18 @@ fn poll_messages_core_inner(state: &AppState, force_claims: bool) -> Result<Poll
 /// 使い捨てプレキーが減っていたら補充し、バンドルだけを全ノードに出し直す。
 /// 永続化規律: 補充した秘密鍵を永続化してから公開する(公開した鍵の秘密を失わない)。
 fn refresh_bundle_if_consumed(state: &AppState) -> Result<(), String> {
-    // 身元公開(publish_identity_with_expected 等)と同じ publish_lock を取り、
-    // バンドル公開を直列化する(後から確定した公開が小さい epoch を上書きしない)。
-    let _publishing = state.publish_lock.lock().map_err(|_| "lock poisoned")?;
+    // publish_lock/persist_lock は epoch の確定・dirty の記録・永続化の短い区間だけ
+    // 保持する(ネットワーク送信中にロックを持ち越すと、他の公開・設定操作を全ノードの
+    // 往復待ちで止めてしまう)。代わりに送信フェーズは publish_net で識別情報の公開と
+    // 直列化し、確定した版の順に送る。別の公開が進行中ならこの回は見送り(次回の
+    // ポーリングで再試行する。dirty は永続化済み)、ロック順は
+    // publish_net → publish_lock → persist_lock。
+    let Some(_publish_net) = try_lock_publish_net(state) else {
+        return Ok(());
+    };
     let own = own_node_addrs(state);
     let (gen, nodes, epoch, route) = {
+        let _publishing = state.publish_lock.lock().map_err(|_| "lock poisoned")?;
         let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
         let gen = state.session_gen.load(std::sync::atomic::Ordering::SeqCst);
         let (nodes, route, was_dirty, ready) = {
@@ -9438,6 +9707,7 @@ fn refresh_bundle_if_consumed(state: &AppState) -> Result<(), String> {
         if !ready {
             return Ok(());
         }
+        ensure_generation_locked(state, gen)?;
         let replenished = with_same_client(state, gen, |c| {
             c.ensure_prekey_stock(PREKEY_STOCK, PREKEY_STOCK)
                 .map_err(|_| "prekey replenish failed".to_string())
@@ -9467,6 +9737,8 @@ fn refresh_bundle_if_consumed(state: &AppState) -> Result<(), String> {
         crate::persist_vault_locked(state)?;
         (gen, nodes, epoch, route)
     };
+    // ここから先はロックを持たない(署名・接続・送信)。確定済みの epoch と、
+    // 永続化済みのプレキーでのみバンドルを作る。
     let now = now();
     let expires = now + OBJECT_TTL_SECS;
     let (bundle_key, bundle_bytes) = with_same_client(state, gen, |c| {
@@ -10531,6 +10803,12 @@ impl<'a> NodeConns<'a> {
         // 応答に載った最後のキーより後ろだけ。その位置より後ろで欠けているものは
         // 在ないのではなく確かめられなかった、として扱う。
         let mut inconclusive: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
+        // 同じ (キー, 内容ハッシュ) の検証を呼び出し内でやり直さない。
+        // best_mode は全ノードを当たるため、各ノードが同じオブジェクトを返すと
+        // 高価な署名検証をノード数ぶん繰り返していた。検証結果は内容に対して
+        // 一意(同じ入力なら同じ結果)なので、成否をキーと内容ハッシュで覚える。
+        let mut verified_inputs: std::collections::HashMap<(Vec<u8>, [u8; 32]), bool> =
+            std::collections::HashMap::new();
         let mut answered = false;
         let mut failed = false;
         for i in 0..self.addrs.len() {
@@ -10594,7 +10872,18 @@ impl<'a> NodeConns<'a> {
                                     {
                                         continue;
                                     }
-                                    if let Some(v) = verify(&key, &object) {
+                                    let cache_key =
+                                        (key.clone(), kamelio_crypto::hash::sha256(&object));
+                                    if let Some(&ok) = verified_inputs.get(&cache_key) {
+                                        if ok {
+                                            inconclusive.remove(&key);
+                                            handled_here.insert(key);
+                                        }
+                                        continue;
+                                    }
+                                    let verified = verify(&key, &object);
+                                    verified_inputs.insert(cache_key, verified.is_some());
+                                    if let Some(v) = verified {
                                         inconclusive.remove(&key);
                                         let replace = match out.get(&key) {
                                             None => true,
@@ -10668,7 +10957,16 @@ impl<'a> NodeConns<'a> {
                     Ok(Some((_v, bytes))) => {
                         self.mark_answered(i);
                         answered = true;
-                        if let Some(v) = verify(key, &bytes) {
+                        let cache_key = (key.clone(), kamelio_crypto::hash::sha256(&bytes));
+                        if let Some(&ok) = verified_inputs.get(&cache_key) {
+                            if ok {
+                                inconclusive.remove(key);
+                            }
+                            continue;
+                        }
+                        let verified = verify(key, &bytes);
+                        verified_inputs.insert(cache_key, verified.is_some());
+                        if let Some(v) = verified {
                             inconclusive.remove(key);
                             let replace = match out.get(key) {
                                 None => true,
@@ -11559,7 +11857,14 @@ mod tests {
         assert_eq!(migrated.my_repost_ops.len(), 1);
         // 新形式に 1 度でも載れば、旧形式のキーはもう書かない。
         let rewritten = app_data_to_cbor(&migrated);
-        let v = kamelio_cbor::decode(&rewritten).unwrap();
+        // 信頼できる AppData の密な CBOR なので、未信頼入力向けの厳格なノード予算では
+        // なく信頼側のデコーダで読む(app_data_from_cbor と同じ上限)。
+        let v = kamelio_cbor::decode_trusted_with_limits(
+            &rewritten,
+            kamelio_core::vault::MAX_PAYLOAD_LEN,
+            64,
+        )
+        .unwrap();
         assert!(v.get("mlk").is_none() && v.get("mrp").is_none());
     }
 

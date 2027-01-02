@@ -374,16 +374,12 @@ fn hex_lower(bytes: &[u8]) -> String {
     out
 }
 
-fn valid_deny_target(target: &str) -> Option<String> {
-    let t = target.trim().to_ascii_lowercase();
-    let valid = (t.len() == 64 || t.len() == 112) && t.bytes().all(|b| b.is_ascii_hexdigit());
-    valid.then_some(t)
-}
+use super::{parse_deny_target, DenyTarget};
 
 #[derive(Clone)]
 struct DenyLine {
     raw: String,
-    target: Option<String>,
+    target: Option<DenyTarget>,
     comment: String,
 }
 
@@ -392,7 +388,7 @@ fn parse_deny_line(line: &str) -> DenyLine {
         Some((a, b)) => (a.trim(), b.trim()),
         None => (line.trim(), ""),
     };
-    let target = valid_deny_target(entry);
+    let target = parse_deny_target(entry);
     DenyLine {
         raw: line.to_string(),
         target,
@@ -400,12 +396,8 @@ fn parse_deny_line(line: &str) -> DenyLine {
     }
 }
 
-fn target_kind(target: &str) -> &'static str {
-    if target.len() == 64 {
-        "account"
-    } else {
-        "post"
-    }
+fn target_kind(t: &DenyTarget) -> &'static str {
+    t.kind.as_str()
 }
 
 fn read_deny_lines(path: &Path) -> Result<Vec<DenyLine>, String> {
@@ -494,14 +486,15 @@ fn deny_add(req: &Request, node: &Arc<Mutex<MailboxNode>>, state: &AdminState) -
     let Some(target) = body
         .get("target")
         .and_then(Value::as_str)
-        .and_then(valid_deny_target)
+        .and_then(parse_deny_target)
     else {
         return Response::error(
             400,
             "Bad Request",
-            "対象は 64 桁（アカウント ID）または 112 桁（投稿キー）の 16 進数で指定してください",
+            "対象は account:<64桁hex>、post_id:<64桁hex>、post_key:<112桁hex> のいずれか（後方互換で 64 桁は account、112 桁は post_key）で指定してください",
         );
     };
+    let canonical = target.canonical();
     let comment = body
         .get("comment")
         .and_then(Value::as_str)
@@ -512,16 +505,17 @@ fn deny_add(req: &Request, node: &Arc<Mutex<MailboxNode>>, state: &AdminState) -
         Err(e) => return Response::error(500, "Internal Server Error", &e),
     };
     let line = if comment.is_empty() {
-        target.clone()
+        canonical.clone()
     } else {
-        format!("{target} # {comment}")
+        format!("{canonical} # {comment}")
     };
     if let Some(existing) = lines
         .iter_mut()
-        .find(|l| l.target.as_deref() == Some(target.as_str()))
+        .find(|l| l.target.as_ref() == Some(&target))
     {
         existing.raw = line.clone();
         existing.comment = comment;
+        existing.target = Some(target.clone());
     } else {
         lines.push(DenyLine {
             raw: line,
@@ -539,7 +533,11 @@ fn deny_add(req: &Request, node: &Arc<Mutex<MailboxNode>>, state: &AdminState) -
             "拒否リストをノードに反映できませんでした",
         );
     }
-    Response::json(200, "OK", &json!({ "ok": true, "target": target }))
+    Response::json(
+        200,
+        "OK",
+        &json!({ "ok": true, "target": canonical, "kind": target_kind(&target) }),
+    )
 }
 
 fn deny_remove(req: &Request, node: &Arc<Mutex<MailboxNode>>, state: &AdminState) -> Response {
@@ -557,18 +555,37 @@ fn deny_remove(req: &Request, node: &Arc<Mutex<MailboxNode>>, state: &AdminState
     let Some(target) = body
         .get("target")
         .and_then(Value::as_str)
-        .and_then(valid_deny_target)
+        .and_then(parse_deny_target)
     else {
-        return Response::error(400, "Bad Request", "対象の形式が不正です");
+        return Response::error(
+            400,
+            "Bad Request",
+            "対象は account:<64桁hex>、post_id:<64桁hex>、post_key:<112桁hex> のいずれか（後方互換で 64 桁は account、112 桁は post_key）で指定してください",
+        );
     };
     let lines = match read_deny_lines(path) {
         Ok(l) => l,
         Err(e) => return Response::error(500, "Internal Server Error", &e),
     };
+    let mut removed = false;
     let kept: Vec<DenyLine> = lines
         .into_iter()
-        .filter(|l| l.target.as_deref() != Some(target.as_str()))
+        .filter(|l| {
+            if l.target.as_ref() == Some(&target) {
+                removed = true;
+                false
+            } else {
+                true
+            }
+        })
         .collect();
+    if !removed {
+        return Response::error(
+            404,
+            "Not Found",
+            "指定された拒否対象は拒否リストにありません",
+        );
+    }
     if let Err(e) = write_deny_lines(path, &kept) {
         return Response::error(500, "Internal Server Error", &e);
     }
@@ -579,7 +596,12 @@ fn deny_remove(req: &Request, node: &Arc<Mutex<MailboxNode>>, state: &AdminState
             "拒否リストをノードに反映できませんでした",
         );
     }
-    Response::json(200, "OK", &json!({ "ok": true, "target": target }))
+    let canonical = target.canonical();
+    Response::json(
+        200,
+        "OK",
+        &json!({ "ok": true, "target": canonical, "kind": target_kind(&target) }),
+    )
 }
 
 fn info_to_json(info: &NodeOperatorInfo) -> Value {
@@ -621,7 +643,7 @@ fn state_payload(state: &AdminState) -> Result<Value, String> {
                     .filter_map(|l| {
                         l.target.as_ref().map(|t| {
                             json!({
-                                "target": t,
+                                "target": t.canonical(),
                                 "kind": target_kind(t),
                                 "comment": l.comment,
                             })
@@ -923,10 +945,11 @@ fn posts_payload_at(
         quarantined: bool,
         denied_account: bool,
         denied_post: bool,
+        denied_post_target: String,
+        denied_post_kind: &'static str,
     }
     let (
         snaps,
-        denied_post_ids,
         total_posts,
         total_bytes,
         raw_flags,
@@ -951,6 +974,22 @@ fn posts_payload_at(
             let Ok(obj) = SignedObject::<PublicPost>::decode_envelope(&o.object) else {
                 return;
             };
+            let post_key_denied =
+                denied.iter().any(|p| p.len() == 56 && p.as_slice() == key);
+            let post_id_denied = denied_post_ids.contains(&obj.payload.post_id);
+            let denied_post = post_key_denied || post_id_denied;
+            // 拒否の解除に使う正確な対象。post_id 拒否なら post_id、キー拒否なら
+            // 保存位置キーの post_key を返す(UI が保存位置キーで解除して空振りしないように)。
+            let (denied_post_target, denied_post_kind) = if post_id_denied {
+                (
+                    format!("post_id:{}", hex_lower(&obj.payload.post_id)),
+                    "post_id",
+                )
+            } else if post_key_denied {
+                (format!("post_key:{}", hex_lower(key)), "post_key")
+            } else {
+                (String::new(), "")
+            };
             snaps.push(Snap {
                 key: key.to_vec(),
                 post: obj.payload,
@@ -959,7 +998,9 @@ fn posts_payload_at(
                 denied_account: denied
                     .iter()
                     .any(|p| p.len() == 32 && key.len() >= 32 && p.as_slice() == &key[..32]),
-                denied_post: denied.iter().any(|p| p.len() == 56 && p.as_slice() == key),
+                denied_post,
+                denied_post_target,
+                denied_post_kind,
             });
         });
         // 通報(ModFlag)は期限切れ・隔離中を除いて複製し、署名検証はロックの外で行う
@@ -1000,7 +1041,6 @@ fn posts_payload_at(
         }
         (
             snaps,
-            denied_post_ids,
             count,
             n.objects.total_bytes(),
             raw_flags,
@@ -1295,7 +1335,9 @@ fn posts_payload_at(
             "expiresAt": snap.expires_at,
             "quarantined": snap.quarantined,
             "deniedAccount": snap.denied_account,
-            "deniedPost": snap.denied_post || denied_post_ids.contains(&p.post_id),
+            "deniedPost": snap.denied_post,
+            "deniedPostTarget": snap.denied_post_target,
+            "deniedPostKind": snap.denied_post_kind,
             "reported": reported,
             "reportCount": report_count,
             "postReportCount": post_report_count,
@@ -1324,6 +1366,7 @@ fn posts_payload_at(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::DenyKind;
     use kamelio_core::account::Account;
 
     fn make_account(now: u64) -> Account {
@@ -1716,20 +1759,37 @@ mod tests {
     #[test]
     fn deny_lines_are_parsed_and_validated() {
         let account = "a".repeat(64);
-        let post = "b".repeat(112);
-        assert_eq!(valid_deny_target(&account), Some(account.clone()));
+        let post_id = "b".repeat(64);
+        let post = "c".repeat(112);
+        // 後方互換の bare 記法。
+        let t = parse_deny_target(&account).unwrap();
+        assert_eq!(t.kind, DenyKind::Account);
+        assert_eq!(t.canonical(), format!("account:{account}"));
         assert_eq!(
-            valid_deny_target(&account.to_uppercase()),
-            Some(account.clone())
+            parse_deny_target(&account.to_uppercase()).unwrap(),
+            t
         );
-        assert_eq!(valid_deny_target(&post), Some(post.clone()));
-        assert_eq!(valid_deny_target("abc"), None);
-        assert_eq!(valid_deny_target(&"g".repeat(64)), None);
+        let t = parse_deny_target(&post).unwrap();
+        assert_eq!(t.kind, DenyKind::PostKey);
+        assert_eq!(t.canonical(), format!("post_key:{post}"));
+        // 明示的な post_id(ミラーにも効く別名空間)。
+        let pid = parse_deny_target(&format!("post_id:{post_id}")).unwrap();
+        assert_eq!(pid.kind, DenyKind::PostId);
+        assert_eq!(target_kind(&pid), "post_id");
+        assert_eq!(target_kind(&parse_deny_target(&format!("post_key:{post}")).unwrap()), "post_key");
+        assert!(parse_deny_target("abc").is_none());
+        assert!(parse_deny_target(&"g".repeat(64)).is_none());
         let parsed = parse_deny_line(&format!("{account} # スパム"));
-        assert_eq!(parsed.target.as_deref(), Some(account.as_str()));
+        assert_eq!(parsed.target, Some(t_account(&account)));
         assert_eq!(parsed.comment, "スパム");
-        assert_eq!(target_kind(&account), "account");
-        assert_eq!(target_kind(&post), "post");
+        let parsed = parse_deny_line(&format!("post_id:{post_id} # スパム投稿"));
+        assert_eq!(parsed.target.unwrap().kind, DenyKind::PostId);
+        let parsed = parse_deny_line(&format!("post_key:{post}"));
+        assert_eq!(parsed.target.unwrap().kind, DenyKind::PostKey);
+    }
+
+    fn t_account(account: &str) -> DenyTarget {
+        parse_deny_target(account).unwrap()
     }
 
     #[test]
@@ -1847,5 +1907,112 @@ mod tests {
         assert_eq!(posts[0]["authorName"], "");
         assert_eq!(posts[0]["accountReportCount"], 0);
         assert_eq!(posts[0]["postReportCount"], 1);
+    }
+
+    #[test]
+    fn posts_payload_reports_exact_denied_post_target() {
+        let setup_now = 1_800_000_000u64;
+        let now = setup_now + 100;
+        let expires = setup_now + 100_000;
+        let acc = make_account(setup_now);
+        let mut node = MailboxNode::new();
+        put_identity(&mut node, &acc, setup_now, expires);
+        let post_id = [0x66; 32];
+        let seq = 1u64;
+        put_post(
+            &mut node,
+            &acc,
+            seq,
+            post_id,
+            "target",
+            setup_now + 50,
+            setup_now,
+            expires,
+        );
+        let mut key = acc.account_id().to_vec();
+        key.extend_from_slice(&acc.device().device_id());
+        key.extend_from_slice(&seq.to_be_bytes());
+        let key_hex = hex_lower(&key);
+        let post_hex = hex_lower(&post_id);
+        let node = Arc::new(Mutex::new(node));
+
+        // post_id 拒否: 解除に使う正確な対象(ミラーにも効く post_id)を返す。
+        let _ = node
+            .lock()
+            .unwrap()
+            .set_denied_objects(Vec::new(), vec![post_id], now);
+        let data = posts_payload_at(&node, "", 100, false, now);
+        let row = data["posts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["postId"] == json!(post_hex))
+            .expect("post row");
+        assert_eq!(row["deniedPost"], true);
+        assert_eq!(row["deniedPostTarget"], json!(format!("post_id:{post_hex}")));
+        assert_eq!(row["deniedPostKind"], "post_id");
+
+        // キー接頭辞(post_key)拒否: 保存位置キーの正規化対象を返す。
+        let _ = node
+            .lock()
+            .unwrap()
+            .set_denied_objects(Vec::new(), Vec::new(), now);
+        let _ = node
+            .lock()
+            .unwrap()
+            .set_denied_prefixes(vec![key.clone()], now);
+        let data = posts_payload_at(&node, "", 100, false, now);
+        let row = data["posts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["postId"] == json!(post_hex))
+            .expect("post row");
+        assert_eq!(row["deniedPost"], true);
+        assert_eq!(
+            row["deniedPostTarget"],
+            json!(format!("post_key:{key_hex}"))
+        );
+        assert_eq!(row["deniedPostKind"], "post_key");
+    }
+
+    #[test]
+    fn deny_remove_returns_404_when_target_missing() {
+        let dir =
+            std::env::temp_dir().join(format!("kamelio-admin-remove-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let deny_path = dir.join("deny.txt");
+        let account = "a".repeat(64);
+        std::fs::write(&deny_path, format!("account:{account}\n")).unwrap();
+        let node = Arc::new(Mutex::new(MailboxNode::new()));
+        let state = AdminState {
+            deny_path: Some(deny_path.clone()),
+            info_path: None,
+            advertise: None,
+            operator: None,
+            register_pow: 0,
+        };
+        let request = |target: &str| Request {
+            method: "POST".into(),
+            path: "/api/deny/remove".into(),
+            query: String::new(),
+            headers: HashMap::new(),
+            body: serde_json::to_vec(&json!({ "target": target })).unwrap(),
+        };
+        // 存在しない post_id の解除は成功扱いにせず 404。
+        let missing = format!("post_id:{}", "b".repeat(64));
+        let resp = deny_remove(&request(&missing), &node, &state);
+        assert_eq!(resp.status, 404);
+        assert!(std::fs::read_to_string(&deny_path)
+            .unwrap()
+            .contains(&format!("account:{account}")));
+        // 存在する対象は正規化済みの指定で解除できる。
+        let resp = deny_remove(&request(&format!("account:{account}")), &node, &state);
+        assert_eq!(resp.status, 200);
+        assert!(!std::fs::read_to_string(&deny_path)
+            .unwrap()
+            .contains(&account));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

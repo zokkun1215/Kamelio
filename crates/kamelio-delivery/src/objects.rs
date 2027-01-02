@@ -27,6 +27,34 @@ pub const MAX_TOTAL_OBJECT_BYTES: usize = 256 * 1024 * 1024;
 pub const MAX_OBJECT_KEY_LEN: usize = 128;
 /// 列挙の最大返却数。
 pub const MAX_LIST_RESULTS: usize = 512;
+/// 1 エントリあたりの固定オーバーヘッド見積もり(構造体・キー・アロケーション)。
+/// 0 バイトのオブジェクトや極小オブジェクトを大量に預けて計上をすり抜けられないようにする。
+pub const OBJECT_ENTRY_OVERHEAD: usize = 128;
+
+/// 既知の公開オブジェクト種別(1..=9)。旧クライアントが出す未知種別は保管しない。
+pub fn is_known_kind(kind: u64) -> bool {
+    (1..=9).contains(&kind)
+}
+
+/// 既知の種別ごとのキー長(アカウント 32・端末リスト 32・バンドル 48・投稿 56・
+/// ルート鍵 32・添付 32・プロフィール拡張 32・ModList 32・ModFlag 64)。
+pub fn valid_key_shape(kind: u64, key: &[u8]) -> bool {
+    match kind {
+        1 | 2 | 5 | 6 | 7 | 8 => key.len() == 32,
+        3 => key.len() == 48,
+        4 => key.len() == 56,
+        9 => key.len() == 64,
+        _ => false,
+    }
+}
+
+fn valid_storage_entry(kind: u64, key: &[u8], object_len: usize) -> bool {
+    is_known_kind(kind)
+        && !key.is_empty()
+        && key.len() <= MAX_OBJECT_KEY_LEN
+        && object_len > 0
+        && object_len <= MAX_OBJECT_LEN
+}
 
 /// 保管期限の最大 TTL(秒)。90 日。
 ///
@@ -47,6 +75,11 @@ pub struct StoredObject {
     /// 運用者の配信拒否に一致するため配信を止めている。TTL までは保管したままにし、
     /// 拒否が解除されれば配信へ戻す。期限切れは通常どおり落ちる。
     pub quarantined: bool,
+    /// このキーの内容・版が変わったときに進む改訂番号。派生キャッシュ
+    /// (投稿の同一性キャッシュなど)がオブジェクト本体をハッシュし直さずに
+    /// ヒット判定するために使う。隔離状態や期限の変化では変わらない
+    /// (内容から決まる同一性には影響しない)。
+    pub(crate) revision: u64,
 }
 
 /// 版管理つき公開オブジェクトストア。
@@ -57,10 +90,13 @@ pub struct ObjectStore {
     total_bytes: usize,
     /// 直近の期限切れ一括掃除の時刻(満杯時の連打による全走査 DoS を防ぐため 1 秒に 1 回)。
     last_sweep: Option<u64>,
+    /// オブジェクトの改訂番号の採番元(単調増加)。削除・期限切れでエントリが
+    /// 消えた後に同じキーが再び入っても、以前と異なる改訂番号になる。
+    next_revision: u64,
 }
 
 fn entry_cost(key: &[u8], object: &[u8]) -> usize {
-    key.len() + object.len()
+    OBJECT_ENTRY_OVERHEAD.saturating_add(key.len()).saturating_add(object.len())
 }
 
 impl Default for ObjectStore {
@@ -75,7 +111,17 @@ impl ObjectStore {
             objects: BTreeMap::new(),
             total_bytes: 0,
             last_sweep: None,
+            next_revision: 0,
         }
+    }
+
+    /// 次の改訂番号を払い出す。
+    fn next_revision(&mut self) -> u64 {
+        self.next_revision = self.next_revision.wrapping_add(1);
+        if self.next_revision == 0 {
+            self.next_revision = 1;
+        }
+        self.next_revision
     }
 
     /// 期限切れを掃除し、全体バイト数を更新する(1 秒に 1 回に制限)。
@@ -93,7 +139,9 @@ impl ObjectStore {
                 false
             }
         });
-        self.total_bytes = self.total_bytes.saturating_sub(freed);
+        if freed > 0 {
+            self.total_bytes = self.total_bytes.saturating_sub(freed);
+        }
     }
 
     /// 1 件を除去し、全体バイト数を更新する。
@@ -114,11 +162,11 @@ impl ObjectStore {
     /// 戻り値は状態が変わったもの(種別, キー, 版, 新しい隔離状態)。
     pub(crate) fn set_quarantined_matching(
         &mut self,
-        mut f: impl FnMut(u64, &[u8], &[u8]) -> bool,
+        mut f: impl FnMut(u64, &[u8], u64, u64, &[u8], bool) -> bool,
     ) -> Vec<(u64, Vec<u8>, u64, bool)> {
         let mut changed = Vec::new();
         for ((kind, key), o) in self.objects.iter_mut() {
-            let quarantined = f(*kind, key, &o.object);
+            let quarantined = f(*kind, key, o.version, o.revision, &o.object, o.quarantined);
             if o.quarantined != quarantined {
                 o.quarantined = quarantined;
                 changed.push((*kind, key.clone(), o.version, quarantined));
@@ -129,9 +177,13 @@ impl ObjectStore {
 
     /// 配信に出せる保管中の 1 件(期限は見ない。隔離中は None。ジャーナル記録用)。
     pub(crate) fn stored(&self, kind: u64, key: &[u8]) -> Option<&StoredObject> {
-        self.objects
-            .get(&(kind, key.to_vec()))
-            .filter(|o| !o.quarantined)
+        self.stored_raw(kind, key).filter(|o| !o.quarantined)
+    }
+
+    /// 隔離中も含めた保管中の 1 件(期限は見ない)。隔離状態を呼び出し側で
+    /// 判定する経路(反応数の対象拒否・削除の印の認可)で使う。
+    pub(crate) fn stored_raw(&self, kind: u64, key: &[u8]) -> Option<&StoredObject> {
+        self.objects.get(&(kind, key.to_vec()))
     }
 
     /// 接頭辞に一致する期限内の 1 件ずつを、キーの大きい順に最大 `limit` 件(キー, 中身)。
@@ -166,6 +218,24 @@ impl ObjectStore {
         self.objects.iter()
     }
 
+    /// `prefix` で始まるキーの保管物を昇順に走査する。`f` が false を返すと止める
+    /// (同じ端末の投稿から同一性の一致するミラーを探す用途など、範囲を限定して走査する)。
+    pub(crate) fn for_each_prefix(
+        &self,
+        kind: u64,
+        prefix: &[u8],
+        mut f: impl FnMut(&[u8], &StoredObject) -> bool,
+    ) {
+        for ((k, key), o) in self.objects.range((kind, prefix.to_vec())..) {
+            if *k != kind || !key.starts_with(prefix) {
+                break;
+            }
+            if !f(key, o) {
+                break;
+            }
+        }
+    }
+
     /// ジャーナルの再生で 1 件を置く(版の規則は適用しない — 記録は保管後の状態)。
     /// 形式・容量の上限と期限は検査する。
     /// `at` はこのレコードが書かれた時刻(実行時の put の時刻)。上限に当たったら、
@@ -182,19 +252,20 @@ impl ObjectStore {
         at: u64,
         now: u64,
     ) {
-        if object.len() > MAX_OBJECT_LEN || key.len() > MAX_OBJECT_KEY_LEN {
+        if !valid_storage_entry(kind, key, object.len()) {
             return;
         }
-        // 通常レコード(at>0)は実行時の TTL 上限を、圧縮書き出し(at=0)は再生時刻の
-        // 上限を検査する。壊れた・改ざんしたジャーナルの期限を無期限にしない。
-        let base = if at == 0 { now } else { at };
-        if at > now
-            || expires_at <= base
-            || expires_at - base > MAX_OBJECT_TTL_SECS
-            || expires_at > now.saturating_add(MAX_OBJECT_TTL_SECS)
-        {
+        // 通常レコード(at>0)は記録時刻を基準に検査する。時計の巻き戻しで at > now に
+        // なっても、記録時点で有効だったもの(expires_at > at)は捨てない。期限は
+        // 再生時刻 + TTL 上限へ丸める(時計の巻き戻しではわずかに超えることがあり、
+        // 遠未来に改ざんされた記録も無期限にしない)。
+        // 圧縮書き出し(at=0)は書き出し時刻を持たないため、期限切れでも後続のメタ
+        // 更新で延びる可能性があるのでここでは捨てず、最終掃除に任せる。
+        if at > 0 && expires_at <= at {
             return;
         }
+        let expires_at = expires_at.min(now.saturating_add(MAX_OBJECT_TTL_SECS));
+        let purge_at = if at == 0 { now } else { at.min(now) };
         let k = (kind, key.to_vec());
         let new_cost = entry_cost(key, &object);
         let over = |s: &Self| {
@@ -203,12 +274,13 @@ impl ObjectStore {
                 || s.total_bytes.saturating_sub(old).saturating_add(new_cost) > MAX_TOTAL_OBJECT_BYTES
         };
         if over(self) {
-            self.purge_expired_now(at);
+            self.purge_expired_now(purge_at);
             if over(self) {
                 return;
             }
         }
         let old_cost = self.objects.get(&k).map(|o| entry_cost(key, &o.object)).unwrap_or(0);
+        let revision = self.next_revision();
         self.objects.insert(
             k,
             StoredObject {
@@ -216,6 +288,7 @@ impl ObjectStore {
                 object,
                 expires_at,
                 quarantined: false,
+                revision,
             },
         );
         self.total_bytes = self.total_bytes.saturating_sub(old_cost).saturating_add(new_cost);
@@ -223,13 +296,24 @@ impl ObjectStore {
 
     /// ジャーナルの再生で既存の 1 件の版・期限だけを更新する。
     pub(crate) fn restore_meta(&mut self, kind: u64, key: &[u8], version: u64, expires_at: u64) {
-        if let Some(o) = self.objects.get_mut(&(kind, key.to_vec())) {
+        let k = (kind, key.to_vec());
+        let changed = self
+            .objects
+            .get(&k)
+            .is_some_and(|o| o.version != version || o.expires_at != expires_at);
+        if !changed {
+            return;
+        }
+        let revision = self.next_revision();
+        if let Some(o) = self.objects.get_mut(&k) {
             o.version = version;
             o.expires_at = expires_at;
+            o.revision = revision;
         }
     }
 
     /// ジャーナルの再生で隔離状態だけを戻す(対象が無ければ捨てる)。
+    /// 隔離状態は中身から決まる同一性を変えないので改訂番号は進めない。
     pub(crate) fn restore_quarantine(&mut self, kind: u64, key: &[u8], quarantined: bool) {
         if let Some(o) = self.objects.get_mut(&(kind, key.to_vec())) {
             o.quarantined = quarantined;
@@ -266,7 +350,10 @@ impl ObjectStore {
         let k = (kind, key.to_vec());
         if let Some(existing) = self.objects.get_mut(&k) {
             if existing.expires_at > now && existing.object == object {
-                existing.expires_at = existing.expires_at.max(expires_at);
+                let next = existing.expires_at.max(expires_at);
+                if next != existing.expires_at {
+                    existing.expires_at = next;
+                }
                 return Ok(());
             }
         }
@@ -286,7 +373,7 @@ impl ObjectStore {
         expires_at: u64,
         now: u64,
     ) -> Result<(), DeliveryError> {
-        if object.len() > MAX_OBJECT_LEN || key.len() > MAX_OBJECT_KEY_LEN {
+        if !valid_storage_entry(kind, key, object.len()) {
             return Err(DeliveryError::CapacityExceeded);
         }
         if expires_at <= now {
@@ -334,13 +421,18 @@ impl ObjectStore {
                 return Err(DeliveryError::CapacityExceeded);
             }
         }
+        // 隔離中の既存オブジェクトを差し替えても隔離状態は引き継ぐ
+        // (post_id 拒否の投稿が削除の印に置き換わった瞬間に配信へ戻らないように)。
+        let quarantined = self.objects.get(&k).is_some_and(|o| o.quarantined);
+        let revision = self.next_revision();
         if let Some(old) = self.objects.insert(
             k,
             StoredObject {
                 version,
                 object,
                 expires_at,
-                quarantined: false,
+                quarantined,
+                revision,
             },
         ) {
             self.total_bytes = self
@@ -353,6 +445,17 @@ impl ObjectStore {
 
     /// オブジェクトを取得する。期限切れは除去して NotFound 相当。
     pub fn get(&mut self, kind: u64, key: &[u8], now: u64) -> Option<(u64, Vec<u8>)> {
+        self.get_with_revision(kind, key, now)
+            .map(|(version, _revision, object)| (version, object))
+    }
+
+    /// `get` と同じだが、派生キャッシュのヒット判定に使う改訂番号も返す。
+    pub fn get_with_revision(
+        &mut self,
+        kind: u64,
+        key: &[u8],
+        now: u64,
+    ) -> Option<(u64, u64, Vec<u8>)> {
         let k = (kind, key.to_vec());
         let expired = matches!(self.objects.get(&k), Some(o) if o.expires_at <= now);
         if expired {
@@ -362,7 +465,7 @@ impl ObjectStore {
         self.objects
             .get(&k)
             .filter(|o| !o.quarantined)
-            .map(|o| (o.version, o.object.clone()))
+            .map(|o| (o.version, o.revision, o.object.clone()))
     }
 
     /// 管理 GUI 用: 隔離中(配信拒否)でも期限内のオブジェクトを返す。
@@ -414,6 +517,24 @@ impl ObjectStore {
         now: u64,
         keep: impl Fn(&[u8]) -> bool,
     ) -> Vec<(Vec<u8>, u64)> {
+        self.list_from_filtered_limit(kind, prefix, from, now, MAX_LIST_RESULTS, keep)
+    }
+
+    /// `keep` にオブジェクト本体も渡せる列挙。件数上限で走査を止めるため、
+    /// 一括列挙(複数プレフィックス)で上限を超えた分を clone しない。
+    pub fn list_from_filtered_limit_with_object(
+        &mut self,
+        kind: u64,
+        prefix: &[u8],
+        from: Option<&[u8]>,
+        now: u64,
+        limit: usize,
+        mut keep: impl FnMut(&[u8], &StoredObject) -> bool,
+    ) -> Vec<(Vec<u8>, u64)> {
+        let limit = limit.min(MAX_LIST_RESULTS);
+        if limit == 0 {
+            return Vec::new();
+        }
         let first = match from {
             Some(f) if f > prefix => f.to_vec(),
             _ => prefix.to_vec(),
@@ -432,11 +553,11 @@ impl ObjectStore {
             if o.quarantined {
                 continue;
             }
-            if !keep(key) {
+            if !keep(key, o) {
                 continue;
             }
             out.push((key.clone(), o.version));
-            if out.len() >= MAX_LIST_RESULTS {
+            if out.len() >= limit {
                 break;
             }
         }
@@ -444,6 +565,22 @@ impl ObjectStore {
             self.sweep_expired(now);
         }
         out
+    }
+
+    /// `list_from_filtered` の件数上限版(上限で走査を打ち切る)。
+    pub fn list_from_filtered_limit(
+        &mut self,
+        kind: u64,
+        prefix: &[u8],
+        from: Option<&[u8]>,
+        now: u64,
+        limit: usize,
+        keep: impl FnMut(&[u8]) -> bool,
+    ) -> Vec<(Vec<u8>, u64)> {
+        let mut keep = keep;
+        self.list_from_filtered_limit_with_object(kind, prefix, from, now, limit, |k, _| {
+            keep(k)
+        })
     }
 
     /// 管理 GUI 用: 種類を指定して保管中の全エントリを走査する。
@@ -476,7 +613,7 @@ mod tests {
     fn total_bytes_quota_enforced() {
         let mut store = ObjectStore::new();
         let per = MAX_OBJECT_LEN;
-        let fit = MAX_TOTAL_OBJECT_BYTES / (per + 8);
+        let fit = MAX_TOTAL_OBJECT_BYTES / (per + OBJECT_ENTRY_OVERHEAD + 8);
         for i in 0..fit as u64 {
             store
                 .put(1, &i.to_be_bytes(), 1, vec![0u8; per], 2000, 1000)
@@ -490,7 +627,11 @@ mod tests {
         assert!(store
             .put(1, b"overflow", 1, vec![0u8; per], 5000, 3000)
             .is_ok());
-        assert_eq!(store.total_bytes(), 8 + per);
+        // 既存キーの更新は旧コスト(オーバーヘッド + キー + 旧本体)を引いたうえで新しいコスト。
+        assert_eq!(
+            store.total_bytes(),
+            OBJECT_ENTRY_OVERHEAD + 8 + per
+        );
     }
 
     #[test]
@@ -498,7 +639,7 @@ mod tests {
         let mut store = ObjectStore::new();
         store.put(1, b"k", 1, vec![0u8; 100], 2000, 1000).unwrap();
         store.put(1, b"k", 2, vec![0u8; 10], 2000, 1000).unwrap();
-        assert_eq!(store.total_bytes(), 1 + 10);
+        assert_eq!(store.total_bytes(), OBJECT_ENTRY_OVERHEAD + 1 + 10);
         assert!(store.get(1, b"k", 2000).is_none());
         assert_eq!(store.total_bytes(), 0);
     }
@@ -526,7 +667,7 @@ mod tests {
         store.put(1, b"victim", u64::MAX, b"junk".to_vec(), 2000, 1000).unwrap();
         assert!(store.put(1, b"victim", 1, b"real".to_vec(), 9000, 3000).is_ok());
         assert_eq!(store.get(1, b"victim", 3000).unwrap(), (1, b"real".to_vec()));
-        assert_eq!(store.total_bytes(), 6 + 4);
+        assert_eq!(store.total_bytes(), OBJECT_ENTRY_OVERHEAD + 6 + 4);
     }
 
     #[test]
@@ -559,6 +700,26 @@ mod tests {
         let (ver, obj) = store.get(1, b"key", 1000).unwrap();
         assert_eq!(ver, 1);
         assert_eq!(obj, b"obj");
+    }
+
+    #[test]
+    fn restore_keeps_valid_records_under_backward_clock_and_clamps_far_future() {
+        let mut store = ObjectStore::new();
+        let t = 1_000_000;
+        // 記録時刻 t で最大 TTL のものを、時計が 1 秒巻き戻った t-1 で再生しても残す。
+        store.restore(1, b"k", 1, b"v".to_vec(), t + MAX_OBJECT_TTL_SECS, t, t - 1);
+        let (ver, obj) = store.get(1, b"k", t - 1).unwrap();
+        assert_eq!((ver, obj.as_slice()), (1, b"v".as_slice()));
+        // 遠未来に改ざんされた期限は now + MAX へ丸める(無期限にしない)。
+        store.restore(1, b"k2", 1, b"v2".to_vec(), u64::MAX, 0, t - 1);
+        assert!(store.get(1, b"k2", t - 1).is_some());
+        assert_eq!(
+            store.stored(1, b"k2").unwrap().expires_at,
+            (t - 1) + MAX_OBJECT_TTL_SECS
+        );
+        // 記録時点で既に期限切れの不正なレコードは拒否する。
+        store.restore(1, b"k3", 1, b"v3".to_vec(), t, t, t - 1);
+        assert!(store.stored(1, b"k3").is_none());
     }
 
     #[test]
@@ -600,6 +761,63 @@ mod tests {
         let mut store = ObjectStore::new();
         let big = vec![0u8; MAX_OBJECT_LEN + 1];
         assert!(store.put(1, b"k", 1, big, 2000, 1000).is_err());
+    }
+
+    #[test]
+    fn empty_unknown_kind_and_tiny_entries_are_bounded_by_overhead() {
+        let mut store = ObjectStore::new();
+        // 未知の種別は保管しない。
+        assert!(matches!(
+            store.put(99, b"k", 1, b"v".to_vec(), 2000, 1000),
+            Err(DeliveryError::CapacityExceeded)
+        ));
+        assert!(matches!(
+            store.put_immutable(0, b"k", 1, b"v".to_vec(), 2000, 1000),
+            Err(DeliveryError::CapacityExceeded)
+        ));
+        // 空キー・空オブジェクトは保管しない(計上が 0 バイトになるのを防ぐ)。
+        assert!(matches!(
+            store.put(1, b"", 1, b"v".to_vec(), 2000, 1000),
+            Err(DeliveryError::CapacityExceeded)
+        ));
+        assert!(matches!(
+            store.put(1, b"k", 1, Vec::new(), 2000, 1000),
+            Err(DeliveryError::CapacityExceeded)
+        ));
+        // restore も同様に拒否する(壊れたジャーナルでストアを汚さない)。
+        store.restore(99, b"k", 1, b"v".to_vec(), 2000, 1000, 1000);
+        store.restore(1, b"", 1, b"v".to_vec(), 2000, 1000, 1000);
+        store.restore(1, b"k", 1, Vec::new(), 2000, 1000, 1000);
+        assert!(store.is_empty());
+        // 極小オブジェクト 1 件でも固定オーバーヘッドが計上される。
+        store.put(1, b"k", 1, b"v".to_vec(), 2000, 1000).unwrap();
+        assert_eq!(store.total_bytes(), OBJECT_ENTRY_OVERHEAD + 1 + 1);
+        const { assert!(OBJECT_ENTRY_OVERHEAD >= 128) };
+        // 件数上限まで極小オブジェクトを入れても、オーバーヘッド込みで容量内に収まる。
+        assert!(
+            MAX_OBJECTS
+                .saturating_mul(OBJECT_ENTRY_OVERHEAD)
+                <= MAX_TOTAL_OBJECT_BYTES
+        );
+    }
+
+    #[test]
+    fn filtered_listing_limit_stops_work() {
+        let mut store = ObjectStore::new();
+        for i in 0u8..100 {
+            store
+                .put(4, &[b'a', i], 1, b"x".to_vec(), 2000, 1000)
+                .unwrap();
+        }
+        let all = store.list_from_filtered_limit(4, b"a", None, 1000, 64, |_| true);
+        assert_eq!(all.len(), 64);
+        assert_eq!(all[0].0[1], 0);
+        assert_eq!(all[63].0[1], 63);
+        // keep に合わないものを飛ばしても上限は通った件数に適用される。
+        let odd = store.list_from_filtered_limit(4, b"a", None, 1000, 10, |k| k[1] % 2 == 1);
+        assert_eq!(odd.len(), 10);
+        assert_eq!(odd[0].0[1], 1);
+        assert_eq!(odd[9].0[1], 19);
     }
 
     #[test]
@@ -674,4 +892,46 @@ mod tests {
         // 接頭辞の外(b...)は含めない。接頭辞より前の start は先頭からと同じ。
         assert_eq!(store.list_from(4, b"a", Some(b"0"), 1000).len(), 10);
     }
+    #[test]
+    fn revision_advances_on_content_and_meta_changes_but_not_quarantine() {
+        let mut store = ObjectStore::new();
+        store.put(1, b"k", 1, b"a".to_vec(), 2000, 1000).unwrap();
+        let r1 = store.stored_raw(1, b"k").unwrap().revision;
+        // 内容・版の差し替えで改訂番号が進む。
+        store.put(1, b"k", 2, b"b".to_vec(), 2000, 1000).unwrap();
+        let r2 = store.stored_raw(1, b"k").unwrap().revision;
+        assert_ne!(r1, r2);
+        // 隔離状態は中身の同一性を変えないので改訂番号を進めない。
+        store.restore_quarantine(1, b"k", true);
+        assert_eq!(store.stored_raw(1, b"k").unwrap().revision, r2);
+        assert!(store.get(1, b"k", 1000).is_none());
+        store.restore_quarantine(1, b"k", false);
+        // メタ(版・期限)の更新とジャーナル再生でも進む。
+        store.restore_meta(1, b"k", 3, 2000);
+        let r3 = store.stored_raw(1, b"k").unwrap().revision;
+        assert_ne!(r3, r2);
+        store.restore(1, b"k", 4, b"c".to_vec(), 2000, 1000, 1000);
+        let r4 = store.stored_raw(1, b"k").unwrap().revision;
+        assert_ne!(r4, r3);
+        // 削除(期限切れ)後に同じキーへ入れ直しても、前と同じ改訂番号にはならない。
+        store.put(1, b"x", 1, b"d".to_vec(), 2000, 1000).unwrap();
+        let rx = store.stored_raw(1, b"x").unwrap().revision;
+        assert!(store.get(1, b"x", 2000).is_none());
+        store.put(1, b"x", 1, b"d".to_vec(), 2000, 1001).unwrap();
+        assert_ne!(store.stored_raw(1, b"x").unwrap().revision, rx);
+    }
+
+    #[test]
+    fn put_preserves_quarantine_when_replacing_contents() {
+        let mut store = ObjectStore::new();
+        store.put(4, b"k", 1, b"post".to_vec(), 2000, 1000).unwrap();
+        store.restore_quarantine(4, b"k", true);
+        store.put(4, b"k", 2, b"kamelio-deleted".to_vec(), 2000, 1000).unwrap();
+        let o = store.stored_raw(4, b"k").unwrap();
+        assert_eq!(o.version, 2);
+        assert!(o.quarantined);
+        assert!(store.get(4, b"k", 1000).is_none());
+        assert!(store.list(4, b"k", 1000).is_empty());
+    }
+
 }

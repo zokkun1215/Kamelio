@@ -49,24 +49,34 @@ pub(crate) fn own_of_with_label(e: &DeviceListEntry, added: u64, label: String) 
         ikx_hex: hex_encode(&e.ikx_public),
         pq_hex: hex_encode(&e.pq_encapsulation),
         added,
+        added_version: 0,
+        published_version: 0,
         label: sanitize_device_label(&label),
     }
 }
 
 /// 自分が載っていない検証済みの端末リスト(版 `version`)が、この端末を
-/// 解除したものと言えるか。未公開の端末(リンク直後など)でも、リンク時に
-/// 受け取った版より新しいリストなら解除とみなす。リンク前の古いリスト
-/// (版が device_list_version-2 以前)は誤検出しない。
+/// 解除したものと言えるか。
+///
+/// 公開に成功した端末は、最後に自分を含むリストを公開した版(`own_dl_published`)
+/// より新しい自分不在のリストで解除とみなす。リンク直後の未公開端末は、リンク時に
+/// ノードの検証済みリストから決めた基準版(`link_baseline_version`)より新しい
+/// 自分不在のリストで解除とみなす。基準版は公開失敗の試行回数
+/// (`device_list_version`)とは独立なので、失敗を重ねても解除を見逃さない。
 pub(crate) fn self_revoked_by_listing(d: &AppData, version: u64) -> bool {
     if d.own_dl_published > 0 {
         return version > d.own_dl_published;
     }
-    // リンク直後の端末は受け取った版(device_list_version = 旧版 + 2)を持つ。
-    // 旧版以前のリストはリンク前のものなので解除とみなさない。
+    if d.link_baseline_version > 0 {
+        return version > d.link_baseline_version;
+    }
+    // 旧 Vault のリンク端末(基準版が無い)は、従来どおりリンク時に
+    // device_list_version = 旧版 + 2 を渡されていたので、その 1 つ前を基準とみなす
+    // (version >= device_list_version で解除)。旧版以前や旧版+1 は誤検出しない。
     if d.device_list_version < 2 {
         return false;
     }
-    version > d.device_list_version.saturating_sub(2)
+    version >= d.device_list_version
 }
 
 /// 公開する端末リストに載せる、この端末以外の端末を決める。
@@ -86,12 +96,10 @@ pub(crate) fn merge_devices(
             return Err(());
         }
     }
-    // 既知の最新版(公開済みの版、または取り込んでまだ公開できていない版)。
-    // これより古いリスト(ノード間の遅れ・巻き戻し)の端末を混ぜると、新しい版で
-    // 解除した端末が復活したり、逆に新しい端末が落ちたりする。
-    let known_version = d
-        .own_dl_published
-        .max(d.device_list_version.saturating_sub(1));
+    // 既知の最新版: 検証済みリストから内容を取り込んだ版か、この端末が公開に
+    // 成功した版。`device_list_version` は失敗した公開試行でも進むため使わない
+    // (失敗を重ねた後に届いた、より新しい検証済みリストを取り込めなくなる)。
+    let known_version = d.device_list_known_version.max(d.own_dl_published);
     let own_hex = hex_encode(own_id);
     let revoked = |h: &str| d.revoked_devices.iter().any(|r| r == h);
     let mut out: Vec<DeviceListEntry> = Vec::new();
@@ -114,9 +122,18 @@ pub(crate) fn merge_devices(
         }
         // 自分の最後の公開より後に別の端末が出したリストに載っていない端末は、
         // その端末が解除したものとして戻さない。ただし、そのリストより後にリンクした
-        // 端末(まだ公開に載せられていないもの)は残す。
+        // 端末と、この端末がまだ含むリストを公開していない端末(リンク直後で他の
+        // 古い兄弟端末が知らないだけかもしれない)は残す。この端末が一度その端末を
+        // 含むリストの公開に成功した後(`published_version > 0`)なら、新しい版での
+        // 欠落は本物の解除として扱う。旧 Vault の `published_version` 欠落データは
+        // 従来の `own_dl_published > added_version` で引き継ぐ。
         if let Some(l) = fetched {
-            if l.version > known_version && o.added <= l.created_at {
+            let published_by_us =
+                o.published_version > 0 || d.own_dl_published > o.added_version;
+            if l.version > known_version
+                && o.added <= l.created_at
+                && published_by_us
+            {
                 continue;
             }
         }
@@ -133,9 +150,19 @@ pub(crate) fn merge_devices(
             let prev = previous.iter().find(|o| o.device_hex == h);
             let added = prev.map(|o| o.added).unwrap_or(e.added_epoch);
             let label = prev.map(|o| o.label.clone()).unwrap_or_default();
-            own_of_with_label(e, added, label)
+            let mut o = own_of_with_label(e, added, label);
+            if let Some(prev) = prev {
+                o.added_version = prev.added_version;
+                o.published_version = prev.published_version;
+            }
+            o
         })
         .collect();
+    if let Some(l) = fetched {
+        if l.version > known_version {
+            d.device_list_known_version = d.device_list_known_version.max(l.version);
+        }
+    }
     // 引退済み端末(過去投稿検証用)もノードの最新リストと統合する。
     // 現役端末と重複するもの・投稿上限 0 のものは除外し、新しい順に上限まで残す。
     let mut retired: Vec<RetiredDevice> = Vec::new();
@@ -589,6 +616,20 @@ fn rdv_open(k: &[u8; 16], dir: &str, blob: &[u8]) -> Option<(u32, Zeroizing<Vec<
     Some((counter, Zeroizing::new(pt)))
 }
 
+/// ランデブーで受け取った暗号化済みの内側の CBOR を読む。
+/// 相手から届く未信頼の入力なので、厳格なノード予算(ネットワーク入力用)と
+/// 値ツリーのゼロ化を使う。信頼側の decode 関数は密な配列を通すため使わない。
+fn decode_rdv_cbor(
+    bytes: &[u8],
+) -> Result<Zeroizing<kamelio_cbor::Value>, String> {
+    kamelio_cbor::decode_secret_strict_with_limits(
+        bytes,
+        kamelio_core::vault::MAX_PAYLOAD_LEN,
+        64,
+    )
+    .map_err(|_| "bad link".to_string())
+}
+
 fn parse_link_code(code: &str) -> Option<(String, Zeroizing<[u8; 16]>)> {
     let q = code.trim().strip_prefix(LINK_PREFIX)?;
     let mut node = None;
@@ -796,7 +837,7 @@ pub(crate) fn link_join_poll_core(state: &AppState) -> Result<LinkStatus, String
         };
         if counter == 0 && j.joiner.is_some() {
             // 既存の端末の挨拶: アカウント・一時公開鍵・端末検証鍵。
-            let Ok(v) = kamelio_cbor::decode(&pt) else {
+            let Ok(v) = decode_rdv_cbor(&pt) else {
                 continue;
             };
             let (Some(acc), Some(eph), Some(vk_bytes)) = (
@@ -847,14 +888,10 @@ pub(crate) fn link_join_poll_core(state: &AppState) -> Result<LinkStatus, String
         } else if counter == 1 && j.transfer.is_none() {
             if let Some(ch) = j.channel.as_mut() {
                 if let Ok(inner) = ch.open(&pt) {
-                    let expected = kamelio_cbor::decode_secret_with_limits(
-                        &inner,
-                        kamelio_core::vault::MAX_PAYLOAD_LEN,
-                        64,
-                    )
-                    .ok()
-                    .and_then(|v| v.get_uint("app_chunks"))
-                    .unwrap_or(1);
+                    let expected = decode_rdv_cbor(&inner)
+                        .ok()
+                        .and_then(|v| v.get_uint("app_chunks"))
+                        .unwrap_or(1);
                     if (1..=MAX_TRANSFER_CHUNKS as u64).contains(&expected) {
                         j.expected_chunks = expected as u32;
                         j.transfer = Some(inner);
@@ -942,12 +979,7 @@ pub(crate) fn link_join_finish_core(state: &AppState, password: String) -> Resul
         let a_vk =
             HybridVerifyingKey::from_bytes(js.acceptor_vk.as_deref().ok_or("link not ready")?)
                 .map_err(|_| "bad link".to_string())?;
-        let v = kamelio_cbor::decode_secret_with_limits(
-            transfer,
-            kamelio_core::vault::MAX_PAYLOAD_LEN,
-            64,
-        )
-        .map_err(|_| "bad link".to_string())?;
+        let v = decode_rdv_cbor(transfer)?;
         if v.get_uint("v") != Some(1) {
             return Err("bad link".into());
         }
@@ -1253,7 +1285,7 @@ pub(crate) fn link_accept_poll_core(state: &AppState) -> Result<LinkStatus, Stri
             let Some((0, pt)) = rdv_open(&k, "j2a", &blob) else {
                 continue;
             };
-            let Ok(v) = kamelio_cbor::decode(&pt) else {
+            let Ok(v) = decode_rdv_cbor(&pt) else {
                 continue;
             };
             let (Some(qr_b), Some(ikx), Some(pq)) = (
@@ -1346,8 +1378,11 @@ fn transfer_app_data(
     t.blocked = d.blocked.clone();
     t.blocked_vks = d.blocked_vks.clone();
     // 既存端末と新端末がリンク直後に同時公開しても同じ版で別内容を署名(equivocation)
-    // しないよう、新端末側には +2 進めた版を渡す。
+    // しないよう、新端末側には +2 進めた版を渡す。解除判定の基準はノード上の
+    // 検証済みリストの最大版と手元の公開版から決めた `device_list_version + 1`
+    // (リンク前に確定した旧兄弟端末の +1 版は誤検出しない)。
     t.device_list_version = d.device_list_version.saturating_add(2);
+    t.link_baseline_version = d.device_list_version.saturating_add(1);
     t.list_publicly = d.list_publicly;
     t.public_hide_replies = d.public_hide_replies;
     t.dm_open = d.dm_open;
@@ -1397,6 +1432,12 @@ fn transfer_app_data(
     t.own_devices.retain(|o| o.device_hex != this_device.device_hex);
     t.own_devices.truncate(kamelio_client::social::MAX_LINKED_DEVICES.saturating_sub(2));
     t.own_devices.insert(0, this_device);
+    // 新端末はまだどの別端末も含むリストを公開していない。既存端末の基準を
+    // 引き継ぐと、最初の公開前から解除済み扱いになってしまう。
+    for o in t.own_devices.iter_mut() {
+        o.added_version = 0;
+        o.published_version = 0;
+    }
     t.messages = d.messages.clone();
     t.dm_read = d.dm_read.clone();
     t.dm_opened = d.dm_opened.clone();
@@ -1458,6 +1499,58 @@ fn transfer_app_data(
     }
 }
 
+/// ノード上の、ルート鍵で検証済みの自分の端末リストの最大版を調べる。
+/// リンクされた新端末の解除基準を、手元の公開版(他端末の公開や公開失敗でノードに
+/// 遅れうる)ではなく実際にノードへ確定している最新版に合わせるために使う。
+/// ネットワーク待ちはロックの外で行う。
+fn fetch_baseline_device_list_version(
+    state: &AppState,
+    gen: u64,
+    extra_node: &str,
+    route: NetRoute,
+) -> u64 {
+    let own_addrs = own_node_addrs(state);
+    let (aid, root_vk, nodes) = {
+        let Ok(_persist) = state.persist_lock.lock() else {
+            return 0;
+        };
+        if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
+            return 0;
+        }
+        let Ok((aid, root_vk)) = with_same_client(state, gen, |c| {
+            Ok((
+                c.account().account_id(),
+                c.account().root().verifying_key(),
+            ))
+        }) else {
+            return 0;
+        };
+        let Ok(d) = state.app_data.lock() else {
+            return 0;
+        };
+        let mut nodes = effective_nodes(&d, &own_addrs);
+        if !nodes.iter().any(|n| n == extra_node) {
+            nodes.insert(0, extra_node.to_string());
+        }
+        (aid, root_vk, nodes)
+    };
+    // 全ノードへ並行に当たる(逐次だと応答の無いノードごとに接続待ちが積み重なり、
+    // ノードが増えるほどリンク確定が待たされる)。1 台の接続待ちは 6 秒で打ち切られる。
+    let versions = super::nodes::par_map(&nodes, |addr| -> u64 {
+        if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
+            return 0;
+        }
+        let Ok(mut conn) = connect_node(state, addr, route) else {
+            return 0;
+        };
+        match Client::fetch_device_list(&mut conn, &aid, &root_vk) {
+            Ok(Some(list)) => list.version,
+            _ => 0,
+        }
+    });
+    versions.into_iter().max().unwrap_or(0)
+}
+
 /// 既存の端末: 利用者がコードの一致を確かめたので、承認と鍵の種・アプリデータを送る。
 #[tauri::command(async)]
 pub fn link_accept_confirm(
@@ -1517,8 +1610,26 @@ pub(crate) fn link_accept_confirm_core_with(
         .as_ref()
         .map(|e| Zeroizing::new(**e))
         .ok_or("locked")?;
-    let (blobs, new_entry, peer_label) = {
-        let mut g = state.link_accept.lock().map_err(|_| "lock poisoned")?;
+    // ノードに確定している検証済み端末リストの最大版(ロックの外で読む)。
+    // 手元の device_list_version だけを基準にすると、他端末が先に公開した版を
+    // 新端末が重複して自分不在のリストと誤認して解除されたと判定する。
+    let node_baseline = fetch_baseline_device_list_version(state, gen, &node, route);
+    if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
+        return Err("account switched".into());
+    }
+    // 転送スナップショットの取得と新端末の登録を、身元公開と同じ
+    // publish_lock → persist_lock の順で直列化する(ロック順は公開側と揃える。
+    // 逆順にすると公開処理とデッドロックしうる)。ここを分けると、間に入った
+    // 並行公開が新端末を知らない古い端末一覧を確定・送信し、新端末が
+    // 自分を解除されたと誤認する。
+    let (primary_blob, extra_blobs, mj, device_hex) = {
+        let _publishing = state.publish_lock.lock().map_err(|_| "lock poisoned")?;
+        let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
+        if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
+            return Err("account switched".into());
+        }
+        let (blobs, new_entry, peer_label) = {
+            let mut g = state.link_accept.lock().map_err(|_| "lock poisoned")?;
         let a = g.as_mut().ok_or("no link in progress")?;
         if !attempt_current(a) {
             return Err("link cancelled".into());
@@ -1557,7 +1668,10 @@ pub(crate) fn link_accept_confirm_core_with(
                 Ok((t, this, ml_bytes))
             })?;
             let app_bytes = {
-                let d = state.app_data.lock().map_err(|_| "lock poisoned")?;
+                let mut d = state.app_data.lock().map_err(|_| "lock poisoned")?;
+                // 新端末に渡す公開版と解除基準を、ノード上の検証済みリストの最大版まで
+                // 引き上げる(この更新は下の Vault 永続化で同じコミットに載る)。
+                d.device_list_version = d.device_list_version.max(node_baseline);
                 transfer_app_data(
                     &d,
                     own_of_with_label(&this_device, this_device.added_epoch, d.this_device_label.clone()),
@@ -1615,21 +1729,16 @@ pub(crate) fn link_accept_confirm_core_with(
             a.transfer_blobs = Some(t.clone());
             (t.0, t.1, label)
         }
-    };
-    let (primary_blob, extra_blobs) = match blobs.split_first() {
-        Some((first, rest)) => (first.clone(), rest.to_vec()),
-        None => return Err("link not ready".into()),
-    };
-    let mj = rdv_master(&k, "j")?;
-    let device_hex = hex_encode(&new_entry.device_id);
-    // 先に新しい端末の登録と「登録済み・転送未配送」の状態を Vault に永続化する。
-    // これをコミット点にすることで、deposit 中の切り替え・クラッシュでも秘密だけが
-    // 届いて旧端末に記録が残らない状態を作らない。
-    {
-        let _persist = state.persist_lock.lock().map_err(|_| "lock poisoned")?;
-        if state.session_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
-            return Err("account switched".into());
-        }
+        };
+        let (primary_blob, extra_blobs) = match blobs.split_first() {
+            Some((first, rest)) => (first.clone(), rest.to_vec()),
+            None => return Err("link not ready".into()),
+        };
+        let mj = rdv_master(&k, "j")?;
+        let device_hex = hex_encode(&new_entry.device_id);
+        // 先に新しい端末の登録と「登録済み・転送未配送」の状態を Vault に永続化する。
+        // これをコミット点にすることで、deposit 中の切り替え・クラッシュでも秘密だけが
+        // 届いて旧端末に記録が残らない状態を作らない。
         // 取り消し・新しいリンク開始で対話状態が差し替わっていたら、古い試行の
         // 端末登録や転送予定を書き込まない。
         {
@@ -1656,7 +1765,15 @@ pub(crate) fn link_accept_confirm_core_with(
             }
             d.revoked_devices.retain(|r| *r != device_hex);
             d.own_devices.retain(|o| o.device_hex != device_hex);
-            d.own_devices.push(own_of_with_label(&new_entry, now, peer_label.clone()));
+            d.device_list_version = d.device_list_version.max(node_baseline);
+            // リンク時点の基準版。この公開版より後にこの端末を含むリストを
+            // 公開した成功 (`published_version > 0`) までは、検証済みリストでの
+            // 欠落を古い兄弟端末の公開かもしれないものとして残す。
+            let baseline = d.device_list_version;
+            let mut linked = own_of_with_label(&new_entry, now, peer_label.clone());
+            linked.added_version = baseline;
+            linked.published_version = 0;
+            d.own_devices.push(linked);
             d.pending_link_transfers
                 .retain(|p| p.device_hex != device_hex);
             d.pending_link_transfers.push(crate::engine::PendingLinkTransfer {
@@ -1688,7 +1805,8 @@ pub(crate) fn link_accept_confirm_core_with(
         })
         .and_then(|r| r)?;
         crate::persist_vault_locked(state)?;
-    }
+        (primary_blob, extra_blobs, mj, device_hex)
+    };
     // deposit の直前にも世代を確かめる。切り替え済みなら旧アカウントの秘密を
     // 新しい操作の流れで預けない(永続化済みの pending は旧アカウントに残る)。
     {
@@ -1735,6 +1853,18 @@ pub(crate) fn link_accept_confirm_core_with(
 
 /// 登録済みだが転送未配送の端末リンクを再送する。失敗しても poll 全体は落とさない。
 pub(crate) fn process_pending_link_transfers(state: &AppState) {
+    process_pending_link_transfers_inner(state, || {});
+}
+
+#[cfg(all(test, not(kamelio_web)))]
+pub(crate) fn process_pending_link_transfers_with_hook(
+    state: &AppState,
+    before_deposit: impl FnMut(),
+) {
+    process_pending_link_transfers_inner(state, before_deposit);
+}
+
+fn process_pending_link_transfers_inner(state: &AppState, mut before_deposit: impl FnMut()) {
     struct Snapshot {
         node: String,
         blob: Vec<u8>,
@@ -1833,6 +1963,7 @@ pub(crate) fn process_pending_link_transfers(state: &AppState) {
         // deposit 直前に、世代・対象端末の登録・pending の存在を同じ persist_lock
         // の下で確かめる。master の写しはこの 1 回だけ(network 待ちにロックを持ち越せない
         // ため、ロック内の実体を参照したまま送ることはしない)。
+        before_deposit();
         let master = {
             let Ok(_persist) = state.persist_lock.lock() else {
                 return;
@@ -1843,6 +1974,12 @@ pub(crate) fn process_pending_link_transfers(state: &AppState) {
             let Ok(d) = state.app_data.lock() else {
                 return;
             };
+            // 解除された端末からは root entropy を送らない。解除経路は pending も消すが、
+            // 端末リストの競合(merge_devices)は device_revoked だけを立てるので、
+            // ここで両方を確かめる。
+            if d.device_revoked {
+                return;
+            }
             let registered = d.own_devices.iter().any(|o| o.device_hex == p.device_hex);
             if !registered {
                 None
@@ -1950,12 +2087,19 @@ mod tests {
         let me = entry(1);
         let other = entry(2);
         let mut d = AppData::new();
-        d.device_list_version = 4; // リンク時に旧版 2 を受け取った
+        d.device_list_version = 4; // リンク時に旧版 2 を受け取った(旧版+2)
         // リンク前の古い版(2)には自分が載っていないが解除ではない。
         assert!(merge_devices(&mut d, &me.device_id, Some(&list(2, 100, vec![other.clone()])))
             .is_ok());
         assert!(!d.device_revoked);
-        // リンク後に別端末が自分を外した版(4)は解除とみなす。
+        // 旧端末が並行して確定した古い版(旧版+1 = 3)も、まだ自分を知らない
+        // だけなので解除とみなさない。
+        assert!(merge_devices(&mut d, &me.device_id, Some(&list(3, 150, vec![other.clone()])))
+            .is_ok());
+        assert!(!d.device_revoked);
+        assert!(!self_revoked_by_listing(&d, 3));
+        // リンク後に別端末が自分を外した版(4 = 旧版+2)は解除とみなす。
+        assert!(self_revoked_by_listing(&d, 4));
         assert!(merge_devices(&mut d, &me.device_id, Some(&list(4, 200, vec![other]))).is_err());
         assert!(d.device_revoked);
     }
@@ -1999,6 +2143,211 @@ mod tests {
             .own_devices
             .iter()
             .all(|o| o.device_hex != hex_encode(&removed.device_id)));
+    }
+
+    #[test]
+    fn stale_sibling_list_between_link_and_publish_keeps_new_device() {
+        let me = entry(1);
+        let sibling = entry(2);
+        let newly_linked = entry(3);
+        let mut d = AppData::new();
+        d.own_dl_published = 2;
+        d.device_list_version = 2;
+        d.own_devices = vec![own_of(&sibling, 10)];
+        // リンクで新しい端末を追加した(まだこの端末の公開リストには載っていない)。
+        let baseline = d.device_list_version;
+        let mut linked = own_of(&newly_linked, 200);
+        linked.added_version = baseline;
+        d.own_devices.push(linked);
+
+        // 古い兄弟端末が、リンク前の内容のまま新しい版(created_at はリンク後)を
+        // 公開した。新しい端末を含まないが、まだこの端末が公開していないだけなので残す。
+        let stale = list(4, 300, vec![me.clone(), sibling.clone()]);
+        let out = merge_devices(&mut d, &me.device_id, Some(&stale)).unwrap();
+        assert!(!d.device_revoked);
+        assert!(out.iter().any(|e| e.device_id == newly_linked.device_id));
+        assert!(out.iter().any(|e| e.device_id == sibling.device_id));
+
+        // この端末が新しい端末を含むリストを公開した後なら、より新しい版での欠落は
+        // 本物の解除として落とす。
+        d.own_dl_published = 6;
+        d.device_list_version = 6;
+        let revoke = list(7, 400, vec![me.clone(), sibling.clone()]);
+        let out = merge_devices(&mut d, &me.device_id, Some(&revoke)).unwrap();
+        assert!(out.iter().all(|e| e.device_id != newly_linked.device_id));
+        assert!(out.iter().any(|e| e.device_id == sibling.device_id));
+    }
+
+    #[test]
+    fn link_before_publish_is_not_covered_by_same_version_publication() {
+        let me = entry(1);
+        let sibling = entry(2);
+        let newly_linked = entry(3);
+        let mut d = AppData::new();
+        d.own_dl_published = 2;
+        d.own_devices = vec![own_of(&sibling, 10)];
+        // 公開の確定後に(まだ成功の記録が付く前に)リンクされた端末は、
+        // 確定済みの版ではなく次の版を待つ。
+        d.device_list_version = 3;
+        let mut linked = own_of(&newly_linked, 300);
+        linked.added_version = d.device_list_version;
+        d.own_devices.push(linked);
+        d.own_dl_published = 3;
+        let stale = list(4, 350, vec![me.clone(), sibling.clone()]);
+        let out = merge_devices(&mut d, &me.device_id, Some(&stale)).unwrap();
+        assert!(out.iter().any(|e| e.device_id == newly_linked.device_id));
+        // 次の公開(版 4)が成功した後は解除として落とせる。
+        d.own_dl_published = 4;
+        d.device_list_version = 4;
+        let revoke = list(5, 450, vec![me.clone(), sibling.clone()]);
+        let out = merge_devices(&mut d, &me.device_id, Some(&revoke)).unwrap();
+        assert!(out.iter().all(|e| e.device_id != newly_linked.device_id));
+    }
+
+    #[test]
+    fn explicit_link_baseline_ignores_stale_node_list_and_detects_revocation() {
+        let me = entry(1);
+        let other = entry(2);
+        let mut d = AppData::new();
+        // リンク時にノードの検証済みリストが版 5 だった(手元の公開版は 3 のまま)。
+        // 新端末が受け取る基準は 6(版 5 の古いリストと並行した版 6 の旧兄弟を許容)。
+        d.device_list_version = 7; // 受領した公開カウンタ(基準とは別軸)
+        d.link_baseline_version = 6;
+        assert!(!self_revoked_by_listing(&d, 5));
+        assert!(!self_revoked_by_listing(&d, 6));
+        // 版 7 の自分不在のリストは本物の解除。
+        assert!(self_revoked_by_listing(&d, 7));
+        assert!(merge_devices(&mut d, &me.device_id, Some(&list(6, 100, vec![other.clone()])))
+            .is_ok());
+        assert!(!d.device_revoked);
+        assert!(merge_devices(&mut d, &me.device_id, Some(&list(7, 200, vec![other]))).is_err());
+        assert!(d.device_revoked);
+    }
+
+    #[test]
+    fn failed_publish_attempts_do_not_hide_genuine_revocation() {
+        let me = entry(1);
+        let other = entry(2);
+        let mut d = AppData::new();
+        d.link_baseline_version = 4;
+        // 公開の試行だけが 2 回失敗して device_list_version が 8 に進んでも、
+        // own_dl_published は 0 のまま。基準版 4 より新しい版 5 の自分不在リストは解除。
+        d.device_list_version = 8;
+        d.own_dl_published = 0;
+        assert!(self_revoked_by_listing(&d, 5));
+        assert!(merge_devices(&mut d, &me.device_id, Some(&list(5, 100, vec![other.clone()])))
+            .is_err());
+        assert!(d.device_revoked);
+
+        // 一度公開に成功した後も、失敗した試行の版ではなく公開成功版が基準。
+        let mut d = AppData::new();
+        d.link_baseline_version = 4;
+        d.own_dl_published = 6;
+        d.device_list_version = 12;
+        assert!(!self_revoked_by_listing(&d, 6));
+        assert!(self_revoked_by_listing(&d, 7));
+        assert!(merge_devices(&mut d, &me.device_id, Some(&list(7, 100, vec![other]))).is_err());
+        assert!(d.device_revoked);
+    }
+
+    #[test]
+    fn merge_adopts_newer_verified_list_despite_failed_publish_counter() {
+        let me = entry(1);
+        let sibling = entry(3);
+        let mut d = AppData::new();
+        d.own_dl_published = 3;
+        d.device_list_known_version = 3;
+        // 公開の試行が失敗して device_list_version だけが 10 に進んでいる。
+        d.device_list_version = 10;
+        // ノードには検証済みの版 5(新しい兄弟を含む)がある。古い known ではなく
+        // 検証済みの最新版として取り込む。
+        let l = list(5, 300, vec![me.clone(), sibling.clone()]);
+        let out = merge_devices(&mut d, &me.device_id, Some(&l)).unwrap();
+        assert!(out.iter().any(|e| e.device_id == sibling.device_id));
+        assert_eq!(d.device_list_known_version, 5);
+    }
+
+    #[test]
+    fn merge_uses_published_containment_not_link_baseline() {
+        let me = entry(1);
+        let linked = entry(3);
+        let sibling = entry(2);
+        let mut d = AppData::new();
+        d.own_dl_published = 12;
+        d.device_list_known_version = 12;
+        // リンク基準版(added_version)が公開版より大きくても、実際にその端末を
+        // 含むリストの公開に成功していれば(published_version > 0)、新しめの
+        // 検証済みリストでの欠落は本物の解除として落とす。
+        let mut o = own_of(&linked, 100);
+        o.added_version = 20;
+        o.published_version = 12;
+        d.own_devices = vec![own_of(&sibling, 50), o];
+        let revoke = list(13, 200, vec![me.clone(), sibling.clone()]);
+        let out = merge_devices(&mut d, &me.device_id, Some(&revoke)).unwrap();
+        assert!(out.iter().all(|e| e.device_id != linked.device_id));
+        assert!(out.iter().any(|e| e.device_id == sibling.device_id));
+
+        // まだ含むリストを公開していない端末は、リンク後に古い兄弟端末が公開した
+        // 新しい版に載っていなくても残す(本物の解除と区別できないため安全側)。
+        let mut d = AppData::new();
+        d.own_dl_published = 12;
+        d.device_list_known_version = 12;
+        let mut o = own_of(&linked, 100);
+        o.added_version = 20;
+        o.published_version = 0;
+        d.own_devices = vec![own_of(&sibling, 50), o];
+        let stale = list(13, 200, vec![me.clone(), sibling]);
+        let out = merge_devices(&mut d, &me.device_id, Some(&stale)).unwrap();
+        assert!(out.iter().any(|e| e.device_id == linked.device_id));
+    }
+
+    #[test]
+    fn transfer_app_data_sets_link_baseline_and_resets_containment() {
+        let mut d = AppData::new();
+        d.device_list_version = 5;
+        d.own_dl_published = 2;
+        d.device_list_known_version = 2;
+        let old = entry(3);
+        let mut sibling = own_of(&old, 100);
+        sibling.added_version = 2;
+        sibling.published_version = 5;
+        d.own_devices = vec![sibling];
+        let this_dev = entry(9);
+        let bytes = transfer_app_data(&d, own_of(&this_dev, 500)).expect("transfer fits");
+        let decoded = app_data_from_cbor(&bytes);
+        assert_eq!(decoded.device_list_version, 7);
+        assert_eq!(decoded.link_baseline_version, 6);
+        assert_eq!(decoded.own_dl_published, 0);
+        assert!(decoded.own_devices.iter().all(|o| o.published_version == 0
+            && o.added_version == 0));
+    }
+
+    #[test]
+    fn rendezvous_decoder_rejects_dense_cbor() {
+        use kamelio_cbor::Value;
+        let dense = Value::map(vec![
+            ("v", Value::Uint(1)),
+            (
+                "app_chunks",
+                Value::Array((0u64..5000).map(Value::Uint).collect()),
+            ),
+        ]);
+        let bytes = kamelio_cbor::encode(&dense).unwrap();
+        // 信頼側のデコーダは通す(回帰の前提)。
+        assert!(kamelio_cbor::decode_secret_with_limits(
+            &bytes,
+            kamelio_core::vault::MAX_PAYLOAD_LEN,
+            64,
+        )
+        .is_ok());
+        // ランデブーで相手から届く転送は未信頼入力として厳格に拒否する。
+        assert!(decode_rdv_cbor(&bytes).is_err());
+        let small = kamelio_cbor::encode(&Value::map(vec![
+            ("v", Value::Uint(1)),
+            ("app_chunks", Value::Uint(1)),
+        ]))
+        .unwrap();
+        assert!(decode_rdv_cbor(&small).is_ok());
     }
 
     #[test]

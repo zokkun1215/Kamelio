@@ -27,6 +27,12 @@ import { LinkifiedText } from "../external-link";
 const ACCOUNT_HEX = /^[0-9a-f]{64}$/;
 const MAX_IMAGES = 4;
 
+/** 添付中の画像。同じ内容でも別の添付として区別できるよう入力を一意 ID で管理する。 */
+interface DraftImage {
+  id: number;
+  url: string;
+}
+
 export function ConversationScreen() {
   const { id } = useParams();
   if (!id || !ACCOUNT_HEX.test(id)) {
@@ -48,7 +54,8 @@ function RealConversation({ account }: { account: string }) {
   const [msgs, setMsgs] = React.useState<MessageInfo[]>([]);
   const [contact, setContact] = React.useState<ContactInfo | null>(null);
   const [draft, setDraft] = React.useState("");
-  const [images, setImages] = React.useState<string[]>([]);
+  const [images, setImages] = React.useState<DraftImage[]>([]);
+  const nextImageIdRef = React.useRef(0);
   const [sending, setSending] = React.useState(false);
   const [sendErr, setSendErr] = React.useState<string | null>(null);
   const [disappearSecs, setDisappearSecs] = React.useState(0);
@@ -169,7 +176,8 @@ function RealConversation({ account }: { account: string }) {
     for (const f of Array.from(files).slice(0, room)) {
       try {
         const url = await prepareMedia(f);
-        setImages((xs) => (xs.length < MAX_IMAGES ? [...xs, url] : xs));
+        const id = (nextImageIdRef.current += 1);
+        setImages((xs) => (xs.length < MAX_IMAGES ? [...xs, { id, url }] : xs));
       } catch (e) {
         showToast(friendlyError(e, "この画像は添付できません"));
       }
@@ -190,11 +198,12 @@ function RealConversation({ account }: { account: string }) {
     try {
       // 画像は暗号化してノードに置き、復号鍵つきの参照だけをメッセージで送る。
       const refs: string[] = [];
-      for (const img of sentImages) refs.push(await uploadMedia(img));
+      for (const img of sentImages) refs.push(await uploadMedia(img.url));
       await sendDm(account, body, refs);
-      // 送信中に書き足した分は消さない。
+      // 送信中に書き足した分は消さない。同じ内容の画像でも送った添付 ID だけで外す。
       setDraft((d) => (d.trim() === body ? "" : d));
-      setImages((xs) => xs.filter((x) => !sentImages.includes(x)));
+      const sentIds = new Set(sentImages.map((img) => img.id));
+      setImages((xs) => xs.filter((x) => !sentIds.has(x.id)));
       reload();
     } catch (e) {
       setSendErr(friendlyError(e));
@@ -391,14 +400,14 @@ function RealConversation({ account }: { account: string }) {
       )}
       {images.length > 0 && (
         <div style={{ display: "flex", gap: 8, padding: "8px 16px 0" }}>
-          {images.map((src, i) => (
-            <div key={i} style={{ position: "relative", width: 64, height: 64, borderRadius: "var(--radius-card)", overflow: "hidden" }}>
-              <MediaPreview src={src} />
+          {images.map((img) => (
+            <div key={img.id} style={{ position: "relative", width: 64, height: 64, borderRadius: "var(--radius-card)", overflow: "hidden" }}>
+              <MediaPreview src={img.url} />
               <button
                 type="button"
                 aria-label="画像を外す"
                 disabled={sending}
-                onClick={() => setImages((xs) => xs.filter((_, j) => j !== i))}
+                onClick={() => setImages((xs) => xs.filter((x) => x.id !== img.id))}
                 style={{ position: "absolute", top: 2, right: 2, background: "rgba(15,20,25,0.75)", border: "none", borderRadius: "var(--radius-pill)", padding: 3, color: "#fff", cursor: sending ? "default" : "pointer", display: "flex", opacity: sending ? 0.5 : 1 }}
               >
                 <Icon name="close" size={12} />

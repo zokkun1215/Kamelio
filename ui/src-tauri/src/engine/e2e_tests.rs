@@ -160,6 +160,34 @@ fn link_device_account(a: &Dev, j: &Dev) {
     publish_identity_core(&j.state, None).unwrap();
 }
 
+/// A のアカウントを新しい端末 J にリンクする(検証コード確認〜参加完了まで。
+/// どちらの端末も公開はしない)。
+fn link_device_confirm_only(a: &Dev, j: &Dev) {
+    let code = devices::link_join_start_core(&j.state).unwrap();
+    devices::link_accept_start_core(&a.state, code).unwrap();
+    let mut codes = (Vec::new(), Vec::new());
+    for _ in 0..20 {
+        let js = devices::link_join_poll_core(&j.state).unwrap();
+        let as_ = devices::link_accept_poll_core(&a.state).unwrap();
+        if js.phase == "verify" && as_.phase == "verify" {
+            codes = (js.code, as_.code);
+            break;
+        }
+    }
+    assert!(!codes.0.is_empty());
+    assert_eq!(codes.0, codes.1);
+    devices::link_accept_confirm_core(&a.state).unwrap();
+    let mut ready = false;
+    for _ in 0..20 {
+        if devices::link_join_poll_core(&j.state).unwrap().phase == "ready" {
+            ready = true;
+            break;
+        }
+    }
+    assert!(ready);
+    devices::link_join_finish_core(&j.state, PASSWORD.into()).unwrap();
+}
+
 /// 中間者が端末情報の暗号鍵(ikx/pq)だけを差し替えたリンクは、検証コードが
 /// 一致していても新しい端末の側で拒否される。差し替えを通すと、承認は有効なまま
 /// 連絡先がこの端末宛ての暗号を攻撃者の鍵で始める(DM が読まれる)。
@@ -342,6 +370,158 @@ fn e2e_media_batch_multi_round_and_multi_image() {
     let metas2 = media::fetch_media_into_cache(&b.state, std::slice::from_ref(&r_big));
     assert!(metas2[0].ok);
     assert_eq!(metas2[0].mime, "image/png");
+}
+
+/// 最大サイズ(12 MiB)の添付 6 件は断片の暗号文が 64 MiB のバッチ予算を超えるが、
+/// 複数バッチへ分割してすべて取得できること(後ろの正当な参照を "batch too large" で
+/// 落とさない)。壊れた形式の参照は従来どおり構造検査で拒否する。
+#[test]
+fn e2e_media_batch_splits_large_refs_across_budget_chunks() {
+    let node = start_node();
+    let a = device("mbiga", &node);
+    let b = device("mbigb", &node);
+    let _a_hex = create_account(&a, &node, "Alice");
+    let _b_hex = create_account(&b, &node, "Bob");
+
+    let mut refs: Vec<String> = Vec::new();
+    for i in 0..6u8 {
+        // ちょうど MAX_MEDIA_BYTES の有効な PNG(マーカーバイトで内容を変えて
+        // 参照が重複しないようにする)。
+        let mut img = big_png(media::MAX_MEDIA_BYTES - 8);
+        assert_eq!(img.len(), media::MAX_MEDIA_BYTES);
+        img[8] = i;
+        let r = media::upload_media_core(
+            &a.state,
+            format!("data:image/png;base64,{}", media::b64_encode(&img)),
+        )
+        .unwrap();
+        refs.push(r);
+    }
+    // 構造的に拒否される参照(平文長が上限超え)を混ぜても、正当な参照は落ちない。
+    let crafted = format!(
+        "km1|image/png|{}|1|{}|{}|{}",
+        media::MAX_MEDIA_BYTES + 1,
+        "aa".repeat(32),
+        "bb".repeat(32),
+        "cc".repeat(32)
+    );
+    refs.push(crafted.clone());
+
+    let metas = media::fetch_media_into_cache(&b.state, &refs);
+    assert_eq!(metas.len(), refs.len(), "重複なし・入力順");
+    let failed: Vec<(usize, &str)> = metas
+        .iter()
+        .take(6)
+        .enumerate()
+        .filter(|(_, m)| !m.ok)
+        .map(|(i, m)| (i, m.error.as_str()))
+        .collect();
+    assert!(failed.is_empty(), "最大サイズ添付 6 件すべて取得できる: {failed:?}");
+    for (i, m) in metas.iter().take(6).enumerate() {
+        assert_eq!(m.r, refs[i], "入力の順序を保つ");
+    }
+    assert_eq!(metas[6].r, crafted);
+    assert_eq!(metas[6].error, "bad media ref");
+
+    // ok の参照はすべて、キャッシュ上限(48 MiB)を超えるバッチでも取り出せる
+    // (途中の平文が後続の挿入で追い出されない)。平文が元の内容と一致する。
+    for (i, r) in refs.iter().take(6).enumerate() {
+        let (mime, bytes) = media::take_media_blob_remove_core(&b.state, r)
+            .unwrap_or_else(|| panic!("ok ref {i} must be drainable after batch"));
+        assert_eq!(mime, "image/png");
+        assert_eq!(bytes.len(), media::MAX_MEDIA_BYTES);
+        assert_eq!(bytes[8], i as u8, "復号結果の中身が元の参照と一致する");
+    }
+}
+
+/// 目録の断片数・断片サイズ・バッチ全体の断片量を構造的に検査し、
+/// 断片を取りに行く前(または巨大な連結の前)に拒否する。
+#[test]
+fn e2e_media_batch_rejects_crafted_manifests_before_allocating() {
+    const PIECE_LEN: usize = 200 * 1024;
+    const MAX_MEDIA_BYTES: usize = 12 * 1024 * 1024;
+    const MAX_PIECES: usize = MAX_MEDIA_BYTES / PIECE_LEN + 4;
+    let node = start_node();
+    let a = device("media-manifest", &node);
+    create_account(&a, &node, "Alice");
+    let put_att = |bytes: &[u8]| -> String {
+        let hash = kamelio_crypto::hash::sha256(bytes);
+        let mut conn = NodeClient::connect(&node).unwrap();
+        conn.put_object(
+            kamelio_net::protocol::objkind::ATTACHMENT,
+            &hash,
+            1,
+            bytes,
+            now() + 3600,
+        )
+        .unwrap();
+        hex_encode(&hash)
+    };
+    let media_ref = |len: u64, chunks: u32, index_hex: &str| {
+        format!(
+            "km1|image/png|{len}|{chunks}|{index_hex}|{}|{}",
+            "11".repeat(32),
+            "22".repeat(32)
+        )
+    };
+
+    // 1) 平文長 10 / 1 チャンクなら暗号文は 42 バイト=断片 1 個なのに、目録が 2 個。
+    let mismatch_index = put_att(&[0u8; 64]);
+    let mismatch_ref = media_ref(10, 1, &mismatch_index);
+
+    // 2) 断片数の上限超え(目録 MAX_PIECES+1 個)。
+    let too_many_index = put_att(&vec![0u8; (MAX_PIECES + 1) * 32]);
+    let too_many_ref = media_ref(10, 1, &too_many_index);
+
+    // 3) 断片数は一致するが、先頭断片が PIECE_LEN でない(最終断片でもない)。
+    //    平文 300_000 バイト / 5 チャンク => 暗号文 300_112 バイト => 断片 2 個。
+    let short_piece = vec![0xABu8; 100];
+    let short_hash = hex_decode(&put_att(&short_piece)).unwrap();
+    let mut bad_index = Vec::new();
+    bad_index.extend_from_slice(&short_hash);
+    bad_index.extend_from_slice(&[0x99u8; 32]);
+    let bad_piece_index = put_att(&bad_index);
+    let bad_piece_ref = media_ref(300_000, 5, &bad_piece_index);
+
+    // 4) バッチ全体で 64 MiB を超える参照群(各 12 MiB = 断片 62 個)。6 件目を含む分は
+    //    別バッチに分割して処理される(ここでは断片を置いていないので media not found)。
+    let big_len = MAX_MEDIA_BYTES as u64;
+    let big_chunks = MAX_MEDIA_BYTES.div_ceil(kamelio_core::attachment::CHUNK_SIZE) as u32;
+    let mut big_refs = Vec::new();
+    for i in 0..6u8 {
+        let mut index = vec![0u8; 62 * 32];
+        index[0] = i;
+        let index_hex = put_att(&index);
+        big_refs.push(media_ref(big_len, big_chunks, &index_hex));
+    }
+
+    let mut refs = vec![
+        mismatch_ref.clone(),
+        too_many_ref.clone(),
+        bad_piece_ref.clone(),
+    ];
+    refs.extend(big_refs.iter().cloned());
+    let metas = media::fetch_media_into_cache(&a.state, &refs);
+    let by_ref: std::collections::HashMap<_, _> =
+        metas.iter().map(|m| (m.r.clone(), m)).collect();
+    assert_eq!(
+        by_ref[&mismatch_ref].error, "bad media index",
+        "断片数が平文長・チャンク数と合わない目録は断片取得前に拒否する"
+    );
+    assert_eq!(
+        by_ref[&too_many_ref].error, "bad media index",
+        "MAX_PIECES を超える目録は拒否する"
+    );
+    assert_eq!(
+        by_ref[&bad_piece_ref].error, "bad media",
+        "最終断片以外の短い断片は拒否する"
+    );
+    for r in &big_refs {
+        assert_eq!(
+            by_ref[r].error, "media not found",
+            "64 MiB を超える分も別バッチで断片取得まで進む(断片は置いていない)"
+        );
+    }
 }
 
 #[test]
@@ -1439,6 +1619,318 @@ fn e2e_repin_keeps_like_counts_in_profile_data() {
     );
 }
 
+/// 承認済み隔離招待の一括有効化は 1 グループずつ独立にコミットする。
+/// 容量超過で失敗するグループ(D と同じ作成者の枠が埋まっている)があっても、
+/// 成功できるグループは有効化・シード予約・永続化され、失敗分は承認待ちに残る。
+#[test]
+fn e2e_pending_invite_activation_commits_successes_and_keeps_failed_pending() {
+    let node = start_node();
+    let b = device("gpact", &node);
+    let _b_hex = create_account(&b, &node, "Bobi");
+    let alice = kamelio_core::account::Account::create(now()).unwrap().account;
+    let carol = kamelio_core::account::Account::create(now()).unwrap().account;
+    let alice_id = alice.account_id();
+    let carol_id = carol.account_id();
+    let peer_of = |c: &mut Client| -> kamelio_client::PeerDevice {
+        let bundle = c.issue_bundle(1, 1000, 99999).unwrap();
+        kamelio_client::PeerDevice {
+            account: c.account().account_id(),
+            device_id: c.account().device().device_id(),
+            ikx_public: c.account().device().ikx_secret().public_key(),
+            bundle,
+        }
+    };
+    let (a_gids, c_gids, active_a) = with_client(&b.state, |victim| {
+        use kamelio_client::group::GroupSession;
+        let mut a_gids: Vec<[u8; 32]> = Vec::new();
+        // 未関連付けの成り済まし装置 2 台から、同じ作成者(alice)名義の招待を 4 件承認。
+        for _ in 0..2 {
+            victim.ensure_prekey_stock(20, 20).unwrap();
+            let victim_peer = peer_of(victim);
+            let mut attacker = Client::new(
+                kamelio_core::account::Account::create(now()).unwrap().account,
+                5,
+                5,
+            );
+            let blob = attacker.send_text(&victim_peer, "hi", 1500).unwrap();
+            let events = victim.receive(&blob, 1501).unwrap();
+            let peer_key = events[0].peer_key;
+            for _ in 0..2 {
+                let mut gs = GroupSession::create(
+                    alice_id,
+                    attacker.account().device().device_id(),
+                    &attacker.account().device().verifying_key().to_bytes(),
+                );
+                gs.add_member(victim.member_entry()).unwrap();
+                let invite = gs
+                    .distribution_for_self()
+                    .encode_signed(attacker.account().device().signing_key())
+                    .unwrap();
+                let gid = match victim.handle_group_control_for_session(&peer_key, &invite) {
+                    kamelio_client::GroupEvent::Invited { group_id, .. } => group_id,
+                    other => panic!("invite failed: {other:?}"),
+                };
+                assert!(victim.accept_group_invite_quarantined(&gid).unwrap());
+                a_gids.push(gid);
+            }
+        }
+        // その後で本物の alice から関連付け済み招待が届き、通常の 1 件が有効になる。
+        let mut alice_gs = GroupSession::create(
+            alice_id,
+            alice.device().device_id(),
+            &alice.device().verifying_key().to_bytes(),
+        );
+        alice_gs.add_member(victim.member_entry()).unwrap();
+        let signed = alice_gs
+            .distribution_for_self()
+            .encode_signed(alice.device().signing_key())
+            .unwrap();
+        let active_a = match victim.handle_group_control(
+            &signed,
+            &alice_id,
+            &alice.device().verifying_key(),
+        ) {
+            kamelio_client::GroupEvent::Invited { group_id, .. } => group_id,
+            other => panic!("active invite failed: {other:?}"),
+        };
+        assert!(!victim.group_is_quarantined(&active_a));
+        // 別の作成者(carol)の承認済み隔離招待も 1 件用意する(こちらは成功する)。
+        victim.ensure_prekey_stock(20, 20).unwrap();
+        let victim_peer = peer_of(victim);
+        let mut attacker = Client::new(
+            kamelio_core::account::Account::create(now()).unwrap().account,
+            5,
+            5,
+        );
+        let blob = attacker.send_text(&victim_peer, "hi2", 1502).unwrap();
+        let events = victim.receive(&blob, 1503).unwrap();
+        let peer_key = events[0].peer_key;
+        let mut gs = GroupSession::create(
+            carol_id,
+            attacker.account().device().device_id(),
+            &attacker.account().device().verifying_key().to_bytes(),
+        );
+        gs.add_member(victim.member_entry()).unwrap();
+        let invite = gs
+            .distribution_for_self()
+            .encode_signed(attacker.account().device().signing_key())
+            .unwrap();
+        let c_gid = match victim.handle_group_control_for_session(&peer_key, &invite) {
+            kamelio_client::GroupEvent::Invited { group_id, .. } => group_id,
+            other => panic!("carol invite failed: {other:?}"),
+        };
+        assert!(victim.accept_group_invite_quarantined(&c_gid).unwrap());
+        Ok((a_gids, vec![c_gid], active_a))
+    })
+    .unwrap();
+    with_app_data(&b.state, |d| {
+        for (i, gid) in a_gids.iter().enumerate() {
+            d.pending_group_invites.push(PendingGroupInvite {
+                group_hex: hex_encode(gid),
+                inviter_hex: hex_encode(&alice_id),
+                verified: true,
+                at: 100 + i as u64,
+            });
+        }
+        d.pending_group_invites.push(PendingGroupInvite {
+            group_hex: hex_encode(&c_gids[0]),
+            inviter_hex: hex_encode(&carol_id),
+            verified: true,
+            at: 200,
+        });
+    })
+    .unwrap();
+
+    groups::process_pending_group_invites(&b.state);
+
+    let a_hexes: Vec<String> = a_gids.iter().map(|g| hex_encode(g)).collect();
+    let c_hex = hex_encode(&c_gids[0]);
+    with_client(&b.state, |c| {
+        let ids = c.group_ids();
+        assert!(ids.contains(&active_a));
+        assert!(!c.group_is_quarantined(&active_a));
+        for gid in &a_gids {
+            assert!(ids.contains(gid), "失敗分は状態を残して承認待ちに戻せる");
+            assert!(c.group_is_quarantined(gid));
+            assert!(c.group_is_quarantine_accepted(gid));
+        }
+        assert!(ids.contains(&c_gids[0]));
+        assert!(!c.group_is_quarantined(&c_gids[0]), "成功分は有効化される");
+        Ok(())
+    })
+    .unwrap();
+    {
+        let d = b.state.app_data.lock().unwrap();
+        for ghex in &a_hexes {
+            assert!(d.pending_group_invites.iter().any(|p| p.group_hex == *ghex));
+            assert!(
+                d.pending_seed_groups.iter().all(|p| p.group_hex != *ghex),
+                "失敗分にシード配布を予約しない"
+            );
+        }
+        assert!(
+            d.pending_group_invites.iter().all(|p| p.group_hex != c_hex),
+            "成功分は承認待ちから外れる"
+        );
+        assert!(
+            d.pending_seed_groups.iter().any(|p| p.group_hex == c_hex),
+            "成功分はシード配布を予約する"
+        );
+    }
+
+    // 永続化されている(再読み込みでも成功分は参加済み、失敗分は承認待ちのまま)。
+    let vault_path = crate::active_vault_path(&b.state);
+    let reloaded = AppState::new(b.dir.clone(), vault_path.clone(), None);
+    {
+        let _persist = reloaded.persist_lock.lock().unwrap();
+        crate::open_and_install_locked(
+            &reloaded,
+            &vault_path,
+            None,
+            Zeroizing::new(PASSWORD.into()),
+            false,
+        )
+        .unwrap();
+    }
+    {
+        let d = reloaded.app_data.lock().unwrap();
+        for ghex in &a_hexes {
+            assert!(d.pending_group_invites.iter().any(|p| p.group_hex == *ghex));
+        }
+        assert!(d.pending_group_invites.iter().all(|p| p.group_hex != c_hex));
+        assert!(d.pending_seed_groups.iter().any(|p| p.group_hex == c_hex));
+    }
+    with_client(&reloaded, |c| {
+        assert!(c.group_ids().contains(&c_gids[0]));
+        assert!(!c.group_is_quarantined(&c_gids[0]));
+        for gid in &a_gids {
+            assert!(c.group_is_quarantined(gid));
+        }
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// 隔離中に作成者が自分を名簿から外していた場合、検証後に直接承認しても
+/// 参加済みにせず、承認待ちとシード配布予約を残さない。
+#[test]
+fn e2e_quarantined_invite_removed_by_creator_is_not_accepted() {
+    let node = start_node();
+    let b = device("gqrem", &node);
+    let _b_hex = create_account(&b, &node, "Bobi");
+    let alice = kamelio_core::account::Account::create(now()).unwrap().account;
+    let alice_id = alice.account_id();
+    let peer_of = |c: &mut Client| -> kamelio_client::PeerDevice {
+        let bundle = c.issue_bundle(1, 1000, 99999).unwrap();
+        kamelio_client::PeerDevice {
+            account: c.account().account_id(),
+            device_id: c.account().device().device_id(),
+            ikx_public: c.account().device().ikx_secret().public_key(),
+            bundle,
+        }
+    };
+    let make_quarantined_removed = |state: &AppState, tag: &str, at: u64| -> [u8; 32] {
+        let gid = with_client(state, |victim| {
+            use kamelio_client::group::GroupSession;
+            victim.ensure_prekey_stock(20, 20).unwrap();
+            let victim_peer = peer_of(victim);
+            let mut attacker = Client::new(
+                kamelio_core::account::Account::create(now()).unwrap().account,
+                5,
+                5,
+            );
+            let blob = attacker
+                .send_text(&victim_peer, &format!("hi-{tag}"), at)
+                .unwrap();
+            let events = victim.receive(&blob, at + 1).unwrap();
+            let peer_key = events[0].peer_key;
+            let mut gs = GroupSession::create(
+                alice_id,
+                attacker.account().device().device_id(),
+                &attacker.account().device().verifying_key().to_bytes(),
+            );
+            gs.add_member(victim.member_entry()).unwrap();
+            let invite = gs
+                .distribution_for_self()
+                .encode_signed(attacker.account().device().signing_key())
+                .unwrap();
+            let gid = match victim.handle_group_control_for_session(&peer_key, &invite) {
+                kamelio_client::GroupEvent::Invited { group_id, .. } => group_id,
+                other => panic!("invite failed: {other:?}"),
+            };
+            assert!(victim.accept_group_invite_quarantined(&gid).unwrap());
+            // 検証前に作成者が自分を外す。名簿更新は隔離中のため保留される。
+            gs.remove_member(
+                &victim.account().account_id(),
+                &victim.account().device().device_id(),
+            )
+            .unwrap();
+            let removal = gs
+                .roster_update_distribution()
+                .encode_signed(attacker.account().device().signing_key())
+                .unwrap();
+            let ev = victim.handle_group_control_for_session(&peer_key, &removal);
+            assert!(matches!(ev, kamelio_client::GroupEvent::Error { .. }));
+            assert!(victim.group_is_quarantined(&gid));
+            Ok(gid)
+        })
+        .unwrap();
+        with_app_data(state, |d| {
+            d.pending_group_invites.push(PendingGroupInvite {
+                group_hex: hex_encode(&gid),
+                inviter_hex: hex_encode(&alice_id),
+                verified: true,
+                at,
+            });
+        })
+        .unwrap();
+        gid
+    };
+
+    // 直接承認: 検証後の再生で自分が外れていたため "removed" を返し、
+    // 参加済み・シード配布予約にしない。
+    let gid_direct = make_quarantined_removed(&b.state, "direct", 1500);
+    let direct_hex = hex_encode(&gid_direct);
+    assert_eq!(
+        groups::accept_group_invite_core(&b.state, &direct_hex).unwrap(),
+        groups::INVITE_OUTCOME_REMOVED
+    );
+    with_client(&b.state, |c| {
+        assert!(!c.group_ids().contains(&gid_direct));
+        assert!(!c.group_is_quarantined(&gid_direct));
+        assert!(c.group_members(&gid_direct).is_empty());
+        Ok(())
+    })
+    .unwrap();
+    {
+        let d = b.state.app_data.lock().unwrap();
+        assert!(
+            d.pending_group_invites.iter().all(|p| p.group_hex != direct_hex),
+            "承認待ちから外れる"
+        );
+        assert!(
+            d.pending_seed_groups.iter().all(|p| p.group_hex != direct_hex),
+            "シード配布を予約しない"
+        );
+    }
+
+    // 検証完了後の一括有効化: 同じく承認待ちとシード予約を片付け、参加にしない。
+    let gid_auto = make_quarantined_removed(&b.state, "auto", 1600);
+    let auto_hex = hex_encode(&gid_auto);
+    groups::process_pending_group_invites(&b.state);
+    with_client(&b.state, |c| {
+        assert!(!c.group_ids().contains(&gid_auto));
+        assert!(!c.group_is_quarantined(&gid_auto));
+        Ok(())
+    })
+    .unwrap();
+    {
+        let d = b.state.app_data.lock().unwrap();
+        assert!(d.pending_group_invites.iter().all(|p| p.group_hex != auto_hex));
+        assert!(d.pending_seed_groups.iter().all(|p| p.group_hex != auto_hex));
+    }
+}
+
 /// グループ招待は承認制: 承認前は参加せず、拒否すれば作成者が名簿から外す。
 #[test]
 fn e2e_group_invite_needs_acceptance() {
@@ -2392,6 +2884,132 @@ fn e2e_os_notifications_evaluate_mute_and_body_at_drain() {
     assert!(shown[0].body.contains("三番目の秘密"), "{}", shown[0].body);
 }
 
+/// OS 通知イベントはアカウント付きで、開始時の世代・アカウントから変わっていたら
+/// 取り出さない(別セッションの通知を混ぜない)。
+#[test]
+fn os_notifications_event_is_scoped_to_session_account() {
+    let node = start_node();
+    let a = device("osgen", &node);
+    let a_hex = create_account(&a, &node, "Alice");
+    a.state
+        .unlocked_at
+        .store(0, std::sync::atomic::Ordering::Relaxed);
+    let gen = gen_of(&a.state);
+    let notif = |id: &str| Notif {
+        id: id.into(),
+        kind: "follow".into(),
+        actor_hex: "aa".repeat(32),
+        post_key: String::new(),
+        text: "本文".into(),
+        at: now(),
+        event_at: 0,
+    };
+    let queue = |state: &AppState, id: &str| {
+        state.os_notifs.lock().unwrap().push(notif(id));
+    };
+
+    queue(&a.state, "n1");
+    let event = take_os_notifications_event(&a.state, gen, &a_hex).expect("同一セッション");
+    assert_eq!(event.account, a_hex);
+    assert_eq!(event.items.len(), 1);
+    assert_eq!(event.items[0].id, "n1");
+    // フロントが期待する JSON のフィールド名は account / items。
+    let json = serde_json::to_value(&event).unwrap();
+    assert_eq!(json["account"], serde_json::json!(a_hex));
+    assert!(json["items"].is_array());
+    assert!(take_os_notifications_event(&a.state, gen, &a_hex).is_none());
+
+    queue(&a.state, "n2");
+    assert!(
+        take_os_notifications_event(&a.state, gen + 1, &a_hex).is_none(),
+        "世代が変わったら古い通知を取り出さない"
+    );
+    assert!(
+        a.state.os_notifs.lock().unwrap().is_empty(),
+        "取り出しを断った待ち行列は捨てる"
+    );
+    queue(&a.state, "n2b");
+    assert!(
+        take_os_notifications_event(&a.state, gen, &"ff".repeat(32)).is_none(),
+        "アカウントが一致しなければ取り出さない"
+    );
+    assert!(a.state.os_notifs.lock().unwrap().is_empty());
+    queue(&a.state, "n2c");
+    let event = take_os_notifications_event(&a.state, gen, &a_hex).expect("同じアカウントで取り出す");
+    assert_eq!(event.items[0].id, "n2c");
+
+    queue(&a.state, "n3");
+    crate::bump_session(&a.state);
+    assert!(
+        take_os_notifications_event(&a.state, gen, &a_hex).is_none(),
+        "セッション世代が進んだら取り出さない"
+    );
+    assert!(a.state.os_notifs.lock().unwrap().is_empty());
+}
+
+/// 古いセッションの poll が後から終わっても、新しいセッションが積んだ OS 通知を
+/// 捨てない(待ち行列全体を drain しない)。古い世代・アカウントの分だけを破棄する。
+#[test]
+fn stale_poll_keeps_new_session_os_notifications() {
+    let node = start_node();
+    let a = device("osstale", &node);
+    let a_hex = create_account(&a, &node, "Alice");
+    a.state
+        .unlocked_at
+        .store(0, std::sync::atomic::Ordering::Relaxed);
+    let old_gen = gen_of(&a.state);
+    let now_ts = now();
+    let notif = |id: &str, text: &str| Notif {
+        id: id.into(),
+        kind: "follow".into(),
+        actor_hex: "aa".repeat(32),
+        post_key: String::new(),
+        text: text.into(),
+        at: now_ts,
+        event_at: 0,
+    };
+    with_app_data(&a.state, |d| d.notifications.push(notif("old", "旧"))).unwrap();
+    crate::engine::collect_os_notifications(&a.state, 0);
+
+    // 別アカウントへ切り替わり、新しいセッションの通知が待ち行列へ入る。
+    let b_hex = create_account(&a, &node, "Bob");
+    a.state
+        .unlocked_at
+        .store(0, std::sync::atomic::Ordering::Relaxed);
+    with_app_data(&a.state, |d| d.notifications.push(notif("new", "新"))).unwrap();
+    crate::engine::collect_os_notifications(&a.state, 0);
+
+    // 切り替え前の poll が終わったときの stale 呼び出し。
+    assert!(
+        take_os_notifications_event(&a.state, old_gen, &a_hex).is_none(),
+        "古いセッションの poll はイベントを出さない"
+    );
+    let new_gen = gen_of(&a.state);
+    let event = take_os_notifications_event(&a.state, new_gen, &b_hex)
+        .expect("新しいセッションの通知は残る");
+    assert_eq!(event.account, b_hex);
+    assert_eq!(event.items.len(), 1);
+    assert_eq!(event.items[0].id, "new");
+
+    // 同じアカウントでも世代が進んだ後に待ち行列へ新旧が並んだ場合、古い世代の
+    // poll は自分の分だけを破棄し、新しい世代の通知を残す。
+    let gen_old = gen_of(&a.state);
+    with_app_data(&a.state, |d| d.notifications.push(notif("gen-old", "旧世代"))).unwrap();
+    crate::engine::collect_os_notifications(&a.state, 0);
+    crate::bump_session(&a.state);
+    with_app_data(&a.state, |d| d.notifications.push(notif("gen-new", "新世代"))).unwrap();
+    crate::engine::collect_os_notifications(&a.state, 0);
+    assert!(
+        take_os_notifications_event(&a.state, gen_old, &b_hex).is_none(),
+        "古い世代の poll は古い通知だけを破棄する"
+    );
+    let current_gen = gen_of(&a.state);
+    let event = take_os_notifications_event(&a.state, current_gen, &b_hex)
+        .expect("新しい世代の通知は残る");
+    assert_eq!(event.items.len(), 1);
+    assert_eq!(event.items[0].id, "gen-new");
+}
+
 /// タイマー変更の通知(dm_disappear)は OS 通知に出さない — 反復の変更で
 /// OS 通知を連打される嫌がらせの経路を断つ(アプリ内の一覧には出る)。
 #[test]
@@ -2997,6 +3615,214 @@ fn pending_seed_distribution_retries_when_roster_changes_during_discovery() {
     );
 }
 
+/// リンク直後、新しい端末をまだ含まない古い兄弟端末の公開が先にノードへ届いても、
+/// その端末を解除と誤認して落とさない(新しい端末が解除扱いにならない)。
+#[test]
+fn e2e_stale_sibling_publication_between_link_and_publish_keeps_new_device() {
+    let node = start_node();
+    let a = device("linkstale-a", &node);
+    let c = device("linkstale-c", &node);
+    let _a_hex = create_account(&a, &node, "LinkStale");
+    // 既存端末 A と C が同じ端末リストに載っている状態を作る。
+    link_device_account(&a, &c);
+
+    // B を A にリンクするが、A も B もまだ公開しない。
+    let b = device("linkstale-b", &node);
+    let code = devices::link_join_start_core(&b.state).unwrap();
+    devices::link_accept_start_core(&a.state, code).unwrap();
+    let mut verified = false;
+    for _ in 0..20 {
+        let js = devices::link_join_poll_core(&b.state).unwrap();
+        let as_ = devices::link_accept_poll_core(&a.state).unwrap();
+        if js.phase == "verify" && as_.phase == "verify" {
+            assert_eq!(js.code, as_.code);
+            verified = true;
+            break;
+        }
+    }
+    assert!(verified);
+    devices::link_accept_confirm_core(&a.state).unwrap();
+    let mut ready = false;
+    for _ in 0..20 {
+        if devices::link_join_poll_core(&b.state).unwrap().phase == "ready" {
+            ready = true;
+            break;
+        }
+    }
+    assert!(ready);
+    devices::link_join_finish_core(&b.state, PASSWORD.into()).unwrap();
+
+    // C は B を知らないまま(リンク前に確定した内容の)次版を公開する。時刻は
+    // B のリンク後に進んでいるが、B を含まない。
+    publish_identity_core(&c.state, None).unwrap();
+
+    // A が公開すると、ノード上の C の新しいリストを読む。B を残して公開すること。
+    publish_identity_core(&a.state, None).unwrap();
+    assert!(
+        !a.state.app_data.lock().unwrap().device_revoked,
+        "A must not consider itself revoked"
+    );
+    let b_hex = with_client(&b.state, |c| {
+        Ok(hex_encode(&c.account().device().device_id()))
+    })
+    .unwrap();
+    assert!(
+        a.state
+            .app_data
+            .lock()
+            .unwrap()
+            .own_devices
+            .iter()
+            .any(|o| o.device_hex == b_hex),
+        "A must keep the newly linked device"
+    );
+    // B の公開も解除扱いにならない。
+    publish_identity_core(&b.state, None).unwrap();
+    assert!(!b.state.app_data.lock().unwrap().device_revoked);
+    // ノード上の端末リストにも B が載っている。
+    let acc = hex_to_account(&_a_hex).unwrap();
+    let (_, raw) = {
+        let mut conn = NodeClient::connect(&node).unwrap();
+        conn.get_object(kamelio_net::protocol::objkind::DEVICE_LIST, &acc)
+            .unwrap()
+            .expect("device list")
+    };
+    let dl = kamelio_core::objects::SignedObject::<kamelio_core::objects::DeviceList>::decode_envelope(&raw)
+        .unwrap();
+    let b_id: [u8; 16] = hex_decode(&b_hex).unwrap().try_into().unwrap();
+    assert!(
+        dl.payload.devices.iter().any(|e| e.device_id == b_id),
+        "B must remain listed on the node"
+    );
+}
+
+/// 受け入れ側のローカル公開版がノード上の検証済みリストより遅れていても、
+/// 新端末はリンク時にノードの最新版を基準にするため、リンク前の自分不在リストで
+/// 誤って解除扱いにならない。
+#[test]
+fn e2e_link_baseline_uses_node_list_ahead_of_acceptor() {
+    let node = start_node();
+    let a = device("linkbase-a", &node);
+    let c = device("linkbase-c", &node);
+    let a_hex = create_account(&a, &node, "LinkBase");
+    link_device_account(&a, &c);
+    // C がもう一度公開してノード上の端末リストを進める(その間 A は公開しないので、
+    // A のローカル device_list_version はノードの版より遅れたまま)。
+    publish_identity_core(&c.state, None).unwrap();
+    let a_local = a.state.app_data.lock().unwrap().device_list_version;
+    let acc = hex_to_account(&a_hex).unwrap();
+    let node_list_version = {
+        let (_, raw) = NodeClient::connect(&node)
+            .unwrap()
+            .get_object(kamelio_net::protocol::objkind::DEVICE_LIST, &acc)
+            .unwrap()
+            .expect("device list");
+        kamelio_core::objects::SignedObject::<kamelio_core::objects::DeviceList>::decode_envelope(
+            &raw,
+        )
+        .unwrap()
+        .payload
+        .version
+    };
+    assert!(
+        node_list_version > a_local,
+        "setup: acceptor local must lag node list (local {a_local}, node {node_list_version})"
+    );
+
+    // B を A にリンクする(どちらもまだ公開しない)。
+    let b = device("linkbase-b", &node);
+    link_device_confirm_only(&a, &b);
+    {
+        let bd = b.state.app_data.lock().unwrap();
+        assert!(
+            bd.link_baseline_version >= node_list_version,
+            "link baseline {} must account for node list version {}",
+            bd.link_baseline_version,
+            node_list_version
+        );
+    }
+    // B が先に公開する。ノードのリストはリンク前の版で B を含まないが、解除ではない。
+    publish_identity_core(&b.state, None).unwrap();
+    assert!(
+        !b.state.app_data.lock().unwrap().device_revoked,
+        "B must not treat the pre-link node list as a revocation"
+    );
+    let b_hex = with_client(&b.state, |c| {
+        Ok(hex_encode(&c.account().device().device_id()))
+    })
+    .unwrap();
+    let b_id: [u8; 16] = hex_decode(&b_hex).unwrap().try_into().unwrap();
+    let (_, raw) = NodeClient::connect(&node)
+        .unwrap()
+        .get_object(kamelio_net::protocol::objkind::DEVICE_LIST, &acc)
+        .unwrap()
+        .expect("device list");
+    let dl =
+        kamelio_core::objects::SignedObject::<kamelio_core::objects::DeviceList>::decode_envelope(
+            &raw,
+        )
+        .unwrap();
+    assert!(
+        dl.payload.devices.iter().any(|e| e.device_id == b_id),
+        "B must be published on the node"
+    );
+}
+
+/// リンク後、新端末がまだ一度も公開する前に受け入れ側がその端末を解除して
+/// 公開した場合、新端末はそのリストを本物の解除として検出する。
+#[test]
+fn e2e_genuine_revocation_between_link_and_first_publish() {
+    let node = start_node();
+    let a = device("linkrev-a", &node);
+    let _a_hex = create_account(&a, &node, "LinkRev");
+    let b = device("linkrev-b", &node);
+    link_device_confirm_only(&a, &b);
+    let b_hex = with_client(&b.state, |c| {
+        Ok(hex_encode(&c.account().device().device_id()))
+    })
+    .unwrap();
+    devices::revoke_device_core(&a.state, b_hex).unwrap();
+    let err = publish_identity_core(&b.state, None)
+        .expect_err("revocation before first publish must be detected");
+    assert_eq!(err, "device revoked");
+    assert!(b.state.app_data.lock().unwrap().device_revoked);
+}
+
+/// 新端末の公開が失敗して公開カウンタだけが進んでも、その後の本物の解除を
+/// 見逃さない(リンク基準版は公開失敗の試行回数とは別)。
+#[test]
+fn e2e_failed_publish_attempts_then_revocation_still_detected() {
+    let node = start_node();
+    let a = device("linkfail-a", &node);
+    let _a_hex = create_account(&a, &node, "LinkFail");
+    let b = device("linkfail-b", &node);
+    link_device_confirm_only(&a, &b);
+    let local_before = b.state.app_data.lock().unwrap().device_list_version;
+    // 到達できないノードだけにして公開を 2 回失敗させる(版の前進だけが起きる)。
+    with_app_data(&b.state, |d| d.nodes = vec!["127.0.0.1:1".into()]).unwrap();
+    for _ in 0..2 {
+        assert!(publish_identity_core(&b.state, None).is_err());
+    }
+    {
+        let bd = b.state.app_data.lock().unwrap();
+        assert_eq!(bd.own_dl_published, 0, "published version must remain unset");
+        assert!(
+            bd.device_list_version >= local_before + 2,
+            "failed publish attempts must advance the local publish counter"
+        );
+    }
+    with_app_data(&b.state, |d| d.nodes = vec![node.clone()]).unwrap();
+    let b_hex = with_client(&b.state, |c| {
+        Ok(hex_encode(&c.account().device().device_id()))
+    })
+    .unwrap();
+    devices::revoke_device_core(&a.state, b_hex).unwrap();
+    let err = publish_identity_core(&b.state, None)
+        .expect_err("genuine revocation must be detected after failed publish attempts");
+    assert_eq!(err, "device revoked");
+    assert!(b.state.app_data.lock().unwrap().device_revoked);
+}
+
 /// 端末リンク転送の再送は、対象端末が自分の端末一覧に残っているときだけ行う。
 #[test]
 fn pending_link_transfer_is_not_resent_after_device_registration_is_lost() {
@@ -3063,6 +3889,103 @@ fn pending_link_transfer_is_not_resent_after_device_registration_is_lost() {
             "登録を失った端末へ root entropy を再送しない"
         );
     }
+}
+
+/// 端末リンク転送の deposit 直前チェックは、スナップショット後の変化
+/// (pending の消失・端末解除・世代切り替え)を検出して預け入れを中止する。
+#[test]
+fn pending_link_transfer_rechecks_state_immediately_before_deposit() {
+    let node = start_node();
+    let a = device("linkrace", &node);
+    create_account(&a, &node, "LinkRace");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let fake = listener.local_addr().unwrap().to_string();
+    let (accepted_tx, accepted_rx) = std::sync::mpsc::channel::<()>();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_server = std::sync::Arc::clone(&stop);
+    let server = std::thread::spawn(move || {
+        while !stop_server.load(std::sync::atomic::Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    let _ = accepted_tx.send(());
+                    drop(stream);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    let device_hex = "ab".repeat(16);
+    let install_pending = |state: &AppState| {
+        with_app_data(state, |d| {
+            if !d.own_devices.iter().any(|o| o.device_hex == device_hex) {
+                d.own_devices.push(OwnDevice {
+                    device_hex: device_hex.clone(),
+                    vk_hex: String::new(),
+                    ikx_hex: String::new(),
+                    pq_hex: String::new(),
+                    added: 1,
+                    added_version: 0,
+                    published_version: 0,
+                    label: String::new(),
+                });
+            }
+            d.pending_link_transfers.push(PendingLinkTransfer {
+                node: fake.clone(),
+                master: Zeroizing::new([7u8; 32]),
+                blob: vec![1, 2, 3],
+                extra_blobs: Vec::new(),
+                device_hex: device_hex.clone(),
+                started: now(),
+                last_attempt: 0,
+            });
+        })
+        .unwrap();
+    };
+
+    // pending がスナップショット後に消えたら預け入れない。
+    install_pending(&a.state);
+    devices::process_pending_link_transfers_with_hook(&a.state, || {
+        if let Ok(mut d) = a.state.app_data.lock() {
+            d.pending_link_transfers.clear();
+        }
+    });
+    assert!(
+        accepted_rx.try_recv().is_err(),
+        "pending が無くなったら deposit 前に中断する"
+    );
+
+    // スナップショット後に端末が解除されたら預け入れない。
+    install_pending(&a.state);
+    devices::process_pending_link_transfers_with_hook(&a.state, || {
+        if let Ok(mut d) = a.state.app_data.lock() {
+            d.device_revoked = true;
+        }
+    });
+    assert!(
+        accepted_rx.try_recv().is_err(),
+        "解除済みになったら deposit 前に中断する"
+    );
+    with_app_data(&a.state, |d| {
+        d.device_revoked = false;
+        d.pending_link_transfers.clear();
+    })
+    .unwrap();
+
+    // スナップショット後に世代が進んだら預け入れない。
+    install_pending(&a.state);
+    devices::process_pending_link_transfers_with_hook(&a.state, || {
+        crate::bump_session(&a.state);
+    });
+    assert!(
+        accepted_rx.try_recv().is_err(),
+        "世代が切り替わったら deposit 前に中断する"
+    );
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = server.join();
 }
 
 /// ロックは端末リンク参加側の秘密を含む一時状態も破棄する。
@@ -6038,6 +6961,136 @@ fn e2e_bundle_dirty_retry_advances_epoch_and_publishes() {
     assert!(!a.state.app_data.lock().unwrap().bundle_dirty);
 }
 
+/// 識別情報の公開中に、より新しい epoch のバンドルがノードに先に置かれていた
+/// (並行するバンドル再公開が追い越した)場合でも、VersionRollback で公開全体を
+/// 失敗扱いにせず、メールボックス登録と dirty の後始末を完了する。
+#[test]
+fn e2e_identity_publish_handles_bundle_version_rollback_and_registers() {
+    let node1 = start_node();
+    let node2 = start_node();
+    let a = device("idrollback", &node1);
+    create_account(&a, &node1, "IdRollback");
+    // まだメールボックスを登録していない別ノードへ切り替える(登録が飛ばされて
+    // いないかを確かめられるようにする)。
+    with_app_data(&a.state, |d| d.nodes = vec![node2.clone()]).unwrap();
+    let (aid, dev_id) = with_client(&a.state, |c| {
+        Ok((c.account().account_id(), c.account().device().device_id()))
+    })
+    .unwrap();
+    let mut key = Vec::new();
+    key.extend_from_slice(&aid);
+    key.extend_from_slice(&dev_id);
+    let local_epoch = a.state.app_data.lock().unwrap().bundle_epoch;
+    let newer_epoch = local_epoch + 1;
+    let (newer_bytes, expires) = with_client(&a.state, |c| {
+        let expires = now() + OBJECT_TTL_SECS;
+        let b = c
+            .issue_bundle(newer_epoch, now(), expires)
+            .map_err(|e| format!("{e:?}"))?;
+        Ok((b.encode().map_err(|e| format!("{e:?}"))?, expires))
+    })
+    .unwrap();
+    // 先に新しい epoch のバンドルをノードへ置いておく(追い越しを再現)。
+    NodeClient::connect(&node2)
+        .unwrap()
+        .put_object(
+            kamelio_net::protocol::objkind::BUNDLE,
+            &key,
+            newer_epoch,
+            &newer_bytes,
+            expires,
+        )
+        .unwrap();
+    with_app_data(&a.state, |d| d.identity_dirty = true).unwrap();
+
+    // 識別情報の公開は成功し、バンドルの VersionRollback で失敗扱いにならない。
+    publish_identity_core(&a.state, None)
+        .expect("bundle rollback must not fail the whole identity publication");
+    {
+        let d = a.state.app_data.lock().unwrap();
+        assert!(!d.identity_dirty, "identity dirty must be cleared on success");
+        assert!(
+            d.bundle_dirty,
+            "bundle_dirty must remain so the newer bundle is retried durably"
+        );
+        assert!(d.own_dl_published > 0);
+    }
+    // メールボックス登録まで到達している(未登録なら別ケイパビリティの登録が通る)。
+    let mbox = with_client(&a.state, |c| {
+        let master = *c.account().device().mailbox_master();
+        Ok(kamelio_net::protocol::mailbox_id_for(&master, node2.as_bytes()).to_vec())
+    })
+    .unwrap();
+    let r = NodeClient::connect(&node2).unwrap().register(
+        &mbox,
+        &[0u8; 32],
+        &[0u8; 32],
+        &[0u8; 32],
+    );
+    assert!(
+        matches!(
+            r,
+            Err(kamelio_net::client::NetError::NodeError(_))
+        ),
+        "mailbox must already be registered; got {r:?}"
+    );
+
+    // 次の補充/再公開で pre-existing より大きい epoch を出し、dirty を下ろす。
+    refresh_bundle_if_consumed(&a.state).unwrap();
+    let (ver, _) = NodeClient::connect(&node2)
+        .unwrap()
+        .get_object(kamelio_net::protocol::objkind::BUNDLE, &key)
+        .unwrap()
+        .expect("bundle on node");
+    assert_eq!(ver, newer_epoch + 1);
+    assert!(!a.state.app_data.lock().unwrap().bundle_dirty);
+}
+
+/// バンドル再公開は確定・永続化のあとロックを手放してからネットワークへ出る
+/// (ネットワーク往復の間、他の公開・設定操作を publish_lock で止めない)。
+#[test]
+fn refresh_bundle_does_not_hold_publish_lock_across_network() {
+    let node = start_node();
+    let a = device("bundlelock", &node);
+    create_account(&a, &node, "Alice");
+    // 接続を受けたら解放まで応答しない偽ノード。put_object を待たせる。
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let fake = listener.local_addr().unwrap().to_string();
+    let (accepted_tx, accepted_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let server = std::thread::spawn(move || {
+        if let Ok((stream, _)) = listener.accept() {
+            let _ = accepted_tx.send(());
+            let _ = release_rx.recv_timeout(std::time::Duration::from_secs(10));
+            drop(stream);
+        }
+    });
+    with_app_data(&a.state, |d| {
+        d.nodes = vec![fake.clone()];
+        d.bundle_epoch = d.bundle_epoch.max(1);
+        d.bundle_dirty = true;
+        d.last_identity_publish = now();
+    })
+    .unwrap();
+    let (lock_was_free, result) = std::thread::scope(|scope| {
+        let state = &a.state;
+        let worker = scope.spawn(move || refresh_bundle_if_consumed(state));
+        accepted_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("偽ノードが接続を受ける");
+        let lock_was_free = state.publish_lock.try_lock().is_ok();
+        let _ = release_tx.send(());
+        let result = worker.join().unwrap();
+        (lock_was_free, result)
+    });
+    let _ = server.join();
+    assert!(
+        lock_was_free,
+        "ネットワーク送信中に publish_lock を持ち越さない"
+    );
+    assert!(result.is_err(), "応答しない偽ノードへの公開は失敗する");
+}
+
 #[test]
 fn envelope_work_dedupes_duplicate_ids_across_nodes_and_keeps_priority() {
     let id = |b: u8| {
@@ -6281,4 +7334,237 @@ fn enforce_cbor_budget_trims_non_history_fields_under_limit() {
     assert!(app_data_to_cbor(&d).len() > 8 * 1024 * 1024);
     let encoded = enforce_cbor_budget(&mut d);
     assert!(encoded.len() <= 8 * 1024 * 1024, "len = {}", encoded.len());
+}
+
+/// best_mode の一括取得は同じ (キー, 内容) を再検証せず、版が違えば比較して新しい方を採る。
+#[test]
+fn fetch_objects_verified_best_skips_identical_rechecks_and_keeps_newest() {
+    let node1 = start_node();
+    let node2 = start_node();
+    let kind = kamelio_net::protocol::objkind::PROFILE;
+    let key = vec![0x5Au8; 32];
+    let a = vec![1u8, 0, 0, 0];
+    let b = vec![2u8, 0, 0, 0];
+    let expires = now() + 3600;
+    let mut c1 = NodeClient::connect(&node1).unwrap();
+    let mut c2 = NodeClient::connect(&node2).unwrap();
+    c1.put_object(kind, &key, 1, &a, expires).unwrap();
+    c2.put_object(kind, &key, 1, &a, expires).unwrap();
+
+    let d = device("verifybest", &node1);
+    let route = NetRoute::from_data(&d.state.app_data.lock().unwrap());
+    let addrs = vec![node1.clone(), node2.clone()];
+    let calls = std::cell::Cell::new(0usize);
+    let verify = |k: &[u8], bytes: &[u8]| -> Option<u64> {
+        calls.set(calls.get() + 1);
+        (k == key.as_slice() && bytes == a.as_slice()).then_some(1)
+    };
+    let mut conns = NodeConns::new(&d.state, &addrs, route);
+    let (out, incomplete) = conns.fetch_objects_verified_best(
+        kind,
+        std::slice::from_ref(&key),
+        &verify,
+        |new: &u64, old: &u64| new > old,
+    );
+    assert_eq!(calls.get(), 1, "同じ内容はノード数ぶん再検証しない");
+    assert_eq!(out.get(&key), Some(&1));
+    assert!(!incomplete);
+
+    // 別ノードが新しい版を返した場合は検証して版を比べ、新しい方を採る。
+    c2.put_object(kind, &key, 2, &b, expires).unwrap();
+    let calls = std::cell::Cell::new(0usize);
+    let verify = |k: &[u8], bytes: &[u8]| -> Option<u64> {
+        calls.set(calls.get() + 1);
+        (k == key.as_slice() && (bytes == a.as_slice() || bytes == b.as_slice()))
+            .then_some(bytes[0] as u64)
+    };
+    let mut conns = NodeConns::new(&d.state, &addrs, route);
+    let (out, incomplete) = conns.fetch_objects_verified_best(
+        kind,
+        std::slice::from_ref(&key),
+        &verify,
+        |new: &u64, old: &u64| new > old,
+    );
+    assert_eq!(calls.get(), 2, "内容が違えばそれぞれ検証する");
+    assert_eq!(out.get(&key), Some(&2), "新しい版を採用する");
+    assert!(!incomplete);
+}
+
+/// poll 以外の経路(消えるメッセージの設定変更)で期限切れを消しても、
+/// dirty を立てて保存失敗時は次の poll で永続化をやり直す。OS 通知待ち行列も剪定する。
+#[test]
+fn non_poll_purge_marks_dirty_and_retries_after_persist_failure() {
+    let node = start_node();
+    let a = device("purgenonpoll", &node);
+    let _a_hex = create_account(&a, &node, "PurgeNonPoll");
+    let old_peer = "aa".repeat(32);
+    let new_peer = "cc".repeat(32);
+    let stale_notif = Notif {
+        id: format!("dm:{old_peer}"),
+        kind: "dm".into(),
+        actor_hex: old_peer.clone(),
+        post_key: String::new(),
+        text: "期限切れの本文".into(),
+        at: 300,
+        event_at: 200,
+    };
+    with_app_data(&a.state, |d| {
+        d.dm_disappear_secs = vec![(old_peer.clone(), 86_400, 100)];
+        d.messages.push(StoredMessage {
+            id: "expired-nonpoll".into(),
+            peer_hex: old_peer.clone(),
+            from_me: false,
+            body: "期限切れ".into(),
+            at: 200,
+            atts: Vec::new(),
+            unsent: false,
+        });
+        d.notifications.push(stale_notif.clone());
+    })
+    .unwrap();
+    crate::persist_vault(&a.state).unwrap();
+    a.state
+        .os_notifs
+        .lock()
+        .unwrap()
+        .push(stale_notif.clone());
+
+    // 保存に失敗させる。設定変更経路でもメモリからは消え、dirty が残る。
+    let saved_client = a.state.client.lock().unwrap().take();
+    assert!(saved_client.is_some());
+    assert!(extras::set_dm_disappear_core(&a.state, &new_peer, 86_400).is_err());
+    {
+        let d = a.state.app_data.lock().unwrap();
+        assert!(d.messages.is_empty(), "メモリからは期限切れを除く");
+        assert!(d.notifications.is_empty(), "通知一覧からも期限切れを除く");
+        assert!(d.expired_purge_dirty, "再試行用の印を残す");
+    }
+    // ディスク上の Vault にはまだ古いメッセージが残る(保存失敗)。
+    let vault_path = crate::active_vault_path(&a.state);
+    {
+        let reloaded = AppState::new(a.dir.clone(), vault_path.clone(), None);
+        let _persist = reloaded.persist_lock.lock().unwrap();
+        crate::open_and_install_locked(
+            &reloaded,
+            &vault_path,
+            None,
+            Zeroizing::new(PASSWORD.into()),
+            false,
+        )
+        .unwrap();
+        assert_eq!(reloaded.app_data.lock().unwrap().messages.len(), 1);
+    }
+
+    // 端末を戻して非 poll 経路の設定変更をやり直すと、同じ persist で dirty も下りる。
+    *a.state.client.lock().unwrap() = saved_client;
+    extras::set_dm_disappear_core(&a.state, &new_peer, 86_400).unwrap();
+    {
+        let d = a.state.app_data.lock().unwrap();
+        assert!(!d.expired_purge_dirty, "永続化成功で dirty を下ろす");
+        assert!(d.messages.is_empty());
+        assert!(d.notifications.is_empty());
+    }
+    assert!(
+        !a.state
+            .os_notifs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|n| n.kind == "dm"),
+        "表示前の OS 通知待ち行列からも期限切れの抜粋を外す"
+    );
+
+    // 読み直しても期限切れメッセージは戻らない。
+    let reloaded = AppState::new(a.dir.clone(), vault_path.clone(), None);
+    {
+        let _persist = reloaded.persist_lock.lock().unwrap();
+        crate::open_and_install_locked(
+            &reloaded,
+            &vault_path,
+            None,
+            Zeroizing::new(PASSWORD.into()),
+            false,
+        )
+        .unwrap();
+    }
+    assert!(reloaded.app_data.lock().unwrap().messages.is_empty());
+}
+
+/// 期限切れメッセージの消去は Vault 保存に成功するまで成功扱いにせず、次の poll で再試行する。
+#[test]
+fn expired_purge_persistence_failure_is_retried_and_durable() {
+    let node = start_node();
+    let a = device("purgeretry", &node);
+    let _a_hex = create_account(&a, &node, "PurgeRetry");
+    let peer = "aa".repeat(32);
+    with_app_data(&a.state, |d| {
+        d.dm_disappear_secs = vec![(peer.clone(), 86_400, 100)];
+        d.messages.push(StoredMessage {
+            id: "expired-1".into(),
+            peer_hex: peer.clone(),
+            from_me: false,
+            body: "期限切れ".into(),
+            at: 200,
+            atts: Vec::new(),
+            unsent: false,
+        });
+    })
+    .unwrap();
+    crate::persist_vault(&a.state).unwrap();
+
+    // persist を失敗させる(ロック中の client を外す)。メモリからは消えるが未保存。
+    let saved_client = a.state.client.lock().unwrap().take();
+    assert!(saved_client.is_some());
+    let gen = gen_of(&a.state);
+    assert!(
+        !extras::purge_expired_messages_and_persist(&a.state, gen),
+        "保存に失敗した消去を成功として報告しない"
+    );
+    {
+        let d = a.state.app_data.lock().unwrap();
+        assert!(d.messages.is_empty(), "メモリからは期限切れを除く");
+        assert!(d.expired_purge_dirty, "再試行用の印を残す");
+    }
+    // ディスク上の Vault にはまだ期限切れメッセージが残っている(保存失敗)。
+    let vault_path = crate::active_vault_path(&a.state);
+    {
+        let reloaded = AppState::new(a.dir.clone(), vault_path.clone(), None);
+        let _persist = reloaded.persist_lock.lock().unwrap();
+        crate::open_and_install_locked(
+            &reloaded,
+            &vault_path,
+            None,
+            Zeroizing::new(PASSWORD.into()),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            reloaded.app_data.lock().unwrap().messages.len(),
+            1,
+            "失敗時は古い Vault が残る"
+        );
+    }
+
+    *a.state.client.lock().unwrap() = saved_client;
+    assert!(
+        extras::purge_expired_messages_and_persist(&a.state, gen),
+        "dirty なら次の poll で保存をやり直す"
+    );
+    assert!(!a.state.app_data.lock().unwrap().expired_purge_dirty);
+    assert!(a.state.app_data.lock().unwrap().messages.is_empty());
+
+    // 再試行の保存が完了しているので、読み直しても期限切れメッセージは戻らない。
+    let reloaded = AppState::new(a.dir.clone(), vault_path.clone(), None);
+    {
+        let _persist = reloaded.persist_lock.lock().unwrap();
+        crate::open_and_install_locked(
+            &reloaded,
+            &vault_path,
+            None,
+            Zeroizing::new(PASSWORD.into()),
+            false,
+        )
+        .unwrap();
+    }
+    assert!(reloaded.app_data.lock().unwrap().messages.is_empty());
 }

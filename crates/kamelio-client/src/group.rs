@@ -23,7 +23,18 @@ use crate::client::{Client, ClientError, ClientResult, PeerDevice};
 use crate::message::MessageContent;
 use kamelio_core::keys::{AccountId, DeviceId};
 use kamelio_crypto::rng::random_bytes;
-use kamelio_group::{DistributionMessage, GroupSession, MemberEntry};
+pub use kamelio_group::{DistributionMessage, GroupSession, MemberEntry};
+
+/// 検証済み招待の昇格結果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromoteGroupOutcome {
+    /// 招待から通常の参加枠へ昇格した。
+    Activated,
+    /// 既に通常参加済み、または対象の招待が無い(変更なし)。
+    Unchanged,
+    /// 隔離中に作成者が自分を名簿から外していたため、状態を破棄した。
+    Removed,
+}
 
 /// 受信したグループイベント。
 #[derive(Debug)]
@@ -106,21 +117,45 @@ impl Client {
         }
     }
 
-    /// 未関連付け招待グループを通常の参加枠へ昇格させる(承認時に呼ぶ)。
-    /// 通常枠の上限に既に達している場合は拒否し、未関連付けのまま残す。
-    pub fn promote_group_invite(&mut self, group: &[u8; 32]) -> ClientResult<bool> {
-        if !self.unassociated_groups.contains_key(group) {
-            return Ok(false);
-        }
+    /// 招待者(作成者)のアカウントと端末鍵の対応が検証済みで、通常の
+    /// グループとして有効化されているか。
+    pub fn group_is_quarantined(&self, group: &[u8; 32]) -> bool {
+        self.unassociated_groups.contains_key(group)
+            || self
+                .groups
+                .get(group)
+                .is_some_and(|g| g.is_quarantined())
+    }
+
+    /// 隔離中の招待を利用者が承認済みか(招待者の検証待ち)。
+    pub fn group_is_quarantine_accepted(&self, group: &[u8; 32]) -> bool {
+        self.groups
+            .get(group)
+            .is_some_and(|g| g.is_quarantined() && g.is_quarantine_accepted())
+    }
+
+    /// 通常参加枠の容量に数えるグループか。未関連付け招待のうち利用者が
+    /// 承認済みのもの(検証待ちの隔離グループ)も、後で有効化する予約として数える。
+    fn counts_toward_promote_limits(&self, id: &[u8; 32]) -> bool {
+        !self.unassociated_groups.contains_key(id)
+            || self
+                .groups
+                .get(id)
+                .is_some_and(|g| g.is_quarantine_accepted())
+    }
+
+    /// 通常参加枠の上限を検査する(昇格・隔離承認の前に呼ぶ)。
+    fn ensure_promote_limits(&self, group: &[u8; 32]) -> ClientResult<()> {
         let Some(gs) = self.groups.get(group) else {
-            self.unassociated_groups.remove(group);
-            return Ok(false);
+            return Err(ClientError::Verification);
         };
         let creator = gs.creator;
         let from_creator = self
             .groups
             .iter()
-            .filter(|(id, g)| !self.unassociated_groups.contains_key(*id) && g.creator == creator)
+            .filter(|(id, g)| {
+                *id != group && self.counts_toward_promote_limits(id) && g.creator == creator
+            })
             .count();
         if from_creator >= Self::MAX_GROUPS_PER_CREATOR {
             return Err(ClientError::Verification);
@@ -129,12 +164,89 @@ impl Client {
         let joined = self
             .groups
             .iter()
-            .filter(|(id, g)| !self.unassociated_groups.contains_key(*id) && g.creator != own)
+            .filter(|(id, g)| {
+                *id != group && self.counts_toward_promote_limits(id) && g.creator != own
+            })
             .count();
         if joined >= Self::MAX_GROUPS {
             return Err(ClientError::Verification);
         }
-        Ok(self.unassociated_groups.remove(group).is_some())
+        Ok(())
+    }
+
+    /// 検証済みの招待グループを通常の参加枠へ昇格させ、通常グループとして
+    /// 有効化する。呼び出し側は招待者のアカウントと端末鍵が検証済みである
+    /// ことを確かめること(未関連付けのままでは呼ばない)。
+    pub fn promote_group_invite(&mut self, group: &[u8; 32]) -> ClientResult<PromoteGroupOutcome> {
+        if !self.groups.contains_key(group) {
+            self.unassociated_groups.remove(group);
+            return Ok(PromoteGroupOutcome::Unchanged);
+        }
+        let was_unassociated = self.unassociated_groups.contains_key(group);
+        let was_quarantined = self
+            .groups
+            .get(group)
+            .is_some_and(|g| g.is_quarantined());
+        if !was_unassociated && !was_quarantined {
+            return Ok(PromoteGroupOutcome::Unchanged);
+        }
+        if was_unassociated {
+            self.ensure_promote_limits(group)?;
+            self.unassociated_groups.remove(group);
+        }
+        let removed = match self.groups.get_mut(group) {
+            Some(gs) => gs.mark_creator_verified(),
+            None => false,
+        };
+        if removed {
+            // 隔離中に作成者が自分を名簿から外していた場合は、検証後の
+            // 再生結果に従って状態を破棄し、再参加を防ぐ墓標を残す。
+            if let Some(gs) = self.groups.remove(group) {
+                self.unassociated_groups.remove(group);
+                self.add_group_tombstone(*group, gs.creator, gs.epoch);
+            }
+            return Ok(PromoteGroupOutcome::Removed);
+        }
+        Ok(PromoteGroupOutcome::Activated)
+    }
+
+    /// 未検証の招待を、検証が完了するまで隔離したまま利用者が承認したことを
+    /// 記録する。名簿・シード配布・送受信は検証まで行わない。
+    pub fn accept_group_invite_quarantined(&mut self, group: &[u8; 32]) -> ClientResult<bool> {
+        if !self.groups.contains_key(group) {
+            return Ok(false);
+        }
+        if !self.group_is_quarantined(group) {
+            return Ok(false);
+        }
+        if self.unassociated_groups.contains_key(group) {
+            // 承認済みの隔離グループも通常枠の予約として数えるため、
+            // 検証前に承認だけを重ねて上限超過させられない。
+            self.ensure_promote_limits(group)?;
+        }
+        if let Some(gs) = self.groups.get_mut(group) {
+            // 未検証の招待者を信用しない: 承認後は検証が済むまで
+            // 作成者権限・名簿更新・送受信をすべて隔離する。
+            gs.mark_creator_unverified();
+            gs.set_quarantine_accepted(true);
+        }
+        Ok(true)
+    }
+
+    /// 承認済みの隔離グループを、招待者の検証が完了したので有効化する。
+    /// 未承認なら何もしない。
+    pub fn activate_accepted_verified_invite(
+        &mut self,
+        group: &[u8; 32],
+    ) -> ClientResult<PromoteGroupOutcome> {
+        let accepted = self
+            .groups
+            .get(group)
+            .is_some_and(|g| g.is_quarantine_accepted());
+        if !accepted {
+            return Ok(PromoteGroupOutcome::Unchanged);
+        }
+        self.promote_group_invite(group)
     }
 
     /// 未関連付け招待グループを墓標を残さずに破棄する(dm_open=false で拒否したとき用)。
@@ -232,6 +344,9 @@ impl Client {
     /// 全メンバー宛てで共通の 1 つの署名済みバイト列になり、未達分の再送にも
     /// 同じものを使える。外側の 1 対 1 暗号化は送るたびに行う。
     pub fn prepare_group_dissolve(&self, group: &[u8; 32]) -> ClientResult<Vec<u8>> {
+        if self.group_is_quarantined(group) {
+            return Err(ClientError::Verification);
+        }
         let gs = self.groups.get(group).ok_or(ClientError::Verification)?;
         let dist = gs
             .dissolve_distribution()
@@ -250,6 +365,13 @@ impl Client {
         signed: &[u8],
         now: u64,
     ) -> ClientResult<Vec<u8>> {
+        // 隔離中(招待者の検証待ち)のグループへ署名済み制御(解散配布など)を
+        // 送らない。ペイロードから対象グループを解決し、隔離中なら拒否する。
+        if let Ok((_, _, gid)) = DistributionMessage::peek_sender(signed) {
+            if self.group_is_quarantined(&gid) {
+                return Err(ClientError::Verification);
+            }
+        }
         self.send_control_payload(peer, signed.to_vec(), true, now)
     }
 
@@ -259,6 +381,9 @@ impl Client {
         group: &[u8; 32],
         entry: MemberEntry,
     ) -> ClientResult<()> {
+        if self.group_is_quarantined(group) {
+            return Err(ClientError::Verification);
+        }
         let gs = self
             .groups
             .get_mut(group)
@@ -274,6 +399,9 @@ impl Client {
         group: &[u8; 32],
         entries: &[MemberEntry],
     ) -> ClientResult<usize> {
+        if self.group_is_quarantined(group) {
+            return Err(ClientError::Verification);
+        }
         let gs = self
             .groups
             .get_mut(group)
@@ -289,6 +417,9 @@ impl Client {
         account: &AccountId,
         device: &DeviceId,
     ) -> ClientResult<()> {
+        if self.group_is_quarantined(group) {
+            return Err(ClientError::Verification);
+        }
         let gs = self
             .groups
             .get_mut(group)
@@ -313,7 +444,7 @@ impl Client {
     /// グループの作成者か(招待/除去の権限を持つ)。
     /// 未関連付けセッション由来の未承認招待は作成者扱いしない。
     pub fn is_group_creator(&self, group: &[u8; 32]) -> bool {
-        !self.unassociated_groups.contains_key(group)
+        !self.group_is_quarantined(group)
             && self
                 .groups
                 .get(group)
@@ -345,12 +476,20 @@ impl Client {
         roster_only: bool,
         now: u64,
     ) -> ClientResult<Vec<u8>> {
+        if self.group_is_quarantined(group) {
+            return Err(ClientError::Verification);
+        }
         let dist = {
             let gs = self
                 .groups
                 .get(group)
                 .ok_or(ClientError::Verification)?;
             if roster_only {
+                // 名簿の権威は作成者だけ。非作成者が名簿載せの配布を生成すると、
+                // 招待より先に届いた受信者を偽の作成者へ参加させられる。
+                if !gs.is_own_creator() {
+                    return Err(ClientError::Verification);
+                }
                 gs.roster_update_distribution()
             } else {
                 gs.distribution_for_self()
@@ -398,6 +537,11 @@ impl Client {
     /// 返り値のペイロードは全メンバー共通。`send_group_payload` で
     /// メンバーごとの 1対1 チャネルに包んで配送する。
     pub fn group_encrypt(&mut self, group: &[u8; 32], plaintext: &[u8]) -> ClientResult<Vec<u8>> {
+        // 未関連付け招待は GroupSession 側の creator_verified が立っていても
+        // Client の隔離状態で送信を禁じる(有効化前の暗号化を許さない)。
+        if self.group_is_quarantined(group) {
+            return Err(ClientError::Verification);
+        }
         // アカウント(不変)とグループ状態(可変)は別フィールドなので同時借用できる。
         let account = &self.account;
         let gs = self
@@ -415,6 +559,13 @@ impl Client {
         payload: Vec<u8>,
         now: u64,
     ) -> ClientResult<Vec<u8>> {
+        // ペイロードから対象グループを解決し、隔離中なら配送しない。
+        // 壊れたペイロードも送っても復号されないため拒否する。
+        let msg =
+            kamelio_group::GroupMessage::decode(&payload).map_err(|_| ClientError::Verification)?;
+        if self.group_is_quarantined(&msg.group_id) {
+            return Err(ClientError::Verification);
+        }
         self.send_control_payload(peer, payload, false, now)
     }
 
@@ -707,10 +858,15 @@ impl Client {
             self.account().device().device_id(),
         ) {
             Ok(gs) => {
-                self.groups.insert(gid, gs);
                 if let Some(tag) = unassoc_tag {
+                    // 未関連付けセッションの送信者アカウントはまだ端末リストで
+                    // 確かめていない。承認されるまでは未関連付け枠で隔離し、
+                    // 未検証のまま承認された時点で GroupSession 側も隔離する
+                    // (承認前の名簿更新は招待の一部として受理する — 承認後に
+                    // 成り済ましの作成者が名簿・エポックを書き換えるのを防ぐ)。
                     self.unassociated_groups.insert(gid, tag);
                 }
+                self.groups.insert(gid, gs);
                 GroupEvent::Invited {
                     group_id: gid,
                     inviter: dist.sender,
@@ -737,6 +893,12 @@ impl Client {
         };
         let gid = msg.group_id;
         let sender = msg.sender;
+        if self.group_is_quarantined(&gid) {
+            return GroupEvent::Error {
+                group_id: Some(gid),
+                reason: "group inviter not verified".into(),
+            };
+        }
         let Some(gs) = self.groups.get_mut(&gid) else {
             return GroupEvent::Error {
                 group_id: Some(gid),
@@ -763,4 +925,570 @@ fn unassociated_vk_tag(vk_bytes: &[u8]) -> [u8; 32] {
     buf.extend_from_slice(b"kamelio-unassoc-group:");
     buf.extend_from_slice(vk_bytes);
     kamelio_crypto::hash::sha256(&buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kamelio_core::account::Account;
+
+    fn peer_of(c: &mut Client) -> PeerDevice {
+        let bundle = c.issue_bundle(1, 1000, 99999).unwrap();
+        PeerDevice {
+            account: c.account().account_id(),
+            device_id: c.account().device().device_id(),
+            ikx_public: c.account().device().ikx_secret().public_key(),
+            bundle,
+        }
+    }
+
+    /// 未関連付けセッションから届いた成り済ましの招待(被害者の連絡先アカウントを
+    /// 名乗り、攻撃者の端末鍵を名簿の「作成者」欄に載せる)を承認しても、検証が
+    /// 済むまで作成者の名簿更新・なりすまし発言・自分のシード配布を許さない。
+    #[test]
+    fn unassociated_spoofed_creator_cannot_rewrite_roster_or_impersonate_before_verification() {
+        let victim_acc = Account::create(1000).unwrap().account;
+        let mut victim = Client::new(victim_acc, 5, 5);
+        let alice = Account::create(1000).unwrap().account;
+        let alice_id = alice.account_id();
+        let eve_acc = Account::create(1000).unwrap().account;
+        let mut eve = Client::new(eve_acc, 5, 5);
+        let eve_peer = peer_of(&mut eve);
+        let victim_peer = peer_of(&mut victim);
+
+        // Eve から Victim へ未関連付けセッションを確立する。
+        let blob = eve.send_text(&victim_peer, "hi", 1500).unwrap();
+        let events = victim.receive(&blob, 1501).unwrap();
+        let peer_key = events[0].peer_key;
+
+        // Eve は自分を被害者の連絡先アカウント(alice_id)の端末として名簿に載せ、
+        // 自分自身の鍵で正しく署名した招待を作る。
+        let mut evil_gs = GroupSession::create(
+            alice_id,
+            eve.account().device().device_id(),
+            &eve.account().device().verifying_key().to_bytes(),
+        );
+        evil_gs.add_member(victim.member_entry()).unwrap();
+        let gid = evil_gs.group_id;
+        let invite = evil_gs
+            .distribution_for_self()
+            .encode_signed(eve.account().device().signing_key())
+            .unwrap();
+        let ev = victim.handle_group_control_for_session(&peer_key, &invite);
+        assert!(
+            matches!(ev, GroupEvent::Invited { group_id, inviter } if group_id == gid && inviter == alice_id),
+            "{ev:?}"
+        );
+        assert!(victim.group_is_quarantined(&gid));
+        assert!(!victim.is_group_creator(&gid));
+
+        // 未関連付け招待は GroupSession::join 上 creator_verified=true でも、
+        // Client の隔離状態により承認・検証前は暗号化・配送・名簿変更・解散・
+        // 制御送信・シード配布のすべてを拒否する。
+        let probe_keys = kamelio_core::keys::DeviceKeys::generate(1000).public_keys();
+        let probe_entry = MemberEntry {
+            account: [7u8; 32],
+            device: probe_keys.device_id(),
+            device_vk: probe_keys.verify.to_bytes(),
+        };
+        assert!(matches!(
+            victim.group_encrypt(&gid, b"before verify"),
+            Err(ClientError::Verification)
+        ));
+        assert!(matches!(
+            victim.prepare_group_dissolve(&gid),
+            Err(ClientError::Verification)
+        ));
+        assert!(matches!(
+            victim.group_add_member(&gid, probe_entry.clone()),
+            Err(ClientError::Verification)
+        ));
+        assert!(matches!(
+            victim.group_add_members(&gid, std::slice::from_ref(&probe_entry)),
+            Err(ClientError::Verification)
+        ));
+        assert!(matches!(
+            victim.group_remove_member(
+                &gid,
+                &eve.account().account_id(),
+                &eve.account().device().device_id(),
+            ),
+            Err(ClientError::Verification)
+        ));
+        let pre_payload = evil_gs
+            .encrypt(b"pre", eve.account().device().signing_key())
+            .unwrap();
+        assert!(matches!(
+            victim.send_group_payload(&eve_peer, pre_payload, 1550),
+            Err(ClientError::Verification)
+        ));
+        let dissolve = evil_gs
+            .dissolve_distribution()
+            .unwrap()
+            .encode_signed(eve.account().device().signing_key())
+            .unwrap();
+        assert!(matches!(
+            victim.send_signed_group_control(&eve_peer, &dissolve, 1550),
+            Err(ClientError::Verification)
+        ));
+        assert!(matches!(
+            victim.send_group_distribution(&eve_peer, &gid, false, 1550),
+            Err(ClientError::Verification)
+        ));
+        assert!(matches!(
+            victim.send_group_distribution(&eve_peer, &gid, true, 1550),
+            Err(ClientError::Verification)
+        ));
+
+        // 検証前(承認前)から攻撃者が「Alice の端末」として発言しても被害者へ届かない。
+        let impersonation = evil_gs
+            .encrypt(b"i am alice", eve.account().device().signing_key())
+            .unwrap();
+        let ev = victim.handle_group_payload(&impersonation);
+        assert!(matches!(ev, GroupEvent::Error { .. }), "{ev:?}");
+
+        // 利用者が警告を承知で承認しても、検証までは隔離を維持する。
+        assert!(victim.accept_group_invite_quarantined(&gid).unwrap());
+        assert!(victim.group_is_quarantined(&gid));
+        assert!(matches!(
+            victim.group_encrypt(&gid, b"after accept"),
+            Err(ClientError::Verification)
+        ));
+        assert!(matches!(
+            victim.prepare_group_dissolve(&gid),
+            Err(ClientError::Verification)
+        ));
+        assert!(matches!(
+            victim.group_add_member(&gid, probe_entry.clone()),
+            Err(ClientError::Verification)
+        ));
+        assert!(matches!(
+            victim.group_remove_member(
+                &gid,
+                &eve.account().account_id(),
+                &eve.account().device().device_id(),
+            ),
+            Err(ClientError::Verification)
+        ));
+
+        // 検証前に自分のシードを配布できない。
+        assert!(victim
+            .send_group_distribution(&eve_peer, &gid, false, 1600)
+            .is_err());
+
+        // 承認後も検証前なら攻撃者の発言は被害者へ届かない。
+        let ev = victim.handle_group_payload(&impersonation);
+        assert!(matches!(ev, GroupEvent::Error { .. }), "{ev:?}");
+
+        // 検証前に攻撃者がエポックを進めて名簿を書き換えようとしても拒否される。
+        let epoch_before = evil_gs.epoch;
+        let extra = kamelio_core::keys::DeviceKeys::generate(1000).public_keys();
+        evil_gs
+            .add_member(MemberEntry {
+                account: [9u8; 32],
+                device: extra.device_id(),
+                device_vk: extra.verify.to_bytes(),
+            })
+            .unwrap();
+        assert!(evil_gs.epoch > epoch_before);
+        let rewrite = evil_gs
+            .distribution_for_self()
+            .encode_signed(eve.account().device().signing_key())
+            .unwrap();
+        let ev = victim.handle_group_control_for_session(&peer_key, &rewrite);
+        assert!(matches!(ev, GroupEvent::Error { .. }), "{ev:?}");
+        assert_eq!(victim.group_epoch(&gid), Some(epoch_before));
+        assert!(victim
+            .group_members(&gid)
+            .iter()
+            .all(|m| m.account != [9u8; 32]));
+    }
+
+    fn spoofed_invites_from_device(
+        victim: &mut Client,
+        attacker: &mut Client,
+        claimed_creator: AccountId,
+        count: usize,
+    ) -> Vec<[u8; 32]> {
+        victim.ensure_prekey_stock(20, 20).unwrap();
+        let victim_peer = peer_of(victim);
+        let blob = attacker.send_text(&victim_peer, "hi", 1500).unwrap();
+        let events = victim.receive(&blob, 1501).unwrap();
+        let peer_key = events[0].peer_key;
+        let mut gids = Vec::new();
+        for i in 0..count {
+            let mut gs = GroupSession::create(
+                claimed_creator,
+                attacker.account().device().device_id(),
+                &attacker.account().device().verifying_key().to_bytes(),
+            );
+            gs.add_member(victim.member_entry()).unwrap();
+            let invite = gs
+                .distribution_for_self()
+                .encode_signed(attacker.account().device().signing_key())
+                .unwrap();
+            let ev = victim.handle_group_control_for_session(&peer_key, &invite);
+            match ev {
+                GroupEvent::Invited { group_id, .. } => gids.push(group_id),
+                other => panic!("invite {i} failed: {other:?}"),
+            }
+        }
+        gids
+    }
+
+    /// 承認済みの隔離招待は通常枠の容量を予約するため、同じ作成者からの
+    /// 承認を上限(MAX_GROUPS_PER_CREATOR)を超えて重ねられない。
+    #[test]
+    fn accepted_quarantined_invites_count_toward_creator_limit() {
+        let victim_acc = Account::create(1000).unwrap().account;
+        let mut victim = Client::new(victim_acc, 5, 5);
+        let claimed_creator = Account::create(1000).unwrap().account.account_id();
+        let mut gids = Vec::new();
+        for _ in 0..3 {
+            let mut attacker = Client::new(Account::create(1000).unwrap().account, 5, 5);
+            gids.extend(spoofed_invites_from_device(
+                &mut victim,
+                &mut attacker,
+                claimed_creator,
+                2,
+            ));
+        }
+        assert_eq!(gids.len(), 6);
+        for gid in gids.iter().take(Client::MAX_GROUPS_PER_CREATOR) {
+            assert!(victim.accept_group_invite_quarantined(gid).unwrap());
+            assert!(victim.group_is_quarantined(gid));
+            assert!(victim.group_is_quarantine_accepted(gid));
+        }
+        for gid in gids.iter().skip(Client::MAX_GROUPS_PER_CREATOR) {
+            assert!(matches!(
+                victim.accept_group_invite_quarantined(gid),
+                Err(ClientError::Verification)
+            ));
+            assert!(!victim.group_is_quarantine_accepted(gid));
+        }
+    }
+
+    /// 隔離中に届いた作成者の名簿更新・シード配布は、検証前は状態に適用せず
+    /// 保留し、有効化時に再生して新しいエポックで参加側のシード配布が通る。
+    #[test]
+    fn quarantined_invite_replays_creator_updates_on_activation_and_accepts_seed() {
+        let alice_acc = Account::create(1000).unwrap().account;
+        let bob_acc = Account::create(1000).unwrap().account;
+        let mut alice = Client::new(alice_acc, 5, 5);
+        let mut bob = Client::new(bob_acc, 5, 5);
+        let alice_peer = peer_of(&mut alice);
+        let bob_peer = peer_of(&mut bob);
+
+        let hi = alice.send_text(&bob_peer, "hi", 1500).unwrap();
+        let events = bob.receive(&hi, 1501).unwrap();
+        let peer_key = events[0].peer_key;
+        let gid = alice.create_group();
+        alice.group_add_member(&gid, bob.member_entry()).unwrap();
+        let blob = alice
+            .send_group_distribution(&bob_peer, &gid, false, 1600)
+            .unwrap();
+        let events = bob.receive(&blob, 1601).unwrap();
+        let ctl = events
+            .iter()
+            .find_map(|e| e.message.content.group_control.clone())
+            .unwrap();
+        assert!(matches!(
+            bob.handle_group_control_for_session(&peer_key, &ctl),
+            GroupEvent::Invited { .. }
+        ));
+        bob.accept_group_invite_quarantined(&gid).unwrap();
+        let epoch_before = bob.group_epoch(&gid).unwrap();
+        assert_eq!(bob.group_members(&gid).len(), 2);
+
+        // 検証待ちの間に作成者がメンバー追加(エポック前進)と新シードを配る。
+        let extra = kamelio_core::keys::DeviceKeys::generate(1000).public_keys();
+        alice
+            .group_add_member(
+                &gid,
+                MemberEntry {
+                    account: [9u8; 32],
+                    device: extra.device_id(),
+                    device_vk: extra.verify.to_bytes(),
+                },
+            )
+            .unwrap();
+        let roster_blob = alice
+            .send_group_distribution(&bob_peer, &gid, true, 1700)
+            .unwrap();
+        let events = bob.receive(&roster_blob, 1701).unwrap();
+        let ctl = events
+            .iter()
+            .find_map(|e| e.message.content.group_control.clone())
+            .unwrap();
+        assert!(matches!(
+            bob.handle_group_control_for_session(&peer_key, &ctl),
+            GroupEvent::Error { .. }
+        ));
+        let seed_blob = alice
+            .send_group_distribution(&bob_peer, &gid, false, 1710)
+            .unwrap();
+        let events = bob.receive(&seed_blob, 1711).unwrap();
+        let ctl = events
+            .iter()
+            .find_map(|e| e.message.content.group_control.clone())
+            .unwrap();
+        assert!(matches!(
+            bob.handle_group_control_for_session(&peer_key, &ctl),
+            GroupEvent::Error { .. }
+        ));
+        // 検証前は古いエポック・名簿のまま。
+        assert_eq!(bob.group_epoch(&gid), Some(epoch_before));
+        assert_eq!(bob.group_members(&gid).len(), 2);
+
+        // 検証・有効化で保留分が再生され、最新のエポック・名簿になる。
+        assert_eq!(
+            bob.activate_accepted_verified_invite(&gid).unwrap(),
+            PromoteGroupOutcome::Activated
+        );
+        assert!(!bob.group_is_quarantined(&gid));
+        assert_eq!(bob.group_epoch(&gid), Some(epoch_before + 1));
+        assert_eq!(bob.group_members(&gid).len(), 3);
+
+        // 新しいエポックで参加側が配るシードは作成者に受理される。
+        let seed_to_alice = bob
+            .send_group_distribution(&alice_peer, &gid, false, 1800)
+            .unwrap();
+        let events = alice.receive(&seed_to_alice, 1801).unwrap();
+        let ctl = events
+            .iter()
+            .find_map(|e| e.message.content.group_control.clone())
+            .unwrap();
+        let ev = alice.handle_group_control(
+            &ctl,
+            &bob.account().account_id(),
+            &bob.account().device().verifying_key(),
+        );
+        assert!(
+            matches!(ev, GroupEvent::SeedInstalled { group_id, .. } if group_id == gid),
+            "{ev:?}"
+        );
+        let payload = alice.group_encrypt(&gid, b"after verify").unwrap();
+        let msg_blob = alice
+            .send_group_payload(&bob_peer, payload, 1810)
+            .unwrap();
+        let events = bob.receive(&msg_blob, 1811).unwrap();
+        let pay = events
+            .iter()
+            .find_map(|e| e.message.content.group_payload.clone())
+            .unwrap();
+        let ev = bob.handle_group_payload(&pay);
+        assert!(
+            matches!(&ev, GroupEvent::Message { body, .. } if body.as_slice() == b"after verify"),
+            "{ev:?}"
+        );
+    }
+
+    /// 正規の未関連付け招待は、検証を経て有効化されれば通常どおり動く。
+    #[test]
+    fn verified_unassociated_inviter_activates_and_works_normally() {
+        let alice_acc = Account::create(1000).unwrap().account;
+        let bob_acc = Account::create(1000).unwrap().account;
+        let mut alice = Client::new(alice_acc, 5, 5);
+        let mut bob = Client::new(bob_acc, 5, 5);
+        let alice_peer = peer_of(&mut alice);
+        let bob_peer = peer_of(&mut bob);
+
+        // 未関連付けセッションで招待が届く。
+        let hi = alice.send_text(&bob_peer, "hi", 1500).unwrap();
+        let events = bob.receive(&hi, 1501).unwrap();
+        let peer_key = events[0].peer_key;
+        let gid = alice.create_group();
+        alice.group_add_member(&gid, bob.member_entry()).unwrap();
+        let blob = alice
+            .send_group_distribution(&bob_peer, &gid, false, 1600)
+            .unwrap();
+        let events = bob.receive(&blob, 1601).unwrap();
+        let ctl = events
+            .iter()
+            .find_map(|e| e.message.content.group_control.clone())
+            .unwrap();
+        let ev = bob.handle_group_control_for_session(&peer_key, &ctl);
+        assert!(matches!(ev, GroupEvent::Invited { .. }), "{ev:?}");
+        assert!(bob.group_is_quarantined(&gid));
+
+        // 有効化前(未関連付け・隔離中)は暗号化・配送・解散・名簿変更・制御送信・
+        // シード配布をすべて拒否する。
+        let alice_payload = alice.group_encrypt(&gid, b"before activate").unwrap();
+        let alice_dissolve = alice.prepare_group_dissolve(&gid).unwrap();
+        assert!(matches!(
+            bob.group_encrypt(&gid, b"mine"),
+            Err(ClientError::Verification)
+        ));
+        assert!(matches!(
+            bob.send_group_payload(&alice_peer, alice_payload, 1650),
+            Err(ClientError::Verification)
+        ));
+        assert!(matches!(
+            bob.prepare_group_dissolve(&gid),
+            Err(ClientError::Verification)
+        ));
+        assert!(matches!(
+            bob.group_add_member(&gid, bob.member_entry()),
+            Err(ClientError::Verification)
+        ));
+        assert!(matches!(
+            bob.group_add_members(&gid, &[bob.member_entry()]),
+            Err(ClientError::Verification)
+        ));
+        assert!(matches!(
+            bob.group_remove_member(
+                &gid,
+                &alice.account().account_id(),
+                &alice.account().device().device_id(),
+            ),
+            Err(ClientError::Verification)
+        ));
+        assert!(matches!(
+            bob.send_signed_group_control(&alice_peer, &alice_dissolve, 1650),
+            Err(ClientError::Verification)
+        ));
+        assert!(matches!(
+            bob.send_group_distribution(&alice_peer, &gid, false, 1650),
+            Err(ClientError::Verification)
+        ));
+
+        // 未検証のまま承認した後、招待者の検証(Claim)が済んだので有効化する。
+        bob.accept_group_invite_quarantined(&gid).unwrap();
+        assert!(bob.group_is_quarantined(&gid));
+        assert!(matches!(
+            bob.group_encrypt(&gid, b"still quarantined"),
+            Err(ClientError::Verification)
+        ));
+        assert_eq!(
+            bob.activate_accepted_verified_invite(&gid).unwrap(),
+            PromoteGroupOutcome::Activated
+        );
+        assert!(!bob.group_is_quarantined(&gid));
+
+        // 有効化後は暗号化・配送・制御送信・シード配布・受信が通常どおりできる。
+        let bob_payload = bob.group_encrypt(&gid, b"activated").unwrap();
+        assert!(bob.send_group_payload(&alice_peer, bob_payload, 1690).is_ok());
+        assert!(bob
+            .send_signed_group_control(&alice_peer, &alice_dissolve, 1691)
+            .is_ok());
+        let seed_blob = bob
+            .send_group_distribution(&alice_peer, &gid, false, 1700)
+            .unwrap();
+        let events = alice.receive(&seed_blob, 1701).unwrap();
+        let ctl = events
+            .iter()
+            .find_map(|e| e.message.content.group_control.clone())
+            .unwrap();
+        let ev = alice.handle_group_control(
+            &ctl,
+            &bob.account().account_id(),
+            &bob.account().device().verifying_key(),
+        );
+        assert!(matches!(ev, GroupEvent::SeedInstalled { group_id, .. } if group_id == gid), "{ev:?}");
+
+        let payload = alice.group_encrypt(&gid, b"hello").unwrap();
+        let msg_blob = alice
+            .send_group_payload(&bob_peer, payload, 1800)
+            .unwrap();
+        let events = bob.receive(&msg_blob, 1801).unwrap();
+        let pay = events
+            .iter()
+            .find_map(|e| e.message.content.group_payload.clone())
+            .unwrap();
+        let ev = bob.handle_group_payload(&pay);
+        assert!(
+            matches!(&ev, GroupEvent::Message { body, .. } if body.as_slice() == b"hello"),
+            "{ev:?}"
+        );
+
+        // 非作成者は名簿載せ配布(roster_only=true)を生成できない。
+        assert!(bob
+            .send_group_distribution(&alice_peer, &gid, true, 1900)
+            .is_err());
+
+        // 作成者の名簿更新は引き続き機能する。
+        let extra = kamelio_core::keys::DeviceKeys::generate(1000).public_keys();
+        alice
+            .group_add_member(
+                &gid,
+                MemberEntry {
+                    account: [7u8; 32],
+                    device: extra.device_id(),
+                    device_vk: extra.verify.to_bytes(),
+                },
+            )
+            .unwrap();
+        let roster_blob = alice
+            .send_group_distribution(&bob_peer, &gid, true, 2000)
+            .unwrap();
+        let events = bob.receive(&roster_blob, 2001).unwrap();
+        let ctl = events
+            .iter()
+            .find_map(|e| e.message.content.group_control.clone())
+            .unwrap();
+        let ev = bob.handle_group_control_for_session(&peer_key, &ctl);
+        assert!(
+            matches!(ev, GroupEvent::RosterUpdated { group_id, .. } if group_id == gid),
+            "{ev:?}"
+        );
+    }
+
+    /// 隔離中に作成者が自分を名簿から外していた場合、検証時の再生で
+    /// 状態を破棄し、結果を Activated ではなく Removed として返す。
+    #[test]
+    fn quarantined_invite_removed_by_creator_reports_removed_outcome() {
+        let alice_acc = Account::create(1000).unwrap().account;
+        let bob_acc = Account::create(1000).unwrap().account;
+        let mut alice = Client::new(alice_acc, 5, 5);
+        let mut bob = Client::new(bob_acc, 5, 5);
+        let bob_peer = peer_of(&mut bob);
+
+        // 未関連付けセッションで招待が届く(隔離)。
+        let hi = alice.send_text(&bob_peer, "hi", 1500).unwrap();
+        let events = bob.receive(&hi, 1501).unwrap();
+        let peer_key = events[0].peer_key;
+        let gid = alice.create_group();
+        alice.group_add_member(&gid, bob.member_entry()).unwrap();
+        let blob = alice
+            .send_group_distribution(&bob_peer, &gid, false, 1600)
+            .unwrap();
+        let events = bob.receive(&blob, 1601).unwrap();
+        let ctl = events
+            .iter()
+            .find_map(|e| e.message.content.group_control.clone())
+            .unwrap();
+        let ev = bob.handle_group_control_for_session(&peer_key, &ctl);
+        assert!(matches!(ev, GroupEvent::Invited { .. }), "{ev:?}");
+        bob.accept_group_invite_quarantined(&gid).unwrap();
+
+        // 検証前に作成者が Bob を外す。名簿更新は隔離中のため保留される。
+        alice
+            .group_remove_member(
+                &gid,
+                &bob.account().account_id(),
+                &bob.account().device().device_id(),
+            )
+            .unwrap();
+        let removal = alice
+            .send_group_distribution(&bob_peer, &gid, true, 1700)
+            .unwrap();
+        let events = bob.receive(&removal, 1701).unwrap();
+        let ctl = events
+            .iter()
+            .find_map(|e| e.message.content.group_control.clone())
+            .unwrap();
+        let ev = bob.handle_group_control_for_session(&peer_key, &ctl);
+        assert!(matches!(ev, GroupEvent::Error { .. }), "{ev:?}");
+        // 名簿更新は隔離中のため適用されない(招待時のエポック = 作成者 + 追加メンバーの 2)。
+        assert_eq!(bob.group_epoch(&gid), Some(2));
+
+        // 検証で保留配布を再生すると自分が外れていたため破棄される。
+        assert_eq!(
+            bob.activate_accepted_verified_invite(&gid).unwrap(),
+            PromoteGroupOutcome::Removed
+        );
+        assert!(!bob.group_ids().contains(&gid));
+        assert!(!bob.group_is_quarantined(&gid));
+        assert!(bob.group_members(&gid).is_empty());
+    }
 }

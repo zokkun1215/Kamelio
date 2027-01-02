@@ -7,6 +7,10 @@
 // リポジトリには入れない。署名鍵のパスワードは TAURI_SIGNING_PRIVATE_KEY_PASSWORD に入れるか、
 // 実行時に入力する。公開鍵は tauri.conf.json に埋め込む必要があるので、このスクリプトが書き換える
 // (初回実行後にコミットすること)。
+//
+// 署名秘密情報はビルド工程へ一切渡さない。tauri build は createUpdaterArtifacts を無効化して
+// 署名なしで実行し(環境変数から署名鍵を除去)、ビルド後に `tauri signer sign` だけを別プロセスで
+// 呼んで成果物へ版束縛つき署名を作る。Linux の成果物も同じ方法で署名する。
 import { spawnSync } from "node:child_process";
 import { createHash, createPublicKey, verify as verifySignature } from "node:crypto";
 import {
@@ -21,8 +25,8 @@ import {
 } from "node:fs";
 import { createInterface } from "node:readline";
 import { homedir } from "node:os";
-import { basename, dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { basename, dirname, join, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const ui = join(dirname(fileURLToPath(import.meta.url)), "..");
 const repo = join(ui, "..");
@@ -31,6 +35,20 @@ const releaseRoot = join(ui, "release-dist");
 const updateBaseUrl = "https://kamelio.top/updates/";
 const serverUpdates = "/opt/kamelio/updates";
 const tauriCli = join(ui, "node_modules", "@tauri-apps", "cli", "tauri.js");
+
+// ビルド工程の環境へ残留させてはいけない署名秘密情報。tauri build は
+// createUpdaterArtifacts=false で実行し、署名は signer だけに渡す。
+const SIGNING_ENV_KEYS = [
+  "TAURI_SIGNING_PRIVATE_KEY",
+  "TAURI_SIGNING_PRIVATE_KEY_PASSWORD",
+  "TAURI_SIGNING_PRIVATE_KEY_PATH",
+];
+const UNSIGNED_BUNDLE_CONFIG = JSON.stringify({ bundle: { createUpdaterArtifacts: false } });
+
+const isMainModule = (() => {
+  const entry = process.argv[1];
+  return Boolean(entry) && pathToFileURL(resolve(entry)).href === import.meta.url;
+})();
 
 const args = process.argv.slice(2);
 function argValue(name) {
@@ -42,8 +60,9 @@ const opts = {
   skipUpload: args.includes("--skip-upload"),
   allowDirty: args.includes("--allow-dirty") || process.env.KAMELIO_RELEASE_ALLOW_DIRTY === "1",
   help: args.includes("--help") || args.includes("-h"),
+  selfTest: args.includes("--self-test"),
 };
-if (opts.help) {
+if (isMainModule && opts.help) {
   console.log("使い方: npm run release -- [--notes-file <path>] [--skip-upload] [--allow-dirty]");
   process.exit(0);
 }
@@ -64,8 +83,176 @@ function capture(cmd, args, cwd = repo) {
   return r.error || r.status !== 0 ? null : r.stdout.trim();
 }
 
+function captureRaw(cmd, args, cwd = repo) {
+  const r = spawnSync(cmd, args, { cwd, encoding: "utf8", shell: false });
+  return r.error || r.status !== 0 ? null : r.stdout;
+}
+
 function tauri(args, env = process.env) {
   return run(process.execPath, [tauriCli, ...args], { cwd: ui, env });
+}
+
+/**
+ * 継承した環境から署名秘密情報をすべて取り除き、許可した追加分だけを載せる。
+ * 追加分へ秘密鍵そのものやパスを入れることはできない(extra は呼び出し側の制御下)。
+ */
+export function envWithoutSigningSecrets(baseEnv = process.env, extra = {}) {
+  // 先に継承環境を消毒してから、明示的な追加分を載せる(この順序を逆にすると
+  // signerEnv のパスワードまで削除してしまう)。
+  const env = { ...baseEnv };
+  for (const key of SIGNING_ENV_KEYS) delete env[key];
+  for (const [key, value] of Object.entries(extra)) {
+    if (value === undefined) continue;
+    if (SIGNING_ENV_KEYS.includes(key)) {
+      throw new Error(`署名秘密情報を環境へ追加できません: ${key}`);
+    }
+    env[key] = value;
+  }
+  return env;
+}
+
+/** ビルド工程へ署名秘密情報が渡らないことを確認する(将来の変更漏れで失敗させる)。 */
+export function sanitizedBuildEnv(baseEnv = process.env) {
+  const env = envWithoutSigningSecrets(baseEnv);
+  for (const key of SIGNING_ENV_KEYS) {
+    if (Object.prototype.hasOwnProperty.call(env, key)) {
+      fail(`ビルド環境に署名秘密情報が残っています: ${key}`);
+    }
+  }
+  return env;
+}
+
+/**
+ * signer 用の環境。秘密鍵は `-f <keyPath>` でファイルから読ませ、環境変数に載せるのは
+ * パスワードだけ。TAURI_SIGNING_PRIVATE_KEY / ..._PATH は絶対に含めない。
+ */
+export function signerEnv(key, baseEnv = process.env) {
+  if (typeof key?.password !== "string") {
+    throw new Error("署名鍵のパスワードが文字列ではありません");
+  }
+  const env = envWithoutSigningSecrets(baseEnv);
+  // 継承環境のパスワードは消毒済み。ここで今回の鍵のパスワードを明示的に載せる。
+  env.TAURI_SIGNING_PRIVATE_KEY_PASSWORD = key.password;
+  for (const forbidden of ["TAURI_SIGNING_PRIVATE_KEY", "TAURI_SIGNING_PRIVATE_KEY_PATH"]) {
+    if (Object.prototype.hasOwnProperty.call(env, forbidden)) {
+      throw new Error(`signer 環境に秘密鍵が含まれています: ${forbidden}`);
+    }
+  }
+  return env;
+}
+
+/** signerEnv / sanitizedBuildEnv の回帰テスト(`node scripts/release.mjs --self-test`)。 */
+function runSelfTests() {
+  const assertions = [];
+  const check = (name, cond) => {
+    if (!cond) {
+      fail(`self-test 失敗: ${name}`);
+    }
+    assertions.push(name);
+  };
+  const inherited = {
+    PATH: "/usr/bin",
+    TAURI_SIGNING_PRIVATE_KEY: "SECRET-PRIVATE-KEY-CONTENT",
+    TAURI_SIGNING_PRIVATE_KEY_PASSWORD: "old-password",
+    TAURI_SIGNING_PRIVATE_KEY_PATH: "/secret/key",
+  };
+  const build = sanitizedBuildEnv(inherited);
+  check("build env keeps PATH", build.PATH === "/usr/bin");
+  for (const key of SIGNING_ENV_KEYS) {
+    check(`build env removes ${key}`, !Object.prototype.hasOwnProperty.call(build, key));
+  }
+  const signer = signerEnv({ password: "new-password" }, inherited);
+  check("signer env keeps explicit password", signer.TAURI_SIGNING_PRIVATE_KEY_PASSWORD === "new-password");
+  check("signer env removes inherited password override", signer.TAURI_SIGNING_PRIVATE_KEY_PASSWORD !== "old-password");
+  check(
+    "signer env has no private key content",
+    !Object.prototype.hasOwnProperty.call(signer, "TAURI_SIGNING_PRIVATE_KEY") &&
+      !Object.values(signer).includes("SECRET-PRIVATE-KEY-CONTENT"),
+  );
+  check("signer env has no key path", !Object.prototype.hasOwnProperty.call(signer, "TAURI_SIGNING_PRIVATE_KEY_PATH"));
+  let threw = false;
+  try {
+    envWithoutSigningSecrets(inherited, { TAURI_SIGNING_PRIVATE_KEY: "SECRET-PRIVATE-KEY-CONTENT" });
+  } catch {
+    threw = true;
+  }
+  check("envWithoutSigningSecrets rejects secret-shaped extra", threw);
+
+  const linuxCases = [
+    ["appimage", "kamelio_0.3.0_amd64.AppImage", "0.3.0", true],
+    ["appimage", "kamelio_0.2.10_amd64.AppImage", "0.2.1", false],
+    ["appimage", "kamelio_0.3.0-rc.1_amd64.AppImage", "0.3.0", false],
+    ["appimage", "kamelio_0.3.0-rc.1_amd64.AppImage", "0.3.0-rc.1", true],
+    ["deb", "kamelio_0.2.1_amd64.deb", "0.2.1", true],
+    ["deb", "kamelio_0.2.10_amd64.deb", "0.2.1", false],
+    ["deb", "kamelio_0.3.0-rc.1_amd64.deb", "0.3.0", false],
+    ["rpm", "kamelio-0.2.1-1.x86_64.rpm", "0.2.1", true],
+    ["rpm", "kamelio-0.2.10-1.x86_64.rpm", "0.2.1", false],
+    ["rpm", "kamelio-0.3.0-rc.1-1.x86_64.rpm", "0.3.0", false],
+    ["flatpak", "kamelio_0.2.1_x86_64.flatpak", "0.2.1", true],
+    ["flatpak", "kamelio_0.2.10_x86_64.flatpak", "0.2.1", false],
+    ["flatpak", "kamelio_0.3.0-rc.1_x86_64.flatpak", "0.3.0", false],
+  ];
+  for (const [kind, file, version, expected] of linuxCases) {
+    check(
+      `linux artifact version boundary ${kind} ${file} for ${version}`,
+      matchesLinuxArtifact(kind, file, version) === expected,
+    );
+  }
+  let multipleThrew = false;
+  try {
+    selectUniqueArtifact(["a.deb", "b.deb"], ".deb");
+  } catch {
+    multipleThrew = true;
+  }
+  check("selectUniqueArtifact rejects multiple candidates", multipleThrew);
+
+  const dirty = releaseDirtyEntries(
+    [
+      " M ui/src/App.tsx",
+      "?? ui/src-tauri/gen/android/app/src/main/res/xml/data_extraction_rules.xml",
+      "?? ui/release-dist/kamelio.exe",
+      "?? ui/dist-web/index.html",
+      "?? ui/src-tauri/target/release/bundle/foo",
+    ].join("\n"),
+  );
+  check(
+    "dirty parser keeps tracked modification",
+    dirty.some((e) => e.status === " M" && e.path === "ui/src/App.tsx" && !e.untracked),
+  );
+  check(
+    "dirty parser keeps untracked source",
+    dirty.some((e) => e.untracked && e.path.endsWith("data_extraction_rules.xml")),
+  );
+  check(
+    "dirty parser ignores allowlisted build outputs",
+    !dirty.some(
+      (e) =>
+        e.path.startsWith("ui/release-dist/") ||
+        e.path.startsWith("ui/dist-web/") ||
+        e.path.startsWith("ui/src-tauri/target/"),
+    ),
+  );
+  console.log(`self-test OK (${assertions.length} checks)`);
+}
+
+/** 成果物を別プロセスの signer だけで署名し、版束縛と暗号学的検証を確かめる。 */
+function signArtifact(version, key, artifactPath) {
+  if (!existsSync(artifactPath)) fail(`署名対象が見つかりません: ${artifactPath}`);
+  const sigPath = `${artifactPath}.sig`;
+  // 古い署名やビルドが残した署名を残さず、必ず今回のバージョンで作成する。
+  rmSync(sigPath, { force: true });
+  if (
+    tauri(
+      ["signer", "sign", "-f", key.keyPath, "--app-version", version, artifactPath],
+      signerEnv(key),
+    ) !== 0 ||
+    !existsSync(sigPath)
+  ) {
+    fail(`署名ファイルを作れません: ${sigPath}`);
+  }
+  assertSignedArtifact(artifactPath, sigPath, version, key.pubkey);
+  return sigPath;
 }
 
 function question(query, hidden = false) {
@@ -259,14 +446,101 @@ async function checkRemoteVersion(version) {
   }
 }
 
+/** `git status --porcelain` の出力を { status, path, untracked } に分解する。 */
+export function parseGitStatusPorcelain(output) {
+  const entries = [];
+  for (const raw of String(output ?? "").split(/\r?\n/)) {
+    if (!raw.trim()) continue;
+    const status = raw.slice(0, 2);
+    let path = raw.slice(3);
+    if (path.includes(" -> ")) path = path.slice(path.lastIndexOf(" -> ") + 4);
+    entries.push({ status, path, untracked: status === "??" });
+  }
+  return entries;
+}
+
+// 未追跡でもリリースのビルド生成物として確認対象から除いてよいもの。ソース
+// (Android の data_extraction_rules.xml など)は絶対にここへ入れない。
+const DIRTY_UNTRACKED_ALLOWLIST = [
+  /^ui\/release-dist\//,
+  /^ui\/release-input\//,
+  /^ui\/dist\//,
+  /^ui\/dist-web\//,
+  /^ui\/node_modules\//,
+  /^ui\/src\/web\/pkg\//,
+  /^ui\/src-tauri\/target\//,
+  /^ui\/src-web\/target\//,
+  /^target\//,
+];
+
+export function isAllowlistedBuildOutput(path) {
+  return DIRTY_UNTRACKED_ALLOWLIST.some((re) => re.test(path));
+}
+
+/** リリース前に確認する変更一覧。未追跡ファイルも含め、許可したビルド生成物だけ除く。 */
+export function releaseDirtyEntries(output) {
+  return parseGitStatusPorcelain(output).filter(
+    (entry) => !(entry.untracked && isAllowlistedBuildOutput(entry.path)),
+  );
+}
+
 async function confirmDirty() {
-  const dirty = capture("git", ["status", "--porcelain", "--untracked-files=no"]);
-  if (!dirty || opts.allowDirty) return;
+  // 先頭行の状態文字(porcelain の 1 桁目は空白になりうる)を trim で壊さないよう生で読む。
+  const status = captureRaw("git", ["status", "--porcelain", "--untracked-files=all"]);
+  if (status === null) return;
+  const entries = releaseDirtyEntries(status);
+  if (entries.length === 0) return;
+  const lines = entries.map((entry) => `${entry.status} ${entry.path}`);
+  const untracked = entries.filter((entry) => entry.untracked);
+  if (opts.allowDirty) {
+    if (untracked.length > 0) {
+      console.log("\n警告: 未追跡(untracked)のファイルがあります(--allow-dirty のため続行します):");
+      console.log(untracked.map((entry) => entry.path).slice(0, 20).join("\n"));
+    }
+    return;
+  }
   console.log("\nコミットしていない変更があります。この作業ツリーの内容でインストーラが作られます:");
-  console.log(dirty.split("\n").slice(0, 20).join("\n"));
-  if (!process.stdin.isTTY) fail("未コミットの変更があります。コミットするか --allow-dirty を付けてください");
+  console.log(lines.slice(0, 20).join("\n"));
+  if (untracked.length > 0) {
+    console.log(`\n未追跡(untracked)のファイルが ${untracked.length} 件あります。必要なソースなら先にコミットしてください:`);
+    console.log(untracked.map((entry) => entry.path).slice(0, 20).join("\n"));
+  }
+  if (!process.stdin.isTTY) fail("未コミットまたは未追跡のファイルがあります。コミットするか --allow-dirty を付けてください");
   const answer = await question("このままリリースビルドを続けますか? [y/N] ");
   if (!/^y(es)?$/i.test(answer.trim())) fail("中止しました");
+}
+
+function escapeRegExpText(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/** Linux 成果物の正確なファイル名パターン。版はファイル名のトークン全体で一致させる
+ *  (0.2.1 が 0.2.10 に、0.3.0 が 0.3.0-rc.1 に一致しない)。 */
+export function linuxArtifactPattern(kind, version) {
+  const v = escapeRegExpText(version);
+  switch (kind) {
+    case "appimage":
+      return new RegExp(`^kamelio_${v}_(?:amd64|x86_64)\\.AppImage$`);
+    case "deb":
+      return new RegExp(`^kamelio_${v}_(?:amd64|x86_64)\\.deb$`);
+    case "rpm":
+      return new RegExp(`^kamelio-${v}-\\d+(?:\\.\\d+)?\\.(?:x86_64|amd64)\\.rpm$`);
+    case "flatpak":
+      return new RegExp(`^kamelio_${v}_(?:x86_64|amd64)\\.flatpak$`);
+    default:
+      throw new Error(`未知の成果物種別: ${kind}`);
+  }
+}
+
+export function matchesLinuxArtifact(kind, filename, version) {
+  return linuxArtifactPattern(kind, version).test(filename);
+}
+
+export function selectUniqueArtifact(candidates, label) {
+  if (candidates.length > 1) {
+    throw new Error(`${label} の候補が複数あります。版の一致する成果物を 1 つにしてください: ${candidates.join(", ")}`);
+  }
+  return candidates[0] ?? null;
 }
 
 function findWindowsArtifact(version) {
@@ -278,9 +552,14 @@ function findWindowsArtifact(version) {
       .filter((f) => f.includes(`_${version}_`) && f.endsWith(suffix))
       .map((f) => join(dir, f)),
   );
-  const pick = matches("-setup.exe")[0];
+  let pick;
+  try {
+    pick = selectUniqueArtifact(matches("-setup.exe"), `バージョン ${version} の NSIS インストーラ`);
+  } catch (e) {
+    fail(e.message);
+  }
   if (!pick) {
-    fail(`バージョン ${version} の updater 用インストーラが見つかりません(${root})。createUpdaterArtifacts は true(v1Compatible ではない)にしてください`);
+    fail(`バージョン ${version} のインストーラが見つかりません(${root})。tauri build の出力とバージョンを確認してください`);
   }
   return pick;
 }
@@ -516,29 +795,24 @@ ${links}
 
 async function buildAndPackage(version, key, notes) {
   step(`インストーラのビルドと署名(${version})`);
-  const env = {
-    ...process.env,
-    // TAURI_SIGNING_PRIVATE_KEY は秘密鍵ファイルのパスではなく中身(base64)を期待する。
-    // パスを渡すと base64 デコードに失敗して tauri build がバンドル後の署名で失敗する。
-    TAURI_SIGNING_PRIVATE_KEY: readFileSync(key.keyPath, "utf8").trim(),
-    TAURI_SIGNING_PRIVATE_KEY_PASSWORD: key.password,
-  };
-  delete env.TAURI_SIGNING_PRIVATE_KEY_PATH;
-  if (tauri(["build", "--bundles", "nsis"], env) !== 0) fail("tauri build に失敗しました");
+  // ビルド工程には署名鍵もパスワードも渡さない。createUpdaterArtifacts を無効化して
+  // 署名なしで作り、署名はビルド後に signer だけの別プロセスで行う。
+  const buildEnv = sanitizedBuildEnv();
+  if (
+    tauri(
+      ["build", "--bundles", "nsis", "--config", UNSIGNED_BUNDLE_CONFIG],
+      buildEnv,
+    ) !== 0
+  ) {
+    fail("tauri build に失敗しました");
+  }
 
   const artifact = findWindowsArtifact(version);
   const sig = `${artifact}.sig`;
-  const signedVersionBound = signatureBindsVersion(artifact, sig, version, key.pubkey);
-  if (!signedVersionBound) {
-    console.log("署名をこのバージョンに束縛して作ります");
-    rmSync(sig, { force: true });
-    const signEnv = { ...env };
-    delete signEnv.TAURI_SIGNING_PRIVATE_KEY;
-    if (tauri(["signer", "sign", "-f", key.keyPath, "--app-version", version, artifact], signEnv) !== 0 || !existsSync(sig)) {
-      fail(`署名ファイルを作れません: ${sig}`);
-    }
-  }
-  assertSignedArtifact(artifact, sig, version, key.pubkey);
+  // createUpdaterArtifacts が無効でも、過去の署名が残っていると未検証で通ってしまうため
+  // 署名前に作り直す。signArtifact は古い .sig を消してから署名する。
+  console.log("署名をこのバージョンに束縛して作ります");
+  signArtifact(version, key, artifact);
 
   const staging = join(releaseRoot, `kamelio-${version}`);
   rmSync(staging, { recursive: true, force: true });
@@ -565,49 +839,53 @@ async function buildAndPackage(version, key, notes) {
   }
 
   // Linux 成果物(docker の kamelio-linux-build / kamelio-flatpak-build で作ったもの)を
-  // release-input/linux/ から同梱する。AppImage(+署名)は必須。.deb / .rpm は署名付きで
-  // 置かれていればそれぞれ専用の updater ターゲット(linux-x86_64-deb / -rpm)も作る。
-  // Tauri updater は `{os}-{arch}-{installer}` を探して見つからなければ `{os}-{arch}` に
-  // フォールバックするため、専用エントリが無い .deb が AppImage を拾って失敗していた。
+  // release-input/linux/ から同梱する。ビルドコンテナには署名鍵を渡さず、署名なしで作った
+  // AppImage / .deb / .rpm を置く。署名はここ(ホスト側の release.mjs)で signer だけを使って行う。
+  // AppImage は必須。.deb / .rpm があればそれぞれ専用の updater ターゲット
+  // (linux-x86_64-deb / -rpm)も作る。Tauri updater は `{os}-{arch}-{installer}` を探して
+  // 見つからなければ `{os}-{arch}` にフォールバックするため、専用エントリが無い .deb が
+  // AppImage を拾って失敗していた。
   const linuxInput = join(ui, "release-input", "linux");
   let linuxAppImage = null;
   let linuxDeb = null;
   let linuxRpm = null;
   if (existsSync(linuxInput)) {
     const files = readdirSync(linuxInput);
-    const pick = (re) => files.find((f) => re.test(f));
-    const appImage = pick(/^kamelio_.+_amd64\.AppImage$/);
-    const deb = pick(/\.deb$/);
-    const rpm = pick(/\.rpm$/);
-    const flatpak = pick(/\.flatpak$/);
-    const signedLinuxArtifact = (file, label) => {
+    const extension = {
+      appimage: /\.AppImage$/,
+      deb: /\.deb$/,
+      rpm: /\.rpm$/,
+      flatpak: /\.flatpak$/,
+    };
+    const pick = (kind, label) => {
+      const candidates = files.filter((f) => extension[kind].test(f));
+      if (candidates.length === 0) return null;
+      const matches = candidates.filter((f) => matchesLinuxArtifact(kind, f, version));
+      if (matches.length === 0) {
+        fail(`${label} のファイル名に版 ${version} が一致するものがありません: ${candidates.join(", ")}`);
+      }
+      try {
+        return selectUniqueArtifact(matches, `${label}(版 ${version})`);
+      } catch (e) {
+        fail(e.message);
+      }
+    };
+    const appImage = pick("appimage", "AppImage");
+    const deb = pick("deb", ".deb");
+    const rpm = pick("rpm", ".rpm");
+    const flatpak = pick("flatpak", "Flatpak");
+    const signedLinuxArtifact = (file) => {
       if (!file) return null;
-      if (!file.includes(version)) fail(`${label} のファイル名に版 ${version} が含まれていません: ${file}`);
-      const sigName = `${file}.sig`;
-      if (!files.includes(sigName)) {
-        fail(`release-input/linux に ${sigName} がありません(docker ビルドで署名が付いているか確認してください)`);
-      }
-      const artifactPath = join(linuxInput, file);
-      const sigPath = join(linuxInput, sigName);
-      if (!signatureBindsVersion(artifactPath, sigPath, version, key.pubkey)) {
-        fail(`${sigName} の署名が版 ${version} に束縛されていないか、暗号学的検証に失敗しました`);
-      }
-      return { name: file, sigName };
+      const stagedPath = join(staging, file);
+      copyFileSync(join(linuxInput, file), stagedPath);
+      signArtifact(version, key, stagedPath);
+      return { name: file, sigName: `${file}.sig` };
     };
     if (appImage || deb || rpm || flatpak) {
       if (!appImage) fail("release-input/linux に AppImage がありません(Linux を同梱するなら自動更新用に必須です)");
-      if (flatpak && !flatpak.includes(version)) {
-        fail(`Flatpak のファイル名に版 ${version} が含まれていません: ${flatpak}`);
-      }
-      const appInfo = signedLinuxArtifact(appImage, "AppImage");
-      const debInfo = signedLinuxArtifact(deb, ".deb");
-      const rpmInfo = signedLinuxArtifact(rpm, ".rpm");
-      copyFileSync(join(linuxInput, appInfo.name), join(staging, appInfo.name));
-      copyFileSync(join(linuxInput, appInfo.sigName), join(staging, appInfo.sigName));
-      for (const info of [debInfo, rpmInfo].filter(Boolean)) {
-        copyFileSync(join(linuxInput, info.name), join(staging, info.name));
-        copyFileSync(join(linuxInput, info.sigName), join(staging, info.sigName));
-      }
+      const appInfo = signedLinuxArtifact(appImage);
+      const debInfo = signedLinuxArtifact(deb);
+      const rpmInfo = signedLinuxArtifact(rpm);
       if (flatpak) copyFileSync(join(linuxInput, flatpak), join(staging, flatpak));
       linuxAppImage = appInfo;
       linuxDeb = debInfo;
@@ -708,20 +986,28 @@ async function verifyPublished(version, expected) {
   }
 }
 
-const versions = validateVersions();
-const version = versions.tauriConf;
-const notes = opts.notesFile && existsSync(opts.notesFile)
-  ? readFileSync(opts.notesFile, "utf8").trim()
-  : process.env.KAMELIO_RELEASE_NOTES || `kamelio ${version} を公開しました。`;
-if (opts.notesFile && !existsSync(opts.notesFile)) fail(`リリースノートが見つかりません: ${opts.notesFile}`);
-if (!opts.skipUpload) await checkRemoteVersion(version);
-await confirmDirty();
-const key = await ensureSigningKey();
-const packaged = await buildAndPackage(version, key, notes);
-if (!opts.skipUpload) {
-  upload(packaged.staging, version);
-  await verifyPublished(version, packaged.manifest);
-} else {
-  console.log("--skip-upload なのでアップロードしません");
+async function main() {
+  if (opts.selfTest) {
+    runSelfTests();
+    return;
+  }
+  const versions = validateVersions();
+  const version = versions.tauriConf;
+  const notes = opts.notesFile && existsSync(opts.notesFile)
+    ? readFileSync(opts.notesFile, "utf8").trim()
+    : process.env.KAMELIO_RELEASE_NOTES || `kamelio ${version} を公開しました。`;
+  if (opts.notesFile && !existsSync(opts.notesFile)) fail(`リリースノートが見つかりません: ${opts.notesFile}`);
+  if (!opts.skipUpload) await checkRemoteVersion(version);
+  await confirmDirty();
+  const key = await ensureSigningKey();
+  const packaged = await buildAndPackage(version, key, notes);
+  if (!opts.skipUpload) {
+    upload(packaged.staging, version);
+    await verifyPublished(version, packaged.manifest);
+  } else {
+    console.log("--skip-upload なのでアップロードしません");
+  }
+  console.log("\n完了しました。tauri.conf.json の公開鍵を初回に更新した場合は、その変更をコミットしてください。");
 }
-console.log("\n完了しました。tauri.conf.json の公開鍵を初回に更新した場合は、その変更をコミットしてください。");
+
+if (isMainModule) await main();

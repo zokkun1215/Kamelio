@@ -18,7 +18,12 @@ set -euo pipefail
 BIN="${KAMELIO_NODE_BIN:-/usr/local/bin/kamelio-node}"
 SERVICE="${KAMELIO_NODE_SERVICE:-kamelio-node}"
 REPO="${KAMELIO_NODE_REPO:-zokkun1215/Kamelio}"
-PUBKEY="${KAMELIO_NODE_PUBKEY:-}"
+# ノード用の minisign 公開鍵(秘密ではない)。新しいノード署名鍵へ切り替えたノードでは
+# KAMELIO_NODE_MINISIGN_PUBKEY / KAMELIO_NODE_PUBKEY / --pubkey のいずれかで明示する。
+# 未設定なら root 所有の設定ファイルがあればそれを使い、無ければ旧デスクトップ updater 鍵。
+PUBKEY="${KAMELIO_NODE_PUBKEY:-${KAMELIO_NODE_MINISIGN_PUBKEY:-}}"
+PUBKEY_FILE="${KAMELIO_NODE_PUBKEY_FILE:-/etc/kamelio/update-node.pub}"
+DEFAULT_PUBKEY="RWQ/ciu+PVjooVPy1WwApKXwIlDm9wX2cZ+2h8aJ78LCWkhTjWcmuPHm"
 CHECK_ONLY=0
 TARGET_TAG=""
 
@@ -38,6 +43,34 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+# リリースに同梱された鍵やダウンロードしただけの値を信用しない。公開鍵は
+# 環境変数・引数・root 所有のローカル設定ファイル(改ざん不可)の明示的な指定だけを使う。
+if [[ -z "$PUBKEY" && -e "$PUBKEY_FILE" ]]; then
+  if [[ -L "$PUBKEY_FILE" || ! -f "$PUBKEY_FILE" ]]; then
+    echo "update-node-bin: refusing $PUBKEY_FILE: must be a regular root-owned file" >&2
+    exit 1
+  fi
+  if [[ "$(stat -c '%u' "$PUBKEY_FILE" 2>/dev/null || echo unknown)" != "0" ]]; then
+    echo "update-node-bin: refusing $PUBKEY_FILE: not owned by root" >&2
+    exit 1
+  fi
+  if [[ -n "$(find "$PUBKEY_FILE" -maxdepth 0 -perm /022 -print 2>/dev/null || true)" ]]; then
+    echo "update-node-bin: refusing $PUBKEY_FILE: group/world writable" >&2
+    exit 1
+  fi
+  PUBKEY="$(awk 'tolower($0) !~ /^[[:space:]]*untrusted comment:/ && $0 !~ /^[[:space:]]*$/ { gsub(/[[:space:]]/, ""); print; exit }' "$PUBKEY_FILE")"
+  if [[ -z "$PUBKEY" ]]; then
+    echo "update-node-bin: $PUBKEY_FILE has no minisign public key" >&2
+    exit 1
+  fi
+fi
+if [[ -n "$PUBKEY" ]]; then
+  if ! [[ "$PUBKEY" =~ ^[A-Za-z0-9+/=]{40,}$ ]]; then
+    echo "update-node-bin: invalid minisign public key (expected single-line base64 key)" >&2
+    exit 1
+  fi
+fi
 
 case "$(uname -m)" in
   x86_64|amd64) ARCH="x86_64" ;;
@@ -155,8 +188,9 @@ curl --proto '=https' --tlsv1.2 -fsSL --connect-timeout 15 --max-time 30  -o "$T
 curl --proto '=https' --tlsv1.2 -fsSL --connect-timeout 15 --max-time 30  -o "$TMP/$SIG"     "${BASE_URL}/${SIG}"
 
 echo "== 2. minisign 署名の検証"
-# 既存の kamelio-node に内蔵された検証器(公式公開鍵内蔵)を優先使用し、
+# 既存の kamelio-node に内蔵された検証器(ビルド時に設定した公開鍵または既定鍵)を優先使用し、
 # 旧バイナリで未対応の場合のみシステムの minisign コマンドにフォールバックする。
+# PUBKEY が明示されていれば旧バイナリにも --pubkey で渡す(鍵の切り替えブートストラップ)。
 VERIFY_ARGS=(--verify-minisig "$TMP/$SUMS" "$TMP/$SIG")
 if [[ -n "$PUBKEY" ]]; then
   VERIFY_ARGS+=(--pubkey "$PUBKEY")
@@ -164,7 +198,7 @@ fi
 if [[ -x "$BIN" ]] && "$BIN" "${VERIFY_ARGS[@]}"; then
   :
 elif command -v minisign >/dev/null 2>&1; then
-  PUB="${PUBKEY:-RWQ/ciu+PVjooVPy1WwApKXwIlDm9wX2cZ+2h8aJ78LCWkhTjWcmuPHm}"
+  PUB="${PUBKEY:-$DEFAULT_PUBKEY}"
   minisign -V -P "$PUB" -m "$TMP/$SUMS" -x "$TMP/$SIG"
 else
   echo "update-node-bin: cannot verify minisign signature (upgrade once from source or install minisign)" >&2

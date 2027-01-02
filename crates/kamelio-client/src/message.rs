@@ -62,8 +62,16 @@ pub const MAX_BODY_BYTES: usize = 8192;
 impl Drop for MessageContent {
     fn drop(&mut self) {
         use zeroize::Zeroize;
-        if let Some(g) = self.group_control.as_mut() {
-            g.zeroize();
+        self.body.zeroize();
+        for field in [
+            &mut self.revoke_envelope,
+            &mut self.group_control,
+            &mut self.group_payload,
+            &mut self.app,
+        ] {
+            if let Some(bytes) = field.as_mut() {
+                bytes.zeroize();
+            }
         }
     }
 }
@@ -72,54 +80,63 @@ impl MessageContent {
     /// エンコードする。平文(本文・グループ制御のシード等)を含むため、
     /// 値ツリー・出力ともにゼロ化つきで扱う。
     pub fn encode(&self) -> CoreResult<zeroize::Zeroizing<Vec<u8>>> {
-        let mut fields = vec![
-            ("v", Value::Uint(1)),
-            ("msg_id", Value::bytes(self.msg_id.to_vec())),
-            ("seq", Value::Uint(self.seq)),
-            ("created_at", Value::Uint(self.created_at)),
-            ("body", Value::text(self.body.clone())),
-            (
-                "expire",
-                match self.expire_after_secs {
-                    Some(x) => Value::Uint(x),
-                    None => Value::Uint(0),
-                },
-            ),
-            ("view_once", Value::Uint(self.view_once as u64)),
-            (
-                "revoke",
-                match &self.revoke_envelope {
-                    Some(b) => Value::bytes(b.clone()),
-                    None => Value::bytes(Vec::new()),
-                },
-            ),
-            (
-                "gctl",
-                match &self.group_control {
-                    Some(b) => Value::bytes(b.clone()),
-                    None => Value::bytes(Vec::new()),
-                },
-            ),
-            (
-                "gpay",
-                match &self.group_payload {
-                    Some(b) => Value::bytes(b.clone()),
-                    None => Value::bytes(Vec::new()),
-                },
-            ),
-        ];
+        // 失敗しうる検査は平文の複製を作る前に済ませる。以前は app 上限の
+        // 検査が他フィールドの Value 構築後だったため、上限超過の Err 経路で
+        // 本文・制御・ペイロードの平文クローンがゼロ化されずに破棄されていた。
         if let Some(app) = &self.app {
             if app.len() > MAX_APP_META_LEN {
                 return Err(CoreError::MalformedObject("app meta too large"));
             }
-            fields.push(("app", Value::bytes(app.clone())));
         }
-        Ok(kamelio_cbor::encode_secret(&zeroize::Zeroizing::new(Value::map(fields)))?)
+        // 構築中から Zeroizing で保持し、途中で破棄されても平文を残さない。
+        let mut fields: zeroize::Zeroizing<Vec<(String, Value)>> =
+            zeroize::Zeroizing::new(Vec::with_capacity(11));
+        fields.push(("v".into(), Value::Uint(1)));
+        fields.push(("msg_id".into(), Value::bytes(self.msg_id.to_vec())));
+        fields.push(("seq".into(), Value::Uint(self.seq)));
+        fields.push(("created_at".into(), Value::Uint(self.created_at)));
+        fields.push(("body".into(), Value::text(self.body.clone())));
+        fields.push((
+            "expire".into(),
+            match self.expire_after_secs {
+                Some(x) => Value::Uint(x),
+                None => Value::Uint(0),
+            },
+        ));
+        fields.push(("view_once".into(), Value::Uint(self.view_once as u64)));
+        fields.push((
+            "revoke".into(),
+            match &self.revoke_envelope {
+                Some(b) => Value::bytes(b.clone()),
+                None => Value::bytes(Vec::new()),
+            },
+        ));
+        fields.push((
+            "gctl".into(),
+            match &self.group_control {
+                Some(b) => Value::bytes(b.clone()),
+                None => Value::bytes(Vec::new()),
+            },
+        ));
+        fields.push((
+            "gpay".into(),
+            match &self.group_payload {
+                Some(b) => Value::bytes(b.clone()),
+                None => Value::bytes(Vec::new()),
+            },
+        ));
+        if let Some(app) = &self.app {
+            fields.push(("app".into(), Value::bytes(app.clone())));
+        }
+        let value = zeroize::Zeroizing::new(Value::map(std::mem::take(&mut *fields)));
+        Ok(kamelio_cbor::encode_secret(&value)?)
     }
 
     pub fn decode(bytes: &[u8]) -> CoreResult<Self> {
         let err = || CoreError::MalformedObject("message content");
-        let v = kamelio_cbor::decode_secret_with_limits(
+        // メッセージ内容はピア(ネットワーク)由来の未信頼入力。信頼済みの
+        // Vault デコードと同じ密なノード予算を使わず、厳格な予算で読む。
+        let v = kamelio_cbor::decode_secret_strict_with_limits(
             bytes,
             kamelio_cbor::DEFAULT_MAX_SIZE,
             kamelio_cbor::DEFAULT_MAX_DEPTH,
@@ -133,21 +150,23 @@ impl MessageContent {
         }
         let mut msg_id = [0u8; 32];
         msg_id.copy_from_slice(id);
+        // 失敗しうる検査を先に済ませ、機微な平文 Vec(revoke/gctl/gpay)を
+        // 確保した後に失敗してゼロ化されずに破棄される経路を作らない。
+        let seq = v.get_uint("seq").ok_or_else(err)?;
+        let created_at = v.get_uint("created_at").ok_or_else(err)?;
         let expire_after_secs = match v.get_uint("expire") {
             Some(0) | None => None,
             other => other,
         };
         let view_once = v.get_uint("view_once") == Some(1);
-        let revoke_envelope = match v.get_bytes("revoke") {
-            Some(b) if !b.is_empty() => Some(b.to_vec()),
-            _ => None,
-        };
-        // 機微なグループ制御ペイロードを確保する前に、失敗しうる本文の検査を済ませる
-        // (途中で decode が失敗したとき、ローカルの平文 Vec がゼロ化されずに残らない)。
         let body = v.get_text("body").ok_or_else(err)?;
         if body.len() > MAX_BODY_BYTES {
             return Err(err());
         }
+        let revoke_envelope = match v.get_bytes("revoke") {
+            Some(b) if !b.is_empty() => Some(b.to_vec()),
+            _ => None,
+        };
         let group_control = match v.get_bytes("gctl") {
             Some(b) if !b.is_empty() => Some(b.to_vec()),
             _ => None,
@@ -163,8 +182,8 @@ impl MessageContent {
         };
         Ok(MessageContent {
             msg_id,
-            seq: v.get_uint("seq").ok_or_else(err)?,
-            created_at: v.get_uint("created_at").ok_or_else(err)?,
+            seq,
+            created_at,
             body: body.to_string(),
             expire_after_secs,
             view_once,
@@ -457,6 +476,62 @@ mod cap_tests {
     }
 
     #[test]
+    fn sensitive_fields_decode_and_missing_metadata_rejected() {
+        let mut c = content(4, 7);
+        c.body = "hello".into();
+        c.revoke_envelope = Some(vec![1, 2, 3]);
+        c.group_control = Some(vec![4, 5, 6]);
+        c.group_payload = Some(vec![7, 8, 9]);
+        let back = MessageContent::decode(&c.encode().unwrap()).unwrap();
+        assert_eq!(back.revoke_envelope, c.revoke_envelope);
+        assert_eq!(back.group_control, c.group_control);
+        assert_eq!(back.group_payload, c.group_payload);
+        // seq / created_at が欠けた不正な CBOR は、機微なフィールドがあっても拒否する
+        // (検証を先に行い、機微な Vec を確保してから失敗しない)。
+        for omitted in ["seq", "created_at"] {
+            let mut fields = vec![
+                ("v", Value::Uint(1)),
+                ("msg_id", Value::bytes(vec![0u8; 32])),
+                ("seq", Value::Uint(1)),
+                ("created_at", Value::Uint(1000)),
+                ("body", Value::text("x")),
+                ("revoke", Value::bytes(vec![1, 2, 3])),
+                ("gctl", Value::bytes(vec![4, 5, 6])),
+                ("gpay", Value::bytes(vec![7, 8, 9])),
+            ];
+            fields.retain(|(k, _)| *k != omitted);
+            let bytes = kamelio_cbor::encode(&Value::map(fields)).unwrap();
+            assert!(MessageContent::decode(&bytes).is_err(), "missing {omitted}");
+        }
+    }
+
+    #[test]
+    fn oversized_app_meta_fails_before_building_value_and_normal_encoding_still_works() {
+        // 上限超過の app は、他の機微フィールドの Value を組み立てる前に
+        // 同じエラーで拒否する(以前は構築後の Err で平文クローンが漏れた)。
+        let mut c = content(6, 8);
+        c.body = "secret body".into();
+        c.revoke_envelope = Some(vec![1, 2, 3]);
+        c.group_control = Some(vec![4, 5, 6]);
+        c.group_payload = Some(vec![7, 8, 9]);
+        c.app = Some(vec![0x55; MAX_APP_META_LEN + 1]);
+        let err = c.encode().unwrap_err();
+        assert!(
+            matches!(err, CoreError::MalformedObject("app meta too large")),
+            "unexpected error: {err:?}"
+        );
+        // 上限ちょうどは従来どおり往復でき、機微フィールドも保たれる。
+        c.app = Some(vec![0x55; MAX_APP_META_LEN]);
+        let encoded = c.encode().unwrap();
+        let back = MessageContent::decode(&encoded).unwrap();
+        assert_eq!(back, c);
+        let mut plain = content(0, 1);
+        plain.body = "hello".into();
+        let back = MessageContent::decode(&plain.encode().unwrap()).unwrap();
+        assert_eq!(back, plain);
+    }
+
+    #[test]
     fn oversized_body_is_rejected_on_decode() {
         let mut c = content(0, 1);
         c.body = "a".repeat(MAX_BODY_BYTES);
@@ -466,5 +541,40 @@ mod cap_tests {
         c.body = "a".repeat(MAX_BODY_BYTES + 1);
         let too_big = c.encode().unwrap();
         assert!(MessageContent::decode(&too_big).is_err());
+    }
+
+    #[test]
+    fn dense_unknown_cbor_array_is_rejected_on_decode() {
+        // 未知キーに詰め込んだ密な CBOR 配列は信頼済みの Vault 予算なら読めるが、
+        // ネットワーク由来のメッセージ内容は未信頼の厳格なノード予算で拒否する。
+        let bytes = kamelio_cbor::encode(&Value::map(vec![
+            ("v", Value::Uint(1)),
+            ("msg_id", Value::bytes(vec![1u8; 32])),
+            ("seq", Value::Uint(1)),
+            ("created_at", Value::Uint(1000)),
+            ("body", Value::text("hello")),
+            (
+                "unknown_dense",
+                Value::Array((1000u64..5096).map(Value::Uint).collect()),
+            ),
+        ]))
+        .unwrap();
+        assert!(kamelio_cbor::decode_secret_with_limits(
+            &bytes,
+            kamelio_cbor::DEFAULT_MAX_SIZE,
+            kamelio_cbor::DEFAULT_MAX_DEPTH,
+        )
+        .is_ok());
+        assert!(MessageContent::decode(&bytes).is_err());
+
+        // 通常のメッセージは引き続きデコードできる。
+        let mut normal = content(1, 1);
+        normal.body = "ok".into();
+        assert_eq!(
+            MessageContent::decode(&normal.encode().unwrap())
+                .unwrap()
+                .body,
+            "ok"
+        );
     }
 }

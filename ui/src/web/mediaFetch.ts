@@ -18,7 +18,9 @@ interface ParsedRef {
   mime: string;
   len: number;
   chunks: number;
-  indexHash: string; // hex
+  indexHash: string; // 小文字 hex(URL・照合のキー)
+  keyHash: string; // 小文字 hex
+  plainHash: string; // 小文字 hex
 }
 
 const MAX_MEDIA_BYTES = 12 * 1024 * 1024;
@@ -38,22 +40,38 @@ const MAX_BATCH_FETCH_BYTES = 64 * 1024 * 1024;
 /** 1 つのオブジェクトを中継で探すノード数の上限(残りはエンジン経路に任せる)。 */
 const MAX_RELAY_TRIES = 6;
 
+/** エンジン(Rust)の符号なし整数パースと同じ十進表記だけを受け付ける。 */
+function parseUnsignedDecimal(text: string): number | null {
+  if (!/^\+?[0-9]+$/.test(text)) return null;
+  const n = Number(text);
+  return Number.isSafeInteger(n) ? n : null;
+}
+
+/** 64 桁の 16 進を大文字小文字とも受理して小文字へ正規化する
+ *  (エンジンの `hex_decode` / `parse_ref` と同じく大文字も有効)。 */
+function normalizeHex64(text: string): string | null {
+  if (!/^[0-9a-fA-F]{64}$/.test(text)) return null;
+  return text.toLowerCase();
+}
+
 /** 参照(`km1|<mime>|<平文長>|<チャンク数>|<目録 hex>|<鍵 hex>|<平文ハッシュ hex>`)を解釈する。
- *  ここでの検査は取得の足がかりのためのもので、最終的な検証はすべて wasm 側でやり直される。 */
+ *  ここでの検査は取得の足がかりのためのもので、最終的な検証はすべて wasm 側でやり直される。
+ *  16 進は大文字も受理し、URL・照合に使う値は小文字へ揃える。 */
 export function parseMediaRef(ref: string): ParsedRef | null {
   if (ref.length > 400) return null;
   const parts = ref.split("|");
   if (parts.length !== 7 || parts[0] !== "km1") return null;
   const mime = parts[1];
   if (!/^(image\/(png|jpeg|gif|webp)|video\/(mp4|webm))$/.test(mime)) return null;
-  const len = Number(parts[2]);
-  const chunks = Number(parts[3]);
-  if (!Number.isSafeInteger(len) || !Number.isSafeInteger(chunks) || len <= 0 || len > MAX_MEDIA_BYTES) return null;
+  const len = parseUnsignedDecimal(parts[2]);
+  const chunks = parseUnsignedDecimal(parts[3]);
+  if (len === null || chunks === null || len <= 0 || len > MAX_MEDIA_BYTES) return null;
   if (chunks !== Math.max(1, Math.ceil(len / CHUNK_SIZE))) return null;
-  if (!/^[0-9a-f]{64}$/.test(parts[4])) return null;
-  if (!/^[0-9a-f]{64}$/.test(parts[5])) return null;
-  if (!/^[0-9a-f]{64}$/.test(parts[6])) return null;
-  return { mime, len, chunks, indexHash: parts[4] };
+  const indexHash = normalizeHex64(parts[4]);
+  const keyHash = normalizeHex64(parts[5]);
+  const plainHash = normalizeHex64(parts[6]);
+  if (!indexHash || !keyHash || !plainHash) return null;
+  return { mime, len, chunks, indexHash, keyHash, plainHash };
 }
 
 function hexOf(bytes: ArrayBuffer | Uint8Array): string {
@@ -99,51 +117,69 @@ function discardBody(res: Response): void {
   }
 }
 
-/** Content-Length とストリーム読み取りの両方で応答サイズを制限する。 */
-async function readBounded(res: Response, maxBytes: number): Promise<Uint8Array<ArrayBuffer> | null> {
-  const contentLength = res.headers?.get?.("content-length");
-  if (contentLength != null && contentLength !== "") {
-    const n = Number(contentLength);
-    if (!Number.isFinite(n) || n < 0 || n > maxBytes) return null;
-  }
-  if (res.body && typeof res.body.getReader === "function") {
-    const reader = res.body.getReader();
-    const chunks: Uint8Array[] = [];
-    let total = 0;
-    try {
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (!value) continue;
-        total += value.length;
-        if (total > maxBytes) {
-          try {
-            await reader.cancel();
-          } catch {
-            // cancel 失敗は無視して結果を捨てる
-          }
-          return null;
-        }
-        chunks.push(value);
-      }
-    } catch {
+type ReadBoundedOutcome =
+  | { kind: "ok"; bytes: Uint8Array<ArrayBuffer> }
+  /** 応答サイズが上限を超える等の明確な拒否。取得先を変えれば成功しうる(miss)。 */
+  | { kind: "miss" }
+  /** 読み取り途中の切断・タイムアウト中断・arrayBuffer 失敗。到達不能として扱う。 */
+  | { kind: "error" };
+
+/** Content-Length とストリーム読み取りの両方で応答サイズを制限する。
+ *  サイズ超過は miss、読み取り途中の失敗・中断は error と区別して返す。 */
+async function readBounded(
+  res: Response,
+  maxBytes: number,
+  signal: AbortSignal,
+): Promise<ReadBoundedOutcome> {
+  try {
+    const contentLength = res.headers?.get?.("content-length");
+    if (contentLength != null && contentLength !== "") {
+      const n = Number(contentLength);
+      if (!Number.isFinite(n) || n < 0 || n > maxBytes) return { kind: "miss" };
+    }
+    if (res.body && typeof res.body.getReader === "function") {
+      const reader = res.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let total = 0;
       try {
-        await reader.cancel();
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (!value) continue;
+          total += value.length;
+          if (total > maxBytes) {
+            try {
+              await reader.cancel();
+            } catch {
+              // cancel 失敗は無視して結果を捨てる
+            }
+            return { kind: "miss" };
+          }
+          chunks.push(value);
+        }
       } catch {
-        // ignore
+        try {
+          await reader.cancel();
+        } catch {
+          // ignore
+        }
+        return { kind: "error" };
       }
-      return null;
+      if (signal.aborted) return { kind: "error" };
+      const out = new Uint8Array(total);
+      let off = 0;
+      for (const c of chunks) {
+        out.set(c, off);
+        off += c.length;
+      }
+      return { kind: "ok", bytes: out };
     }
-    const out = new Uint8Array(total);
-    let off = 0;
-    for (const c of chunks) {
-      out.set(c, off);
-      off += c.length;
-    }
-    return out;
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    if (signal.aborted) return { kind: "error" };
+    return bytes.length > maxBytes ? { kind: "miss" } : { kind: "ok", bytes };
+  } catch {
+    return { kind: "error" };
   }
-  const bytes = new Uint8Array(await res.arrayBuffer());
-  return bytes.length > maxBytes ? null : bytes;
 }
 
 async function fetchOne(
@@ -167,11 +203,13 @@ async function fetchOne(
       return { kind: "miss" };
     }
     const limit = Math.min(MAX_OBJECT_RESPONSE_BYTES, budget.remaining);
-    const bytes = await readBounded(res, limit);
-    if (!bytes) {
+    const read = await readBounded(res, limit, ctl.signal);
+    if (read.kind !== "ok") {
       discardBody(res);
-      return { kind: "miss" };
+      // 読み取り途中の切断・タイムアウト中断は「無い」ではなく「届かなかった」。
+      return read.kind === "error" || ctl.signal.aborted ? { kind: "unreachable" } : { kind: "miss" };
     }
+    const bytes = read.bytes;
     // 内容アドレスの照合: 合わないものは使わない(キャッシュ汚染・中継の改ざんを無効化)。
     if (bytes.length > 0 && (await sha256hex(bytes)) === expectHex) {
       if (bytes.length > budget.remaining) return { kind: "miss" };
@@ -205,9 +243,13 @@ async function fetchObject(
     state.baseDead = true;
     return null;
   }
-  if (state.relayDenied) return null;
+  // 直通の応答を待っている間に、別の取得が配信元の死・中継拒否を確定させた
+  // かもしれない。中継へ進む前に必ず確かめ直す。
+  if (state.baseDead || state.relayDenied) return null;
   let tried = 0;
   for (const node of nodes) {
+    // 並列に動く別の取得がフラグを立てたら、残りの中継は試さない。
+    if (state.baseDead || state.relayDenied) return null;
     if (state.deadNodes.has(node)) continue;
     if (tried >= MAX_RELAY_TRIES) break;
     tried += 1;
@@ -219,6 +261,8 @@ async function fetchObject(
       state.relayDenied = true;
       break;
     }
+    // 中継の応答を待っている間にもフラグが立ちうる(自分の失敗を記録した後も含む)。
+    if (state.baseDead || state.relayDenied) return null;
   }
   return null;
 }
@@ -270,23 +314,32 @@ export async function objEndpointSupported(base: string): Promise<boolean> {
   return ok;
 }
 
+export interface FetchMediaParallelResult {
+  /** 取得・復号できた参照 → object URL。取れなかった参照は含めない。 */
+  urls: Record<string, string>;
+  /** 参照・目録・暗号文の構造が不正で、別経路でも成功しない参照。
+   *  呼び出し側はこれらをエンジン経路へフォールバックさせない。 */
+  rejected: Set<string>;
+}
+
 /** 参照群を GET 配信で並列に取り、復号して object URL にする。
- *  返り値は参照 → object URL。取れなかった参照は結果に含めない(呼び出し側がフォールバックする)。
+ *  `urls` は参照 → object URL、`rejected` は構造的に不正な参照(フォールバック不要)。
  *  `base` は配信元ノードの基底 URL(末尾 /)。`nodes` はエンジンの探索ノード(優先順)。 */
-export async function fetchMediaParallel(
+export async function fetchMediaParallelDetailed(
   refs: string[],
   base: string,
   nodes: string[],
-): Promise<Record<string, string>> {
+): Promise<FetchMediaParallelResult> {
+  const out: Record<string, string> = {};
+  const rejected = new Set<string>();
   const parsed = new Map<string, ParsedRef>();
   for (const r of refs) {
-    if (!parsed.has(r)) {
-      const p = parseMediaRef(r);
-      if (p) parsed.set(r, p);
-    }
+    if (parsed.has(r)) continue;
+    const p = parseMediaRef(r);
+    if (p) parsed.set(r, p);
+    else rejected.add(r);
   }
-  const out: Record<string, string> = {};
-  if (parsed.size === 0) return out;
+  if (parsed.size === 0) return { urls: out, rejected };
 
   const state: FetchState = {
     deadNodes: new Set<string>(),
@@ -302,21 +355,30 @@ export async function fetchMediaParallel(
     const got = await fetchObject(base, h, nodes, state);
     if (got) indices.set(h, got);
   });
-  if (indices.size === 0) return out;
+  if (indices.size === 0) return { urls: out, rejected };
 
   // フェーズ 2: 断片ハッシュを全部集めて並列に取る。
   const pieceHashes = new Set<string>();
   const refPieces = new Map<string, string[]>();
   for (const [r, p] of parsed) {
+    if (rejected.has(r)) continue;
     const index = indices.get(p.indexHash);
-    if (!index || index.length === 0 || index.length % 32 !== 0) continue;
+    // 目録が取れなかった参照はネットワーク miss(フォールバックで拾える)。
+    if (!index) continue;
+    if (index.length === 0 || index.length % 32 !== 0) {
+      rejected.add(r);
+      continue;
+    }
     const pieceCount = index.length / 32;
     // 暗号文全体の長さはヘッダー 12 + 平文長 + チャンクごとの 20 バイト。
     // その長さから決まる断片数と目録の件数が一致しない参照は先に捨てる
     // (大きな目録を取得・連結してから wasm に拒否させる無駄を避ける)。
     const expectedCipherLen = 12 + p.len + 20 * p.chunks;
     const expectedPieces = Math.ceil(expectedCipherLen / PIECE_LEN);
-    if (pieceCount === 0 || pieceCount > MAX_PIECES || pieceCount !== expectedPieces) continue;
+    if (pieceCount === 0 || pieceCount > MAX_PIECES || pieceCount !== expectedPieces) {
+      rejected.add(r);
+      continue;
+    }
     const hashes: string[] = [];
     for (let i = 0; i < index.length; i += 32) {
       hashes.push(hexOf(index.subarray(i, i + 32)));
@@ -337,15 +399,28 @@ export async function fetchMediaParallel(
     const expectedCipherLen = 12 + p.len + 20 * p.chunks;
     const parts: Uint8Array[] = [];
     let total = 0;
+    let missing = false;
     for (let i = 0; i < hashes.length; i += 1) {
       const piece = pieces.get(hashes[i]);
-      if (!piece) return;
+      if (!piece) {
+        missing = true;
+        continue;
+      }
       const last = i === hashes.length - 1;
-      if ((!last && piece.length !== PIECE_LEN) || piece.length === 0 || piece.length > PIECE_LEN) return;
+      if ((!last && piece.length !== PIECE_LEN) || piece.length === 0 || piece.length > PIECE_LEN) {
+        // ハッシュ照合を通った断片が参照の暗号文レイアウトに合わない = 目録の構造不正。
+        rejected.add(r);
+        return;
+      }
       total += piece.length;
       parts.push(piece);
     }
-    if (total !== expectedCipherLen) return;
+    // 断片が届かなかっただけなら取得先を変えれば取れるかもしれない(miss)。
+    if (missing) return;
+    if (total !== expectedCipherLen) {
+      rejected.add(r);
+      return;
+    }
     const ciphertext = new Uint8Array(total);
     let off = 0;
     for (const x of parts) {
@@ -361,11 +436,24 @@ export async function fetchMediaParallel(
         // ワーカーからの転移なので裏付けは必ず ArrayBuffer(共有ではない)。
         const blob = new Blob([plain as Uint8Array<ArrayBuffer>], { type: p.mime });
         out[r] = rememberMediaBlobUrl(URL.createObjectURL(blob), blob);
+      } else {
+        rejected.add(r);
       }
     } catch {
       // 復号・検証に落ちたものは壊れている。ハッシュ照合を通った暗号文が復号に
       // 失敗するのは参照と内容の不整合だけなので、エンジン経路でも同じ結末になる。
+      rejected.add(r);
     }
   });
-  return out;
+  return { urls: out, rejected };
+}
+
+/** 参照群を GET 配信で並列に取り、復号して object URL にする。
+ *  返り値は参照 → object URL。取れなかった参照は結果に含めない(呼び出し側がフォールバックする)。 */
+export async function fetchMediaParallel(
+  refs: string[],
+  base: string,
+  nodes: string[],
+): Promise<Record<string, string>> {
+  return (await fetchMediaParallelDetailed(refs, base, nodes)).urls;
 }

@@ -23,6 +23,10 @@ use zeroize::Zeroizing;
 /// v1 のグループ人数上限(配布コストは O(n^2) で増える)。
 pub const MAX_GROUP_MEMBERS: usize = 32;
 
+/// 隔離中(招待者の検証待ち)に作成者から届いた配布を保持する上限。
+/// 検証後に到着順で再生するが、未検証の相手に状態を肥大させられないよう有界にする。
+pub const MAX_PENDING_CREATOR_DISTRIBUTIONS: usize = 8;
+
 /// メンバー識別情報。署名検証に必要な公開情報のみ。
 #[derive(Clone, Debug, PartialEq)]
 pub struct MemberEntry {
@@ -145,6 +149,53 @@ fn member_list_decode(v: &Value) -> GroupResult<Vec<MemberEntry>> {
     Ok(out)
 }
 
+fn encode_pending_distribution(dist: &DistributionMessage) -> Value {
+    Value::map(vec![
+        ("group", Value::bytes(dist.group_id.to_vec())),
+        ("epoch", Value::Uint(dist.epoch)),
+        ("sender", Value::bytes(dist.sender.to_vec())),
+        ("sender_device", Value::bytes(dist.sender_device.to_vec())),
+        ("seed", Value::bytes(dist.seed.to_vec())),
+        ("roster_only", Value::Uint(dist.roster_only as u64)),
+        ("roster", member_list_encode(&dist.roster)),
+    ])
+}
+
+fn decode_pending_distribution(item: &Value) -> GroupResult<DistributionMessage> {
+    let err = || {
+        GroupError::Core(kamelio_core::error::CoreError::MalformedObject(
+            "pending creator distribution",
+        ))
+    };
+    let group_bytes = item.get_bytes("group").ok_or_else(err)?;
+    if group_bytes.len() != 32 {
+        return Err(err());
+    }
+    let mut group_id = [0u8; 32];
+    group_id.copy_from_slice(group_bytes);
+    let seed_bytes = item.get_bytes("seed").ok_or_else(err)?;
+    if seed_bytes.len() != 32 {
+        return Err(err());
+    }
+    let mut seed = Zeroizing::new([0u8; 32]);
+    seed.copy_from_slice(seed_bytes);
+    let roster_only = match item.get_uint("roster_only") {
+        Some(0) => false,
+        Some(1) => true,
+        _ => return Err(err()),
+    };
+    let roster = member_list_decode(item.get("roster").ok_or_else(err)?)?;
+    Ok(DistributionMessage {
+        group_id,
+        epoch: item.get_uint("epoch").ok_or_else(err)?,
+        sender: account_bytes(item, "sender")?,
+        sender_device: device_bytes(item, "sender_device")?,
+        seed,
+        roster_only,
+        roster,
+    })
+}
+
 // ---------------------------------------------------------------------------
 // 配布メッセージ
 // ---------------------------------------------------------------------------
@@ -205,13 +256,14 @@ impl DistributionMessage {
                 "distribution",
             ))
         };
-        let outer = kamelio_cbor::decode_secret_with_limits(
+        // ネットワークから届く配布メッセージは未信頼入力なので厳格なノード予算で読む。
+        let outer = kamelio_cbor::decode_secret_strict_with_limits(
             bytes,
             kamelio_cbor::DEFAULT_MAX_SIZE,
             kamelio_cbor::DEFAULT_MAX_DEPTH,
         )?;
         let body = outer.get_bytes("body").ok_or_else(err)?;
-        let v = kamelio_cbor::decode_secret_with_limits(
+        let v = kamelio_cbor::decode_secret_strict_with_limits(
             body,
             body.len().max(1024),
             kamelio_cbor::DEFAULT_MAX_DEPTH,
@@ -236,7 +288,8 @@ impl DistributionMessage {
                 "distribution",
             ))
         };
-        let outer = kamelio_cbor::decode_secret_with_limits(
+        // ネットワークから届く配布メッセージは未信頼入力なので厳格なノード予算で読む。
+        let outer = kamelio_cbor::decode_secret_strict_with_limits(
             bytes,
             kamelio_cbor::DEFAULT_MAX_SIZE,
             kamelio_cbor::DEFAULT_MAX_DEPTH,
@@ -247,7 +300,7 @@ impl DistributionMessage {
         sender_vk
             .verify(LABEL_DISTRIBUTION, body, &sig)
             .map_err(|_| GroupError::InvalidSignature)?;
-        let v = kamelio_cbor::decode_secret_with_limits(
+        let v = kamelio_cbor::decode_secret_strict_with_limits(
             body,
             body.len().max(1024),
             kamelio_cbor::DEFAULT_MAX_DEPTH,
@@ -390,6 +443,15 @@ pub struct GroupSession {
     own_chain: SenderChain,
     /// 他メンバーの受信チェーン。
     peer_chains: std::collections::HashMap<(AccountId, DeviceId), ReceiverChain>,
+    /// 招待者(名簿の作成者)がアカウントと端末鍵の対応を検証済みか。
+    /// 未関連付けセッション由来の招待は検証が済むまで false とし、
+    /// 作成者権限・名簿更新・メッセージの送受信を一切信用しない。
+    creator_verified: bool,
+    /// 未検証の招待を利用者が承認済みか(検証後に通常のグループへ有効化する)。
+    quarantine_accepted: bool,
+    /// 隔離中に届いた作成者からの配布(名簿更新・シード配布)の保留。
+    /// 検証前は状態に適用せず、検証が完了した時点で到着順に再生する。
+    pending_creator_distributions: Vec<DistributionMessage>,
 }
 
 impl GroupSession {
@@ -409,6 +471,9 @@ impl GroupSession {
             }],
             own_chain: SenderChain::generate(),
             peer_chains: std::collections::HashMap::new(),
+            creator_verified: true,
+            quarantine_accepted: false,
+            pending_creator_distributions: Vec::new(),
         }
     }
 
@@ -421,6 +486,12 @@ impl GroupSession {
         own_account: AccountId,
         own_device: DeviceId,
     ) -> GroupResult<Self> {
+        // 初期参加の配布はチェーンシードを運ぶ必要がある。roster_only 配布で
+        // 参加を許すと、名簿を手に入れた非作成者が自分の署名で偽の招待を作り、
+        // 受信者を「自分を名乗るグループ」へ参加させられる(権威の混同)。
+        if dist.roster_only {
+            return Err(GroupError::Unauthorized);
+        }
         validate_roster(&dist.roster)?;
         if !dist.roster.iter().any(|m| m.account == own_account && m.device == own_device) {
             return Err(GroupError::Unauthorized);
@@ -450,7 +521,64 @@ impl GroupSession {
             members: dist.roster.clone(),
             own_chain: SenderChain::generate(),
             peer_chains,
+            creator_verified: true,
+            quarantine_accepted: false,
+            pending_creator_distributions: Vec::new(),
         })
+    }
+
+    /// 招待者(作成者)のアカウントと端末鍵の対応が検証済みか。
+    pub fn is_creator_verified(&self) -> bool {
+        self.creator_verified
+    }
+
+    /// 未検証の招待を隔離中か。隔離中は作成者権限・名簿更新・送受信を行わない。
+    pub fn is_quarantined(&self) -> bool {
+        !self.creator_verified
+    }
+
+    /// 未関連付けセッション由来の招待として、検証が済むまで隔離する。
+    pub fn mark_creator_unverified(&mut self) {
+        self.creator_verified = false;
+        self.quarantine_accepted = false;
+    }
+
+    /// 招待者の検証が完了したので通常のグループとして有効化する。
+    /// 隔離中に届いていた作成者の配布(名簿更新・シード配布)を到着順に再生する。
+    /// 返り値は再生の結果、自分が名簿から外れていたか(呼び出し側で破棄する)。
+    pub fn mark_creator_verified(&mut self) -> bool {
+        self.creator_verified = true;
+        self.quarantine_accepted = false;
+        let buffered = std::mem::take(&mut self.pending_creator_distributions);
+        for dist in buffered {
+            // 検証済みの作成者からの正規の配布。1 件失敗しても後続の
+            // より新しいエポックの配布は適用できるため続ける。
+            let _ = self.apply_distribution_detailed(&dist);
+        }
+        !self
+            .members
+            .iter()
+            .any(|m| m.account == self.own_account && m.device == self.own_device)
+    }
+
+    /// 検証待ちで保留中の作成者配布の件数(テスト・観測用)。
+    pub fn pending_creator_distribution_count(&self) -> usize {
+        self.pending_creator_distributions.len()
+    }
+
+    /// 隔離中の招待を利用者が承認済みか。
+    pub fn is_quarantine_accepted(&self) -> bool {
+        self.quarantine_accepted
+    }
+
+    /// 隔離中の招待の承認状態を記録する。
+    pub fn set_quarantine_accepted(&mut self, accepted: bool) {
+        self.quarantine_accepted = accepted;
+    }
+
+    /// 自分がこのグループの作成者か(作成者権限の確認用)。
+    pub fn is_own_creator(&self) -> bool {
+        self.own_account == self.creator
     }
 
     /// メンバー一覧。
@@ -474,7 +602,7 @@ impl GroupSession {
         // 載せると、招待より先にメンバー配布が届いた受信者がメンバーを
         // 作成者と誤認して join しうる(権威の混同)。非作成者の名簿は
         // apply_distribution でも無視されるため、空でよい。
-        let roster = if self.own_account == self.creator {
+        let roster = if self.own_account == self.creator && self.creator_verified {
             self.members.clone()
         } else {
             Vec::new()
@@ -514,6 +642,29 @@ impl GroupSession {
     ) -> GroupResult<AppliedDistribution> {
         if dist.group_id != self.group_id {
             return Err(GroupError::UnknownGroupOrSender);
+        }
+        // 招待者の検証が済むまでは、名簿に載っている端末の署名を信用しない
+        // (成り済ましの名簿では「作成者」のアカウントに攻撃者の端末が載る)。
+        // エポック更新・名簿の書き換え・シード配布をすべて拒否する。
+        if !self.creator_verified {
+            // 検証前は状態に適用しない(成り済ましの名簿・エポック・シードを
+            // 一切信用しない)。招待時の名簿に載っている作成者端末からの配布だけは、
+            // 検証後に再生できるよう有界の保留に積む(ここではまだ適用しない)。
+            if dist.sender == self.creator
+                && self
+                    .members
+                    .iter()
+                    .any(|m| m.account == dist.sender && m.device == dist.sender_device)
+                && dist.epoch >= self.epoch
+            {
+                if self.pending_creator_distributions.len()
+                    >= MAX_PENDING_CREATOR_DISTRIBUTIONS
+                {
+                    self.pending_creator_distributions.remove(0);
+                }
+                self.pending_creator_distributions.push(dist.clone());
+            }
+            return Err(GroupError::Unauthorized);
         }
         // 現行名簿に在籍する端末からの配布のみ受理(追放済みの作成者別端末等を拒否)。
         if !self
@@ -621,7 +772,7 @@ impl GroupSession {
     /// 自分の新チェーンシードの配布を全員に送る必要がある。
     /// 新メンバーには初期参加用の配布(シードつき現名簿)を送る。
     pub fn add_member(&mut self, entry: MemberEntry) -> GroupResult<()> {
-        if self.own_account != self.creator {
+        if self.own_account != self.creator || !self.creator_verified {
             return Err(GroupError::Unauthorized);
         }
         if self.members.len() >= MAX_GROUP_MEMBERS {
@@ -654,7 +805,7 @@ impl GroupSession {
     /// 途中で配布を挟まない限り、追加ごとの中間エポックを観測する者はいないので
     /// エポックは追加件数分まとめて進める。
     pub fn add_members(&mut self, entries: &[MemberEntry]) -> GroupResult<usize> {
-        if self.own_account != self.creator {
+        if self.own_account != self.creator || !self.creator_verified {
             return Err(GroupError::Unauthorized);
         }
         let mut additions: Vec<MemberEntry> = Vec::new();
@@ -692,7 +843,7 @@ impl GroupSession {
 
     /// メンバー削除(作成者のみ)。エポックを進め、以降の鍵から外す。
     pub fn remove_member(&mut self, account: &AccountId, device: &DeviceId) -> GroupResult<()> {
-        if self.own_account != self.creator {
+        if self.own_account != self.creator || !self.creator_verified {
             return Err(GroupError::Unauthorized);
         }
         if *account == self.own_account && *device == self.own_device {
@@ -715,7 +866,17 @@ impl GroupSession {
     }
 
     /// 名簿更新通知用の配布メッセージ(作成者がメンバーに送る)。
+    ///
+    /// 名簿そのものは作成者だけの権威なので、非作成者(または未検証の
+    /// 隔離中セッション)は名簿を載せない。非作成者がフル名簿を載せた
+    /// 署名済み配布を作ると、招待より先に届いた受信者を偽の作成者へ
+    /// 参加させられる(招待の毒化)。
     pub fn roster_update_distribution(&self) -> DistributionMessage {
+        let roster = if self.own_account == self.creator && self.creator_verified {
+            self.members.clone()
+        } else {
+            Vec::new()
+        };
         DistributionMessage {
             group_id: self.group_id,
             epoch: self.epoch,
@@ -723,7 +884,7 @@ impl GroupSession {
             sender_device: self.own_device,
             seed: Zeroizing::new([0u8; 32]),
             roster_only: true,
-            roster: self.members.clone(),
+            roster,
         }
     }
 
@@ -733,7 +894,7 @@ impl GroupSession {
     /// 中間エポックなしに一括で反映するのと同じ効果で、同じバイト列を何度でも
     /// 再送できる(冪等)ため、部分配送失敗からの回復に使える。
     pub fn dissolve_distribution(&self) -> GroupResult<DistributionMessage> {
-        if self.own_account != self.creator {
+        if self.own_account != self.creator || !self.creator_verified {
             return Err(GroupError::Unauthorized);
         }
         let own_entry = self
@@ -762,6 +923,9 @@ impl GroupSession {
     /// 1 回の Camellia-256/GCM 暗号化で全メンバーに届く
     /// (ペアワイズではなく、同じ暗号文を各配送先に複製する)。
     pub fn encrypt(&mut self, plaintext: &[u8], key: &HybridSigningKey) -> GroupResult<Vec<u8>> {
+        if !self.creator_verified {
+            return Err(GroupError::Unauthorized);
+        }
         let (iteration, msg_key, nonce) = self.own_chain.next_message_key()?;
         // AAD: ヘッダー情報を認証に束縛。
         let aad = self.aad_bytes(iteration)?;
@@ -796,6 +960,9 @@ impl GroupSession {
     /// 署名検証により、他のグループメンバーによるなりすましを防ぐ
     /// (送信鍵は対称なので、署名がなければメンバーは互いに偽装できる)。
     pub fn decrypt(&mut self, bytes: &[u8]) -> GroupResult<Zeroizing<Vec<u8>>> {
+        if !self.creator_verified {
+            return Err(GroupError::Unauthorized);
+        }
         let msg = GroupMessage::decode(bytes)?;
         if msg.group_id != self.group_id {
             return Err(GroupError::UnknownGroupOrSender);
@@ -884,6 +1051,17 @@ impl GroupSession {
             ("own_chain_key", Value::bytes(own_ck.to_vec())),
             ("own_iteration", Value::Uint(own_iter)),
             ("peers", Value::Array(peers)),
+            ("creator_verified", Value::Uint(self.creator_verified as u64)),
+            ("quarantine_accepted", Value::Uint(self.quarantine_accepted as u64)),
+            (
+                "pending_creator_distributions",
+                Value::Array(
+                    self.pending_creator_distributions
+                        .iter()
+                        .map(encode_pending_distribution)
+                        .collect(),
+                ),
+            ),
         ]));
         Ok(kamelio_cbor::encode_secret(&v)?)
     }
@@ -973,6 +1151,18 @@ impl GroupSession {
         if peer_chains.len() > MAX_GROUP_MEMBERS {
             return Err(err());
         }
+        let mut pending_creator_distributions = Vec::new();
+        if let Some(arr) = v
+            .get("pending_creator_distributions")
+            .and_then(|x| x.as_array())
+        {
+            if arr.len() > MAX_PENDING_CREATOR_DISTRIBUTIONS {
+                return Err(err());
+            }
+            for item in arr {
+                pending_creator_distributions.push(decode_pending_distribution(item)?);
+            }
+        }
         Ok(GroupSession {
             group_id: b32("group")?,
             epoch: v.get_uint("epoch").ok_or_else(err)?,
@@ -982,6 +1172,18 @@ impl GroupSession {
             members,
             own_chain: crate::chain::SenderChain::import(&seed, own_iter, &own_ck),
             peer_chains,
+            // 旧版スナップショットには検証状態が無い。既存の正規グループを
+            // 隔離して使えなくしないよう検証済みとして読み込む(未関連付けの
+            // 印がクライアント側の別フィールドに残っていればそちらで隔離される)。
+            creator_verified: v
+                .get_uint("creator_verified")
+                .map(|x| x != 0)
+                .unwrap_or(true),
+            quarantine_accepted: v
+                .get_uint("quarantine_accepted")
+                .map(|x| x != 0)
+                .unwrap_or(false),
+            pending_creator_distributions,
         })
     }
 }
@@ -1596,7 +1798,291 @@ mod tests {
     }
 
     #[test]
+    fn non_creator_roster_update_has_empty_roster() {
+        // 非作成者は名簿更新用の配布にフル名簿を載せられない。
+        // 載せると、招待より先に届いた受信者が非作成者を偽の作成者として
+        // 参加させられる(招待の毒化)。
+        let (alice_gs, bob_gs, _alice, _bob) = alice_creates_with_bob();
+        let creator_dist = alice_gs.roster_update_distribution();
+        assert_eq!(creator_dist.roster.len(), alice_gs.members.len());
+        let member_dist = bob_gs.roster_update_distribution();
+        assert!(
+            member_dist.roster.is_empty(),
+            "non-creator roster update must not carry a roster"
+        );
+    }
+
+    #[test]
+    fn join_rejects_roster_only_distribution() {
+        // roster_only 配布にはチェーンシードが無く、名簿を署名した送信者を
+        // 作成者として参加させる根拠にならない。
+        let alice = Account::create(1000).unwrap().account;
+        let bob = Account::create(1000).unwrap().account;
+        let mut alice_gs = GroupSession::create(
+            alice.account_id(),
+            alice.device().device_id(),
+            &alice.device().verifying_key().to_bytes(),
+        );
+        alice_gs.members.push(entry_of(&bob));
+        let mut dist = alice_gs.roster_update_distribution();
+        dist.roster = alice_gs.members.clone();
+        assert!(matches!(
+            GroupSession::join(&dist, bob.account_id(), bob.device().device_id()),
+            Err(GroupError::Unauthorized)
+        ));
+    }
+
+    #[test]
+    fn quarantined_session_rejects_creator_updates_and_messages_until_verified() {
+        let (mut alice_gs, mut bob_gs, alice, bob) = alice_creates_with_bob();
+        bob_gs.mark_creator_unverified();
+        assert!(bob_gs.is_quarantined());
+        assert!(!bob_gs.is_creator_verified());
+
+        // 未検証の間は送受信もしない(偽の名簿上の送信者を信用しない)。
+        let msg = alice_gs
+            .encrypt(b"before verify", alice.device().signing_key())
+            .unwrap();
+        assert!(matches!(
+            bob_gs.decrypt(&msg),
+            Err(GroupError::Unauthorized)
+        ));
+        assert!(matches!(
+            bob_gs.encrypt(b"hello", bob.device().signing_key()),
+            Err(GroupError::Unauthorized)
+        ));
+
+        // 未検証の間は作成者からのエポック更新・名簿更新を受理しない。
+        let carol = Account::create(1000).unwrap().account;
+        alice_gs.add_member(entry_of(&carol)).unwrap();
+        assert_eq!(alice_gs.epoch, 2);
+        let roster_update = alice_gs.roster_update_distribution();
+        assert!(matches!(
+            bob_gs.apply_distribution(&roster_update),
+            Err(GroupError::Unauthorized)
+        ));
+        assert_eq!(bob_gs.epoch, 1);
+        assert_eq!(bob_gs.members.len(), 2);
+
+        // 検証後は通常どおり名簿更新・シード配布・送受信できる。
+        bob_gs.mark_creator_verified();
+        assert!(bob_gs.is_creator_verified());
+        assert!(!bob_gs.is_quarantined());
+        bob_gs.apply_distribution(&roster_update).unwrap();
+        assert_eq!(bob_gs.epoch, 2);
+        assert_eq!(bob_gs.members.len(), 3);
+        let seed = alice_gs.distribution_for_self();
+        bob_gs.apply_distribution(&seed).unwrap();
+        let msg = alice_gs
+            .encrypt(b"after verify", alice.device().signing_key())
+            .unwrap();
+        assert_eq!(&*bob_gs.decrypt(&msg).unwrap(), b"after verify");
+    }
+
+    #[test]
+    fn spoofed_own_creator_quarantine_blocks_authority_and_roster_output() {
+        // 被害者自身のアカウントを作成名義に使う成り済ましでも、検証までは
+        // 作成者権限もフル名簿の配布も与えない。
+        let victim = Account::create(1000).unwrap().account;
+        let attacker = Account::create(1000).unwrap().account;
+        let mut gs = GroupSession::create(
+            victim.account_id(),
+            attacker.device().device_id(),
+            &attacker.device().verifying_key().to_bytes(),
+        );
+        gs.members.push(entry_of(&victim));
+        assert!(gs.is_own_creator());
+        gs.mark_creator_unverified();
+        assert!(gs.roster_update_distribution().roster.is_empty());
+        assert!(gs.distribution_for_self().roster.is_empty());
+        let extra = Account::create(1000).unwrap().account;
+        assert!(matches!(
+            gs.add_member(entry_of(&extra)),
+            Err(GroupError::Unauthorized)
+        ));
+        assert!(matches!(
+            gs.add_members(&[entry_of(&extra)]),
+            Err(GroupError::Unauthorized)
+        ));
+        assert!(matches!(
+            gs.remove_member(&victim.account_id(), &victim.device().device_id()),
+            Err(GroupError::Unauthorized)
+        ));
+        assert!(matches!(
+            gs.dissolve_distribution(),
+            Err(GroupError::Unauthorized)
+        ));
+        gs.mark_creator_verified();
+        assert!(!gs.roster_update_distribution().roster.is_empty());
+        assert!(!gs.distribution_for_self().roster.is_empty());
+    }
+
+    #[test]
+    fn quarantine_state_survives_export_and_old_export_defaults_verified() {
+        let (_alice_gs, mut bob_gs, _alice, _bob) = alice_creates_with_bob();
+        bob_gs.mark_creator_unverified();
+        bob_gs.set_quarantine_accepted(true);
+        let restored = GroupSession::import(&bob_gs.export().unwrap()).unwrap();
+        assert!(restored.is_quarantined());
+        assert!(restored.is_quarantine_accepted());
+
+        // 旧スナップショット(検証状態のキーが無い)は検証済みとして読み込む。
+        let exported = bob_gs.export().unwrap();
+        let legacy = match kamelio_cbor::decode(&exported).unwrap() {
+            Value::Map(entries) => Value::map(
+                entries
+                    .into_iter()
+                    .filter(|(k, _)| k != "creator_verified" && k != "quarantine_accepted")
+                    .collect(),
+            ),
+            _ => panic!("map"),
+        };
+        let legacy_bytes = kamelio_cbor::encode(&legacy).unwrap();
+        let restored = GroupSession::import(&legacy_bytes).unwrap();
+        assert!(restored.is_creator_verified());
+        assert!(!restored.is_quarantine_accepted());
+    }
+
+    #[test]
+    fn quarantined_creator_update_buffers_and_replays_after_verification() {
+        let (mut alice_gs, mut bob_gs, alice, bob) = alice_creates_with_bob();
+        bob_gs.mark_creator_unverified();
+        let carol = Account::create(1000).unwrap().account;
+        alice_gs.add_member(entry_of(&carol)).unwrap();
+        assert_eq!(alice_gs.epoch, 2);
+
+        // 隔離中に作成者から名簿更新と新しいシードが届いても状態には適用されない。
+        let roster_update = alice_gs.roster_update_distribution();
+        let seed_update = alice_gs.distribution_for_self();
+        assert!(matches!(
+            bob_gs.apply_distribution(&roster_update),
+            Err(GroupError::Unauthorized)
+        ));
+        assert!(matches!(
+            bob_gs.apply_distribution(&seed_update),
+            Err(GroupError::Unauthorized)
+        ));
+        assert_eq!(bob_gs.epoch, 1);
+        assert_eq!(bob_gs.members.len(), 2);
+        assert_eq!(bob_gs.pending_creator_distribution_count(), 2);
+
+        // 検証完了で保留分が到着順に再生され、最新の名簿・エポックになる。
+        assert!(!bob_gs.mark_creator_verified());
+        assert_eq!(bob_gs.epoch, 2);
+        assert_eq!(bob_gs.members.len(), 3);
+        assert_eq!(bob_gs.pending_creator_distribution_count(), 0);
+
+        // 新しいエポックで参加側が配るシードは作成者に受理され、復号できる。
+        let bob_seed = bob_gs.distribution_for_self();
+        assert_eq!(bob_seed.epoch, 2);
+        alice_gs.apply_distribution(&bob_seed).unwrap();
+        let msg = bob_gs
+            .encrypt(b"after verify", bob.device().signing_key())
+            .unwrap();
+        assert_eq!(&*alice_gs.decrypt(&msg).unwrap(), b"after verify");
+        let _ = alice;
+    }
+
+    #[test]
+    fn buffered_creator_distributions_survive_export_import() {
+        let (alice_gs, mut bob_gs, _alice, _bob) = alice_creates_with_bob();
+        bob_gs.mark_creator_unverified();
+        let extra = Account::create(1000).unwrap().account;
+        let mut alice_gs = alice_gs;
+        alice_gs.add_member(entry_of(&extra)).unwrap();
+        let update = alice_gs.roster_update_distribution();
+        assert!(matches!(
+            bob_gs.apply_distribution(&update),
+            Err(GroupError::Unauthorized)
+        ));
+        let mut restored = GroupSession::import(&bob_gs.export().unwrap()).unwrap();
+        assert!(restored.is_quarantined());
+        assert_eq!(restored.pending_creator_distribution_count(), 1);
+        assert!(!restored.mark_creator_verified());
+        assert_eq!(restored.epoch, 2);
+        assert_eq!(restored.members.len(), 3);
+    }
+
+    #[test]
     fn triad_accounts_helper_unused_warning_silencer() {
         let _ = accounts();
+    }
+
+    #[test]
+    fn distribution_rejects_dense_unknown_cbor_arrays() {
+        let alice = Account::create(1000).unwrap().account;
+        let gs = GroupSession::create(
+            alice.account_id(),
+            alice.device().device_id(),
+            &alice.device().verifying_key().to_bytes(),
+        );
+        // 通常の配布は従来どおり読める。
+        let normal_signed = gs
+            .distribution_for_self()
+            .encode_signed(alice.device().signing_key())
+            .unwrap();
+        assert!(DistributionMessage::peek_sender(&normal_signed).is_ok());
+        assert!(
+            DistributionMessage::decode_signed(&normal_signed, &alice.device().verifying_key())
+                .is_ok()
+        );
+
+        let dense = || Value::Array((1000u64..5096).map(Value::Uint).collect());
+
+        // 1) 内側 body の未知キーに密な配列を混ぜた場合。
+        let mut body_fields = vec![
+            ("v", Value::Uint(1)),
+            ("group", Value::bytes(gs.group_id.to_vec())),
+            ("epoch", Value::Uint(1)),
+            ("sender", Value::bytes(alice.account_id().to_vec())),
+            ("sender_device", Value::bytes(alice.device().device_id().to_vec())),
+            ("seed", Value::bytes(vec![1u8; 32])),
+            ("roster_only", Value::Uint(0)),
+            ("roster", member_list_encode(&[entry_of(&alice)])),
+        ];
+        body_fields.push(("dense", dense()));
+        let body =
+            kamelio_cbor::encode_secret(&Zeroizing::new(Value::map(body_fields))).unwrap();
+        // 信頼済みデコードなら読める大きさ(未信頼の厳格予算だけが拒否する)。
+        assert!(kamelio_cbor::decode_secret_with_limits(
+            &body,
+            body.len().max(1024),
+            kamelio_cbor::DEFAULT_MAX_DEPTH,
+        )
+        .is_ok());
+        let sig = alice
+            .device()
+            .signing_key()
+            .sign(LABEL_DISTRIBUTION, &body)
+            .unwrap();
+        let signed = kamelio_cbor::encode_secret(&Zeroizing::new(Value::map(vec![
+            ("body", Value::bytes(body.to_vec())),
+            ("sig", Value::bytes(sig.to_bytes())),
+        ])))
+        .unwrap();
+        assert!(DistributionMessage::peek_sender(&signed).is_err());
+        assert!(
+            DistributionMessage::decode_signed(&signed, &alice.device().verifying_key()).is_err()
+        );
+
+        // 2) 外側エンベロープの未知キーに密な配列を混ぜた場合。
+        let body = gs.distribution_for_self().encode_body().unwrap();
+        let sig = alice
+            .device()
+            .signing_key()
+            .sign(LABEL_DISTRIBUTION, &body)
+            .unwrap();
+        let signed_outer = kamelio_cbor::encode_secret(&Zeroizing::new(Value::map(vec![
+            ("body", Value::bytes(body.to_vec())),
+            ("sig", Value::bytes(sig.to_bytes())),
+            ("dense", dense()),
+        ])))
+        .unwrap();
+        assert!(DistributionMessage::peek_sender(&signed_outer).is_err());
+        assert!(DistributionMessage::decode_signed(
+            &signed_outer,
+            &alice.device().verifying_key()
+        )
+        .is_err());
     }
 }

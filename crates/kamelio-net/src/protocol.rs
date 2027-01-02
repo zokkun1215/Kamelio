@@ -539,7 +539,8 @@ impl Request {
     }
 
     pub fn decode(bytes: &[u8]) -> CoreResult<Self> {
-        let v = kamelio_cbor::decode_secret_with_limits(
+        // ネットワーク入力なので未信頼の厳格なノード予算で読む。
+        let v = kamelio_cbor::decode_secret_strict_with_limits(
             bytes,
             kamelio_cbor::DEFAULT_MAX_SIZE,
             kamelio_cbor::DEFAULT_MAX_DEPTH,
@@ -845,7 +846,8 @@ impl Response {
     }
 
     pub fn decode(bytes: &[u8]) -> CoreResult<Self> {
-        let v = kamelio_cbor::decode_secret_with_limits(
+        // ネットワーク入力なので未信頼の厳格なノード予算で読む。
+        let v = kamelio_cbor::decode_secret_strict_with_limits(
             bytes,
             kamelio_cbor::DEFAULT_MAX_SIZE,
             kamelio_cbor::DEFAULT_MAX_DEPTH,
@@ -1153,5 +1155,24 @@ mod tests {
             let decoded = Response::decode(&r.encode().unwrap()).unwrap();
             assert_eq!(decoded, r);
         }
+    }
+
+    #[test]
+    fn request_and_response_decode_use_strict_network_node_budget() {
+        use kamelio_cbor::Value;
+        // 未知フィールドでも巨大な平坦配列で Value ツリーを増幅させられない
+        // (予算がなければ未知フィールドは読み飛ばされて ListNodes/Ok になる)。
+        let huge = Value::Array(vec![Value::Uint(0); 200_000]);
+        let req = Value::map(vec![
+            ("op", Value::text("list_nodes")),
+            ("junk", huge.clone()),
+        ]);
+        let bytes = kamelio_cbor::encode(&req).unwrap();
+        assert!(bytes.len() < MAX_FRAME_LEN as usize);
+        assert!(Request::decode(&bytes).is_err());
+        let resp = Value::map(vec![("ok", Value::Uint(1)), ("junk", huge)]);
+        let bytes = kamelio_cbor::encode(&resp).unwrap();
+        assert!(bytes.len() < MAX_FRAME_LEN as usize);
+        assert!(Response::decode(&bytes).is_err());
     }
 }

@@ -35,6 +35,51 @@ const MAX_CONN_LIFETIME: Duration = Duration::from_secs(600);
 /// フレーム受信時の読み込み単位。
 const READ_CHUNK: usize = 16 * 1024;
 
+/// `ListObjects` 系の 1 ページ分のキー一覧。
+type ObjectKeyPage = Vec<(Vec<u8>, u64)>;
+
+// テスト用: 実際にハイブリッド署名検証を呼んだ回数(スレッドローカル)。
+#[cfg(test)]
+thread_local! {
+    static VERIFY_CALLS: std::cell::Cell<[usize; 4]> = const { std::cell::Cell::new([0; 4]) };
+}
+#[cfg(test)]
+const VERIFY_PROFILE_EXT: usize = 0;
+#[cfg(test)]
+const VERIFY_POST: usize = 1;
+#[cfg(test)]
+const VERIFY_DEVICES: usize = 2;
+#[cfg(test)]
+const VERIFY_BACKLOG_POST: usize = 3;
+#[cfg(test)]
+fn bump_verify(which: usize) {
+    VERIFY_CALLS.with(|c| {
+        let mut a = c.get();
+        a[which] += 1;
+        c.set(a);
+    });
+}
+#[cfg(test)]
+fn verify_calls() -> [usize; 4] {
+    VERIFY_CALLS.with(|c| c.get())
+}
+#[cfg(test)]
+fn reset_verify_calls() {
+    VERIFY_CALLS.with(|c| c.set([0; 4]));
+}
+
+fn verification_context(
+    root_hash: &[u8; 32],
+    devices_hash: &[u8; 32],
+    payload_expires_at: u64,
+) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(72);
+    buf.extend_from_slice(root_hash);
+    buf.extend_from_slice(devices_hash);
+    buf.extend_from_slice(&payload_expires_at.to_be_bytes());
+    kamelio_crypto::hash::sha256(&buf)
+}
+
 /// 送信元ごとの同時接続数の上限(1 送信元による全枠の占有対策)。
 /// ループバック(手元の検証や HTTP 中継経由の接続)は
 /// 送信元を区別できないため対象外。
@@ -141,7 +186,7 @@ pub fn reindex_restored_posts(node: &Arc<Mutex<MailboxNode>>, keys: &[Vec<u8>]) 
     use kamelio_delivery::recent;
     let t = now();
     let groups = match node.lock() {
-        Ok(n) => n.restored_backlog(keys, t),
+        Ok(mut n) => n.restored_backlog(keys, t),
         Err(_) => return,
     };
     for group in groups {
@@ -280,6 +325,12 @@ impl NodeServer {
 
     /// リクエスト 1 件を処理する(トランスポート非依存)。
     pub fn handle(node: &Arc<Mutex<MailboxNode>>, req: &Request) -> Response {
+        // 検証許可証の枯渇で索引へ入れられなかった投稿を、次のリクエスト処理で
+        // 先に再試行する(ロックの外で署名検証し、まだ枯渇していれば再び待ち行列へ)。
+        Self::retry_deferred_posts(node);
+        // 取り込み直しの再試行待ち(身元より先に届いた投稿・反応など)も、新しい
+        // ROOT_KEY/DEVICE_LIST の put を待たずに後続のリクエストで進める。
+        Self::retry_pending_backlog(node);
         // プロフィールの拡張は、このノードに保管中のルート鍵で署名を確かめてから受け付ける
         // (署名の検証は重いのでロックの外で)。
         if let Request::PutObject {
@@ -324,7 +375,12 @@ impl NodeServer {
             },
         ) = (&resp, req)
         {
-            Self::index_post(node, key, object);
+            let need_retry = Self::index_post(node, key, object);
+            if need_retry {
+                if let Ok(mut n) = node.lock() {
+                    n.defer_post_reindex(key, object);
+                }
+            }
             // 身元より先に届いていた反応の取り込みが途中なら、著者の投稿が届くたびに続ける。
             if let Some(author) = key.get(..32) {
                 if node.lock().is_ok_and(|n| n.backlog_more(author)) {
@@ -360,24 +416,81 @@ impl NodeServer {
         object: &[u8],
     ) -> bool {
         use kamelio_core::objects::{ProfileExt, SignedObject};
+        if key.len() != 32 || object.is_empty() {
+            return false;
+        }
         let Ok(signed) = SignedObject::<ProfileExt>::decode_envelope(object) else {
             return false;
         };
         if signed.payload.account[..] != key[..] || signed.payload.version != version {
             return false;
         }
+        let t = now();
+        let object_hash = kamelio_crypto::hash::sha256(object);
         let root = match node.lock() {
             Ok(mut n) => n
                 .objects
-                .get(crate::protocol::objkind::ROOT_KEY, key, now())
+                .get(crate::protocol::objkind::ROOT_KEY, key, t)
                 .map(|(_, o)| o),
             Err(_) => return false,
         };
         let Some(root) = root else { return false };
+        let root_hash = kamelio_crypto::hash::sha256(&root);
+        // 同じ (key, オブジェクト内容)・同じルート鍵の検証結果は使い回す。
+        // 失敗した署名・既に受理済みの署名を投げ直すだけで ML-DSA 検証を
+        // 繰り返させない(有効な新しい版は別の object_hash なので通常どおり検証)。
+        let cached = match node.lock() {
+            Ok(n) => n.verification_cache_get(
+                kamelio_delivery::node::VERIFY_DOMAIN_PROFILE_EXT,
+                key,
+                &object_hash,
+                &root_hash,
+                t,
+                u64::MAX,
+            ),
+            Err(_) => return false,
+        };
+        if let Some(ok) = cached {
+            return ok;
+        }
+        let permitted = match node.lock() {
+            Ok(mut n) => n.take_verification_permit_for(key, t),
+            Err(_) => return false,
+        };
+        if !permitted {
+            return false;
+        }
         let Ok(vk) = kamelio_core::hybrid::HybridVerifyingKey::from_bytes(&root) else {
             return false;
         };
-        signed.verify(&vk).is_ok()
+        #[cfg(test)]
+        bump_verify(VERIFY_PROFILE_EXT);
+        let ok = signed.verify(&vk).is_ok();
+        if let Ok(mut n) = node.lock() {
+            n.verification_cache_put(
+                kamelio_delivery::node::VERIFY_DOMAIN_PROFILE_EXT,
+                key,
+                &object_hash,
+                &root_hash,
+                ok,
+                t,
+                u64::MAX,
+            );
+        }
+        ok
+    }
+
+    /// 検証許可証の枯渇などで残った取り込み直しの再試行を進める。
+    /// 1 リクエストで扱う著者の数は区切り、処理できなかった分は待ち行列へ戻る。
+    fn retry_pending_backlog(node: &Arc<Mutex<MailboxNode>>) {
+        const RETRY_AUTHORS: usize = 4;
+        let authors = match node.lock() {
+            Ok(mut n) => n.take_backlog_retries(RETRY_AUTHORS),
+            Err(_) => return,
+        };
+        for author in authors {
+            Self::index_listed_backlog(node, &author);
+        }
     }
 
     fn index_listed_backlog(node: &Arc<Mutex<MailboxNode>>, author: &[u8]) {
@@ -396,13 +509,42 @@ impl NodeServer {
         use kamelio_delivery::recent;
         let t = now();
         let backlog = match node.lock() {
-            Ok(mut n) => n.listed_backlog(author, t),
+            Ok(mut n) => n.listed_backlog_for_server(author, t),
             Err(_) => return false,
         };
         let Some(b) = backlog else { return false };
         let more = b.more;
         // 署名の検証(重い)はロックの外で。端末リストは 1 回だけ確かめて使い回す。
-        let Some(devices) = recent::verify_devices(&b.root, &b.devices, t) else {
+        let root_hash = kamelio_crypto::hash::sha256(&b.root);
+        let devices_hash = kamelio_crypto::hash::sha256(&b.devices);
+        let devices = match node
+            .lock()
+            .ok()
+            .and_then(|n| n.verified_devices_get(&root_hash, &devices_hash, t))
+        {
+            Some(d) => Some(d),
+            None => {
+                let permitted = node
+                    .lock()
+                    .ok()
+                    .is_some_and(|mut n| n.take_verification_permit_for(author, t));
+                if !permitted {
+                    // 許可証が取れなかった: タイムスタンプは進めず、次の機会に再試行する。
+                    if let Ok(mut n) = node.lock() {
+                        n.backlog_mark_more(author);
+                    }
+                    return false;
+                }
+                #[cfg(test)]
+                bump_verify(VERIFY_DEVICES);
+                recent::verify_devices(&b.root, &b.devices, t).inspect(|d| {
+                    if let Ok(mut n) = node.lock() {
+                        n.verified_devices_put(root_hash, devices_hash, t, (*d).clone());
+                    }
+                })
+            }
+        };
+        let Some(devices) = devices else {
             // 端末リストが確かめられない: この中身では候補をどれも確かめられないので、同じ
             // 端末リストでは繰り返さない(続きを取り込もうとして毎回確かめ直さない)。
             if let Ok(mut n) = node.lock() {
@@ -413,12 +555,24 @@ impl NodeServer {
                     .map(|(k, _)| k.clone())
                     .collect();
                 n.backlog_rejected(author, b.fingerprint, keys);
+                n.backlog_commit(author, &b, false);
             }
             return false;
         };
         let mut rejected: Vec<Vec<u8>> = Vec::new();
         let mut verified = Vec::new();
+        let mut out_of_budget = false;
         for (k, p) in &b.listed {
+            let permitted = node
+                .lock()
+                .ok()
+                .is_some_and(|mut n| n.take_verification_permit_for(author, t));
+            if !permitted {
+                out_of_budget = true;
+                break;
+            }
+            #[cfg(test)]
+            bump_verify(VERIFY_BACKLOG_POST);
             match recent::verify_listed_with(k, p, &devices, t) {
                 Some((a, at)) => verified.push((k, p, a, at)),
                 None => rejected.push(k.clone()),
@@ -426,10 +580,22 @@ impl NodeServer {
         }
         // 身元より先に届いていた反応も数に入れる(古い順)。
         let mut reacted = Vec::new();
-        for (k, p) in &b.reactions {
-            match recent::verify_post_with(k, p, &devices, t) {
-                Some(o) => reacted.push((k, p, o)),
-                None => rejected.push(k.clone()),
+        if !out_of_budget {
+            for (k, p) in &b.reactions {
+                let permitted = node
+                    .lock()
+                    .ok()
+                    .is_some_and(|mut n| n.take_verification_permit_for(author, t));
+                if !permitted {
+                    out_of_budget = true;
+                    break;
+                }
+                #[cfg(test)]
+                bump_verify(VERIFY_BACKLOG_POST);
+                match recent::verify_post_with(k, p, &devices, t) {
+                    Some(o) => reacted.push((k, p, o)),
+                    None => rejected.push(k.clone()),
+                }
             }
         }
         let Ok(mut n) = node.lock() else { return false };
@@ -441,13 +607,39 @@ impl NodeServer {
         for (k, p, o) in reacted {
             n.reaction_apply(k, p, &o.payload, t, &b.root, &b.devices);
         }
+        if out_of_budget {
+            // 残りは次のリクエストで取り込む。取り込み時刻は進めない。
+            n.backlog_mark_more(author);
+            return false;
+        }
+        n.backlog_commit(author, &b, more);
         more
     }
 
     /// put された投稿を索引に入れる: 掲載を希望する投稿は「みんなの投稿」に、反応(いいね・
     /// リポスト・返信・削除)を含む投稿は反応の数に。署名の検証(重い)はロックの外で、
     /// 両方に入る投稿(掲載つきの返信・引用など)でも端末リストと投稿の署名は 1 回だけ確かめる。
-    fn index_post(node: &Arc<Mutex<MailboxNode>>, key: &[u8], object: &[u8]) {
+    /// 枯渇で保留した投稿を、次のリクエスト処理時に少しずつ再試行する。
+    fn retry_deferred_posts(node: &Arc<Mutex<MailboxNode>>) {
+        const RETRY_BATCH: usize = 4;
+        let entries = match node.lock() {
+            Ok(mut n) => n.take_deferred_post_reindex(RETRY_BATCH),
+            Err(_) => return,
+        };
+        for (key, object) in entries {
+            if Self::index_post(node, &key, &object) {
+                if let Ok(mut n) = node.lock() {
+                    n.defer_post_reindex(&key, &object);
+                }
+            }
+        }
+    }
+
+    /// put された投稿を索引に入れる: 掲載を希望する投稿は「みんなの投稿」に、反応(いいね・
+    /// リポスト・返信・削除)を含む投稿は反応の数に。署名の検証(重い)はロックの外で、
+    /// 両方に入る投稿(掲載つきの返信・引用など)でも端末リストと投稿の署名は 1 回だけ確かめる。
+    /// 検証許可証が枯渇して処理できなかった場合は true を返す(呼び出し側で再試行待ちにする)。
+    fn index_post(node: &Arc<Mutex<MailboxNode>>, key: &[u8], object: &[u8]) -> bool {
         use kamelio_core::objects::{PublicPost, SignedObject};
         use kamelio_delivery::{reactions, recent};
         let listed = recent::listed_candidate(key, object);
@@ -455,9 +647,10 @@ impl NodeServer {
             .map(|o| reactions::has_reactions(&o.payload))
             .unwrap_or(false);
         if listed.is_none() && !reacts {
-            return;
+            return false;
         }
         let t = now();
+        let object_hash = kamelio_crypto::hash::sha256(object);
         let (need_listed, need_react, inputs) = match node.lock() {
             Ok(n) => {
                 // 載っている投稿・取り込み済みの反応の再 put(期限延長)では検証し直さない
@@ -465,7 +658,7 @@ impl NodeServer {
                 let need_listed = listed.is_some_and(|(_, at)| !n.recent_contains(key, at));
                 let need_react = reacts && !n.reaction_seen(key);
                 if !need_listed && !need_react {
-                    return;
+                    return false;
                 }
                 (
                     need_listed,
@@ -473,16 +666,108 @@ impl NodeServer {
                     n.listed_verification_inputs(key, t),
                 )
             }
-            Err(_) => return,
+            Err(_) => return false,
         };
         let Some((root_bytes, devices_bytes)) = inputs else {
-            return;
+            return false;
         };
-        let Some(devices) = recent::verify_devices(&root_bytes, &devices_bytes, t) else {
-            return;
+        // 端末リストの署名ペイロード期限。期限切れ(または読めない)リストで検証済みの
+        // キャッシュをヒットさせない(キャッシュ TTL より先に失効させる)。
+        let Some(payload_expires_at) = recent::device_list_payload_expiry(&devices_bytes) else {
+            return false;
         };
-        let Some(obj) = recent::verify_post_with(key, object, &devices, t) else {
-            return;
+        if t >= payload_expires_at {
+            return false;
+        }
+        let root_hash = kamelio_crypto::hash::sha256(&root_bytes);
+        let devices_hash = kamelio_crypto::hash::sha256(&devices_bytes);
+        let context_hash =
+            verification_context(&root_hash, &devices_hash, payload_expires_at);
+        let cached = match node.lock() {
+            Ok(n) => n.verification_cache_get(
+                kamelio_delivery::node::VERIFY_DOMAIN_POST,
+                key,
+                &object_hash,
+                &context_hash,
+                t,
+                payload_expires_at,
+            ),
+            Err(_) => return false,
+        };
+        if cached == Some(false) {
+            return false;
+        }
+        let verified_obj = if cached == Some(true) {
+            // 以前に同じ (キー, 内容, 端末リスト) で署名検証済み(端末リストは期限内)。
+            // 重い検証は省き、ペイロードだけ安価にデコードして索引へ入れる。
+            SignedObject::<PublicPost>::decode_envelope(object).ok()
+        } else {
+            // 端末リストの検証(ルート鍵のハイブリッド署名)もハッシュでキャッシュする。
+            let devices = match node
+                .lock()
+                .ok()
+                .and_then(|n| n.verified_devices_get(&root_hash, &devices_hash, t))
+            {
+                Some(d) => d,
+                None => {
+                    let permitted = node
+                        .lock()
+                        .ok()
+                        .is_some_and(|mut n| n.take_verification_permit_for(key, t));
+                    if !permitted {
+                        return true;
+                    }
+                    #[cfg(test)]
+                    bump_verify(VERIFY_DEVICES);
+                    let Some(d) = recent::verify_devices(&root_bytes, &devices_bytes, t) else {
+                        if let Ok(mut n) = node.lock() {
+                            n.verification_cache_put(
+                                kamelio_delivery::node::VERIFY_DOMAIN_POST,
+                                key,
+                                &object_hash,
+                                &context_hash,
+                                false,
+                                t,
+                                payload_expires_at,
+                            );
+                        }
+                        return false;
+                    };
+                    if let Ok(mut n) = node.lock() {
+                        n.verified_devices_put(root_hash, devices_hash, t, d.clone());
+                    }
+                    d
+                }
+            };
+            let permitted = node
+                .lock()
+                .ok()
+                .is_some_and(|mut n| n.take_verification_permit_for(key, t));
+            if !permitted {
+                return true;
+            }
+            #[cfg(test)]
+            bump_verify(VERIFY_POST);
+            let verified = recent::verify_post_with(key, object, &devices, t);
+            let ok = verified.is_some();
+            // 負の結果(署名不正・端末リストに無い端末など)も文脈つきでキャッシュし、
+            // 同じ不正オブジェクトの再送で検証を繰り返さない。端末リストが変われば
+            // 文脈ハッシュが変わるので、正規の更新・新端末は改めて検証される。
+            if let Ok(mut n) = node.lock() {
+                n.verification_cache_put(
+                    kamelio_delivery::node::VERIFY_DOMAIN_POST,
+                    key,
+                    &object_hash,
+                    &context_hash,
+                    ok,
+                    t,
+                    payload_expires_at,
+                );
+            }
+            verified
+        };
+        let Some(obj) = verified_obj else {
+            return false;
         };
         if let Ok(mut n) = node.lock() {
             if need_listed {
@@ -502,6 +787,7 @@ impl NodeServer {
                 n.reaction_apply(key, object, &obj.payload, t, &root_bytes, &devices_bytes);
             }
         }
+        false
     }
 
     fn handle_locked(node: &mut MailboxNode, req: &Request) -> Response {
@@ -577,16 +863,23 @@ impl NodeServer {
                     Err(e) => Response::Error(format!("{e:?}")),
                 }
             }
-            // オブジェクトキーの形を種別ごとに検査する(それ以外は一覧を乱すだけのごみ)。
-            // 投稿: 著者(32) ‖ 端末(16) ‖ 連番(8) = 56、ModList: アカウント(32)、
-            // ModFlag: アカウント(32) ‖ 内容ハッシュ(32) = 64。ModFlag の版は 1 固定で、
-            // 大きな版番号を先に置いて正当な再公開を実質無効化させない。
+            // 未知の種別・キーの形・空の中身を拒否する(一覧を乱すだけのごみや、
+            // 0 バイト/極小オブジェクトを大量に置いて容量を占有させない)。
+            // 既知種別のキー長: アカウント系 32、バンドル 48、投稿 56、ModFlag 64。
             Request::PutObject {
-                kind, key, version, ..
-            } if (*kind == crate::protocol::objkind::POST && key.len() != 56)
-                || (*kind == crate::protocol::objkind::MOD_LIST && key.len() != 32)
-                || (*kind == crate::protocol::objkind::MOD_FLAG
-                    && (key.len() != 64 || *version != 1)) =>
+                kind, key, object, ..
+            } if !kamelio_delivery::objects::is_known_kind(*kind)
+                || !kamelio_delivery::objects::valid_key_shape(*kind, key)
+                || object.is_empty() =>
+            {
+                Response::Error("InvalidObject".into())
+            }
+            // ModFlag の版は 1 固定(大きな版番号を先に置いて正当な再公開を実質無効化させない)。
+            Request::PutObject {
+                kind,
+                version,
+                ..
+            } if *kind == crate::protocol::objkind::MOD_FLAG && *version != 1 =>
             {
                 Response::Error("InvalidObject".into())
             }
@@ -666,23 +959,32 @@ impl NodeServer {
                 let _ = kind;
                 Response::NotFound
             }
-            Request::GetObject { kind, key } => match node.objects.get(*kind, key, t) {
-                Some((version, object)) => Response::Object { version, object },
-                None => Response::NotFound,
-            },
+            Request::GetObject { kind, key } => {
+                match node.objects.get_with_revision(*kind, key, t) {
+                    Some((version, revision, object))
+                        if !node.is_denied_object_with_revision(
+                            *kind, key, version, revision, &object,
+                        ) =>
+                    {
+                        Response::Object { version, object }
+                    }
+                    _ => Response::NotFound,
+                }
+            }
             Request::ListObjects {
                 kind,
                 prefix,
                 start,
             } => {
-                // 拒否したキーはページの上限を数える前に除く(ページが短くなって、
+                // 拒否したキー・post_id はページの上限を数える前に除く(ページが短くなって、
                 // クライアントが「最後のページ」と誤解しないように)。
-                let denied = node.denied_prefixes().to_vec();
-                let keys =
-                    node.objects
-                        .list_from_filtered(*kind, prefix, start.as_deref(), t, |k| {
-                            !denied.iter().any(|p| k.starts_with(p))
-                        });
+                let keys = node.list_objects(
+                    *kind,
+                    prefix,
+                    start.as_deref(),
+                    t,
+                    kamelio_delivery::objects::MAX_LIST_RESULTS,
+                );
                 Response::Keys { keys }
             }
             Request::AnnounceNodes { addrs } => {
@@ -718,9 +1020,16 @@ impl NodeServer {
                     if node.is_denied(key) {
                         continue;
                     }
-                    let Some((version, object)) = node.objects.get(*kind, key, t) else {
+                    let Some((version, revision, object)) =
+                        node.objects.get_with_revision(*kind, key, t)
+                    else {
                         continue;
                     };
+                    if node.is_denied_object_with_revision(
+                        *kind, key, version, revision, &object,
+                    ) {
+                        continue;
+                    }
                     if bytes + object.len() > MAX_BATCH_OBJECT_BYTES && !items.is_empty() {
                         break;
                     }
@@ -733,19 +1042,32 @@ impl NodeServer {
                 // プレフィックスごとに MAX_MULTI_PER_PREFIX 件まで。ごく活発な(あるいは
                 // ごみで埋められた)プレフィックスが他のプレフィックスの分を食い潰さない
                 // よう、総量の上限は プレフィックス数上限 × プレフィックスあたり上限 に
-                // ちょうど等しくなるよう決めてある(先にプレフィックスごとの上限が効くので
-                // 打ち切りの検査は「ちょうど上限件数返ったか」だけでよい)。続きは開始キーを
+                // ちょうど等しくなるよう決めてある。列挙自体を上限で止めて、上限を
+                // 超えるキーの clone・走査をしない(一括列挙の増幅対策)。続きは開始キーを
                 // 進めて取り直す。
                 use crate::protocol::{MAX_MULTI_PER_PREFIX, MAX_MULTI_PREFIXES};
-                let denied = node.denied_prefixes().to_vec();
                 let mut results = Vec::new();
+                // 同じプレフィックス・開始キーの重複は 1 回だけ走査する(同じ要求の
+                // 繰り返しで post_id 判定などの走査を増幅させない)。応答は要求と同じ形・順。
+                let mut cache: std::collections::HashMap<
+                    (Vec<u8>, Option<Vec<u8>>),
+                    ObjectKeyPage,
+                > = std::collections::HashMap::new();
                 for (prefix, start) in items.iter().take(MAX_MULTI_PREFIXES) {
-                    let keys =
-                        node.objects
-                            .list_from_filtered(*kind, prefix, start.as_deref(), t, |k| {
-                                !denied.iter().any(|p| k.starts_with(p))
-                            });
-                    results.push(keys.into_iter().take(MAX_MULTI_PER_PREFIX).collect());
+                    let cache_key = (prefix.clone(), start.clone());
+                    if let Some(keys) = cache.get(&cache_key) {
+                        results.push(keys.clone());
+                        continue;
+                    }
+                    let keys = node.list_objects(
+                        *kind,
+                        prefix,
+                        start.as_deref(),
+                        t,
+                        MAX_MULTI_PER_PREFIX,
+                    );
+                    cache.insert(cache_key, keys.clone());
+                    results.push(keys);
                 }
                 Response::MultiKeys { results }
             }
@@ -1223,4 +1545,1152 @@ mod tests {
         let worst = kamelio_delivery::node::MAX_FETCH_BYTES + 4096;
         assert!(worst <= MAX_FRAME_LEN as usize);
     }
+    fn test_account(now: u64) -> (kamelio_core::account::Account, Vec<u8>, Vec<u8>) {
+        use kamelio_core::objects::{DeviceList, SignedObject};
+        let acc = kamelio_core::account::Account::create(now).unwrap().account;
+        let root = acc.root().verifying_key().to_bytes();
+        let list: DeviceList = acc.initial_device_list(now, 30 * 86400);
+        let devices = SignedObject::sign(list, acc.root().signing_key())
+            .unwrap()
+            .encode_envelope()
+            .unwrap();
+        (acc, root, devices)
+    }
+
+    fn test_post(
+        acc: &kamelio_core::account::Account,
+        seq: u64,
+        at: u64,
+        post_id: [u8; 32],
+        visibility: &str,
+        signer: &kamelio_core::hybrid::HybridSigningKey,
+    ) -> (Vec<u8>, Vec<u8>) {
+        use kamelio_core::objects::{PublicPost, SignedObject};
+        let p = PublicPost {
+            post_id,
+            author_id: acc.account_id(),
+            device_id: acc.device().device_id(),
+            device_sequence: seq,
+            previous_hash: [0u8; 32],
+            created_at: at,
+            visibility: visibility.into(),
+            content: format!("post {seq}"),
+            attachment_refs: Vec::new(),
+            revision: 0,
+            cw: None,
+            poll: None,
+            extra_fields: Vec::new(),
+        };
+        let bytes = SignedObject::sign(p, signer)
+            .unwrap()
+            .encode_envelope()
+            .unwrap();
+        let mut key = acc.account_id().to_vec();
+        key.extend_from_slice(&acc.device().device_id());
+        key.extend_from_slice(&(seq + 1).to_be_bytes());
+        (key, bytes)
+    }
+
+    #[test]
+    fn invalid_profile_ext_and_posts_do_not_repeat_hybrid_verification() {
+        use kamelio_core::objects::{ProfileExt, SignedObject};
+        reset_verify_calls();
+        let node = Arc::new(Mutex::new(MailboxNode::new()));
+        let sk = kamelio_core::hybrid::HybridSigningKey::generate();
+        let vk = sk.verifying_key().to_bytes();
+        let id = kamelio_core::hybrid::key_id_of_bytes(&vk);
+        let ext = |version: u64, signer: &kamelio_core::hybrid::HybridSigningKey| {
+            let p = ProfileExt {
+                account: id,
+                version,
+                created_at: now(),
+                header_ref: String::new(),
+                pinned: "x".into(),
+                following: None,
+                followers: None,
+                operator_nodes: Vec::new(),
+                legacy_operator_node: false,
+            };
+            SignedObject::sign(p, signer)
+                .unwrap()
+                .encode_envelope()
+                .unwrap()
+        };
+        let put_ext = |object: Vec<u8>, version: u64| Request::PutObject {
+            kind: crate::protocol::objkind::PROFILE_EXT,
+            key: id.to_vec(),
+            version,
+            object,
+            expires_at: now() + 3600,
+        };
+        let root = Request::PutObject {
+            kind: crate::protocol::objkind::ROOT_KEY,
+            key: id.to_vec(),
+            version: 1,
+            object: vk,
+            expires_at: now() + 3600,
+        };
+        assert!(matches!(NodeServer::handle(&node, &root), Response::Ok));
+        let other = kamelio_core::hybrid::HybridSigningKey::generate();
+        let bad = ext(5, &other);
+        // 無認証で同じ不正オブジェクトを投げ続けても、ハイブリッド検証は 1 回だけ。
+        for _ in 0..5 {
+            assert!(matches!(
+                NodeServer::handle(&node, &put_ext(bad.clone(), 5)),
+                Response::Error(_)
+            ));
+        }
+        assert_eq!(verify_calls()[VERIFY_PROFILE_EXT], 1);
+        // 正しい署名も一度確かめれば、再公開(期限延長)で検証し直さない。
+        let good = ext(5, &sk);
+        assert!(matches!(
+            NodeServer::handle(&node, &put_ext(good.clone(), 5)),
+            Response::Ok
+        ));
+        assert_eq!(verify_calls()[VERIFY_PROFILE_EXT], 2);
+        for _ in 0..5 {
+            // 同版のリプレイは保管層の版規則で拒否されるが、署名検証はやり直さない。
+            assert!(matches!(
+                NodeServer::handle(&node, &put_ext(good.clone(), 5)),
+                Response::Error(_)
+            ));
+        }
+        assert_eq!(verify_calls()[VERIFY_PROFILE_EXT], 2);
+        // 有効な新しい版は通常どおり検証されて受理される。
+        assert!(matches!(
+            NodeServer::handle(&node, &put_ext(ext(6, &sk), 6)),
+            Response::Ok
+        ));
+        assert_eq!(verify_calls()[VERIFY_PROFILE_EXT], 3);
+
+        // 投稿: 不正署名の掲載/反応投稿を再送しても検証は 1 回、端末リスト検証も 1 回。
+        reset_verify_calls();
+        let t = now();
+        let (acc, root_bytes, devices_bytes) = test_account(t);
+        let acc_id = acc.account_id();
+        let exp = t + 3600;
+        assert!(matches!(
+            NodeServer::handle(
+                &node,
+                &Request::PutObject {
+                    kind: crate::protocol::objkind::ROOT_KEY,
+                    key: acc_id.to_vec(),
+                    version: 1,
+                    object: root_bytes,
+                    expires_at: exp,
+                }
+            ),
+            Response::Ok
+        ));
+        assert!(matches!(
+            NodeServer::handle(
+                &node,
+                &Request::PutObject {
+                    kind: crate::protocol::objkind::DEVICE_LIST,
+                    key: acc_id.to_vec(),
+                    version: 1,
+                    object: devices_bytes,
+                    expires_at: exp,
+                }
+            ),
+            Response::Ok
+        ));
+        let attacker = test_account(t).0;
+        let (bad_key, bad_obj) = test_post(
+            &acc,
+            0,
+            t - 5,
+            [0x10; 32],
+            "listed",
+            attacker.device().signing_key(),
+        );
+        let put_post = |key: &[u8], object: Vec<u8>| Request::PutObject {
+            kind: crate::protocol::objkind::POST,
+            key: key.to_vec(),
+            version: 1,
+            object,
+            expires_at: exp,
+        };
+        for _ in 0..5 {
+            assert!(matches!(
+                NodeServer::handle(&node, &put_post(&bad_key, bad_obj.clone())),
+                Response::Ok
+            ));
+        }
+        assert_eq!(verify_calls()[VERIFY_POST], 1);
+        assert_eq!(verify_calls()[VERIFY_DEVICES], 1);
+        // 同じ不正投稿の再送(期限延長)でも増えない。
+        assert!(matches!(
+            NodeServer::handle(&node, &put_post(&bad_key, bad_obj)),
+            Response::Ok
+        ));
+        assert_eq!(verify_calls()[VERIFY_POST], 1);
+        // 別の不正投稿でも端末リスト検証はキャッシュ、投稿検証は新しい内容なので 1 回増える。
+        let (bad_key2, bad_obj2) = test_post(
+            &acc,
+            1,
+            t - 4,
+            [0x11; 32],
+            "listed",
+            attacker.device().signing_key(),
+        );
+        assert!(matches!(
+            NodeServer::handle(&node, &put_post(&bad_key2, bad_obj2)),
+            Response::Ok
+        ));
+        assert_eq!(verify_calls()[VERIFY_POST], 2);
+        assert_eq!(verify_calls()[VERIFY_DEVICES], 1);
+        // 正当な投稿は検証されて「みんなの投稿」に載る。
+        let (good_key, good_obj) = test_post(
+            &acc,
+            2,
+            t - 3,
+            [0x12; 32],
+            "listed",
+            acc.device().signing_key(),
+        );
+        assert!(matches!(
+            NodeServer::handle(&node, &put_post(&good_key, good_obj)),
+            Response::Ok
+        ));
+        assert_eq!(verify_calls()[VERIFY_POST], 3);
+        assert_eq!(verify_calls()[VERIFY_DEVICES], 1);
+        match NodeServer::handle(&node, &Request::ListRecent { before: None }) {
+            Response::Keys { keys } => {
+                assert!(keys.iter().any(|(k, _)| *k == good_key));
+                assert!(!keys.iter().any(|(k, _)| *k == bad_key || *k == bad_key2));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn put_object_rejects_unknown_kind_bad_key_shape_and_empty_payload() {
+        let node = Arc::new(Mutex::new(MailboxNode::new()));
+        let put = |kind: u64, key: Vec<u8>, version: u64, object: Vec<u8>| Request::PutObject {
+            kind,
+            key,
+            version,
+            object,
+            expires_at: now() + 3600,
+        };
+        // 未知の種別。
+        assert!(matches!(
+            NodeServer::handle(&node, &put(99, vec![1; 32], 1, b"x".to_vec())),
+            Response::Error(_)
+        ));
+        // 空キー・空オブジェクト。
+        assert!(matches!(
+            NodeServer::handle(&node, &put(1, Vec::new(), 1, b"x".to_vec())),
+            Response::Error(_)
+        ));
+        assert!(matches!(
+            NodeServer::handle(&node, &put(1, vec![1; 32], 1, Vec::new())),
+            Response::Error(_)
+        ));
+        // 既知種別のキー長違反(プロフィール 32・バンドル 48・投稿 56)。
+        assert!(matches!(
+            NodeServer::handle(&node, &put(1, vec![1; 31], 1, b"x".to_vec())),
+            Response::Error(_)
+        ));
+        assert!(matches!(
+            NodeServer::handle(&node, &put(3, vec![1; 32], 1, b"x".to_vec())),
+            Response::Error(_)
+        ));
+        assert!(matches!(
+            NodeServer::handle(&node, &put(4, vec![1; 55], 1, b"x".to_vec())),
+            Response::Error(_)
+        ));
+        assert!(matches!(
+            NodeServer::handle(&node, &put(9, vec![1; 64], 2, b"x".to_vec())),
+            Response::Error(_)
+        ));
+        assert!(node.lock().unwrap().objects.is_empty());
+        // 正しい形は受理される。
+        assert!(matches!(
+            NodeServer::handle(&node, &put(1, vec![1; 32], 1, b"x".to_vec())),
+            Response::Ok
+        ));
+    }
+
+    #[test]
+    fn list_objects_multi_stops_at_per_prefix_limit() {
+        let node = Arc::new(Mutex::new(MailboxNode::new()));
+        let t = now();
+        let author = [0xAB; 32];
+        let device = [0xCD; 16];
+        let mut prefix = author.to_vec();
+        prefix.extend_from_slice(&device);
+        {
+            let mut n = node.lock().unwrap();
+            for seq in 0u64..200 {
+                let mut key = prefix.clone();
+                key.extend_from_slice(&seq.to_be_bytes());
+                n.objects
+                    .put(4, &key, 1, b"x".to_vec(), t + 3600, t)
+                    .unwrap();
+            }
+            // 別プレフィックスも 100 件用意する。
+            let other_prefix = [0xEF; 48];
+            for seq in 0u64..100 {
+                let mut key = other_prefix.to_vec();
+                key.extend_from_slice(&seq.to_be_bytes());
+                n.objects
+                    .put(4, &key, 1, b"x".to_vec(), t + 3600, t)
+                    .unwrap();
+            }
+        }
+        let req = Request::ListObjectsMulti {
+            kind: crate::protocol::objkind::POST,
+            items: vec![
+                (prefix.clone(), None),
+                ([0xEF; 48].to_vec(), None),
+                (prefix, None),
+            ],
+        };
+        match NodeServer::handle(&node, &req) {
+            Response::MultiKeys { results } => {
+                assert_eq!(results.len(), 3);
+                assert_eq!(results[0].len(), crate::protocol::MAX_MULTI_PER_PREFIX);
+                assert_eq!(results[1].len(), crate::protocol::MAX_MULTI_PER_PREFIX);
+                // 同じプレフィックスの重複要求にも同じ結果を返す。
+                assert_eq!(results[0], results[2]);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn denied_post_id_blocks_all_read_paths_including_mirrors() {
+        let t = now();
+        let exp = t + 3600;
+        let node = Arc::new(Mutex::new(MailboxNode::new()));
+        let (acc, root_bytes, devices_bytes) = test_account(t);
+        let acc_id = acc.account_id();
+        assert!(matches!(
+            NodeServer::handle(
+                &node,
+                &Request::PutObject {
+                    kind: crate::protocol::objkind::ROOT_KEY,
+                    key: acc_id.to_vec(),
+                    version: 1,
+                    object: root_bytes,
+                    expires_at: exp,
+                }
+            ),
+            Response::Ok
+        ));
+        assert!(matches!(
+            NodeServer::handle(
+                &node,
+                &Request::PutObject {
+                    kind: crate::protocol::objkind::DEVICE_LIST,
+                    key: acc_id.to_vec(),
+                    version: 1,
+                    object: devices_bytes,
+                    expires_at: exp,
+                }
+            ),
+            Response::Ok
+        ));
+        let post_id = [0x77; 32];
+        let signer = acc.device().signing_key();
+        // 同じ post_id を別の保存位置(ミラー)にも置く。
+        let (k0, p0) = test_post(&acc, 0, t - 5, post_id, "listed", signer);
+        let (k1, p1) = test_post(&acc, 1, t - 4, post_id, "listed", signer);
+        let (k2, p2) = test_post(&acc, 2, t - 3, post_id, "listed", signer);
+        for (k, p) in [(&k0, p0), (&k1, p1.clone())] {
+            assert!(matches!(
+                NodeServer::handle(
+                    &node,
+                    &Request::PutObject {
+                        kind: crate::protocol::objkind::POST,
+                        key: k.clone(),
+                        version: 1,
+                        object: p,
+                        expires_at: exp,
+                    }
+                ),
+                Response::Ok
+            ));
+        }
+        // post_id で拒否する(アカウント接頭辞ではない)。既存のミラーは隔離される。
+        let _ = node
+            .lock()
+            .unwrap()
+            .set_denied_objects(Vec::new(), vec![post_id], t);
+        // 拒否後に直接置かれたミラーも取得・一覧で除外される(put_object は拒否する)。
+        node.lock()
+            .unwrap()
+            .objects
+            .put(4, &k2, 1, p2, exp, t)
+            .unwrap();
+        for k in [&k0, &k1, &k2] {
+            match NodeServer::handle(
+                &node,
+                &Request::GetObject {
+                    kind: crate::protocol::objkind::POST,
+                    key: k.clone(),
+                },
+            ) {
+                Response::NotFound => {}
+                other => panic!("denied post must be NotFound, got {other:?}"),
+            }
+        }
+        match NodeServer::handle(
+            &node,
+            &Request::GetObjects {
+                kind: crate::protocol::objkind::POST,
+                keys: vec![k0.clone(), k1.clone(), k2.clone()],
+            },
+        ) {
+            Response::Objects { items } => assert!(items.is_empty()),
+            other => panic!("unexpected {other:?}"),
+        }
+        match NodeServer::handle(
+            &node,
+            &Request::ListObjects {
+                kind: crate::protocol::objkind::POST,
+                prefix: k0[..48].to_vec(),
+                start: None,
+            },
+        ) {
+            Response::Keys { keys } => assert!(keys.is_empty()),
+            other => panic!("unexpected {other:?}"),
+        }
+        match NodeServer::handle(
+            &node,
+            &Request::ListObjectsMulti {
+                kind: crate::protocol::objkind::POST,
+                items: vec![
+                    (k0[..48].to_vec(), None),
+                    (k0[..48].to_vec(), None),
+                ],
+            },
+        ) {
+            Response::MultiKeys { results } => {
+                assert_eq!(results.len(), 2);
+                assert!(results[0].is_empty());
+                assert!(results[1].is_empty());
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match NodeServer::handle(&node, &Request::ListRecent { before: None }) {
+            Response::Keys { keys } => assert!(keys.is_empty()),
+            other => panic!("unexpected {other:?}"),
+        }
+        match NodeServer::handle(
+            &node,
+            &Request::SearchRecent {
+                query: "post".into(),
+                before: None,
+            },
+        ) {
+            Response::Keys { keys } => assert!(keys.is_empty()),
+            other => panic!("unexpected {other:?}"),
+        }
+        match NodeServer::handle(
+            &node,
+            &Request::ReactionCounts {
+                keys: vec![k0.clone(), k1.clone()],
+            },
+        ) {
+            Response::Keys { keys } => {
+                assert_eq!(keys.len(), 2);
+                assert!(keys.iter().all(|(_, v)| *v == 0));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn positive_verification_cache_rejects_expired_device_list_payload() {
+        use kamelio_core::objects::SignedObject;
+        let node = Arc::new(Mutex::new(MailboxNode::new()));
+        let t = now();
+        let exp = t + 3600;
+
+        // 期限内の端末リスト: 正のキャッシュヒットで署名検証を省いて索引に入る。
+        let (acc, root_bytes, devices_bytes) = test_account(t);
+        let acc_id = acc.account_id();
+        for (kind, object) in [
+            (crate::protocol::objkind::ROOT_KEY, root_bytes.clone()),
+            (crate::protocol::objkind::DEVICE_LIST, devices_bytes.clone()),
+        ] {
+            assert!(matches!(
+                NodeServer::handle(
+                    &node,
+                    &Request::PutObject {
+                        kind,
+                        key: acc_id.to_vec(),
+                        version: 1,
+                        object,
+                        expires_at: exp,
+                    }
+                ),
+                Response::Ok
+            ));
+        }
+        let payload_exp = kamelio_delivery::recent::device_list_payload_expiry(&devices_bytes)
+            .expect("device list payload expiry");
+        let ctx = verification_context(
+            &kamelio_crypto::hash::sha256(&root_bytes),
+            &kamelio_crypto::hash::sha256(&devices_bytes),
+            payload_exp,
+        );
+        let (good_key, good_obj) = test_post(
+            &acc,
+            0,
+            t - 10,
+            [0x31; 32],
+            "listed",
+            acc.device().signing_key(),
+        );
+        let good_hash = kamelio_crypto::hash::sha256(&good_obj);
+        node.lock()
+            .unwrap()
+            .verification_cache_put(
+                kamelio_delivery::node::VERIFY_DOMAIN_POST,
+                &good_key,
+                &good_hash,
+                &ctx,
+                true,
+                t,
+                payload_exp,
+            );
+        reset_verify_calls();
+        assert!(matches!(
+            NodeServer::handle(
+                &node,
+                &Request::PutObject {
+                    kind: crate::protocol::objkind::POST,
+                    key: good_key.clone(),
+                    version: 1,
+                    object: good_obj,
+                    expires_at: exp,
+                }
+            ),
+            Response::Ok
+        ));
+        assert_eq!(verify_calls()[VERIFY_POST], 0);
+        match NodeServer::handle(&node, &Request::ListRecent { before: None }) {
+            Response::Keys { keys } => assert!(keys.iter().any(|(k, _)| *k == good_key)),
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // 保管期限は長いが、端末リストの署名ペイロードが既に期限切れのケース。
+        // 正のキャッシュが残っていても期限後のヒットを認めず、索引に入れない。
+        let bad_acc = kamelio_core::account::Account::create(t).unwrap().account;
+        let bad_id = bad_acc.account_id();
+        let bad_root = bad_acc.root().verifying_key().to_bytes();
+        let expired_list = bad_acc.initial_device_list(t - 10, 5);
+        let bad_devices = SignedObject::sign(expired_list, bad_acc.root().signing_key())
+            .unwrap()
+            .encode_envelope()
+            .unwrap();
+        for (kind, object) in [
+            (crate::protocol::objkind::ROOT_KEY, bad_root.clone()),
+            (crate::protocol::objkind::DEVICE_LIST, bad_devices.clone()),
+        ] {
+            assert!(matches!(
+                NodeServer::handle(
+                    &node,
+                    &Request::PutObject {
+                        kind,
+                        key: bad_id.to_vec(),
+                        version: 1,
+                        object,
+                        expires_at: exp,
+                    }
+                ),
+                Response::Ok
+            ));
+        }
+        let bad_exp = kamelio_delivery::recent::device_list_payload_expiry(&bad_devices)
+            .expect("expired payload expiry");
+        assert!(bad_exp <= t);
+        // 保管期限(storage TTL)自体は十分先まで有効。
+        assert!(node
+            .lock()
+            .unwrap()
+            .objects
+            .get(crate::protocol::objkind::DEVICE_LIST, &bad_id, t)
+            .is_some());
+        let bad_ctx = verification_context(
+            &kamelio_crypto::hash::sha256(&bad_root),
+            &kamelio_crypto::hash::sha256(&bad_devices),
+            bad_exp,
+        );
+        let (bad_key, bad_obj) = test_post(
+            &bad_acc,
+            0,
+            t - 10,
+            [0x32; 32],
+            "listed",
+            bad_acc.device().signing_key(),
+        );
+        let bad_hash = kamelio_crypto::hash::sha256(&bad_obj);
+        node.lock()
+            .unwrap()
+            .verification_cache_put(
+                kamelio_delivery::node::VERIFY_DOMAIN_POST,
+                &bad_key,
+                &bad_hash,
+                &bad_ctx,
+                true,
+                t,
+                bad_exp,
+            );
+        assert!(matches!(
+            NodeServer::handle(
+                &node,
+                &Request::PutObject {
+                    kind: crate::protocol::objkind::POST,
+                    key: bad_key.clone(),
+                    version: 1,
+                    object: bad_obj,
+                    expires_at: exp,
+                }
+            ),
+            Response::Ok
+        ));
+        match NodeServer::handle(&node, &Request::ListRecent { before: None }) {
+            Response::Keys { keys } => {
+                assert!(keys.iter().any(|(k, _)| *k == good_key));
+                assert!(!keys.iter().any(|(k, _)| *k == bad_key));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn exhausted_permits_defer_post_indexing_until_next_request() {
+        let node = Arc::new(Mutex::new(MailboxNode::new()));
+        let t = now();
+        let exp = t + 3600;
+        let (acc, root_bytes, devices_bytes) = test_account(t);
+        let acc_id = acc.account_id();
+        for (kind, object) in [
+            (crate::protocol::objkind::ROOT_KEY, root_bytes),
+            (crate::protocol::objkind::DEVICE_LIST, devices_bytes),
+        ] {
+            assert!(matches!(
+                NodeServer::handle(
+                    &node,
+                    &Request::PutObject {
+                        kind,
+                        key: acc_id.to_vec(),
+                        version: 1,
+                        object,
+                        expires_at: exp,
+                    }
+                ),
+                Response::Ok
+            ));
+        }
+        // 秒の境界を避けて、現在の 1 秒窓の検証許可証を使い切る。
+        loop {
+            let ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis()
+                % 1000;
+            if ms < 200 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        {
+            let mut n = node.lock().unwrap();
+            let t0 = now();
+            while n.take_verification_permit(t0) {}
+        }
+        let (key, obj) = test_post(
+            &acc,
+            0,
+            t - 5,
+            [0x33; 32],
+            "listed",
+            acc.device().signing_key(),
+        );
+        // 保管は成功するが、検証許可証が無いので索引へはまだ入らない(再試行待ち)。
+        assert!(matches!(
+            NodeServer::handle(
+                &node,
+                &Request::PutObject {
+                    kind: crate::protocol::objkind::POST,
+                    key: key.clone(),
+                    version: 1,
+                    object: obj,
+                    expires_at: exp,
+                }
+            ),
+            Response::Ok
+        ));
+        match NodeServer::handle(&node, &Request::ListRecent { before: None }) {
+            Response::Keys { keys } => assert!(!keys.iter().any(|(k, _)| *k == key)),
+            other => panic!("unexpected {other:?}"),
+        }
+        // 次の 1 秒窓で次のリクエストを処理すると、保留した投稿が索引へ入る。
+        std::thread::sleep(Duration::from_millis(1100));
+        match NodeServer::handle(&node, &Request::ListRecent { before: None }) {
+            Response::Keys { keys } => assert!(keys.iter().any(|(k, _)| *k == key)),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn exhausted_permits_retry_backlog_on_later_request() {
+        use kamelio_core::objects::{DeviceList, SignedObject};
+        let node = Arc::new(Mutex::new(MailboxNode::new()));
+        let t = now();
+        let exp = t + 3600;
+        let acc = kamelio_core::account::Account::create(t).unwrap().account;
+        let acc_id = acc.account_id();
+        let root_bytes = acc.root().verifying_key().to_bytes();
+        let list: DeviceList = acc.initial_device_list(t, 30 * 86400);
+        let devices_bytes = SignedObject::sign(list, acc.root().signing_key())
+            .unwrap()
+            .encode_envelope()
+            .unwrap();
+        // 身元より先に投稿(掲載希望)が届く。
+        let (key, obj) = test_post(
+            &acc,
+            0,
+            t - 5,
+            [0x44; 32],
+            "listed",
+            acc.device().signing_key(),
+        );
+        assert!(matches!(
+            NodeServer::handle(
+                &node,
+                &Request::PutObject {
+                    kind: crate::protocol::objkind::POST,
+                    key: key.clone(),
+                    version: 1,
+                    object: obj,
+                    expires_at: exp,
+                }
+            ),
+            Response::Ok
+        ));
+        // 秒の境界を避けて、現在の 1 秒窓の検証許可証を使い切る。
+        loop {
+            let ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis()
+                % 1000;
+            if ms < 200 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        {
+            let mut n = node.lock().unwrap();
+            let t0 = now();
+            while n.take_verification_permit(t0) {}
+        }
+        // 身元の put で取り込み直しが走るが、許可証が無いので後回しになる。
+        for (kind, object) in [
+            (crate::protocol::objkind::ROOT_KEY, root_bytes),
+            (crate::protocol::objkind::DEVICE_LIST, devices_bytes),
+        ] {
+            assert!(matches!(
+                NodeServer::handle(
+                    &node,
+                    &Request::PutObject {
+                        kind,
+                        key: acc_id.to_vec(),
+                        version: 1,
+                        object,
+                        expires_at: exp,
+                    }
+                ),
+                Response::Ok
+            ));
+        }
+        assert!(node.lock().unwrap().backlog_more(&acc_id));
+        match NodeServer::handle(&node, &Request::ListRecent { before: None }) {
+            Response::Keys { keys } => assert!(!keys.iter().any(|(k, _)| *k == key)),
+            other => panic!("unexpected {other:?}"),
+        }
+        // 次の 1 秒窓で(新しい ROOT_KEY/DEVICE_LIST の put を待たずに)後続の
+        // リクエストが取り込み直しを再試行し、投稿を索引へ入れる。
+        std::thread::sleep(Duration::from_millis(1100));
+        match NodeServer::handle(&node, &Request::ListRecent { before: None }) {
+            Response::Keys { keys } => assert!(keys.iter().any(|(k, _)| *k == key)),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn denied_post_id_keeps_deletion_marker_hidden_across_read_paths() {
+        use kamelio_core::objects::{PublicPost, SignedObject};
+        let node = Arc::new(Mutex::new(MailboxNode::new()));
+        let t = now();
+        let exp = t + 3600;
+        let (acc, root_bytes, devices_bytes) = test_account(t);
+        let acc_id = acc.account_id();
+        for (kind, object) in [
+            (crate::protocol::objkind::ROOT_KEY, root_bytes),
+            (crate::protocol::objkind::DEVICE_LIST, devices_bytes),
+        ] {
+            assert!(matches!(
+                NodeServer::handle(
+                    &node,
+                    &Request::PutObject {
+                        kind,
+                        key: acc_id.to_vec(),
+                        version: 1,
+                        object,
+                        expires_at: exp,
+                    }
+                ),
+                Response::Ok
+            ));
+        }
+        let post_id = [0x88; 32];
+        let signer = acc.device().signing_key();
+        let (key, post) = test_post(&acc, 0, t - 5, post_id, "listed", signer);
+        assert!(matches!(
+            NodeServer::handle(
+                &node,
+                &Request::PutObject {
+                    kind: crate::protocol::objkind::POST,
+                    key: key.clone(),
+                    version: 1,
+                    object: post,
+                    expires_at: exp,
+                }
+            ),
+            Response::Ok
+        ));
+        // 著者の署名した削除(dl:)を確かめた投稿を置く(印の put の認可)。
+        let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+        let target_ref = format!(
+            "{}.{}.{}.{}",
+            hex(&acc.account_id()),
+            hex(&acc.device().device_id()),
+            0u64,
+            hex(&post_id)
+        );
+        let tomb = PublicPost {
+            post_id: [0x99; 32],
+            author_id: acc.account_id(),
+            device_id: acc.device().device_id(),
+            device_sequence: 1,
+            previous_hash: [0u8; 32],
+            created_at: t - 4,
+            visibility: "public".into(),
+            content: String::new(),
+            attachment_refs: vec![format!("dl:{target_ref}")],
+            revision: 1,
+            cw: None,
+            poll: None,
+            extra_fields: Vec::new(),
+        };
+        let tomb_bytes = SignedObject::sign(tomb, signer)
+            .unwrap()
+            .encode_envelope()
+            .unwrap();
+        let mut tomb_key = acc_id.to_vec();
+        tomb_key.extend_from_slice(&acc.device().device_id());
+        tomb_key.extend_from_slice(&2u64.to_be_bytes());
+        assert!(matches!(
+            NodeServer::handle(
+                &node,
+                &Request::PutObject {
+                    kind: crate::protocol::objkind::POST,
+                    key: tomb_key,
+                    version: 1,
+                    object: tomb_bytes,
+                    expires_at: exp,
+                }
+            ),
+            Response::Ok
+        ));
+        // post_id 拒否で隔離し、その後の削除の印(版 2)へ置き換えても配信しない。
+        let _ = node
+            .lock()
+            .unwrap()
+            .set_denied_objects(Vec::new(), vec![post_id], t);
+        assert!(matches!(
+            NodeServer::handle(
+                &node,
+                &Request::PutObject {
+                    kind: crate::protocol::objkind::POST,
+                    key: key.clone(),
+                    version: 2,
+                    object: kamelio_delivery::node::DELETED_MARKER.to_vec(),
+                    expires_at: exp,
+                }
+            ),
+            Response::Ok
+        ));
+        let assert_hidden = |node: &Arc<Mutex<MailboxNode>>| {
+            match NodeServer::handle(
+                node,
+                &Request::GetObject {
+                    kind: crate::protocol::objkind::POST,
+                    key: key.clone(),
+                },
+            ) {
+                Response::NotFound => {}
+                other => panic!("denied marker must be NotFound, got {other:?}"),
+            }
+            match NodeServer::handle(
+                node,
+                &Request::GetObjects {
+                    kind: crate::protocol::objkind::POST,
+                    keys: vec![key.clone()],
+                },
+            ) {
+                Response::Objects { items } => assert!(items.is_empty()),
+                other => panic!("unexpected {other:?}"),
+            }
+            match NodeServer::handle(
+                node,
+                &Request::ListObjects {
+                    kind: crate::protocol::objkind::POST,
+                    prefix: key[..32].to_vec(),
+                    start: None,
+                },
+            ) {
+                Response::Keys { keys } => assert!(!keys.iter().any(|(k, _)| *k == key)),
+                other => panic!("unexpected {other:?}"),
+            }
+            match NodeServer::handle(
+                node,
+                &Request::ListObjectsMulti {
+                    kind: crate::protocol::objkind::POST,
+                    items: vec![(key[..32].to_vec(), None)],
+                },
+            ) {
+                Response::MultiKeys { results } => {
+                    assert_eq!(results.len(), 1);
+                    assert!(!results[0].iter().any(|(k, _)| *k == key));
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        };
+        assert_hidden(&node);
+        // 拒否解除で印が配信へ戻り、再度 post_id 拒否すると既に印のキーも隠れる。
+        let _ = node
+            .lock()
+            .unwrap()
+            .set_denied_objects(Vec::new(), Vec::new(), t + 1);
+        assert!(matches!(
+            NodeServer::handle(
+                &node,
+                &Request::GetObject {
+                    kind: crate::protocol::objkind::POST,
+                    key: key.clone(),
+                }
+            ),
+            Response::Object { version: 2, .. }
+        ));
+        let _ = node
+            .lock()
+            .unwrap()
+            .set_denied_objects(Vec::new(), vec![post_id], t + 2);
+        assert_hidden(&node);
+        // キー接頭辞で削除の印のキー自体を拒否した場合も隠れる。
+        let _ = node
+            .lock()
+            .unwrap()
+            .set_denied_objects(Vec::new(), Vec::new(), t + 3);
+        let _ = node
+            .lock()
+            .unwrap()
+            .set_denied_objects(vec![key.clone()], Vec::new(), t + 4);
+        assert_hidden(&node);
+    }
+
+    #[test]
+    fn denied_post_id_marker_stays_hidden_and_quarantined_after_restart() {
+        use kamelio_core::objects::{PublicPost, SignedObject};
+        let path = std::env::temp_dir().join(format!(
+            "kamelio-server-marker-restart-{}-{}.journal",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let t = now();
+        let exp = t + 3600;
+        let (acc, root_bytes, devices_bytes) = test_account(t);
+        let acc_id = acc.account_id();
+        let signer = acc.device().signing_key();
+        let post_id = [0x8bu8; 32];
+        let (key, post) = test_post(&acc, 0, t - 5, post_id, "listed", signer);
+        let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+        let target_ref = format!(
+            "{}.{}.{}.{}",
+            hex(&acc.account_id()),
+            hex(&acc.device().device_id()),
+            0u64,
+            hex(&post_id)
+        );
+        let tomb = PublicPost {
+            post_id: [0x9a; 32],
+            author_id: acc_id,
+            device_id: acc.device().device_id(),
+            device_sequence: 1,
+            previous_hash: [0u8; 32],
+            created_at: t - 4,
+            visibility: "public".into(),
+            content: String::new(),
+            attachment_refs: vec![format!("dl:{target_ref}")],
+            revision: 1,
+            cw: None,
+            poll: None,
+            extra_fields: Vec::new(),
+        };
+        let tomb_bytes = SignedObject::sign(tomb, signer)
+            .unwrap()
+            .encode_envelope()
+            .unwrap();
+        let mut tomb_key = acc_id.to_vec();
+        tomb_key.extend_from_slice(&acc.device().device_id());
+        tomb_key.extend_from_slice(&2u64.to_be_bytes());
+        {
+            let raw = kamelio_delivery::journal::open_node(&path, t).unwrap();
+            let server = NodeServer::new(raw);
+            let node = server.node();
+            let put = |kind: u64, key: Vec<u8>, version: u64, object: Vec<u8>| Request::PutObject {
+                kind,
+                key,
+                version,
+                object,
+                expires_at: exp,
+            };
+            for req in [
+                put(
+                    crate::protocol::objkind::ROOT_KEY,
+                    acc_id.to_vec(),
+                    1,
+                    root_bytes,
+                ),
+                put(
+                    crate::protocol::objkind::DEVICE_LIST,
+                    acc_id.to_vec(),
+                    1,
+                    devices_bytes,
+                ),
+                put(crate::protocol::objkind::POST, key.clone(), 1, post),
+                put(crate::protocol::objkind::POST, tomb_key, 1, tomb_bytes),
+            ] {
+                assert!(matches!(NodeServer::handle(&node, &req), Response::Ok));
+            }
+            let _ = node
+                .lock()
+                .unwrap()
+                .set_denied_objects(Vec::new(), vec![post_id], now());
+            assert!(matches!(
+                NodeServer::handle(
+                    &node,
+                    &put(
+                        crate::protocol::objkind::POST,
+                        key.clone(),
+                        2,
+                        kamelio_delivery::node::DELETED_MARKER.to_vec(),
+                    )
+                ),
+                Response::Ok
+            ));
+            assert!(node
+                .lock()
+                .unwrap()
+                .objects
+                .get_including_quarantined(
+                    crate::protocol::objkind::POST,
+                    &key,
+                    now()
+                )
+                .is_some());
+        }
+        // 再起動後に同じ post_id 拒否を適用しても、印の同一性が復元されて隔離は
+        // 解除されない。取得・一覧は印を返さない。
+        let mut raw = kamelio_delivery::journal::open_node(&path, now()).unwrap();
+        let _ = raw.set_denied_objects(Vec::new(), vec![post_id], now());
+        let stored = raw
+            .objects
+            .get_including_quarantined(crate::protocol::objkind::POST, &key, now())
+            .expect("marker must be journaled");
+        assert_eq!(stored.0, 2);
+        assert_eq!(stored.1, kamelio_delivery::node::DELETED_MARKER.to_vec());
+        let mut quarantined = None;
+        raw.objects.for_each_kind(crate::protocol::objkind::POST, |k, o| {
+            if k == key.as_slice() {
+                quarantined = Some(o.quarantined);
+            }
+        });
+        assert_eq!(quarantined, Some(true));
+        let server = NodeServer::new(raw);
+        let node = server.node();
+        assert!(matches!(
+            NodeServer::handle(
+                &node,
+                &Request::GetObject {
+                    kind: crate::protocol::objkind::POST,
+                    key: key.clone(),
+                }
+            ),
+            Response::NotFound
+        ));
+        match NodeServer::handle(
+            &node,
+            &Request::GetObjects {
+                kind: crate::protocol::objkind::POST,
+                keys: vec![key.clone()],
+            },
+        ) {
+            Response::Objects { items } => assert!(items.is_empty()),
+            other => panic!("unexpected {other:?}"),
+        }
+        match NodeServer::handle(
+            &node,
+            &Request::ListObjects {
+                kind: crate::protocol::objkind::POST,
+                prefix: key[..32].to_vec(),
+                start: None,
+            },
+        ) {
+            Response::Keys { keys } => assert!(!keys.iter().any(|(k, _)| *k == key)),
+            other => panic!("unexpected {other:?}"),
+        }
+        {
+            let n = node.lock().unwrap();
+            let mut quarantined = None;
+            n.objects
+                .for_each_kind(crate::protocol::objkind::POST, |k, o| {
+                    if k == key.as_slice() {
+                        quarantined = Some(o.quarantined);
+                    }
+                });
+            assert_eq!(quarantined, Some(true));
+        }
+        // 拒否を外せば版 2 の印だけが戻り、版 1 の投稿は復活しない。
+        let _ = node
+            .lock()
+            .unwrap()
+            .set_denied_objects(Vec::new(), Vec::new(), now() + 1);
+        assert!(matches!(
+            NodeServer::handle(
+                &node,
+                &Request::GetObject {
+                    kind: crate::protocol::objkind::POST,
+                    key: key.clone(),
+                }
+            ),
+            Response::Object { version: 2, .. }
+        ));
+        drop(server);
+        drop(node);
+        let _ = std::fs::remove_file(&path);
+    }
+
 }

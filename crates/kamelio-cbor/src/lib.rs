@@ -204,18 +204,49 @@ fn encode_uint_head(major: u8, n: u64, out: &mut Vec<u8>) {
 // デコード
 // ---------------------------------------------------------------------------
 
-/// デフォルトの上限でデコードする。
+/// 信頼できない/ネットワーク入力のデフォルトのノード予算: 入力 8 バイトあたり 1 ノード。
+/// 平坦な配列で Value ツリーを何十倍にも増幅させられないようにする。
+pub const UNTRUSTED_NODE_BYTES_DIVISOR: usize = 8;
+/// 小さい入力でも通常の小さなオブジェクトは読める最低ノード数。
+pub const MIN_UNTRUSTED_NODE_BUDGET: usize = 128;
+/// 信頼できる Vault/アプリデータ/ローカル状態向けの密な状態(スナップショットの
+/// 連番配列など)のノード予算: 入力 2 バイトあたり 1 ノード。
+pub const TRUSTED_NODE_BYTES_DIVISOR: usize = 2;
+/// 信頼できるデコードの最低ノード数(従来の下限)。
+pub const MIN_TRUSTED_NODE_BUDGET: usize = 1024;
+
+fn untrusted_node_budget(len: usize) -> usize {
+    (len / UNTRUSTED_NODE_BYTES_DIVISOR).max(MIN_UNTRUSTED_NODE_BUDGET)
+}
+
+fn trusted_node_budget(len: usize) -> usize {
+    (len / TRUSTED_NODE_BYTES_DIVISOR).max(MIN_TRUSTED_NODE_BUDGET)
+}
+
+/// デフォルトの上限でデコードする(信頼できない入力を想定し、ノード予算は厳格)。
 pub fn decode(bytes: &[u8]) -> Result<Value, CborError> {
     decode_with_limits(bytes, DEFAULT_MAX_SIZE, DEFAULT_MAX_DEPTH)
 }
 
 /// 上限を指定してデコードする。厳格モード(プロファイル適合のみ受理)。
+/// ノード予算は信頼できない入力を想定して厳格(入力 8 バイトあたり 1 ノード)。
 pub fn decode_with_limits(
     bytes: &[u8],
     max_size: usize,
     max_depth: usize,
 ) -> Result<Value, CborError> {
-    let mut dec = Decoder::new(bytes, max_size, max_depth)?;
+    decode_with_node_budget(bytes, max_size, max_depth, untrusted_node_budget(bytes.len()))
+}
+
+/// 上限とノード予算を明示してデコードする(厳格)。
+/// 高いノード予算は信頼できる Vault/アプリデータ/ローカル状態のデコードにだけ使うこと。
+pub fn decode_with_node_budget(
+    bytes: &[u8],
+    max_size: usize,
+    max_depth: usize,
+    node_budget: usize,
+) -> Result<Value, CborError> {
+    let mut dec = Decoder::new(bytes, max_size, max_depth, node_budget)?;
     let v = dec.decode_value(0)?;
     if dec.pos != bytes.len() {
         return Err(CborError::TrailingBytes);
@@ -223,8 +254,10 @@ pub fn decode_with_limits(
     Ok(v)
 }
 
-/// 上限を指定してデコードし、値ツリーを破棄時にゼロ化する。
-/// 秘密素材を含むスナップショット・アプリデータのデコードに使う。
+/// 上限を指定してデコードし、値ツリーを破棄時にゼロ化する(信頼できる Vault/アプリデータ/
+/// ローカル状態向け。既存のスナップショットの密な連番配列を読めるよう、ノード予算は
+/// 入力 2 バイトあたり 1 ノード)。**未信頼のネットワーク入力には使わないこと** —
+/// ネットワーク入力には [`decode_secret_strict_with_limits`] を使う。
 /// デコード途中で失敗した場合も、それまでに作られた配列・マップの partial tree は
 /// デコーダ内のガードがゼロ化する。
 pub fn decode_secret_with_limits(
@@ -232,12 +265,42 @@ pub fn decode_secret_with_limits(
     max_size: usize,
     max_depth: usize,
 ) -> Result<zeroize::Zeroizing<Value>, CborError> {
-    let mut dec = Decoder::new(bytes, max_size, max_depth)?;
+    decode_secret_with_node_budget(bytes, max_size, max_depth, trusted_node_budget(bytes.len()))
+}
+
+/// 上限とノード予算を明示してデコードし、値ツリーを破棄時にゼロ化する。
+pub fn decode_secret_with_node_budget(
+    bytes: &[u8],
+    max_size: usize,
+    max_depth: usize,
+    node_budget: usize,
+) -> Result<zeroize::Zeroizing<Value>, CborError> {
+    let mut dec = Decoder::new(bytes, max_size, max_depth, node_budget)?;
     let v = zeroize::Zeroizing::new(dec.decode_value(0)?);
     if dec.pos != bytes.len() {
         return Err(CborError::TrailingBytes);
     }
     Ok(v)
+}
+
+/// 信頼できない/ネットワーク入力を厳格なノード予算でデコードし、値ツリーを
+/// 破棄時にゼロ化する。
+pub fn decode_secret_strict_with_limits(
+    bytes: &[u8],
+    max_size: usize,
+    max_depth: usize,
+) -> Result<zeroize::Zeroizing<Value>, CborError> {
+    decode_secret_with_node_budget(bytes, max_size, max_depth, untrusted_node_budget(bytes.len()))
+}
+
+/// 信頼できる Vault/アプリデータ/ローカル状態向けのデコード(値ツリーはゼロ化)。
+/// 密な連番配列を含むスナップショットを読むため、ノード予算は信頼側の既定を使う。
+pub fn decode_trusted_with_limits(
+    bytes: &[u8],
+    max_size: usize,
+    max_depth: usize,
+) -> Result<zeroize::Zeroizing<Value>, CborError> {
+    decode_secret_with_limits(bytes, max_size, max_depth)
 }
 
 struct Decoder<'a> {
@@ -296,7 +359,12 @@ impl Drop for EntriesGuard {
 }
 
 impl<'a> Decoder<'a> {
-    fn new(input: &'a [u8], max_size: usize, max_depth: usize) -> Result<Self, CborError> {
+    fn new(
+        input: &'a [u8],
+        max_size: usize,
+        max_depth: usize,
+        node_budget: usize,
+    ) -> Result<Self, CborError> {
         if input.len() > max_size {
             return Err(CborError::SizeLimit);
         }
@@ -304,9 +372,7 @@ impl<'a> Decoder<'a> {
             input,
             pos: 0,
             max_depth,
-            // 1 ノードあたり最小 2 バイト未満は許可しない(1 バイト要素の平坦配列を
-            // 拒否しつつ、スナップショットの ahead 配列のような密な整数列は通す)。
-            remaining_nodes: (input.len() / 2).max(1024),
+            remaining_nodes: node_budget,
         })
     }
 
@@ -657,16 +723,27 @@ mod tests {
             decode(&bytes),
             Err(CborError::SizeLimit)
         ));
+        assert!(matches!(
+            decode_with_limits(&bytes, DEFAULT_MAX_SIZE, DEFAULT_MAX_DEPTH),
+            Err(CborError::SizeLimit)
+        ));
+        assert!(matches!(
+            decode_secret_strict_with_limits(&bytes, DEFAULT_MAX_SIZE, DEFAULT_MAX_DEPTH),
+            Err(CborError::SizeLimit)
+        ));
         // 通常の小さな値は予算内で読める。
         let small = encode(&Value::Array(vec![Value::Uint(0); 16])).unwrap();
         assert!(decode(&small).is_ok());
-        // スナップショットの ahead(最大 4096 件の整数列)のような密な配列も往復できる。
+        // スナップショットの ahead(最大 4096 件の整数列)のような密な配列は
+        // 信頼できるパス(trusted dense decode)では読めるが、未信頼の既定では拒否する。
         let ahead = encode(&Value::map(vec![(
             "ahead",
             Value::Array((1000u64..5096).map(Value::Uint).collect()),
         )]))
         .unwrap();
-        assert!(decode(&ahead).is_ok());
+        assert!(decode(&ahead).is_err());
+        assert!(decode_trusted_with_limits(&ahead, DEFAULT_MAX_SIZE, DEFAULT_MAX_DEPTH).is_ok());
+        assert!(decode_secret_with_limits(&ahead, DEFAULT_MAX_SIZE, DEFAULT_MAX_DEPTH).is_ok());
     }
 
     #[test]
